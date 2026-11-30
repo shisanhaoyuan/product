@@ -548,11 +548,11 @@ onBeforeUnmount(() => {
           :value="search"
           :placeholder="
             isWarehouse
-              ? '搜索 SKU、商品名称、卖家…支持批量粘贴'
-              : '搜索 ASIN、SKU、商品名称、卖家…支持批量粘贴'
+              ? '搜索 SKU（含 MY）、商品名称、卖家…支持批量粘贴'
+              : '搜索 ASIN、SKU（含 MY）、商品名称…支持批量粘贴'
           "
           aria-label="搜索商品"
-          title="SKU / ASIN 可用逗号、空格分隔，也可直接粘贴多行；按回车立即搜索"
+          title="来源 SKU、MY 店铺 SKU / ASIN 可用逗号、空格分隔，也可直接粘贴多行；按回车立即搜索"
           @input="searchInput"
           @paste="pasteSearch"
         />

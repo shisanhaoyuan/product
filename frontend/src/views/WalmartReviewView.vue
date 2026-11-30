@@ -213,7 +213,7 @@ onBeforeUnmount(() => {
         type="search"
         maxlength="200"
         aria-label="搜索审核记录"
-        placeholder="SKU、来源 SKU、商品名、Feed ID"
+        placeholder="店铺 SKU（含 MY）、来源 SKU、商品名、Feed ID"
       />
       <label class="review-history"><input v-model="history" type="checkbox" />包含历史重试</label>
     </div>

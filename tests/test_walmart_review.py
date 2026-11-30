@@ -218,3 +218,17 @@ def test_stale_stock_does_not_hide_platform_status(publishing, published):
     assert not any(r.method=='PUT' for r in remote.calls)
     assert len(remote.posts)==1
     assert all('24 小时' in r['stock_message'] for r in queue(c)['items'])
+
+
+def test_prelisting_search_includes_prepared_document_fields(publishing):
+    c, catalog, _, _, batch, _, _ = publishing
+    doc = ready(publishing)
+    assert c.get('/api/prelisting/batches', params={'q': doc['rows'][0]['platform_sku']}).json()['total'] == 1
+    rows = doc['rows']
+    rows[0]['visible']['productName'] = 'Unique edited cabinet title'
+    with catalog.connect() as db:
+        db.execute('UPDATE walmart_listing_documents SET rows_json=? WHERE batch_id=?',
+                   (json.dumps(rows), batch['id']))
+    response = c.get('/api/prelisting/batches', params={'q': 'Unique edited cabinet'})
+    assert response.status_code == 200, response.text
+    assert [r['id'] for r in response.json()['items']] == [batch['id']]

@@ -96,3 +96,84 @@ def test_one_hundred_identifiers_and_duplicate_normalization(library):
     assert len(parse_identifiers(query)) == 100
     response = client.get('/api/products', params={'identifiers': query})
     assert response.status_code == 200 and response.json()['total'] == 1
+
+
+def test_allocated_store_sku_searches_children_exports_and_cancelled_reservations(library):
+    from test_prelisting import create
+    client, catalog = library
+    before = catalog.export()
+    batch, _ = create(client, inputs(client, filters={'identifiers': 'parent-0'}))
+    sku = batch['preview']['items'][0]['variants'][0]['platform_sku']
+    other = next(s for s in client.get('/api/listing-stores').json() if s['name'] == 'MYZ-L-18')
+    second, _ = create(client, inputs(client, store_id=other['id'], filters={'identifiers': 'parent-0'}))
+    other_sku = second['preview']['items'][0]['variants'][0]['platform_sku']
+    for value in (sku, other_sku):
+        for key in ('q', 'identifiers'):
+            params = {key: value.lower(), 'source': 'Amazon', 'deduplicate': True}
+            found = client.get('/api/products', params=params).json()
+            assert found['total'] == 1 and found['items'][0]['sku'] == 'parent-0'
+            assert client.get('/api/products', params=params | {'brand': 'missing'}).json()['total'] == 0
+            exported = client.get('/api/export.csv', params=params)
+            assert exported.status_code == 200
+            assert len(list(csv.reader(io.StringIO(exported.content.decode('utf-8-sig'))))) == 2
+        result = client.get('/api/prelisting/batches', params={'q': value.lower()}).json()
+        assert result['total'] == 1
+    assert client.get('/api/products', params={'identifiers': sku + ',' + other_sku}).json()['total'] == 1
+    assert client.get('/api/products', params={'q': sku[:8]}).json()['total'] == 1
+    client.post(f"/api/prelisting/batches/{batch['id']}/action", json={'action': 'cancel'})
+    assert client.get('/api/products', params={'q': sku}).json()['total'] == 1
+    assert catalog.export() == before
+    plan = client.post('/api/prelisting/preview', json=inputs(client, filters={'q': sku}))
+    assert plan.status_code == 200 and plan.json()['total'] == 1
+    assert client.post('/api/prelisting/batches/bulk-action', json={'ids': [batch['id']], 'action': 'delete'}).status_code == 200
+    assert client.get('/api/prelisting/batches', params={'q': sku}).json()['total'] == 0
+    assert client.get('/api/prelisting/batches', params={'q': sku, 'trash': True}).json()['total'] == 1
+    assert client.get('/api/products', params={'q': sku}).json()['total'] == 1
+
+
+@pytest.mark.parametrize('source', ['Amazon', 'Amazon_CA', 'GigaB2B', 'GigaB2B_CA', 'Saleyee'])
+def test_generated_sku_source_isolation_and_asin_first_identity(library, source):
+    from catalog.platform_sku import allocate
+    client, catalog = library
+    # Same child identifiers across markets must never link unrelated products.
+    records = []
+    for index, market in enumerate(['Amazon', 'Amazon_CA', 'GigaB2B', 'GigaB2B_CA', 'Saleyee']):
+        item = product(100 + index, source=market, asin='', sku=f'root-{market}')
+        item.variants[0].asin = ''
+        item.variants[0].sku = 'shared-child'
+        records.append(item)
+    unrelated = product(200, source=source, sku='different', asin='B000000200')
+    unrelated.variants[0].sku = 'shared-child'  # ASIN takes precedence over this SKU.
+    records.append(unrelated)
+    catalog.ingest(ImportBundle(namespace='markets', label='markets', listings=records))
+    with catalog.connect() as db:
+        store = dict(db.execute('SELECT * FROM listing_stores WHERE sku_code=?', ('17',)).fetchone())
+        sku = allocate(db, store, source, {'sku': 'shared-child', 'asin': ''}, '2026-11-30')
+    for key in ('q', 'identifiers'):
+        result = client.get('/api/products', params={key: sku}).json()
+        assert result['total'] == 1 and result['items'][0]['sku'] == f'root-{source}'
+
+
+def test_prelisting_search_before_document_and_literal_keywords(library):
+    from test_prelisting import create
+    client, _ = library
+    batch, _ = create(client, inputs(client, filters={'identifiers': 'parent-0'}))
+    for value in ('parent-0', 'child-0', 'B900000000', 'Old chair'):
+        response = client.get('/api/prelisting/batches', params={'q': value})
+        assert response.status_code == 200, response.text
+        assert [b['id'] for b in response.json()['items']] == [batch['id']]
+    for value in ('%', '_', "' OR 1=1 --"):
+        assert client.get('/api/prelisting/batches', params={'q': value}).json()['total'] == 0
+
+
+def test_generated_sku_parent_without_variants(library):
+    from catalog.platform_sku import allocate
+    client, catalog = library
+    item = product(300, source='GigaB2B', asin='', sku='supplier-root-only', variants=[])
+    catalog.ingest(ImportBundle(namespace='root', label='root', listings=[item]))
+    with catalog.connect() as db:
+        store = dict(db.execute('SELECT * FROM listing_stores WHERE sku_code=?', ('17',)).fetchone())
+        sku = allocate(db, store, item.source, item.model_dump(), '2026-11-30')
+    for key in ('q', 'identifiers'):
+        result = client.get('/api/products', params={key: sku}).json()
+        assert result['total'] == 1 and result['items'][0]['sku'] == item.sku

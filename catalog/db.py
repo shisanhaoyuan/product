@@ -14,7 +14,7 @@ from .blacklist import initialize, seller_key, BLOCKED_SQL, active_entries, matc
 from .editing import initialize as initialize_editing, register as register_editing
 from .database import DatabaseBusy, PostgresConnection, row_factory, write_lock, read_snapshot
 from .concurrency import setting
-from .product_search import identifier_sql
+from .product_search import identifier_sql, keyword_sql
 
 
 def encoded(data):
@@ -317,7 +317,9 @@ class Catalog:
             from .product_filters import price_clause
             clauses.append(price_clause(price_change, self.postgres))
         if q:
-            clauses.append(f"{'strpos' if self.postgres else 'instr'}(search_text,?)>0"); args.append(q.casefold())
+            keyword_clause, keyword_args = keyword_sql(q, self.postgres)
+            clauses.append(keyword_clause)
+            args.extend(keyword_args)
         batch_clause, batch_args = identifier_sql(identifiers, self.postgres)
         if batch_clause:
             clauses.append(batch_clause)

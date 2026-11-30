@@ -326,8 +326,8 @@ onBeforeUnmount(() => {
       <input
         v-model="query"
         type="search"
-        aria-label="搜索批次、店铺或品牌"
-        placeholder="搜索批次、店铺或品牌"
+        aria-label="搜索 SKU、ASIN、商品、批次、店铺或品牌"
+        placeholder="搜索 SKU、ASIN、商品、批次、店铺或品牌"
       />
       <button
         v-if="query"

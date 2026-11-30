@@ -644,8 +644,11 @@ def prelisting_routes(catalog):
                     where.append(f'{column}{operator}{parameter}')
                     args.append(value.astimezone(timezone.utc).isoformat())
             if q.strip():
-                where.append(f'(lower(b.id) LIKE ? OR lower({brand_expr}) LIKE ? OR lower({name_expr}) LIKE ?)')
-                args.extend(['%'+q.strip().lower()+'%']*3)
+                from .product_search import batch_keyword_sql
+                product_clause, product_params = batch_keyword_sql(catalog.postgres)
+                where.append(f"(lower(b.id) LIKE ? ESCAPE '!' OR lower({brand_expr}) LIKE ? ESCAPE '!' OR lower({name_expr}) LIKE ? ESCAPE '!' OR {product_clause})")
+                literal = q.strip().lower().replace('!', '!!').replace('%', '!%').replace('_', '!_')
+                args.extend(['%' + literal + '%'] * (3 + product_params))
             relation=' FROM prelisting_batches b LEFT JOIN prelisting_batch_trash t ON b.id=t.batch_id WHERE '+' AND '.join(where)
             total=db.execute(prefix+'SELECT count(*)'+relation,args).fetchone()[0]
             rows = db.execute(prefix+f'SELECT b.*,t.deleted_at,{failed} AS review_failed_count,{pending} AS unsubmitted_count'+relation+' ORDER BY b.created_at DESC,b.id LIMIT ? OFFSET ?', (*args,page_size,(page-1)*page_size)).fetchall()

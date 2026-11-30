@@ -408,3 +408,14 @@ def test_canada_write_guards_and_unknown_results(ca_offers, fault):
         if fault == 'price_error': assert 'Invalid selling price' in result.json()['message']
         assert c.post(url, json=data).json()['status'] == 'pending'
         assert len(r.writes) == 1
+
+
+def test_generated_sku_is_forwarded_to_bound_store_search(offers, monkeypatch):
+    c, remote, sid, _ = offers
+    original = remote.item
+    monkeypatch.setattr(remote, 'item', lambda: original() | {'sku': 'MY21Z2D0E6'})
+    result = c.get(f'/api/store-items/{sid}', params={'sku': 'MY21Z2D0E6'})
+    assert result.status_code == 200, result.text
+    assert [i['sku'] for i in result.json()['items']] == ['MY21Z2D0E6']
+    calls = [r for r in remote.calls if r.url.path == '/v3/items']
+    assert calls[-1].url.params['sku'] == 'MY21Z2D0E6'

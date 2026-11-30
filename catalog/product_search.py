@@ -1,4 +1,4 @@
-"""Shared exact SKU/ASIN batch search validation for lists, exports and selections."""
+"""Shared product identity search for lists, exports and selections."""
 import re
 
 
@@ -17,6 +17,70 @@ def normalize_identifiers(value):
     return '\n'.join(parse_identifiers(value))
 
 
+def allocated_sku_sql(predicate, postgres):
+    """Resolve permanent store SKUs without modifying imported product records.
+
+    Match the same ASIN-first identity used by platform_sku.identity, scoped to
+    the source market. Child identities resolve to their parent listing.
+    """
+    if postgres:
+        kind = "(ps.identity_key::jsonb->>0)"
+        value = "(ps.identity_key::jsonb->>1)"
+    else:
+        kind = "json_extract(ps.identity_key,'$[0]')"
+        value = "json_extract(ps.identity_key,'$[1]')"
+
+    def identity(asin, sku):
+        return f"""(({kind}='asin' AND {value}=upper(trim({asin}))) OR
+            ({kind}='sku' AND coalesce(trim({asin}),'')='' AND {value}=trim({sku})))"""
+
+    return f"""EXISTS (SELECT 1 FROM platform_skus ps
+        JOIN products search_product ON search_product.id=listings.product_id
+            AND ps.source_key=lower(trim(search_product.source))
+        WHERE {predicate} AND (
+            {identity('search_product.asin', 'listings.sku')}
+            OR EXISTS (SELECT 1 FROM variants search_child
+                WHERE search_child.listing_id=listings.id
+                AND {identity('search_child.asin', 'search_child.sku')})))"""
+
+
+def keyword_sql(value, postgres):
+    contains = 'strpos' if postgres else 'instr'
+    query = value.strip().casefold()
+    # Allocated SKUs are canonical uppercase. Use the unique index for the
+    # usual full-SKU lookup instead of scanning every reservation per listing.
+    exact = re.fullmatch(r'my[a-z0-9]{8}', query) is not None
+    predicate = 'ps.platform_sku=?' if exact else f"{contains}(lower(ps.platform_sku),?)>0"
+    allocated = allocated_sku_sql(predicate, postgres)
+    return f"({contains}(search_text,?)>0 OR {allocated})", [query, query.upper() if exact else query]
+
+
+def batch_keyword_sql(postgres):
+    """Search saved previews before preparation and edited listing documents."""
+    from .product_filters import json_text
+    def field(column, *path):
+        return json_text(column, *path, postgres=postgres)
+    def array(column, path, alias):
+        if postgres:
+            value = f"({column}::jsonb->'{path}')" if path else f'{column}::jsonb'
+            return f'jsonb_array_elements({value}) AS {alias}(value)'
+        return f"json_each({column},'$.{path}') AS {alias}" if path else f'json_each({column}) AS {alias}'
+    def matches(fields):
+        return ' OR '.join(f"lower({f}) LIKE ? ESCAPE '!'" for f in fields)
+    item_fields = [field('search_item.value', k) for k in ('asin', 'sku', 'title')]
+    variant_fields = [field('search_variant.value', k) for k in ('asin', 'sku', 'platform_sku')]
+    doc_fields = [field('search_row.value', k) for k in ('platform_sku', 'source_sku')]
+    doc_fields.append(field('search_row.value', 'visible', 'productName'))
+    clause = f"""(EXISTS (SELECT 1 FROM {array('b.preview_json', 'items', 'search_item')}
+        WHERE {matches(item_fields)} OR EXISTS (
+            SELECT 1 FROM {array('search_item.value', 'variants', 'search_variant')}
+            WHERE {matches(variant_fields)})) OR EXISTS (
+        SELECT 1 FROM walmart_listing_documents search_doc
+        CROSS JOIN {array('search_doc.rows_json', '', 'search_row')}
+        WHERE search_doc.batch_id=b.id AND ({matches(doc_fields)})))"""
+    return clause, len(item_fields) + len(variant_fields) + len(doc_fields)
+
+
 def identifier_sql(value, postgres):
     values = parse_identifiers(value)
     if not values:
@@ -32,4 +96,5 @@ def identifier_sql(value, postgres):
         variants = "json_each(listings.data_json,'$.variants') AS batch_variant"
         child = [f"lower(json_extract(batch_variant.value,'$.{key}')) IN ({placeholders})" for key in ('asin', 'sku')]
     fields.append(f"EXISTS (SELECT 1 FROM {variants} WHERE {' OR '.join(child)})")
-    return '(' + ' OR '.join(fields) + ')', values * 5
+    fields.append(allocated_sku_sql(f'ps.platform_sku IN ({placeholders})', postgres))
+    return '(' + ' OR '.join(fields) + ')', values * 5 + [v.upper() for v in values]

@@ -260,7 +260,7 @@ onMounted(async () => {
       </select></label
     >
     <label class="sku-search"
-      >商品 SKU<input v-model="search" placeholder="输入完整 SKU 精确查询" :disabled="busy"
+      >商品 SKU<input v-model="search" placeholder="输入完整店铺 SKU（如 MY 开头）精确查询" :disabled="busy"
     /></label>
     <button class="btn primary" :disabled="busy || !sid">
       {{ busy ? '正在查询…' : '查询 / 刷新' }}
