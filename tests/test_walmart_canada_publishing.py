@@ -486,3 +486,41 @@ def test_ca_unpublished_image_recovery_with_changed_gallery_can_resubmit(ca_publ
     retry = c.post(base + '/submit', json=submission(doc, skus=[sku]))
     assert retry.status_code == 200, retry.text
     assert retry.json()['id'] != first['id'] and len(remote.posts) == 2
+
+
+@pytest.mark.parametrize('detail_status,listed,expected', [
+    (404, True, 'unpublished'), (200, True, 'unpublished'), (404, False, 'unknown')
+])
+def test_ca_review_queries_exact_list_sku_for_missing_detail_or_reason(ca_publishing, detail_status, listed, expected):
+    c, _, _, base, remote = ca_publishing
+    doc = ready_ca(ca_publishing)
+    sku = doc['rows'][0]['platform_sku']
+    attempt = c.post(base+'/submit', json=submission(doc, skus=[sku])).json()
+    reason = "This item is missing a primary image. Add a 'Main Image URL' and resubmit the item."
+    original = remote.handler
+    lookups = []
+    def handler(request):
+        if request.url.path == '/v3/items/'+sku:
+            if detail_status == 404:
+                return httpx.Response(404, json={'code':'CONTENT_NOT_FOUND.GMP_ITEM_QUERY_API'})
+            return httpx.Response(200, json={'ItemResponse':[{'sku':sku,'publishedStatus':'UNPUBLISHED'}]})
+        if request.url.path == '/v3/items':
+            lookups.append(request.url.params['sku'])
+            assert request.headers['WM_MARKET'] == 'ca'
+            rows = [{'sku':'other', 'publishedStatus':'PUBLISHED'}]
+            if listed:
+                rows.append({'sku':sku,'publishedStatus':'UNPUBLISHED','unpublishedReasons':{'reason':[reason]}})
+            return httpx.Response(200, json={'ItemResponse':rows})
+        return original(request)
+    c.app.state.walmart_publisher=WalmartPublishingClient(httpx.MockTransport(handler))
+    response = c.post(f"/api/walmart-review/attempts/{attempt['id']}/refresh")
+    assert response.status_code == 200, response.text
+    row = response.json()['results'][sku]
+    assert lookups == [sku] and row['status'] == expected
+    if listed:
+        assert row['errors'][0]['original'] == reason and '主图' in row['errors'][0]['message']
+        assert '未提供具体原因' not in row['message']
+    else:
+        assert 'HTTP 404' in row['message'] and 'CONTENT_NOT_FOUND.GMP_ITEM_QUERY_API' in row['message']
+        assert not row['errors']
+    assert len(remote.posts)==1 and not any(r.method=='PUT' for r in remote.calls)

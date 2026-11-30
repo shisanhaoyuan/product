@@ -32,7 +32,7 @@ from .prelisting import PlanInput, build_preview, encoded, fingerprint
 from .projection import category
 from .walmart_accounts import account, now, store
 from .walmart_client import WalmartError
-from .walmart_publication import publication_result, normalize_saved_result
+from .walmart_publication import lookup_publication, normalize_saved_result, publication_errors
 from .walmart_publishing_client import SubmissionUnknown
 from .walmart_markets import market_of, require_sources, spec_version, session as market_session, header as market_header
 from .walmart_listing_schema import (LABELS, feed_item, identifier_errors,
@@ -1316,7 +1316,7 @@ def _refresh_attempt(catalog,bid,aid,request,poll_token,*,sync_inventory=True):
                         results[sku]=dict(status='failed',message='沃尔玛批次处理失败，请按错误提示修正',errors=feed_errors)
                     continue
                 status=detail.get('ingestionStatus')
-                errors=upstream_reason(detail.get('ingestionErrors',{}).get('ingestionError',[]))
+                errors=publication_errors((detail.get('ingestionErrors') or {}).get('ingestionError',[]))
                 if status in ('DATA_ERROR','SYSTEM_ERROR','TIMEOUT_ERROR'):
                     results[sku]=dict(status='failed',ingestion_status=status,message='商品处理失败，可以修改资料后重新校验、重试',errors=errors or feed_errors)
                     continue
@@ -1327,20 +1327,14 @@ def _refresh_attempt(catalog,bid,aid,request,poll_token,*,sync_inventory=True):
                 previous=normalize_saved_result(results.get(sku,{}))
                 stock_done=previous.get('stock_verified') is True
                 try:
-                    item=remote.item(sku)
-                    candidate=item.get('ItemResponse',item.get('responseRecord',[]))
-                    if isinstance(candidate,dict):
-                        candidate=[candidate]
-                    if not isinstance(candidate,list) or len(candidate)!=1 or candidate[0].get('sku')!=sku:
-                        raise WalmartError('商品状态回读与目标 SKU 不一致')
-                    results[sku]=publication_result(candidate[0]) | dict(stock_verified=stock_done,
+                    results[sku]=lookup_publication(remote,sku,errors,previous) | dict(stock_verified=stock_done,
                         wpid=detail.get('wpid',''),item_id=detail.get('itemid',''))
                 except WalmartError as exc:
                     if previous.get('status') == 'unpublished':
                         results[sku]=previous | {'status_check_error':str(exc)}
                     else:
                         results[sku]=dict(status='unknown',message='资料已接收，平台发布状态暂未核实：'+str(exc),
-                                          errors=previous.get('errors',[]),stock_verified=stock_done,
+                                          errors=errors or previous.get('errors',[]),stock_verified=stock_done,
                                           stock_message=previous.get('stock_message',''))
                     continue
                 try:

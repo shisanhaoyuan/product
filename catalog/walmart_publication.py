@@ -1,5 +1,7 @@
 """Publication state is independent of feed ingestion and inventory success."""
 from .walmart_listing_schema import upstream_reason
+from .walmart_publishing_client import ItemLookupNotFound
+from .walmart_client import WalmartError
 
 
 def publication_errors(value):
@@ -19,7 +21,7 @@ def publication_errors(value):
     return []
 
 
-def publication_result(item):
+def publication_result(item, feed_errors=()):
     raw = item.get('publishedStatus')
     published = raw.strip().upper() if isinstance(raw, str) else ''
     errors = publication_errors(item.get('unpublishedReasons'))
@@ -27,6 +29,7 @@ def publication_result(item):
         status, message, errors = 'published', '沃尔玛已确认商品发布成功', []
     elif published in ('UNPUBLISHED', 'SYSTEM_PROBLEM'):
         status = 'unpublished'
+        errors = list({(e['code'], e['original']): e for e in [*errors, *feed_errors]}.values())
         message = ('沃尔玛返回发布异常（SYSTEM_PROBLEM），不是待审核；请核对平台退回原因'
                    if published == 'SYSTEM_PROBLEM' else '沃尔玛确认商品未发布，请处理平台退回原因')
         if not errors:
@@ -38,6 +41,50 @@ def publication_result(item):
         if published:
             message += '（平台原始状态：' + published + '）'
     return dict(status=status, message=message, errors=errors, published_status=published)
+
+
+def matching_item(response, sku, *, listing=False):
+    rows = response.get('ItemResponse', response.get('responseRecord', []))
+    if isinstance(rows, dict):
+        rows = [rows]
+    if not isinstance(rows, list):
+        raise WalmartError('商品状态查询响应格式异常')
+    matches = [row for row in rows if isinstance(row, dict) and row.get('sku') == sku]
+    if len(matches) != 1 or (not listing and len(rows) != 1):
+        raise WalmartError('查询未返回唯一匹配的店铺 SKU')
+    return matches[0]
+
+
+def lookup_publication(remote, sku, feed_errors, previous):
+    missing = None
+    result = None
+    try:
+        item = matching_item(remote.item(sku), sku)
+        result = publication_result(item, feed_errors)
+        if result['status'] != 'unpublished' or (item.get('unpublishedReasons') and
+                publication_errors(item['unpublishedReasons'])):
+            return result
+    except ItemLookupNotFound as exc:
+        missing = exc
+
+    # Both global endpoints document unpublishedReasons; query the list only
+    # when detail is absent or omits its reasons. Never use a sibling's row.
+    try:
+        item = matching_item(remote.items('', sku=sku), sku, listing=True)
+        listed = publication_result(item, feed_errors)
+        if result is None or listed['published_status'] == result['published_status']:
+            result = listed
+        else:
+            result['message'] += '。商品列表与详情返回的发布状态不同，请稍后再查询'
+    except WalmartError as exc:
+        if result is None:
+            raise WalmartError(f'{missing}；按 SKU 查询商品列表也未核实：{exc}') from None
+        result['message'] = '沃尔玛确认商品未发布。补查商品列表时未能核实下架原因：' + str(exc)
+    if (result['status'] == 'unpublished' and not result['errors'] and previous.get('errors')
+            and previous.get('published_status') == result['published_status']):
+        result['errors'] = previous['errors']
+        result['message'] = '沃尔玛确认商品仍未发布。以下为本次提交此前返回的原因，本次查询未取得新原因'
+    return result
 
 
 def normalize_saved_result(result):

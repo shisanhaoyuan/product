@@ -36,3 +36,16 @@ def test_reason_code_is_preserved():
     result = publication_result({'publishedStatus': 'UNPUBLISHED', 'unpublishedReasons': {
         'reason': {'code': 'CONTENT_QUALITY', 'description': REASON}}})
     assert result['errors'][0]['code'] == 'CONTENT_QUALITY'
+
+
+def test_unpublished_retains_sku_feed_error_and_previous_reason_when_both_reads_omit_text():
+    from types import SimpleNamespace
+    from catalog.walmart_publication import lookup_publication
+    response = {'ItemResponse':[{'sku':'target','publishedStatus':'UNPUBLISHED'}]}
+    remote = SimpleNamespace(item=lambda sku: response, items=lambda cursor, sku: response)
+    issue = {'code':'IMAGE','original':'Missing primary image','message':'缺少主图'}
+    current = lookup_publication(remote, 'target', [issue], {})
+    assert current['errors'] == [issue]
+    assert '未提供具体原因' not in current['message']
+    later = lookup_publication(remote, 'target', [], current)
+    assert later['errors'] == [issue] and '此前' in later['message']

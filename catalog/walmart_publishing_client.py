@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import json
+import re
 import uuid
 from contextlib import contextmanager
 from urllib.parse import quote
@@ -13,6 +14,33 @@ from .walmart_client import BASE_URL, WalmartError
 
 class SubmissionUnknown(WalmartError):
     """Walmart may have accepted the feed; a second POST is unsafe."""
+
+
+class ItemLookupNotFound(WalmartError):
+    """The item read returned 404 after feed ingestion succeeded."""
+
+
+def item_not_found(response):
+    message = '商品详情查询返回 HTTP 404'
+    # Retain structured API codes, never a raw error body or request credentials.
+    raw = bytearray()
+    for chunk in response.iter_bytes():
+        raw.extend(chunk)
+        if len(raw) > 65536:
+            return ItemLookupNotFound(message)
+    try:
+        body = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return ItemLookupNotFound(message)
+    entries = body.get('error', body.get('errors', body)) if isinstance(body, dict) else body
+    if isinstance(entries, dict):
+        entries = entries.get('error', entries)
+    entries = entries if isinstance(entries, list) else [entries]
+    codes = [entry['code'] for entry in entries if isinstance(entry, dict) and
+             isinstance(entry.get('code'), str) and re.fullmatch(r'[A-Z0-9_.-]{1,150}', entry['code'])]
+    if codes:
+        message += '（' + '、'.join(dict.fromkeys(codes)) + '）'
+    return ItemLookupNotFound(message)
 
 
 class WalmartPublishingClient:
@@ -61,6 +89,8 @@ class WalmartPublishingClient:
                 if code not in (200, 201, 202):
                     if feed_post and (code >= 500 or code in (408, 409) or 300 <= code < 400):
                         raise SubmissionUnknown('提交响应异常，沃尔玛可能已接收；禁止直接重提，请核对并关联原批次编号')
+                    if code == 404 and method == 'GET' and path.startswith('/v3/items/') and kwargs.get('params', {}).get('productIdType') == 'SKU':
+                        raise item_not_found(response)
                     if code in (401, 403):
                         raise WalmartError('沃尔玛授权失效或权限不足，请检查该店铺的绑定')
                     if code == 429:
