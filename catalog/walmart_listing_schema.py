@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import html
 import ipaddress
+import os
 import re
 from decimal import Decimal
 from urllib.parse import urlparse
@@ -142,14 +143,33 @@ def image_signature(digest):
     return hmac.new(read_key(), ('walmart-listing-image:v1:' + digest).encode(), hashlib.sha256).hexdigest()
 
 
-def public_image(value, origin):
+def listing_media_origin():
+    return os.environ.get('CATALOG_LISTING_MEDIA_ORIGIN') or os.environ.get('CATALOG_PUBLIC_ORIGIN', '')
+
+
+IMAGE_SUFFIXES = {'image/jpeg': '.jpg', 'image/png': '.png'}
+
+
+def public_image(value, origin, db=None):
     if not isinstance(value, str):
         raise ValueError('图片地址格式不正确')
     local = re.fullmatch(r'/api/products/images/assets/([a-f0-9]{64})', value)
     if local:
         ensure_public_url(origin)
         digest = local[1]
-        return origin.rstrip('/') + '/api/listing-media/' + digest + '/' + image_signature(digest)
+        parsed = urlparse(origin)
+        if parsed.path not in ('', '/') or parsed.query or parsed.fragment or parsed.port not in (None, 443):
+            raise ValueError('刊登图片公网地址须为 HTTPS 域名或 IP，不能包含路径或参数')
+        suffix = ''
+        if db is not None:
+            from .database import is_postgres
+            asset = db.execute('SELECT mime FROM image_objects WHERE digest=?', (digest,)).fetchone()
+            if not asset and not is_postgres(db):
+                asset = db.execute('SELECT mime FROM image_assets WHERE digest=?', (digest,)).fetchone()
+            if not asset or asset[0] not in IMAGE_SUFFIXES:
+                raise ValueError('本地刊登图片缺失或类型无效，请重新上传图片')
+            suffix = IMAGE_SUFFIXES[asset[0]]
+        return origin.rstrip('/') + '/api/listing-media/' + digest + '/' + image_signature(digest) + suffix
     ensure_public_url(value)
     return value
 
@@ -184,17 +204,17 @@ def identifier_errors(identity):
     return [] if valid else [f'{kind} 校验位不正确，请核对商品真实编码']
 
 
-def feed_item(row, schema, version, origin, *, exemption=False, stock=None):
+def feed_item(row, schema, version, origin, *, exemption=False, stock=None, db=None):
     visible = copy.deepcopy(row['visible'])
     for key in ('mainImageUrl',):
         if key in visible:
-            visible[key] = public_image(visible[key], origin)
+            visible[key] = public_image(visible[key], origin, db)
     if 'productSecondaryImageURL' in visible:
-        visible['productSecondaryImageURL'] = [public_image(v, origin) for v in visible['productSecondaryImageURL']]
+        visible['productSecondaryImageURL'] = [public_image(v, origin, db) for v in visible['productSecondaryImageURL']]
     if isinstance(visible.get('swatchImages'), list):
         for swatch in visible['swatchImages']:
             if isinstance(swatch, dict) and 'swatchImageUrl' in swatch:
-                swatch['swatchImageUrl'] = public_image(swatch['swatchImageUrl'], origin)
+                swatch['swatchImageUrl'] = public_image(swatch['swatchImageUrl'], origin, db)
     orderable = copy.deepcopy(row['orderable'])
     orderable['sku'] = row['platform_sku']
     identity = row['identification']

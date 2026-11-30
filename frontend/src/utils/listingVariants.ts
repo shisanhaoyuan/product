@@ -3,11 +3,11 @@ import type { ListingVariantGroup, ListingRow } from '../api/publishing';
 export function completeGroupCandidates(
   valid: string[],
   editable: string[],
-  groups: Pick<ListingVariantGroup, 'skus' | 'submission_mode'>[],
+  groups: Pick<ListingVariantGroup, 'skus' | 'submission_mode' | 'retry_skus'>[],
 ) {
   return valid.filter((sku) => {
     const group = groups.find((g) => g.skus.includes(sku));
-    if (!group || group.submission_mode === 'individual') return true;
+    if (!group || group.submission_mode === 'individual' || group.retry_skus?.includes(sku)) return true;
     if (group.submission_mode === 'pending') return false;
     return group.skus.filter((s) => editable.includes(s)).every((s) => valid.includes(s));
   });
@@ -18,12 +18,16 @@ export function toggleVariantSelection(
   sku: string,
   checked: boolean,
   valid: string[],
-  groups: Pick<ListingVariantGroup, 'skus' | 'submission_mode'>[],
+  groups: Pick<ListingVariantGroup, 'skus' | 'submission_mode' | 'retry_skus'>[],
 ) {
   const group = groups.find((g) => g.skus.includes(sku));
-  if (group?.submission_mode === 'pending') return selected;
-  const siblings = group && group.submission_mode !== 'individual' ? group.skus : [sku];
-  const members = siblings.filter((s) => valid.includes(s));
+  if (!valid.includes(sku)) return selected;
+  const retry = group?.retry_skus?.includes(sku);
+  if (group?.submission_mode === 'pending' && !retry) return selected;
+  const hasNewSelection = group && selected.some(s => group.skus.includes(s) && !group.retry_skus?.includes(s));
+  const together = group && (group.submission_mode || 'together') === 'together';
+  const selectGroup = together && (!retry || (!checked && hasNewSelection));
+  const members = selectGroup ? group.skus.filter(s => valid.includes(s)) : [sku];
   return checked
     ? [...new Set([...selected, ...members])]
     : selected.filter((s) => !members.includes(s));

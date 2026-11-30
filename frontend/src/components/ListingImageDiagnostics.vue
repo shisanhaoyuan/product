@@ -58,7 +58,8 @@ async function check() {
         <strong>{{ check.label }} · {{ check.ok ? '下载检查通过（非平台审核）' : check.pending ? '尚未启用' : '检查异常' }}</strong>
         <p>{{ check.message }}</p>
         <small v-if="check.head_status || check.get_status">HEAD：{{ check.head_status ?? '未返回' }} · GET：{{ check.get_status ?? '未返回' }} · </small>
-        <small v-if="check.width">{{ check.width }} × {{ check.height }} · {{ check.format }} · {{ Math.ceil((check.bytes || 0) / 1024) }} KB</small>
+        <small v-if="check.width">{{ check.width }} × {{ check.height }} · {{ check.format }} {{ check.mode }} · {{ Math.ceil((check.bytes || 0) / 1024) }} KB</small>
+        <small v-if="check.download_ms != null"> · {{ check.content_type }} · 本机下载 {{ (check.download_ms / 1000).toFixed(2) }} 秒</small>
         <a v-if="check.url.startsWith('https://')" :href="check.url" target="_blank" rel="noopener noreferrer">{{ check.url }}</a>
       </article>
     </div>

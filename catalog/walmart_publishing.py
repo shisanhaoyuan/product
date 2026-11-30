@@ -36,7 +36,7 @@ from .walmart_publication import publication_result, normalize_saved_result
 from .walmart_publishing_client import SubmissionUnknown
 from .walmart_markets import market_of, require_sources, spec_version, session as market_session, header as market_header
 from .walmart_listing_schema import (LABELS, feed_item, identifier_errors,
-    image_signature, normalize_spec, schema_errors, sections, taxonomy_options, upstream_reason)
+    IMAGE_SUFFIXES, image_signature, listing_media_origin, normalize_spec, schema_errors, sections, taxonomy_options, upstream_reason)
 
 ACTIVE = {'sending', 'unknown', 'processing'}
 RETRYABLE = {'failed'}
@@ -544,7 +544,7 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
                         errors.append(dict(path='identification',message='未查到该店铺、品牌及类目的已批准豁免，不能用申请中或其他店铺的豁免'))
             try:
                 from .listing_vision import stable_feed_row
-                entry, validation_schema = feed_item(stable_feed_row(db,row),schema,doc['version'],os.environ.get('CATALOG_PUBLIC_ORIGIN',''),exemption=exempt,
+                entry, validation_schema = feed_item(stable_feed_row(db,row),schema,doc['version'],listing_media_origin(),exemption=exempt,db=db,
                     stock=row.get('target_stock') if row.get('target_stock') is not None else int(variant['stock']) if str(variant.get('stock')) in ('0','10') else None)
                 errors.extend(schema_errors(validation_schema,entry,doc['version']))
                 from .listing_skill_defaults import enforce_origin
@@ -564,7 +564,7 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
         return dict(advisory=True,revision=doc['revision'],rows=results,image_rechecks=image_rechecks,
                     valid_count=sum(r['valid'] for r in results.values()))
     from .listing_prerequisites import resource_digest
-    return dict(variant_policy=POLICY,feedback_policy='publication_feedback_v2',image_rechecks=image_rechecks,content_policy='default8_manual_images_copy_origin_v3',title_policy=BRAND_POLICY,feedback_digest=fingerprint(latest_results(db,doc['batch_id'])),resources_digest=resource_digest(db,binding_row),id=uuid.uuid4().hex,revision=doc['revision'],at=int(time.time()),binding_revision=binding_row['revision'],
+    return dict(variant_policy=POLICY,media_origin=listing_media_origin(),feedback_policy='publication_feedback_v3',image_rechecks=image_rechecks,content_policy='default8_manual_images_copy_origin_v3',title_policy=BRAND_POLICY,feedback_digest=fingerprint(latest_results(db,doc['batch_id'])),resources_digest=resource_digest(db,binding_row),id=uuid.uuid4().hex,revision=doc['revision'],at=int(time.time()),binding_revision=binding_row['revision'],
                 partner_id=binding_row['partner_id'],rows=results,schema_digests=schema_digests,payloads=payloads,
                 feed_headers=headers, marketplace=market_of(binding_row), valid_count=sum(r['valid'] for r in results.values()))
 
@@ -1398,6 +1398,10 @@ def public_media_routes(catalog,storage):
 
     @router.api_route('/api/listing-media/{digest}/{signature}', methods=['GET', 'HEAD'])
     def media(digest: str,signature: str,request: Request):
+        signature, dot, extension = signature.partition('.')
+        suffix = dot + extension
+        if suffix and suffix not in IMAGE_SUFFIXES.values():
+            raise HTTPException(404)
         if not re.fullmatch('[a-f0-9]{64}',digest) or not re.fullmatch('[a-f0-9]{64}',signature):
             raise HTTPException(404)
         try:
@@ -1417,6 +1421,8 @@ def public_media_routes(catalog,storage):
                 if hashlib.sha256(content).hexdigest()!=digest:
                     raise HTTPException(503,'图片校验失败')
             else:
+                raise HTTPException(404)
+            if suffix and IMAGE_SUFFIXES.get(mime) != suffix:
                 raise HTTPException(404)
             headers={'Cache-Control':'public, max-age=86400', 'ETag':'"'+digest+'"',
                      'Content-Length':str(len(content))}

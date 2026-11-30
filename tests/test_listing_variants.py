@@ -318,7 +318,8 @@ def variant_publishing_fixture(tmp_path, vault, count=2):
     return client, catalog, None, None, b, base, remote
 
 
-def test_api_submit_groups_actual_payload_and_retries_failed_child(tmp_path, vault):
+@pytest.mark.parametrize('sibling_pending', [False, True])
+def test_api_submit_groups_actual_payload_and_retries_failed_child(tmp_path, vault, sibling_pending):
     variant_publishing = variant_publishing_fixture(tmp_path, vault, count=3)
     c, catalog, _, _, _, base, remote = variant_publishing
     doc = ready(variant_publishing)
@@ -334,6 +335,8 @@ def test_api_submit_groups_actual_payload_and_retries_failed_child(tmp_path, vau
     assert len({r['Orderable']['productIdentifiers']['productId'] for r in wire}) == 3
     # No live platform changes: HTTP fake reports two items rejected, one published.
     children = [r['Orderable']['sku'] for r in wire if r['Visible'][PT]['isPrimaryVariant'] == 'No']
+    if sibling_pending:
+        remote.missing_sku = next(sku for sku in skus if sku not in children)
     failed = children[0]
     for sku in children:
         remote.item_status[sku] = 'DATA_ERROR'
@@ -347,7 +350,8 @@ def test_api_submit_groups_actual_payload_and_retries_failed_child(tmp_path, vau
     doc = response.json()
     response = c.post(base+'/validate', json={'revision': doc['revision'], 'skus': [failed]}); assert response.status_code == 200, response.text
     doc = response.json(); assert doc['validation']['rows'][failed]['valid'], doc['validation']
-    assert doc['variant_groups'][0]['submission_mode'] == 'individual'
+    assert doc['variant_groups'][0]['submission_mode'] == ('pending' if sibling_pending else 'individual')
+    assert set(doc['variant_groups'][0]['retry_skus']) == set(children)
     assert doc['validation']['checked_skus'] == [failed]
     retry = send(variant_publishing, doc, skus=[failed])
     repeated = remote.feeds[retry['feed_id']]['MPItem']

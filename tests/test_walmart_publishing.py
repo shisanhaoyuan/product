@@ -456,11 +456,19 @@ def test_signed_local_images_only_public_after_explicit_submission(publishing,mo
         report=json.loads(db.execute('SELECT validation_json FROM walmart_listing_documents').fetchone()[0])
     from urllib.parse import urlparse
     url=report['payloads'][row['platform_sku']]['Visible'][PT]['mainImageUrl'];path=urlparse(url).path
-    assert path.startswith('/api/listing-media/') and c.get(path).status_code==404
+    monkeypatch.setenv('CATALOG_LISTING_MEDIA_ORIGIN','https://images.example.test')
+    assert not c.get(base).json()['validation']['current']
+    doc=c.post(base+'/validate',json={'revision':saved['revision']}).json()
+    with catalog.connect() as db:
+        report=json.loads(db.execute('SELECT validation_json FROM walmart_listing_documents').fetchone()[0])
+    assert report['payloads'][row['platform_sku']]['Visible'][PT]['mainImageUrl']=='https://images.example.test'+path
+    assert path.startswith('/api/listing-media/') and path.endswith('.jpg') and c.get(path).status_code==404
     assert c.head(path).status_code==404
     send(publishing,doc)
     image=c.get(path)
     assert image.status_code==200
+    assert c.get(path[:-4]).content == image.content
+    assert c.get(path[:-4]+'.png').status_code == 404
     head=c.head(path)
     assert head.status_code==200 and head.content==b''
     for key in ('content-type','content-length','etag','cache-control'):
@@ -538,7 +546,9 @@ def test_missing_primary_image_is_not_translated_as_missing_attributes():
     assert reason['original'] == original
 
 
-def test_unpublished_main_image_feedback_blocks_unchanged_image_and_unrelated_edits(publishing):
+def test_unpublished_main_image_feedback_blocks_unchanged_image_and_unrelated_edits(publishing, monkeypatch):
+    monkeypatch.setattr('catalog.listing_media_diagnostics.probe', lambda url: dict(
+        url=url, ok=url.endswith('/repaired-image.jpg'), message='Test image retrieval'))
     c,_,_,_,_,base,remote=publishing
     doc=ready(publishing);a=send(publishing,doc);target=doc['rows'][0]['platform_sku']
     original_handler=remote.handler

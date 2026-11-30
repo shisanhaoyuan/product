@@ -57,7 +57,7 @@ export interface ImageDiagnostics {
   error: string;
   checks: {
     label: string; url: string; ok: boolean; pending?: boolean; message: string;
-    head_status?: number | null; get_status?: number | null;
+    content_type?: string; mode?: string; download_ms?: number; head_status?: number | null; get_status?: number | null;
     width?: number; height?: number; format?: string; bytes?: number;
   }[];
 }
@@ -106,6 +106,7 @@ export interface ListingVariantRule {
   values: Record<string, unknown>;
 }
 export interface ListingVariantGroup {
+  retry_skus?: string[];
   submission_mode?: 'together' | 'individual' | 'pending';
   listing_id: string;
   group_id: string;

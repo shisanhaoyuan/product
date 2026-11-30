@@ -332,7 +332,13 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         if any(latest.get(r['platform_sku'], old.get(r['platform_sku'], {})).get('status')
                in {'processing', 'unknown'} for r in members):
             submission_mode = 'pending'
-        groups.append(dict(submission_mode=submission_mode, listing_id=lid, group_id=gid, axes=axes, allowed_axes=allowed, primary_sku=primary,
+        # A terminal rejection belongs to one SKU. Its original group routing
+        # stays fixed even when Walmart has yet to finish its siblings.
+        retry_skus = [sku for sku in current_skus if sku in old
+                      and old[sku]['row']['visible'].get('variantGroupId') == gid
+                      and old[sku]['status'] in {'failed', 'unpublished'}
+                      and latest.get(sku, old[sku]).get('status') in {'failed', 'unpublished'}]
+        groups.append(dict(submission_mode=submission_mode, retry_skus=sorted(retry_skus), listing_id=lid, group_id=gid, axes=axes, allowed_axes=allowed, primary_sku=primary,
                            skus=[r['platform_sku'] for r in current],
                            members=[dict(platform_sku=r['platform_sku'], source_sku=r['source_sku'],
                                          values={k:r['visible'].get(k) for k in axes},
@@ -381,6 +387,8 @@ def submission_errors(groups, selected, latest, history):
         if not set(group['skus']) & set(selected):
             continue
         errors.extend(e['message'] for e in group['errors'])
+        if (set(group['skus']) & set(selected)) <= set(group['retry_skus']):
+            continue
         if group['submission_mode'] == 'pending':
             errors.append('同组仍有处理中的商品或结果未知，请查询原批次结果后再重试')
         if group['submission_mode'] != 'together':

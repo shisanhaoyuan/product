@@ -266,7 +266,9 @@ def test_replacing_hero_drops_previous_recovery_proof(publishing,monkeypatch):
     doc['rows'][0]['visible']['mainImageUrl']='https://example.com/replacement.jpg'
     doc=c.patch(base,json={k:doc[k] for k in ('revision','version','rows')}).json()
     doc=c.post(base+'/validate',json={'revision':doc['revision'],'skus':[sku]}).json()
-    assert doc['validation']['rows'][sku]['valid'] and sku not in doc['validation']['image_rechecks']
+    assert doc['validation']['rows'][sku]['valid']
+    proof = doc['validation']['image_rechecks'][sku]
+    assert [check['url'] for check in proof['checks']] == ['https://example.com/replacement.jpg']
     sent=send(publishing,doc,skus=[sku])
     assert remote.feeds[sent['feed_id']]['MPItem'][0]['Visible']['Chairs']['mainImageUrl']=='https://example.com/replacement.jpg'
 
@@ -379,3 +381,13 @@ def test_gallery_edit_keeps_failed_retained_image_blocking_and_new_asset_private
     assert any(e['path'] == 'visible.productSecondaryImageURL.0' and '403' in e['message'] for e in errors)
     assert len(calls) == 2 and all('/listing-media/' not in url for url in calls)
     assert len(remote.posts) == 1
+
+
+@pytest.mark.parametrize(('fmt','mode','mime'), [('WEBP','RGB','image/jpeg'), ('JPEG','CMYK','image/jpeg'), ('JPEG','RGB','image/png')])
+def test_recheck_refuses_incompatible_pixels_or_header(public_host, fmt, mode, mime):
+    out = io.BytesIO()
+    Image.new(mode, (64,64)).save(out, format=fmt)
+    data = out.getvalue()
+    result = probe(public_url(data), httpx.MockTransport(lambda request: httpx.Response(
+        200, content=data, headers={'Content-Type': mime})))
+    assert not result['ok'] and result['format'] == fmt and result['mode'] == mode

@@ -27,6 +27,12 @@ describe('variant group submission selection', () => {
     expect(toggleVariantSelection(editable, 'blue', false, editable, [group])).toEqual(['red']);
     expect(completeGroupCandidates(editable, editable, [{ skus, submission_mode: 'pending' }])).toEqual([]);
   });
+  it('allows only the confirmed failed SKUs to retry alongside a pending sibling', () => {
+    const failed = ['a', 'b'];
+    const groups = [{ skus: [...failed, 'pending', 'new'], submission_mode: 'pending' as const, retry_skus: failed }];
+    expect(completeGroupCandidates([...failed, 'new'], [...failed, 'new'], groups)).toEqual(failed);
+    expect(toggleVariantSelection([], 'a', true, failed, groups)).toEqual(['a']);
+  });
   it('excludes an incomplete group, but permits retry beside a successful sibling', () => {
     expect(completeGroupCandidates(['red', 'single'], ['red', 'blue', 'single'], groups)).toEqual([
       'single',

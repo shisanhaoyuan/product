@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -18,11 +19,11 @@ from PIL import Image, UnidentifiedImageError
 from .credential_vault import VaultError
 from .images import MAX_UPLOAD
 from .listing_ai_client import ListingAIError
-from .walmart_listing_schema import ensure_public_url, public_image
+from .walmart_listing_schema import ensure_public_url, listing_media_origin, public_image
 from .prelisting import fingerprint
 
 _SLOTS = threading.BoundedSemaphore(2)
-_LOCAL_PATH = re.compile(r'/api/listing-media/([a-f0-9]{64})/([a-f0-9]{64})')
+_LOCAL_PATH = re.compile(r'/api/listing-media/([a-f0-9]{64})/([a-f0-9]{64})(?:\.jpg|\.png)?')
 
 
 def download_feedback_scope(error):
@@ -49,7 +50,7 @@ def recovery_values(visible, result):
 def recovery_context(db, row, result):
     from .listing_vision import stable_feed_row
     values = recovery_values(stable_feed_row(db, row)['visible'], result)
-    origin = os.environ.get('CATALOG_PUBLIC_ORIGIN', '')
+    origin = listing_media_origin()
     return fingerprint(dict(result=result, images=values, origin=origin)), values
 
 
@@ -84,24 +85,20 @@ def recheck_failed_images(catalog, doc, skus=None):
             if (skus is not None and sku not in skus or result.get('status') not in EDITABLE
                     or not any(download_feedback_scope(e) for e in result.get('errors', []))):
                 continue
-            attempt=db.execute('SELECT rows_json FROM walmart_listing_attempts WHERE id=?',
-                               (result['attempt_id'],)).fetchone()
-            original=next((r for r in json.loads(attempt[0]) if r['platform_sku']==sku),None) if attempt else None
             key, values = recovery_context(db, row, result)
-            if original:
-                # A changed secondary/swatch must not disable recovery of the
-                # unchanged failed hero. Match retained images independently,
-                # including images reordered within the current gallery.
-                old_values = {value for _, value in recovery_values(original['visible'], result)
-                              if isinstance(value, str) and value}
-                current_raw = dict(recovery_values(row['visible'], result))
-                values = [(path, value) for path, value in values
-                          if current_raw.get(path) in old_values]
-                # Replacements follow normal schema/local-asset validation;
-                # never publish a new private asset merely to recheck it.
-                if not values:
-                    continue
-            candidates.append((sku, key, values))
+            targets = []
+            for path, value in values:
+                try:
+                    url = public_image(value, listing_media_origin(), db)
+                    local = _LOCAL_PATH.fullmatch(urlsplit(url).path)
+                    if local and value.startswith('/api/products/images/assets/') and not issued_asset(db, local):
+                        # New private uploads only become public on explicit submission.
+                        continue
+                    targets.append((path, url, ''))
+                except (ValueError, VaultError) as exc:
+                    targets.append((path, '', str(exc)))
+            if targets:
+                candidates.append((sku, key, targets))
     if not candidates:
         return {}
     if not _SLOTS.acquire(blocking=False):
@@ -110,14 +107,13 @@ def recheck_failed_images(catalog, doc, skus=None):
         checked = {}; reports = {}
         for sku, key, values in candidates:
             checks = []
-            for path, value in values:
-                try:
-                    url = public_image(value, os.environ.get('CATALOG_PUBLIC_ORIGIN', ''))
+            for path, url, error in values:
+                if error:
+                    check = dict(ok=False, message=error)
+                else:
                     if url not in checked:
                         checked[url] = probe(url)
                     check = checked[url]
-                except (ValueError, VaultError) as exc:
-                    check = dict(ok=False, message=str(exc))
                 checks.append(dict(path=path, **check))
             reports[sku] = dict(context=key, ok=bool(checks) and all(c['ok'] for c in checks), checks=checks)
         return reports
@@ -125,12 +121,17 @@ def recheck_failed_images(catalog, doc, skus=None):
         _SLOTS.release()
 
 
+def issued_asset(db, local):
+    return db.execute('SELECT 1 FROM walmart_listing_attempts WHERE payload_json LIKE ? LIMIT 1',
+                      ('%/listing-media/'+local[1]+'/'+local[2]+'%',)).fetchone()
+
+
 def check_target(url):
     ensure_public_url(url)
     parsed = urlsplit(url)
-    origin = urlsplit(os.environ.get('CATALOG_PUBLIC_ORIGIN', ''))
+    hosts = {urlsplit(origin).netloc for origin in (listing_media_origin(), os.environ.get('CATALOG_PUBLIC_ORIGIN', ''))}
     if _LOCAL_PATH.fullmatch(parsed.path):
-        if parsed.netloc != origin.netloc or parsed.port not in (None, 443):
+        if parsed.netloc not in hosts or parsed.port not in (None, 443):
             raise ValueError('提交图片的域名与当前公网配置不一致，请核对历史地址或重新校验')
         addresses = socket.getaddrinfo(parsed.hostname, 443, type=socket.SOCK_STREAM)
         if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
@@ -146,12 +147,14 @@ def probe(url, transport=None):
         check_target(url)
         # No cookies, authorization, proxy environment or unvalidated redirects.
         with httpx.Client(timeout=httpx.Timeout(12, connect=5), follow_redirects=False,
+                          headers={'Accept-Encoding': 'identity'},
                           trust_env=False, transport=transport) as client:
             try:
                 response = client.head(url)
                 result['head_status'] = response.status_code
             except httpx.HTTPError:
                 pass  # Still check GET: a probe failure is different from lost bytes.
+            started = time.monotonic()
             with client.stream('GET', url) as response:
                 result['get_status'] = response.status_code
                 result['content_type'] = response.headers.get('content-type', '').split(';')[0].lower()
@@ -169,9 +172,10 @@ def probe(url, transport=None):
                     if len(data) > MAX_UPLOAD:
                         result['message'] = '图片超过本系统 8 MB 检查上限'
                         return result
+        result['download_ms'] = round((time.monotonic() - started) * 1000)
         result['bytes'] = len(data)
         with Image.open(io.BytesIO(data)) as picture:
-            result.update(format=picture.format, width=picture.width, height=picture.height)
+            result.update(format=picture.format, mode=picture.mode, width=picture.width, height=picture.height)
             picture.verify()
         # JPEG verify() only inspects headers; decode pixels to detect truncated files.
         with Image.open(io.BytesIO(data)) as picture:
@@ -179,6 +183,10 @@ def probe(url, transport=None):
         local = _LOCAL_PATH.fullmatch(urlsplit(url).path)
         if local and hashlib.sha256(data).hexdigest() != local[1]:
             result['message'] = '公开图片内容与保存的图片摘要不一致'
+        elif result['format'] not in {'JPEG', 'PNG', 'BMP'} or result['mode'] == 'CMYK':
+            result['message'] = f"图片实际为 {result['format']} / {result['mode']}，请转换为 RGB JPEG 或 PNG 后重新校验"
+        elif Image.MIME[result['format']] != result['content_type']:
+            result['message'] = f"响应类型 {result['content_type']} 与实际 {result['format']} 格式不一致"
         elif result['head_status'] != 200:
             status = result['head_status']
             result['message'] = ('GET 能下载图片，但 HEAD 探测失败' + (f'（HTTP {status}）' if status else '')
@@ -259,7 +267,8 @@ def diagnose(catalog, doc, row):
                 break
         current_error = ''
         try:
-            current_url = public_image(current, os.environ.get('CATALOG_PUBLIC_ORIGIN', ''))
+            with catalog.connect() as db:
+                current_url = public_image(current, listing_media_origin(), db)
         except (ValueError, VaultError) as exc:
             current_url = ''
             current_error = str(exc)
@@ -275,8 +284,7 @@ def diagnose(catalog, doc, row):
         if current_url and current_url not in hero_urls:
             local = _LOCAL_PATH.fullmatch(urlsplit(current_url).path)
             with catalog.connect() as db:
-                issued = not local or db.execute('SELECT 1 FROM walmart_listing_attempts WHERE payload_json LIKE ? LIMIT 1',
-                                                 ('%'+local[0]+'%',)).fetchone()
+                issued = not local or issued_asset(db, local)
             checks.append(dict(label='当前填写主图的刊登链接', **(probe(current_url) if issued else dict(
                 url=current_url, ok=False, pending=True, message='此图片尚未提交，公开链接按现有规则尚未启用；未将它误判为下载失败'))))
         submitted_checks = checks[:len(submitted_images)]
