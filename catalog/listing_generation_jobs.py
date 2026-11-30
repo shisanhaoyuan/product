@@ -7,10 +7,11 @@ import uuid
 import asyncio
 import logging
 import threading
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, wait
 
 from fastapi import APIRouter, HTTPException, Request
 
+from .operator_dispatch import OperatorExecutor
 from .database import is_postgres, write_lock
 from .concurrency import BoundedExecutor, WorkQueueFull, background_call, setting
 from .walmart_markets import spec_version, session as market_session
@@ -33,7 +34,7 @@ POOL = BoundedExecutor(
     max_pending=0,
     thread_name_prefix='listing-preparation')
 # Coordinators use POOL; rows from all running batches share these workers.
-SKU_POOL = ThreadPoolExecutor(max_workers=10, thread_name_prefix='listing-sku')
+SKU_POOL = OperatorExecutor(max_workers=10)
 _DISPATCH_LOCK = threading.Lock()
 _INFLIGHT = set()
 logger = logging.getLogger(__name__)
@@ -583,7 +584,7 @@ def run_job(catalog, publisher, jid, ai):
                 for _ in range(sku_parallel):
                     original=next(remaining,None)
                     if original is not None:
-                        pending.add(SKU_POOL.submit(process_row,original))
+                        pending.add(SKU_POOL.submit(job['actor_id'],process_row,original))
                 while pending:
                     done,pending=wait(pending,timeout=30,return_when=FIRST_COMPLETED)
                     if not done:
@@ -596,7 +597,7 @@ def run_job(catalog, publisher, jid, ai):
                     for _ in done:
                         original=next(remaining,None)
                         if original is not None:
-                            pending.add(SKU_POOL.submit(process_row,original))
+                            pending.add(SKU_POOL.submit(job['actor_id'],process_row,original))
             finally:
                 stopped.set()
                 for future in pending:

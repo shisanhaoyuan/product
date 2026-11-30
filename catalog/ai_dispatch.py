@@ -1,8 +1,9 @@
 """Process-wide, per-key admission for AI requests. Never expose credentials."""
 import threading
 import time
-from collections import deque
 from contextlib import contextmanager
+
+from .operator_dispatch import OperatorQueue, current_operator
 
 
 class AIChannelsBusy(RuntimeError):
@@ -16,25 +17,30 @@ class AIKeyPool:
         self.active = [0] * len(keys)
         self.until = [0.0] * len(keys)
         self.next = 0
-        self.waiters = deque()
+        self.operators = OperatorQueue()
         self.condition = threading.Condition()
 
     @contextmanager
     def acquire(self, excluded=(), timeout=180):
         deadline = time.monotonic() + timeout
-        ticket = object()
+        operator = current_operator.get()
         with self.condition:
-            self.waiters.append(ticket)
+            ticket = self.operators.add(operator, tuple(excluded))
+            admitted = False
             try:
                 while True:
                     now = time.monotonic()
-                    available = [i for i in range(len(self.keys)) if i not in excluded and self.until[i] <= now]
-                    if not available:
+                    available = [i for i in range(len(self.keys)) if self.until[i] <= now]
+                    if not any(i not in ticket.work for i in available):
                         raise AIChannelsBusy('AI 通道暂时不可用，请稍后重新生成未完成项')
-                    index = next((i for step in range(len(self.keys))
-                                  if (i := (self.next + step) % len(self.keys)) in available
-                                  and self.active[i] < self.parallel), None)
-                    if self.waiters[0] is ticket and index is not None:
+                    free = [i for step in range(len(self.keys))
+                            if (i := (self.next + step) % len(self.keys)) in available
+                            and self.active[i] < self.parallel]
+                    if free and self.operators.next_ticket(
+                            lambda t: any(i not in t.work for i in free)) is ticket:
+                        index = next(i for i in free if i not in ticket.work)
+                        self.operators.admit(ticket)
+                        admitted = True
                         self.active[index] += 1
                         self.next = (index + 1) % len(self.keys)
                         break
@@ -43,12 +49,14 @@ class AIKeyPool:
                         raise AIChannelsBusy('AI 通道繁忙，请稍后重新生成未完成项')
                     self.condition.wait(remaining)
             finally:
-                self.waiters.remove(ticket)
+                if not admitted:
+                    self.operators.waiting.remove(ticket)
                 self.condition.notify_all()
         try:
             yield index, self.keys[index]
         finally:
             with self.condition:
+                self.operators.release(operator)
                 self.active[index] -= 1
                 self.condition.notify_all()
 
@@ -60,7 +68,7 @@ class AIKeyPool:
     def stats(self):
         with self.condition:
             return dict(keys=len(self.keys), active=sum(self.active), per_key_parallel=self.parallel,
-                        waiting=len(self.waiters),
+                        waiting=len(self.operators.waiting),
                         cooling=sum(deadline > time.monotonic() for deadline in self.until))
 
 
