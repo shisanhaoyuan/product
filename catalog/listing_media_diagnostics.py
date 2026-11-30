@@ -36,15 +36,19 @@ def download_feedback_scope(error):
     return ''
 
 
-def recovery_context(db, row, result):
-    from .listing_vision import stable_feed_row
-    visible = stable_feed_row(db, row)['visible']
+def recovery_values(visible, result):
     values = [('visible.mainImageUrl', visible.get('mainImageUrl'))]
     if any(download_feedback_scope(e) == 'all' for e in result.get('errors', [])):
         values.extend((f'visible.productSecondaryImageURL.{i}', url)
                       for i, url in enumerate(visible.get('productSecondaryImageURL', [])))
         values.extend((f'visible.swatchImages.{i}.swatchImageUrl', swatch.get('swatchImageUrl'))
                       for i, swatch in enumerate(visible.get('swatchImages', [])) if isinstance(swatch, dict))
+    return values
+
+
+def recovery_context(db, row, result):
+    from .listing_vision import stable_feed_row
+    values = recovery_values(stable_feed_row(db, row)['visible'], result)
     origin = os.environ.get('CATALOG_PUBLIC_ORIGIN', '')
     return fingerprint(dict(result=result, images=values, origin=origin)), values
 
@@ -83,13 +87,20 @@ def recheck_failed_images(catalog, doc, skus=None):
             attempt=db.execute('SELECT rows_json FROM walmart_listing_attempts WHERE id=?',
                                (result['attempt_id'],)).fetchone()
             original=next((r for r in json.loads(attempt[0]) if r['platform_sku']==sku),None) if attempt else None
-            fields=('mainImageUrl','productSecondaryImageURL','swatchImages') if any(
-                download_feedback_scope(e)=='all' for e in result.get('errors',[])) else ('mainImageUrl',)
-            if original and any(row['visible'].get(k)!=original['visible'].get(k) for k in fields):
-                # Replaced images already use the normal edit/validation path.
-                # A new private asset is intentionally not public until submission.
-                continue
             key, values = recovery_context(db, row, result)
+            if original:
+                # A changed secondary/swatch must not disable recovery of the
+                # unchanged failed hero. Match retained images independently,
+                # including images reordered within the current gallery.
+                old_values = {value for _, value in recovery_values(original['visible'], result)
+                              if isinstance(value, str) and value}
+                current_raw = dict(recovery_values(row['visible'], result))
+                values = [(path, value) for path, value in values
+                          if current_raw.get(path) in old_values]
+                # Replacements follow normal schema/local-asset validation;
+                # never publish a new private asset merely to recheck it.
+                if not values:
+                    continue
             candidates.append((sku, key, values))
     if not candidates:
         return {}

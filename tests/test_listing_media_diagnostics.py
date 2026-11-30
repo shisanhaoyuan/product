@@ -333,3 +333,49 @@ def test_jpeg_headers_alone_do_not_pass_pixel_decode(public_host):
         image.verify()
     transport = httpx.MockTransport(lambda req: httpx.Response(200, content=data, headers={'Content-Type': 'image/jpeg'}))
     assert not probe(public_url(data), transport)['ok']
+
+
+@pytest.mark.parametrize('change', ['secondary', 'swatch', 'remove_secondary'])
+def test_editing_gallery_does_not_skip_recovery_of_unchanged_failed_hero(publishing, monkeypatch, change):
+    c, _, _, _, _, base, remote = publishing
+    doc, sku, sent = failed_images(publishing, secondary=True)
+    hero = doc['rows'][0]['visible']['mainImageUrl']
+    if change == 'secondary':
+        doc['rows'][0]['visible']['productSecondaryImageURL'].append('https://example.com/new-secondary.jpg')
+    elif change == 'swatch':
+        # Optional swatches are not part of this fixture's schema: imitate a
+        # previously submitted swatch removed during current schema cleanup.
+        with publishing[1].connect() as db:
+            old = json.loads(db.execute('SELECT rows_json FROM walmart_listing_attempts WHERE id=?', (sent['id'],)).fetchone()[0])
+            old[0]['visible']['swatchImages'] = [{'swatchImageUrl': hero}]
+            db.execute('UPDATE walmart_listing_attempts SET rows_json=? WHERE id=?', (json.dumps(old), sent['id']))
+    else:
+        doc['rows'][0]['visible']['productSecondaryImageURL'] = []
+    doc = c.patch(base, json={k: doc[k] for k in ('revision', 'version', 'rows')}).json()
+    calls = []
+    monkeypatch.setattr('catalog.listing_media_diagnostics.probe', lambda url: calls.append(url) or dict(url=url, ok=True, message='passed'))
+    result = c.post(base + '/validate', json={'revision': doc['revision'], 'skus': [sku]})
+    assert result.status_code == 200, result.text
+    checked = result.json()
+    assert hero in calls, 'The unchanged failed hero must still be checked after a gallery edit'
+    assert checked['validation']['rows'][sku]['valid'], checked['validation']['rows'][sku]['errors']
+    assert checked['results'][sku]['status'] == 'failed'
+    retry = send(publishing, checked, skus=[sku])
+    assert retry['id'] != sent['id'] and len(remote.posts) == 2
+
+
+def test_gallery_edit_keeps_failed_retained_image_blocking_and_new_asset_private(publishing, monkeypatch):
+    c, _, _, _, _, base, remote = publishing
+    doc, sku, _ = failed_images(publishing, secondary=True)
+    row = doc['rows'][0]
+    new_image = c.post('/api/products/' + row['listing_id'] + '/images/upload', content=picture(), headers={'Content-Type': 'image/png'}).json()['url']
+    row['visible']['productSecondaryImageURL'].append(new_image)
+    doc = c.patch(base, json={k: doc[k] for k in ('revision', 'version', 'rows')}).json()
+    calls = []
+    monkeypatch.setattr('catalog.listing_media_diagnostics.probe', lambda url: calls.append(url) or dict(url=url, ok='secondary' not in url, message='GET HTTP 403'))
+    result = c.post(base + '/validate', json={'revision': doc['revision'], 'skus': [sku]}).json()
+    errors = result['validation']['rows'][sku]['errors']
+    assert not result['validation']['rows'][sku]['valid']
+    assert any(e['path'] == 'visible.productSecondaryImageURL.0' and '403' in e['message'] for e in errors)
+    assert len(calls) == 2 and all('/listing-media/' not in url for url in calls)
+    assert len(remote.posts) == 1

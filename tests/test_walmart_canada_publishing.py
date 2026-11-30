@@ -461,3 +461,28 @@ def test_ca_store_preparation_brand_inventory_and_scope(ca_publishing):
     assert not any(r.url.path in ('/v3/items/taxonomy','/v3/settings/shipping/shipnodes',
         '/v3/items/gtin-exemption/status','/v3/settings/partnerprofile') for r in remote.calls)
     assert not remote.posts
+
+
+@pytest.mark.parametrize('with_reason', [False, True])
+def test_ca_unpublished_image_recovery_with_changed_gallery_can_resubmit(ca_publishing, monkeypatch, with_reason):
+    c, catalog, _, base, remote = ca_publishing
+    doc = ready_ca(ca_publishing)
+    first = c.post(base + '/submit', json=submission(doc)).json()
+    sku = doc['rows'][0]['platform_sku']
+    from catalog.walmart_listing_schema import upstream_reason
+    reasons = upstream_reason([{'description': "This item is missing a primary image. Add a 'Main Image URL' and resubmit the item."}]) if with_reason else []
+    with catalog.connect() as db:
+        results = json.loads(db.execute('SELECT results_json FROM walmart_listing_attempts WHERE id=?', (first['id'],)).fetchone()[0])
+        results[sku] = dict(status='unpublished', published_status='UNPUBLISHED', errors=reasons, stock_verified=True)
+        old = json.loads(db.execute('SELECT rows_json FROM walmart_listing_attempts WHERE id=?', (first['id'],)).fetchone()[0])
+        old[0]['visible']['swatchImages'] = [{'swatchImageUrl': old[0]['visible']['mainImageUrl']}]
+        db.execute('UPDATE walmart_listing_attempts SET results_json=?,rows_json=? WHERE id=?', (json.dumps(results), json.dumps(old), first['id']))
+    calls = []
+    monkeypatch.setattr('catalog.listing_media_diagnostics.probe', lambda url: calls.append(url) or dict(url=url, ok=True, message='passed'))
+    doc = c.post(base + '/validate', json={'revision': doc['revision'], 'skus': [sku]}).json()
+    assert doc['validation']['rows'][sku]['valid'], doc['validation']
+    assert doc['results'][sku]['status'] == 'unpublished'
+    assert bool(calls) == with_reason  # Do not invent an image error absent from the API.
+    retry = c.post(base + '/submit', json=submission(doc, skus=[sku]))
+    assert retry.status_code == 200, retry.text
+    assert retry.json()['id'] != first['id'] and len(remote.posts) == 2
