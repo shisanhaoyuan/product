@@ -88,8 +88,7 @@ const specs = ref<Record<string, ListingSpec>>({});
 const reviewSelection = ref<string[]>([]);
 const validationStage = ref('');
 const selected = ref<string[]>([]),
-  confirmDialog = ref<HTMLDialogElement>(),
-  confirmation = ref('');
+  confirmDialog = ref<HTMLDialogElement>();
 const optionalQuery = ref('');
 const activeOptional = ref<Set<string>>(new Set());
 const zoomDialog = ref<HTMLDialogElement>();
@@ -843,14 +842,13 @@ async function openSubmit() {
     await save();
     if (!doc.value?.validation.id || !validationCurrent.value || !selectedValid.value.length)
       throw new Error('请先校验资料并选择校验通过的商品');
-    confirmation.value = '';
     submitKey.value = crypto.randomUUID();
     confirmDialog.value?.showModal();
   });
 }
 async function submit() {
   await run(async () => {
-    if (!doc.value || confirmation.value !== doc.value.store.name) return;
+    if (!doc.value || !validationCurrent.value || !selectedValid.value.length) return;
     await publishingApi.submit(props.bid, doc.value, selectedValid.value, submitKey.value);
     confirmDialog.value?.close();
     await load();
@@ -2250,18 +2248,12 @@ onBeforeUnmount(() => {
             </tr>
           </tbody>
         </table>
-        <label class="listing-confirm-label"
-          >输入目标店铺名 <strong>{{ doc.store.name }}</strong> 以确认<input
-            v-model="confirmation"
-            :placeholder="doc.store.name"
-            :disabled="busy"
-        /></label>
         <p class="subtitle">提交后请查询逐项结果。处理中的商品不能再次提交。</p>
         <div class="actions">
           <button class="btn" :disabled="busy" @click="confirmDialog?.close()">返回检查</button
           ><button
             class="btn primary"
-            :disabled="busy || confirmation !== doc.store.name"
+            :disabled="busy || !validationCurrent || !selectedValid.length"
             @click="submit"
           >
             {{ busy ? '正在提交…' : `正式提交 ${selectedValid.length} 个 SKU` }}

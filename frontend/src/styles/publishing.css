@@ -911,14 +911,6 @@
 .listing-confirm-dialog .data-table {
   margin: 20px 0;
 }
-.listing-confirm-label {
-  display: block;
-  margin: 22px 0 14px;
-  line-height: 2;
-}
-.listing-confirm-label input {
-  margin-top: 8px;
-}
 .listing-confirm-dialog .actions {
   justify-content: end;
 }
