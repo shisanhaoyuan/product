@@ -230,7 +230,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         started = max(int(time.time()*1000), prior['started_at']+1 if prior else 0)
         db.execute('INSERT INTO listing_generation_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (jid,bid,state,stored['revision'],basis['store']['id'],bound['partner_id'],bound['revision'],identity,
-             actor_id,encoded({'rules_version':RULES_VERSION,'model':ai.settings.model,'rows':{},'previous_fields':previous_fields,'resources_digest':resource_digest(db,bound),'source_mode':source_mode,'source_targets':targets,'source_digests':{i['listing_id']:i['source_digest'] for i in basis['items']}}),
+             actor_id,encoded({'rules_version':RULES_VERSION,'model':ai.settings.model,'rows':{},'previous_fields':previous_fields,'resources_digest':resource_digest(db,bound),'source_mode':source_mode,'source_targets':targets,'collected_sources':{},'total':len(json.loads(stored['rows_json'])),'source_digests':{i['listing_id']:i['source_digest'] for i in basis['items']}}),
              '等待商品库采集会话；邮编失效时请在打开的网页设置当前站点配送地区' if targets else '已加入生成队列，等待后台采集、计算售价、AI 填充与校验',started,timestamp))
         row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone()
     if schedule and state=='queued':

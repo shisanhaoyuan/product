@@ -194,6 +194,8 @@ export interface GenerationJob {
   state: 'awaiting_sources' | 'queued' | 'running' | 'complete' | 'failed' | 'interrupted';
   message: string;
   report: {
+    collected_sources?: Record<string, string>;
+    source_capture_ids?: Record<string, string>;
     sku_parallel?: number;
     source_targets?: { platform_sku: string; listing_id: string; sku: string; asin: string }[];
     model?: string;

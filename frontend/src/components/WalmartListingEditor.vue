@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ListingGenerationProgress from './ListingGenerationProgress.vue';
 import CollectorPluginLinks from './CollectorPluginLinks.vue';
 import { sourceInfo } from '../utils/productSources';
 import { computed, nextTick, onMounted, ref, watch, onBeforeUnmount } from 'vue';
@@ -250,11 +251,8 @@ const collectingSources = ref(false);
 const collectionMessage = ref('');
 const awaitingSources = computed(() => generation.value?.state === 'awaiting_sources');
 const generating = computed(() => ['awaiting_sources', 'queued', 'running'].includes(generation.value?.state || ''));
-const generationProcessed = computed(() =>
-  Object.values(generation.value?.report.rows || {}).filter(row =>
-    ['complete', 'review', 'failed', 'skipped'].includes(row.state),
-  ).length,
-);
+const activeSourceJob = ref('');
+const localSources = ref(new Set<string>());
 const fillingCount = computed(() =>
   Object.values(generation.value?.report.rows || {}).filter(row =>
     row.state === 'running' && ['generating', 'validating', 'repairing'].includes(row.preparation_state || ''),
@@ -343,11 +341,16 @@ async function generate(foregroundFirst = false) {
     }
     if (generation.value?.state === 'awaiting_sources') {
       claimAutomaticCollection('listing', [props.bid, generation.value.id]);
+      const jobId = generation.value.id;
+      if (activeSourceJob.value !== jobId) {
+        activeSourceJob.value = jobId;
+        localSources.value = new Set();
+      }
       collectingSources.value = true;
       sourceCollection = new AbortController();
       try {
         const receipts = await collectListingSources(generation.value.report.source_targets || [], sourceCollection.signal,
-          text => { collectionMessage.value = text; }, foregroundFirst);
+          text => { collectionMessage.value = text; }, foregroundFirst, jobId, sku => localSources.value.add(sku));
         if (!live) return;
         generation.value = await publishingApi.resumeSources(props.bid, generation.value.id, receipts);
         collectionMessage.value = '';
@@ -1106,9 +1109,7 @@ onBeforeUnmount(() => {
             </p>
             <p class="muted">商品库同一会话采集 → 计算售价 → AI 填充 → 校验；邮编失效时打开网页设置当前站点配送邮编，完成后自动继续。</p>
             <small v-if="generation"
-              >已处理 {{ generationProcessed }} /
-              {{ generation.report.total ?? doc.rows.length }} 个 SKU ·
-              {{ generation.report.model }}
+              >{{ generation.report.model }}
               <template v-if="generation.state === 'running' && generation.report.sku_parallel">
                 · 生成或校验中 {{ fillingCount }} 个 · 本批并发上限 {{ generation.report.sku_parallel }}
               </template></small
@@ -1123,6 +1124,11 @@ onBeforeUnmount(() => {
             {{ awaitingSources ? '继续采集并生成' : generation ? '重新采集并生成' : '采集并生成' }}
           </button>
         </div>
+        <ListingGenerationProgress
+          :job="generation"
+          :row-count="doc.rows.length"
+          :local-sources="activeSourceJob === generation?.id ? localSources : new Set<string>()"
+        />
         <div v-if="awaitingSources" class="notice">
           <p>正在沿用商品库的采集方式。若邮编失效，可打开同一浏览器设置；浏览器会保留 Cookie，后续子商品继续使用。</p>
           <button class="btn" :disabled="busy || collectingSources" @click="setSourceLocation">打开网页设置当前站点配送邮编 并继续</button>

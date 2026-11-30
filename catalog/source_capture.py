@@ -388,7 +388,15 @@ def source_routes(catalog):
         with catalog.connect() as db:
             write_lock(db)
             user = getattr(request.state, 'user', None)
-            return save_capture(catalog, db, lid, sku, asin, result, user['id'] if user else None, url, method)
+            actor_id=user['id'] if user else None
+            saved=save_capture(catalog, db, lid, sku, asin, result, actor_id, url, method)
+            jid=request.headers.get('X-Generation-Job')
+            if jid and saved['status'] in ('captured','partial'):
+                from urllib.parse import unquote
+                from .listing_shared_collection import record_source_progress
+                record_source_progress(db,jid,unquote(request.headers.get('X-Generation-SKU','')),
+                                       actor_id,lid,sku or '',asin,saved)
+            return saved
 
     @router.get('/{lid}/source-capture/context')
     def context(lid: str):

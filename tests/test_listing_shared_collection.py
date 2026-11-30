@@ -139,3 +139,24 @@ def test_missing_price_report_does_not_claim_postal_verification_means_price_suc
     run_job(catalog,c.app.state.walmart_publisher,job['id'],ai)
     report=c.get(base+'/generation').json()['job']['report']
     assert all('本轮未取得可用价格' in row['source_collection']['message'] for row in report['rows'].values())
+
+
+def test_partial_progress_is_durable_scoped_and_counted_once(amazon):
+    c,_,_,_,_,base,_=amazon
+    job=begin(amazon)
+    first,second=job['report']['source_targets']
+    url=f"/api/products/{first['listing_id']}/source-capture/browser"
+    body=dict(variant_sku=first['sku'],source_url='https://www.amazon.com/dp/'+first['asin'],
+              html=page(first['asin'],offer()))
+    headers={'X-Generation-Job':job['id'],'X-Generation-SKU':first['platform_sku']}
+    def saved():
+        return c.get(base+'/generation').json()['job']['report']['collected_sources']
+    c.post(url,json=body,headers=headers|{'X-Generation-SKU':second['platform_sku']}).raise_for_status()
+    c.post(url,json=body|{'html':body['html'].replace('10001','98101')},headers=headers).raise_for_status()
+    assert saved()=={}
+    for _ in range(2):
+        result=c.post(url,json=body,headers=headers)
+        result.raise_for_status()
+        assert saved()=={first['platform_sku']:result.json()['capture_id']}
+    c.post(base+f"/generation/{job['id']}/cancel-sources").raise_for_status()
+    assert len(saved())==1

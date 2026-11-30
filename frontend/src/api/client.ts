@@ -68,6 +68,12 @@ export async function request<T>(path: string, options?: RequestInit): Promise<T
   return response.json() as Promise<T>;
 }
 
+export interface GenerationCapture { jobId: string; platformSku: string }
+function captureHeaders(job?: GenerationCapture): Record<string, string> {
+  return job
+    ? { 'Content-Type': 'application/json', 'X-Generation-Job': job.jobId, 'X-Generation-SKU': encodeURIComponent(job.platformSku) }
+    : { 'Content-Type': 'application/json' };
+}
 export const catalogApi = {
   syncSource: (id: string, sku?: string, signal?: AbortSignal) =>
     request<SourceCapture>(`/api/products/${encodeURIComponent(id)}/source-capture/sync`, {
@@ -86,10 +92,10 @@ export const catalogApi = {
       `/api/products/${encodeURIComponent(id)}/source-capture${sku ? '?variant_sku=' + encodeURIComponent(sku) : ''}`,
       { signal },
     ),
-  captureSource: (id: string, sku?: string, signal?: AbortSignal) =>
+  captureSource: (id: string, sku?: string, signal?: AbortSignal, job?: GenerationCapture) =>
     request<SourceCapture>(`/api/products/${encodeURIComponent(id)}/source-capture`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: captureHeaders(job),
       body: JSON.stringify({ variant_sku: sku, background: true }),
       signal,
     }),
@@ -98,10 +104,11 @@ export const catalogApi = {
     sku: string | undefined,
     page: { source_url: string; html: string },
     signal?: AbortSignal,
+    job?: GenerationCapture,
   ) =>
     request<SourceCapture>(`/api/products/${encodeURIComponent(id)}/source-capture/browser`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: captureHeaders(job),
       body: JSON.stringify({ variant_sku: sku, source_url: page.source_url, html: page.html }),
       signal,
     }),

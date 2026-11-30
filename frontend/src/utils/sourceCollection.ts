@@ -1,4 +1,4 @@
-import { catalogApi } from '../api/client';
+import { catalogApi, type GenerationCapture } from '../api/client';
 import type { PrelistingPreview } from '../api/types';
 import { errorMessage } from './display';
 import { captureInBrowser } from './browserCapture';
@@ -25,6 +25,7 @@ export async function collectSourceInBrowser(
   asin: string,
   signal: AbortSignal,
   foreground = false,
+  job?: GenerationCapture,
 ) {
   const context = await catalogApi.sourceContext(listingId, signal);
   signal.throwIfAborted();
@@ -37,7 +38,7 @@ export async function collectSourceInBrowser(
     context.marketplace,
   );
   signal.throwIfAborted();
-  const result = await catalogApi.browserCaptureSource(listingId, sku, page, signal);
+  const result = await catalogApi.browserCaptureSource(listingId, sku, page, signal, job);
   signal.throwIfAborted();
   if (result.asin !== asin) throw new Error('采集期间 ASIN 已变化，请刷新商品');
   if (
@@ -65,12 +66,13 @@ export async function collectSource(
   signal: AbortSignal,
   onVerification: () => void = () => {},
   asin?: string,
+  job?: GenerationCapture,
 ) {
   signal.throwIfAborted();
   if (asin && prefersLocalSourceBrowser()) {
-    return collectSourceInBrowser(listingId, sku, asin, signal);
+    return collectSourceInBrowser(listingId, sku, asin, signal, false, job);
   }
-  const result = await catalogApi.captureSource(listingId, sku, signal);
+  const result = await catalogApi.captureSource(listingId, sku, signal, job);
   signal.throwIfAborted();
   if (
     result.asin &&
@@ -79,7 +81,7 @@ export async function collectSource(
       result.issues?.some((issue) => issue.includes('配送地区')))
   ) {
     onVerification();
-    return collectSourceInBrowser(listingId, sku, result.asin, signal);
+    return collectSourceInBrowser(listingId, sku, result.asin, signal, false, job);
   }
   if (['verification_required', 'browser_required'].includes(result.status)) {
     onVerification();
@@ -224,6 +226,8 @@ export async function collectListingSources(
   signal: AbortSignal,
   progress: (message: string) => void,
   foregroundFirst = false,
+  jobId?: string,
+  onCollected?: (sku: string) => void,
 ) {
   const receipts: Record<string, string> = {};
   for (const [index, target] of targets.entries()) {
@@ -233,6 +237,7 @@ export async function collectListingSources(
     const context = await catalogApi.sourceContext(target.listing_id, signal);
     signal.throwIfAborted();
     progress(`使用商品库采集会话：${target.sku || target.asin} · ${index + 1}/${targets.length}`);
+    const job = jobId ? { jobId, platformSku: target.platform_sku } : undefined;
     const record =
       foregroundFirst && index === 0
         ? await collectSourceInBrowser(
@@ -241,6 +246,7 @@ export async function collectListingSources(
             target.asin,
             signal,
             true,
+            job,
           )
         : await collectSource(
             target.listing_id,
@@ -251,6 +257,7 @@ export async function collectListingSources(
                 '等待浏览器设置：请在打开的 Amazon 网页设置当前站点配送邮编，完成后自动继续',
               ),
             target.asin,
+            job,
           );
     if (record.asin !== target.asin || !record.capture_id)
       throw new Error('未取得本轮商品采集记录，请刷新后重试');
@@ -261,6 +268,7 @@ export async function collectListingSources(
     )
       throw new Error(`配送地区尚未核验为 ${context.postal_code}，请打开网页设置当前站点配送邮编后继续`);
     receipts[target.platform_sku] = record.capture_id;
+    if (['partial', 'captured'].includes(record.status)) onCollected?.(target.platform_sku);
   }
   return receipts;
 }

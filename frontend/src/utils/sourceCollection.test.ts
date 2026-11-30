@@ -70,7 +70,7 @@ it('automatically captures each missing Amazon target once, skipping existing pr
   const signal = new AbortController().signal;
   const result = await collectMissingPrices(preview(), signal, vi.fn());
   expect(result).toEqual({ attempted: 1, errors: [] });
-  expect(mock.capture).toHaveBeenCalledExactlyOnceWith('one', 'child', signal);
+  expect(mock.capture).toHaveBeenCalledExactlyOnceWith('one', 'child', signal, undefined);
 });
 it('reports captcha without opening a browser or calling browser capture', async () => {
   mock.capture.mockResolvedValue({ status: 'verification_required', asin: 'B000000001' });
@@ -243,7 +243,7 @@ it('hands a location failure to the local browser and submits only its matching 
   const result = await collectSource('one', 'child', signal);
   expect(result.status).toBe('captured');
   expect(mock.page).toHaveBeenCalledWith(page.asin, signal, 'source', false, undefined, 'US');
-  expect(mock.browser).toHaveBeenCalledWith('one', 'child', page, signal);
+  expect(mock.browser).toHaveBeenCalledWith('one', 'child', page, signal, undefined);
 });
 
 it('does not treat the old helper returning another delivery ZIP as a successful handoff', async () => {
@@ -352,7 +352,13 @@ it('filling uses the catalog browser preference for every child and returns fres
       { platform_sku: 'one', listing_id: 'a', sku: 'red', asin: 'B000000001' },
       { platform_sku: 'two', listing_id: 'a', sku: 'blue', asin: 'B000000002' },
     ];
-    const receipts = await collectListingSources(targets, new AbortController().signal, vi.fn());
+    const onCollected = vi.fn();
+    const signal = new AbortController().signal;
+    const receipts = await collectListingSources(targets, signal, vi.fn(), false, 'batch-job', onCollected);
+    expect(onCollected.mock.calls).toEqual([['one'], ['two']]);
+    expect(mock.browser).toHaveBeenCalledWith('a', 'blue', expect.anything(), signal, {
+      jobId: 'batch-job', platformSku: 'two',
+    });
     expect(receipts).toEqual({ one: 'B000000001', two: 'B000000002' });
     expect(mock.capture).not.toHaveBeenCalled();
     expect(mock.read).not.toHaveBeenCalled();

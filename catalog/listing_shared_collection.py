@@ -24,6 +24,22 @@ def source_targets(basis, statuses):
             if statuses.get(v['platform_sku'],{}).get('status','unsubmitted') in EDITABLE]
 
 
+def record_source_progress(db,jid,platform_sku,actor_id,lid,sku,asin,capture):
+    # Same transaction as the capture. Progress is informational; resume still verifies all receipts.
+    job=db.execute("SELECT actor_id,report_json FROM listing_generation_jobs WHERE id=? AND state='awaiting_sources'",(jid,)).fetchone()
+    if not job or job['actor_id']!=actor_id:
+        return
+    report=json.loads(job['report_json'])
+    for target in report.get('source_targets',[]):
+        if (target['platform_sku'],target['listing_id'],target['sku'],target['asin'])!=(platform_sku,lid,sku,asin):
+            continue
+        if location_matches(capture.get('delivery_location'),target.get('marketplace','US')):
+            report.setdefault('collected_sources',{})[platform_sku]=capture['capture_id']
+            db.execute('UPDATE listing_generation_jobs SET report_json=?,updated_at=? WHERE id=?',
+                       (encoded(report),int(time.time()),jid))
+        return
+
+
 def checked_receipts(db, job, report, receipts):
     targets=report.get('source_targets',[])
     if set(receipts)!={t['platform_sku'] for t in targets}:

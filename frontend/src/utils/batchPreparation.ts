@@ -145,6 +145,8 @@ export async function runBatchPreparation(
         job.report.source_targets || [],
         signal,
         (message) => update({ id, jobId: job.id, state: 'awaiting_sources', message }),
+        false,
+        job.id,
       );
       signal.throwIfAborted();
       update(generationResult(id, await publishingApi.resumeSources(id, job.id, receipts)));
