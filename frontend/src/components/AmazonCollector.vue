@@ -219,6 +219,7 @@ async function run(job?: CollectorJob) {
   notice.value = '';
   openPage.value = undefined;
   controller = new AbortController();
+  let activeAsin = '';
   try {
     if (!job) {
       job = await collectorApi.create(
@@ -232,6 +233,7 @@ async function run(job?: CollectorJob) {
     }
     const id = job.id;
     while (!controller.signal.aborted) {
+      activeAsin = '';
       const next = await collectorApi.action<{ task: CollectorTask | null; job: CollectorJob }>(
         id,
         'claim',
@@ -252,6 +254,7 @@ async function run(job?: CollectorJob) {
         void refreshStats().catch(() => {});
         break;
       }
+      activeAsin = next.task.asin;
       notice.value = `正在后台采集 ${next.task.asin}`;
       openPage.value = undefined;
       await collectTask(
@@ -280,7 +283,14 @@ async function run(job?: CollectorJob) {
       !['complete', 'cancelled'].includes(selected.value.state)
     ) {
       try {
-        update(await collectorApi.action(selected.value.id, 'pause'));
+        const reason = error.value
+          ? [activeAsin, error.value].filter(Boolean).join(' · ')
+          : disposed
+            ? '执行页面已关闭或离开数据接入页'
+            : '操作员手动暂停';
+        update(
+          await collectorApi.action(selected.value.id, 'pause', { reason: reason.slice(0, 600) }),
+        );
       } catch {
         if (!disposed) syncError.value = '请刷新进度核对状态；已采集结果保留。';
       }
@@ -400,7 +410,7 @@ onBeforeUnmount(() => {
                   : selected.state === 'cancelled'
                     ? '任务已取消，本批结果未入库'
                     : selected.state === 'paused'
-                      ? '已暂停，已采集结果保留'
+                      ? selected.pause_reason || '已暂停，已采集结果保留'
                       : '等待继续采集'
           }}
         </p>

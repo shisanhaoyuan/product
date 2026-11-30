@@ -98,14 +98,27 @@ def execution_check(db,jid,identity):
     return record
 
 
+def pause_job(db,job,reason):
+    jid=job['id']
+    result=json.loads(job['result_json'])
+    result['_pause_reason']=reason
+    db.execute("UPDATE amazon_import_jobs SET state='paused',result_json=? WHERE id=?",
+               (json.dumps(result,ensure_ascii=False),jid))
+    db.execute("UPDATE amazon_import_items SET state='pending',token='',lease_until=0,message=? WHERE job_id=? AND state IN ('running','fallback_queued','fallback_running')",
+               (reason,jid))
+    db.execute("UPDATE amazon_import_execution SET runner_id='',lease_until=0 WHERE job_id=?",(jid,))
+    touch(db,jid)
+
+
 def recover_execution(db,jid):
     record=db.execute('SELECT * FROM amazon_import_execution WHERE job_id=?',(jid,)).fetchone()
     if record and record['runner_id'] and record['lease_until']<=time.time():
-        # A lost browser must not leave a 15-minute invisible ownership lock.
-        db.execute("UPDATE amazon_import_jobs SET state='paused' WHERE id=? AND state='collecting'",(jid,))
-        db.execute("UPDATE amazon_import_items SET state='pending',token='',lease_until=0,message='执行设备连接中断，可继续未完成商品' WHERE job_id=? AND state IN ('running','fallback_queued','fallback_running')",(jid,))
-        db.execute("UPDATE amazon_import_execution SET runner_id='',lease_until=0 WHERE job_id=?",(jid,))
-        touch(db,jid)
+        job=db.execute('SELECT * FROM amazon_import_jobs WHERE id=?',(jid,)).fetchone()
+        if job['state']=='collecting':
+            pause_job(db,job,f'执行设备超过 {RUNNER_TTL} 秒未续约，已释放任务')
+        else:
+            db.execute("UPDATE amazon_import_execution SET runner_id='',lease_until=0 WHERE job_id=?",(jid,))
+            touch(db,jid)
 
 
 def public_job(db,jid,uid):
@@ -124,13 +137,15 @@ def public_job(db,jid,uid):
     running=any(counts[k] for k in ACTIVE_ITEMS)
     expired=bool(record and record['runner_id'] and record['lease_until']<=time.time())
     active=job['state']=='collecting' and not expired and (running or bool(record and record['runner_id']))
+    result=json.loads(job['result_json'])
     return {**{k:job[k] for k in ('id','created_at','state')},
+        'pause_reason':result.get('_pause_reason') if job['state']=='paused' else None,
         'revision':record['revision'] if record else 0,
         'execution':{'active':active,'lease_until':record['lease_until'] if record else 0,'interrupted':expired},
         'progress':dict(counts,total=len(rows),processed=counts['done']+counts['failed'],
                         needs_review=sum(r['needs_review'] for r in rows)),
-        'marketplace':json.loads(job['result_json']).get('_marketplace','US'),'items':rows,
-        'result':{k:v for k,v in json.loads(job['result_json']).items() if not k.startswith('_')}}
+        'marketplace':result.get('_marketplace','US'),'items':rows,
+        'result':{k:v for k,v in result.items() if not k.startswith('_')}}
 
 
 def active_actor(db,uid):
@@ -166,7 +181,8 @@ def verified_page(catalog,root,asin,html,url,method,marketplace="US"):
         quote=amazon_source(html,asin,marketplace)
         if not location_matches(quote.get('delivery_location'), marketplace):
             raise ValueError(f'请在浏览器设置配送邮编 {config["postal_code"]} 后重新采集')
-        if quote['status']=='browser_required':raise ValueError('请等待普通新品报价列表加载后重新采集')
+        if quote['status']=='browser_required':
+            quote.update(status='partial',issues=[quote['reason']+'，价格待补齐'])
     except ValueError as exc:raise HTTPException(422,str(exc)) from None
     doc=Document(html).root
     variants=[]
@@ -263,7 +279,8 @@ def run_fallback(catalog):
         if row['actor_id']:
             user=db.execute('SELECT active,role FROM users WHERE id=?',(row['actor_id'],)).fetchone()
             if not user or not user['active'] or user['role'] not in ('admin','editor'):
-                db.execute("UPDATE amazon_import_jobs SET state='paused' WHERE id=?",(row['job_id'],));return True
+                pause_job(db,owned(db,row['job_id'],row['actor_id']),'执行账号已停用或失去采集权限')
+                return True
         db.execute("UPDATE amazon_import_items SET state='fallback_running',lease_until=?,message=? WHERE job_id=? AND root_asin=? AND asin=?",
             (int(time.time())+900,'服务器 Wraith 处理中（最多 3 次验证尝试）',row['job_id'],row['root_asin'],row['asin']))
         touch(db,row['job_id'])
@@ -319,6 +336,10 @@ class Progress(Task):
 
 class Failed(Task):
     message: str=Field(max_length=1000)
+
+
+class Pause(BaseModel):
+    reason: str=Field(max_length=600)
 
 
 def routes(catalog):
@@ -469,16 +490,15 @@ def routes(catalog):
             return public_job(db,jid,actor(request))
 
     @router.post('/jobs/{jid}/pause')
-    def pause(jid:str,request:Request):
+    def pause(jid:str,request:Request,data:Pause|None=None):
         with catalog.connect() as db:
-            write_lock(db);job=owned(db,jid,actor(request))
+            write_lock(db);uid=actor(request);owned(db,jid,uid)
+            recover_execution(db,jid)
+            job=owned(db,jid,uid)
             if job['state']=='collecting':
-                recover_execution(db,jid)
                 execution_check(db,jid,runner(request))
-                db.execute("UPDATE amazon_import_jobs SET state='paused' WHERE id=?",(jid,))
-                db.execute("UPDATE amazon_import_items SET state='pending',token='',lease_until=0,message='已暂停，等待继续' WHERE job_id=? AND state IN ('running','fallback_queued','fallback_running')",(jid,))
-                db.execute("UPDATE amazon_import_execution SET runner_id='',lease_until=0 WHERE job_id=?",(jid,))
-                touch(db,jid)
+                reason=data.reason.strip() if data else ''
+                pause_job(db,job,reason or '采集页面请求暂停')
             return public_job(db,jid,actor(request))
 
     @router.post('/jobs/{jid}/cancel')

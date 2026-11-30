@@ -271,10 +271,11 @@ def amazon_source(html, asin, marketplace="US"):
     primary = main_offer()
     # The visible main offer is the selected product's quote. Other sellers
     # must not erase it just because their drawer has multiple/incomplete rows.
+    location = ' '.join(unique(n.text() for n in doc.ids('glow-ingress-line2', 'contextualIngressPtLabel_deliveryShortLine')))
     main_usable = bool(primary.get('original_price') or primary.get('price'))
     if incomplete and not main_usable:
         return dict(status='partial', asin=asin, price=None, original_price=None, basis_price=None,
-                    delivery_location=' '.join(n.text() for n in doc.ids('glow-ingress-line2', 'contextualIngressPtLabel_deliveryShortLine')),
+                    delivery_location=location,
                     issues=['卖家报价列表尚未加载完整，主报价也未取得价格'])
     result = primary if main_usable else None
     if panels and not main_usable:
@@ -302,7 +303,8 @@ def amazon_source(html, asin, marketplace="US"):
         elif offers:
             result = offers[0]
     elif entrances and not main_usable:
-        return {'status': 'browser_required', 'reason': '需展开 Sellers on Amazon 报价列表核对'}
+        return {'status': 'browser_required', 'asin': asin, 'delivery_location': location,
+                'reason': '需展开 Sellers on Amazon 报价列表核对'}
     if result is None:
         result = primary
     for key, label in [('seller', '卖家'), ('price', '商品价格'), ('delivery', '配送时间'), ('shipping', '运费')]:
@@ -310,7 +312,6 @@ def amazon_source(html, asin, marketplace="US"):
             issues.append(('当前售价读取到多个金额：' + result['price_text'] + '；需区分普通价与会员价')
                           if key == 'price' and ' | ' in result.get('price_text', '')
                           else f'{label}未能明确核验')
-    location = ' '.join(unique(n.text() for n in doc.ids('glow-ingress-line2', 'contextualIngressPtLabel_deliveryShortLine')))
     if not location_matches(location, marketplace):
         issues.append(f'配送地区未核验为 {market_config(marketplace)["postal_code"]}；价格及配送信息仅作为当前网页记录')
     diagnostics = [dict(state=n.attrs.get('data-collector-offer-state'), nodes=n.attrs.get('data-collector-offer-nodes'))

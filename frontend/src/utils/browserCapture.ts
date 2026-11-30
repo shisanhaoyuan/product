@@ -19,15 +19,20 @@ export function captureInBrowser(
         { channel, action, requestId, asin, mode, foreground, marketplace },
         location.origin,
       );
+    // A background tab or a waking extension can miss the first handshake.
+    // Only repeat discovery. The same request can start collection once.
+    const retryProbe = mode === 'import' ? window.setTimeout(() => send('probe'), 1800) : undefined;
     const probeTimer = window.setTimeout(
-      () => finish(new Error('请先安装集物采集插件，点击“连接当前商品库网站”，再刷新商品库。')),
-      1800,
+      () =>
+        finish(new Error('未收到集物采集插件响应，请检查插件是否已安装并已连接当前商品库网站。')),
+      mode === 'import' ? 10000 : 1800,
     );
     const expiry = window.setTimeout(
       () => finish(new Error('验证等待已超时，请重新抓取。')),
       600000,
     );
     function finish(error?: Error, page?: BrowserPage) {
+      clearTimeout(retryProbe);
       clearTimeout(probeTimer);
       clearTimeout(expiry);
       window.removeEventListener('message', receive);
@@ -63,6 +68,7 @@ export function captureInBrowser(
           return;
         }
         started = true;
+        clearTimeout(retryProbe);
         clearTimeout(probeTimer);
         send('start');
       } else if (

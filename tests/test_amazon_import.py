@@ -453,3 +453,42 @@ def test_partial_quotes_still_import_and_keep_specific_warnings(local_import):
     assert stored['price'] is None
     assert any('商品价格' in i['message'] for i in stored['issues'])
     assert finished['state']=='complete'
+
+
+def test_canada_unread_offer_list_keeps_location_and_continues_batch(local_import):
+    client,catalog=local_import
+    job=client.post(BASE+'/jobs',json=dict(text=A+'\n'+B,marketplace='CA',request_id=uuid.uuid4().hex)).json()
+    jid=job['id']
+    first=action(client,jid,'claim')['task']
+    markup=page(A,'<a id="aod-ingress-link">See All Buying Options</a>')+'<h1 id="productTitle">Desk</h1>'
+    body=first|dict(html=markup,source_url='https://www.amazon.ca/dp/'+A)
+    wrong=client.post(f'{BASE}/jobs/{jid}/page',json=body)
+    assert wrong.status_code==422 and '邮编' in wrong.json()['detail']
+    saved=action(client,jid,'page',body|dict(html=markup.replace('New York 10001','Toronto M5V 3L9')))
+    assert saved['state']=='collecting' and saved['items'][0]['needs_review']
+    second=action(client,jid,'claim')['task']
+    assert second['asin']==B
+    action(client,jid,'page',second|dict(html=ca_html(B),source_url='https://www.amazon.ca/dp/'+B))
+    finished=action(client,jid,'finish')
+    assert finished['result']['created']==2
+    listings=[catalog.get(lid) for lid in finished['result']['listing_ids']]
+    desk=next(item for item in listings if item['asin']==A)
+    assert desk['copy']['title']=='Desk' and desk['price'] is None
+
+
+def test_pause_reason_survives_reload_and_tracks_current_pause(local_import):
+    client,catalog=local_import
+    jid=new(client)
+    headers={'X-Collector-Runner':uuid.uuid4().hex}
+    url=f'{BASE}/jobs/{jid}'
+    client.post(url+'/claim',headers=headers).raise_for_status()
+    reason=A+' · 请更新集物采集插件'
+    client.post(url+'/pause',headers=headers,json={'reason':reason}).raise_for_status()
+    assert client.get(BASE).json()['jobs'][0]['pause_reason']==reason
+    resumed=client.post(url+'/claim',headers=headers).json()
+    assert resumed['task']['asin']==A and resumed['job']['pause_reason'] is None
+    with catalog.connect() as db:
+        db.execute('UPDATE amazon_import_execution SET lease_until=0 WHERE job_id=?',(jid,))
+    expired=client.post(url+'/pause',headers=headers,json={'reason':'手动暂停'}).json()
+    assert '未续约' in expired['pause_reason']
+    assert expired['items'][0]['state']=='pending' and not expired['execution']['active']

@@ -10,6 +10,7 @@ export interface CollectorItem {
 export interface CollectorJob {
   marketplace?: 'US' | 'CA';
   revision?: number;
+  pause_reason?: string | null;
   execution?: { active: boolean; lease_until: number };
   progress?: {
     total: number;

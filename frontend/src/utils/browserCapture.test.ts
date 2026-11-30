@@ -176,3 +176,33 @@ it.each(['images', 'source', 'import'] as const)(
     }
   },
 );
+
+it('gives a slow import handshake time to respond and starts the same item only once', async () => {
+  const b = browser();
+  const result = captureInBrowser('B012345678', new AbortController().signal, 'import');
+  await vi.advanceTimersByTimeAsync(7000);
+  const probes = b.window.postMessage.mock.calls.map(([message]) => message);
+  expect(probes.map((p) => p.action)).toEqual(['probe', 'probe']);
+  expect(probes[1].requestId).toBe(probes[0].requestId);
+  b.deliver({ action: 'reply', ready: true });
+  b.deliver({ action: 'reply', ready: true });
+  expect(b.window.postMessage.mock.calls.filter(([m]) => m.action === 'start')).toHaveLength(1);
+  b.deliver({ action: 'result', asin: 'B012345678', html: 'page', source_url: 'url' });
+  await result;
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('reports an unresponsive import connection after the bounded retry', async () => {
+  const b = browser();
+  const check = expect(
+    captureInBrowser('B012345678', new AbortController().signal, 'import'),
+  ).rejects.toThrow('未收到集物采集插件响应');
+  await vi.advanceTimersByTimeAsync(10000);
+  await check;
+  expect(b.window.postMessage.mock.calls.map(([m]) => m.action)).toEqual([
+    'probe',
+    'probe',
+    'cancel',
+  ]);
+  expect(vi.getTimerCount()).toBe(0);
+});
