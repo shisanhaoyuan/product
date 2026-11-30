@@ -24,12 +24,14 @@ const busy = ref(false),
   uploading = ref(false),
   dragging = ref(false),
   error = ref(''),
+  fileError = ref(''),
   notice = ref('');
 const sheet = ref<SheetPreview>(),
   fileInput = ref<HTMLInputElement>(),
   wraith = ref(false);
 const openPage = ref<() => void>();
 const cancelling = ref(false);
+const resuming = ref(false);
 let cancelRequested = false;
 let controller: AbortController | undefined;
 let disposed = false,
@@ -72,7 +74,7 @@ function jobLabel(job: CollectorJob) {
 }
 function stopLocalIfRemoteStopped(job: CollectorJob) {
   if (
-    busy.value &&
+    ownsExecution &&
     selected.value?.id === job.id &&
     ['paused', 'cancelled', 'complete'].includes(job.state)
   ) {
@@ -86,11 +88,13 @@ function accept(job: CollectorJob) {
 }
 async function heartbeat(id: string) {
   if (!ownsExecution || disposed) return;
+  const execution = controller;
   try {
     const job = await collectorApi.action(id, 'heartbeat');
+    if (controller !== execution || !ownsExecution) return;
     update(job);
-    stopLocalIfRemoteStopped(job);
   } catch (e) {
+    if (controller !== execution || !ownsExecution) return;
     if (e instanceof ApiError && [403, 404, 409].includes(e.status)) {
       ownsExecution = false;
       controller?.abort();
@@ -176,7 +180,7 @@ async function view(job: CollectorJob) {
 }
 async function readFile(file: File) {
   if (busy.value || uploading.value) return;
-  error.value = '';
+  fileError.value = '';
   uploading.value = true;
   try {
     if (file.size > 150 * 1024 * 1024) throw new Error('表格最大 150 MB');
@@ -185,7 +189,7 @@ async function readFile(file: File) {
     createId = crypto.randomUUID();
     notice.value = '表格已识别，请核对数量后点击开始采集。';
   } catch (e) {
-    error.value = errorMessage(e);
+    fileError.value = errorMessage(e);
   } finally {
     uploading.value = false;
   }
@@ -194,7 +198,7 @@ async function drop(e: DragEvent) {
   dragging.value = false;
   const files = e.dataTransfer?.files;
   if (files?.length !== 1) {
-    error.value = '请每次拖入一份 Excel 或 CSV 表格';
+    fileError.value = '请每次拖入一份 Excel 或 CSV 表格';
     return;
   }
   await readFile(files[0]!);
@@ -208,29 +212,40 @@ async function run(job?: CollectorJob) {
   if (busy.value || cancelling.value) return;
   busy.value = true;
   cancelRequested = false;
+  resuming.value = !!job;
+  fileError.value = '';
   if (!job) selected.value = undefined;
   error.value = '';
   notice.value = '';
   openPage.value = undefined;
   controller = new AbortController();
   try {
-    update(
-      job ||
-        (await collectorApi.create(text.value, includeVariants.value, createId, marketplace.value)),
-    );
-    if (!job) createId = crypto.randomUUID();
-    const id = selected.value!.id;
+    if (!job) {
+      job = await collectorApi.create(
+        text.value,
+        includeVariants.value,
+        createId,
+        marketplace.value,
+      );
+      update(job);
+      resetCreateId();
+    }
+    const id = job.id;
     while (!controller.signal.aborted) {
       const next = await collectorApi.action<{ task: CollectorTask | null; job: CollectorJob }>(
         id,
         'claim',
       );
-      if (!['cancelled', 'complete'].includes(next.job.state)) ownsExecution = true;
-      if (controller.signal.aborted) break;
+      resuming.value = false;
+      ownsExecution = next.job.state === 'collecting';
+      // A newer poll may already have observed a remote pause or cancellation.
+      if (!accept(next.job) && selected.value?.state !== 'collecting') {
+        ownsExecution = false;
+        break;
+      }
       update(next.job);
-      if (ownsExecution && !heartbeatTimer)
-        heartbeatTimer = setTimeout(() => void heartbeat(id), 15000);
-      if (['cancelled', 'complete'].includes(next.job.state)) break;
+      if (controller.signal.aborted || !ownsExecution) break;
+      if (!heartbeatTimer) heartbeatTimer = setTimeout(() => void heartbeat(id), 15000);
       if (!next.task) {
         update(await collectorApi.action(id, 'finish'));
         notice.value = '采集任务已结束，成功取得的商品已入库；缺项和失败项保留在下方。';
@@ -271,6 +286,7 @@ async function run(job?: CollectorJob) {
       }
     }
     ownsExecution = false;
+    resuming.value = false;
     busy.value = false;
     openPage.value = undefined;
     void load();
@@ -375,17 +391,20 @@ onBeforeUnmount(() => {
         </div>
         <p class="task-stage" role="status">
           {{
-            currentItem
-              ? currentItem.asin + ' · ' + currentItem.message
-              : selected.state === 'complete'
-                ? '任务已结束，采集到的商品已入库'
-                : selected.state === 'cancelled'
-                  ? '任务已取消，本批结果未入库'
-                  : selected.state === 'paused'
-                    ? '已暂停，已采集结果保留'
-                    : '等待继续采集'
+            resuming
+              ? '正在继续，领取下一条未完成商品…'
+              : currentItem
+                ? currentItem.asin + ' · ' + currentItem.message
+                : selected.state === 'complete'
+                  ? '任务已结束，采集到的商品已入库'
+                  : selected.state === 'cancelled'
+                    ? '任务已取消，本批结果未入库'
+                    : selected.state === 'paused'
+                      ? '已暂停，已采集结果保留'
+                      : '等待继续采集'
           }}
         </p>
+        <p v-if="error" class="error-box" role="alert">{{ error }}</p>
         <small
           >进度按已处理 ASIN
           统计，发现子变体时总数会增加。缺价格等资料仍可入库，并标记待补齐。</small
@@ -502,6 +521,7 @@ onBeforeUnmount(() => {
             MB；使用“ASIN”或“商品链接”列，链接保存为文本</span
           >
         </div>
+        <p v-if="fileError" class="error-box" role="alert">{{ fileError }}</p>
         <div v-if="sheet" class="notice">
           识别 {{ sheet.valid }} 个 ASIN，去重 {{ sheet.duplicate }} 条，无效
           {{ sheet.invalid }} 条。
@@ -527,7 +547,7 @@ onBeforeUnmount(() => {
         </div>
       </template>
       <p v-else class="notice">当前账号为只读成员，请使用运营或管理员账号采集。</p>
-      <p v-if="error" class="error-box" role="alert">{{ error }}</p>
+      <p v-if="error && !selected" class="error-box" role="alert">{{ error }}</p>
       <p v-if="notice" class="notice" role="status">{{ notice }}</p>
       <details v-if="jobs.length" class="details">
         <summary>历史采集任务 · 最近 {{ jobs.length }} 批</summary>
