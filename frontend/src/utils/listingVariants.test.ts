@@ -18,6 +18,15 @@ describe('variant group submission selection', () => {
     ]);
     expect(toggleVariantSelection(valid, 'blue', false, valid, groups)).toEqual(['single']);
   });
+  it('selects only the requested retry when a third sibling is already published', () => {
+    const skus = ['published', 'red', 'blue'];
+    const group = { skus, submission_mode: 'individual' as const };
+    const editable = ['red', 'blue'];
+    expect(completeGroupCandidates(['red'], editable, [group])).toEqual(['red']);
+    expect(toggleVariantSelection([], 'red', true, editable, [group])).toEqual(['red']);
+    expect(toggleVariantSelection(editable, 'blue', false, editable, [group])).toEqual(['red']);
+    expect(completeGroupCandidates(editable, editable, [{ skus, submission_mode: 'pending' }])).toEqual([]);
+  });
   it('excludes an incomplete group, but permits retry beside a successful sibling', () => {
     expect(completeGroupCandidates(['red', 'single'], ['red', 'blue', 'single'], groups)).toEqual([
       'single',

@@ -3,11 +3,13 @@ import type { ListingVariantGroup, ListingRow } from '../api/publishing';
 export function completeGroupCandidates(
   valid: string[],
   editable: string[],
-  groups: Pick<ListingVariantGroup, 'skus'>[],
+  groups: Pick<ListingVariantGroup, 'skus' | 'submission_mode'>[],
 ) {
   return valid.filter((sku) => {
     const group = groups.find((g) => g.skus.includes(sku));
-    return !group || group.skus.filter((s) => editable.includes(s)).every((s) => valid.includes(s));
+    if (!group || group.submission_mode === 'individual') return true;
+    if (group.submission_mode === 'pending') return false;
+    return group.skus.filter((s) => editable.includes(s)).every((s) => valid.includes(s));
   });
 }
 
@@ -16,11 +18,12 @@ export function toggleVariantSelection(
   sku: string,
   checked: boolean,
   valid: string[],
-  groups: Pick<ListingVariantGroup, 'skus'>[],
+  groups: Pick<ListingVariantGroup, 'skus' | 'submission_mode'>[],
 ) {
-  const members = (groups.find((g) => g.skus.includes(sku))?.skus || [sku]).filter((s) =>
-    valid.includes(s),
-  );
+  const group = groups.find((g) => g.skus.includes(sku));
+  if (group?.submission_mode === 'pending') return selected;
+  const siblings = group && group.submission_mode !== 'individual' ? group.skus : [sku];
+  const members = siblings.filter((s) => valid.includes(s));
   return checked
     ? [...new Set([...selected, ...members])]
     : selected.filter((s) => !members.includes(s));

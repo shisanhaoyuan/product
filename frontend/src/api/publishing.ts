@@ -106,6 +106,7 @@ export interface ListingVariantRule {
   values: Record<string, unknown>;
 }
 export interface ListingVariantGroup {
+  submission_mode?: 'together' | 'individual' | 'pending';
   listing_id: string;
   group_id: string;
   axes: string[];

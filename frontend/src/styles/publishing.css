@@ -788,6 +788,15 @@
   border-radius: 11px;
   box-shadow: 0 5px 24px #253c5010;
 }
+.listing-action-feedback {
+  flex-basis: 100%;
+  display: grid;
+  gap: 4px;
+  max-height: 6em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
 .listing-action-bar .actions {
   display: flex;
   flex-wrap: wrap;

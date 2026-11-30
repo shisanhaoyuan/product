@@ -86,6 +86,7 @@ const taxonomy = ref<ProductType[]>([]),
   typeQuery = ref('');
 const specs = ref<Record<string, ListingSpec>>({});
 const reviewSelection = ref<string[]>([]);
+const validationStage = ref('');
 const selected = ref<string[]>([]),
   confirmDialog = ref<HTMLDialogElement>(),
   confirmation = ref('');
@@ -776,6 +777,8 @@ async function validate() {
   if (!reviewSkus.value.length) { message.value = '请先勾选需要校验的商品'; return; }
   const targets = [...reviewSkus.value];
   await run(async () => {
+    selected.value = [];
+    validationStage.value = '正在保存并加载店铺规格…';
     await save();
     if (!doc.value) return;
     await loadMetadata();
@@ -785,19 +788,38 @@ async function validate() {
       const row = doc.value.rows.find((r) => r.product_type === type)!;
       specs.value[type] = await publishingApi.spec(props.bid, JSON.parse(JSON.stringify(row)));
     }
-    message.value = '正在校验选中商品；曾因图片下载失败的商品会同步复查当前图片链接…';
+    validationStage.value = '正在校验选中商品并复查相关图片…';
     install(await publishingApi.validate(props.bid, doc.value.revision, targets));
-    selected.value = validSkus.value.filter(sku => targets.includes(sku));
+    const groups = doc.value.variant_groups || [];
+    selected.value = completeGroupCandidates(
+      validSkus.value.filter(sku => targets.includes(sku)),
+      eligible.value.map(row => row.platform_sku),
+      groups,
+    );
     const failed = targets.filter(sku => !doc.value?.validation.rows?.[sku]?.valid);
-    if (!failed.length) {
-      message.value = `已校验选中的 ${targets.length} 个 SKU，全部通过；未选商品不执行校验`;
-    } else {
-      activeSku.value = failed[0]!;
-      message.value = `已校验选中的 ${targets.length} 个 SKU，${failed.length} 个需要补齐资料`;
+    const passed = targets.length - failed.length;
+    message.value = `本次校验 ${targets.length} 个 SKU，通过 ${passed} 个。`;
+    if (failed.length) {
+      const first = failed[0]!;
+      activeSku.value = first;
+      const issue = doc.value.validation.rows?.[first]?.errors[0];
+      message.value += ` ${first}：${issue?.message || '请查看该商品的校验明细'}。`;
     }
+    if (passed && !validationCurrent.value) {
+      message.value += ' 校验结果已过期，请重新校验选中商品。';
+    } else if (passed > selected.value.length) {
+      const blocked = targets.filter(sku => doc.value?.validation.rows?.[sku]?.valid && !selected.value.includes(sku));
+      const affected = groups.filter(group => group.skus.some(sku => blocked.includes(sku)));
+      if (affected.some(group => group.submission_mode === 'pending'))
+        message.value += ' 同组有商品正在处理或结果未知，请先查看处理结果。';
+      if (affected.some(group => group.submission_mode !== 'pending' && group.submission_mode !== 'individual'))
+        message.value += ' 首次上架变体组，请勾选同组全部可编辑 SKU 并一起校验。';
+    }
+    if (selected.value.length) message.value += ` 已选中 ${selected.value.length} 个 SKU 可提交。`;
     const recovered = targets.filter(sku => doc.value?.validation.image_rechecks?.[sku]?.ok).length;
     if (recovered) message.value += `；${recovered} 个商品的图片下载复查通过，旧下载错误不再阻断重试，历史退回记录保留`;
   });
+  validationStage.value = '';
 }
 async function refreshSource() {
   await run(async () => {
@@ -1335,7 +1357,9 @@ onBeforeUnmount(() => {
                   }"
                   >{{
                     doc.results[row.platform_sku]
-                      ? statusLabels[doc.results[row.platform_sku].status] || '待确认'
+                      ? (statusLabels[doc.results[row.platform_sku].status] || '待确认') +
+                        (eligible.some(r => r.platform_sku === row.platform_sku) && validationCurrent && doc.validation.rows?.[row.platform_sku] && !doc.validation.rows[row.platform_sku].diagnostic_only
+                          ? (doc.validation.rows[row.platform_sku].valid ? ' · 本次校验通过' : ' · 本次校验未通过') : '')
                       : doc.validation.rows?.[row.platform_sku]?.valid === false
                         ? (doc.validation.rows[row.platform_sku].errors.length ? '资料待补齐' : '待校验')
                         : doc.validation.rows?.[row.platform_sku]?.valid
@@ -2099,6 +2123,13 @@ onBeforeUnmount(() => {
         </main>
       </div>
       <footer class="listing-action-bar">
+        <div v-if="validationStage || error || message" class="listing-action-feedback" role="status">
+          <span v-if="validationStage">{{ validationStage }}</span>
+          <template v-else>
+            <span v-if="error" class="seller-risk-label">{{ error }}</span>
+            <span v-if="message">{{ message }}</span>
+          </template>
+        </div>
         <div class="listing-selection">
           <label
             ><input
@@ -2134,7 +2165,7 @@ onBeforeUnmount(() => {
             :disabled="busy || saving || generating || !reviewSkus.length"
             @click="validate"
           >
-            1. 校验选中（{{ reviewSkus.length }}）</button
+            {{ validationStage ? '正在校验…' : `1. 校验选中（${reviewSkus.length}）` }}</button
           ><button
             v-if="canSubmit"
             class="btn primary"

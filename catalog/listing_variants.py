@@ -325,7 +325,14 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                         row['visible']['swatchImages'] = [dict(swatchVariantAttribute='color', swatchImageUrl=url)]
             elif not errors and any(row['visible'].get(k) != v for k, v in expected.items()):
                 issue(f"{row['source_sku']}：变体组字段不完整或不一致，请保存后重新校验", 'visible.variantGroupId')
-        groups.append(dict(listing_id=lid, group_id=gid, axes=axes, allowed_axes=allowed, primary_sku=primary,
+        # Only a published member of this same Walmart group establishes its routing.
+        published = any(h['status'] == 'published' and h['row']['visible'].get('variantGroupId') == gid
+                        for h in old.values())
+        submission_mode = 'individual' if published else 'together'
+        if any(latest.get(r['platform_sku'], old.get(r['platform_sku'], {})).get('status')
+               in {'processing', 'unknown'} for r in members):
+            submission_mode = 'pending'
+        groups.append(dict(submission_mode=submission_mode, listing_id=lid, group_id=gid, axes=axes, allowed_axes=allowed, primary_sku=primary,
                            skus=[r['platform_sku'] for r in current],
                            members=[dict(platform_sku=r['platform_sku'], source_sku=r['source_sku'],
                                          values={k:r['visible'].get(k) for k in axes},
@@ -368,19 +375,21 @@ def synchronize(db, rows, basis, version, latest, *, apply=False):
 
 
 def submission_errors(groups, selected, latest, history):
-    """Require all editable batch siblings; allow retries beside successful siblings."""
+    """Keep new groups together and allow individual retries in published groups."""
     errors = []
     for group in groups:
         if not set(group['skus']) & set(selected):
             continue
         errors.extend(e['message'] for e in group['errors'])
+        if group['submission_mode'] == 'pending':
+            errors.append('同组仍有处理中的商品或结果未知，请查询原批次结果后再重试')
+        if group['submission_mode'] != 'together':
+            continue
         for member in group['members']:
             sku = member['platform_sku']
             status = latest.get(sku, history.get(sku, {})).get('status', 'unsubmitted')
             if member['in_batch'] and status in EDITABLE and sku not in selected:
                 errors.append('同一变体组尚未提交或失败的子 SKU 必须一起提交，请选中整组')
-            elif status in {'processing', 'unknown'}:
-                errors.append('同组仍有处理中的商品或结果未知，请查询原批次结果后再重试')
     return list(dict.fromkeys(errors))
 
 

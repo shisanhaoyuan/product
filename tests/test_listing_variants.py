@@ -318,10 +318,11 @@ def variant_publishing_fixture(tmp_path, vault, count=2):
     return client, catalog, None, None, b, base, remote
 
 
-def test_api_submit_groups_actual_payload_and_retries_failed_child(variant_publishing):
+def test_api_submit_groups_actual_payload_and_retries_failed_child(tmp_path, vault):
+    variant_publishing = variant_publishing_fixture(tmp_path, vault, count=3)
     c, catalog, _, _, _, base, remote = variant_publishing
     doc = ready(variant_publishing)
-    assert doc['validation']['valid_count'] == 2, doc['validation']
+    assert doc['validation']['valid_count'] == 3, doc['validation']
     assert len(doc['variant_groups']) == 1 and not doc['variant_groups'][0]['errors']
     skus = [r['platform_sku'] for r in doc['rows']]
     response = c.post(base+'/submit', json=submission(doc, skus=skus[:1]))
@@ -329,23 +330,29 @@ def test_api_submit_groups_actual_payload_and_retries_failed_child(variant_publi
     submitted = send(variant_publishing, doc)
     wire = remote.feeds[submitted['feed_id']]['MPItem']
     assert len({r['Visible'][PT]['variantGroupId'] for r in wire}) == 1
-    assert sorted(r['Visible'][PT]['isPrimaryVariant'] for r in wire) == ['No', 'Yes']
-    assert len({r['Orderable']['productIdentifiers']['productId'] for r in wire}) == 2
-    # No live platform changes: HTTP fake reports one item rejected, one published.
-    failed = next(r['Orderable']['sku'] for r in wire if r['Visible'][PT]['isPrimaryVariant'] == 'No')
-    remote.item_status[failed] = 'DATA_ERROR'
+    assert sorted(r['Visible'][PT]['isPrimaryVariant'] for r in wire) == ['No', 'No', 'Yes']
+    assert len({r['Orderable']['productIdentifiers']['productId'] for r in wire}) == 3
+    # No live platform changes: HTTP fake reports two items rejected, one published.
+    children = [r['Orderable']['sku'] for r in wire if r['Visible'][PT]['isPrimaryVariant'] == 'No']
+    failed = children[0]
+    for sku in children:
+        remote.item_status[sku] = 'DATA_ERROR'
+    assert c.get(base).json()['variant_groups'][0]['submission_mode'] == 'pending'
     response = c.post(base+f"/attempts/{submitted['id']}/refresh")
     assert response.status_code == 200, response.text
     doc = c.get(base).json()
     row = next(r for r in doc['rows'] if r['platform_sku'] == failed)
-    row['visible']['color'] = 'Green'
+    row['visible']['color'] = 'Brown'
     response = c.patch(base, json={k: doc[k] for k in ('revision', 'version', 'rows')}); assert response.status_code == 200, response.text
     doc = response.json()
-    response = c.post(base+'/validate', json={'revision': doc['revision']}); assert response.status_code == 200, response.text
+    response = c.post(base+'/validate', json={'revision': doc['revision'], 'skus': [failed]}); assert response.status_code == 200, response.text
     doc = response.json(); assert doc['validation']['rows'][failed]['valid'], doc['validation']
+    assert doc['variant_groups'][0]['submission_mode'] == 'individual'
+    assert doc['validation']['checked_skus'] == [failed]
     retry = send(variant_publishing, doc, skus=[failed])
     repeated = remote.feeds[retry['feed_id']]['MPItem']
-    assert len(repeated) == 1 and repeated[0]['Visible'][PT]['isPrimaryVariant'] == 'No'
+    assert [item['Orderable']['sku'] for item in repeated] == [failed]
+    assert repeated[0]['Visible'][PT]['isPrimaryVariant'] == 'No'
     assert repeated[0]['Visible'][PT]['variantGroupId'] == wire[0]['Visible'][PT]['variantGroupId']
 
 
