@@ -269,3 +269,67 @@ def test_replacing_hero_drops_previous_recovery_proof(publishing,monkeypatch):
     assert doc['validation']['rows'][sku]['valid'] and sku not in doc['validation']['image_rechecks']
     sent=send(publishing,doc,skus=[sku])
     assert remote.feeds[sent['feed_id']]['MPItem'][0]['Visible']['Chairs']['mainImageUrl']=='https://example.com/replacement.jpg'
+
+
+@pytest.mark.parametrize('canadian', [False, True])
+def test_diagnostics_check_all_actual_images_and_expose_failed_secondary(publishing, monkeypatch, canadian):
+    c, catalog, _, _, _, base, remote = publishing
+    doc, sku, sent = failed_images(publishing, secondary=True)
+    with catalog.connect() as db:
+        stored = db.execute('SELECT payload_json,results_json FROM walmart_listing_attempts WHERE id=?', (sent['id'],)).fetchone()
+        original_results = stored['results_json']
+        payload = json.loads(stored['payload_json'])
+        item = next(i for i in payload['MPItem'] if i['Orderable']['sku'] == sku)
+        visible = item['Visible']['Chairs']
+        hero = visible['mainImageUrl']
+        secondary = visible['productSecondaryImageURL'][0]
+        # Duplicate use of a URL must not duplicate network work.
+        visible['swatchImages'] = [{'swatchImageUrl': secondary}]
+        if canadian:
+            item['Orderable']['mainImageUrl'] = {'en': visible.pop('mainImageUrl')}
+            item['Orderable']['productSecondaryImageURL'] = {'en': visible.pop('productSecondaryImageURL')}
+        db.execute('UPDATE walmart_listing_attempts SET payload_json=? WHERE id=?', (json.dumps(payload), sent['id']))
+    calls = []
+    def check(url):
+        calls.append(url)
+        return dict(url=url, ok=url == hero, message='passed' if url == hero else 'GET HTTP 404')
+    monkeypatch.setattr('catalog.listing_media_diagnostics.probe', check)
+    result = c.get(base + '/image-diagnostics', params={'sku': sku}).json()
+    assert sorted(calls) == sorted([hero, secondary])
+    assert result['submitted_summary'] == {'total': 3, 'passed': 1}
+    assert result['submission']['attempt_id'] == sent['id']
+    assert result['submission']['feed_id'] == sent['feed_id']
+    assert result['submission']['result_status'] == 'failed'
+    assert result['checked_at'] and result['submission']['submitted_at']
+    assert not result['changed_since_submission']
+    assert any('附图' in check['label'] and not check['ok'] for check in result['checks'])
+    with catalog.connect() as db:
+        assert db.execute('SELECT results_json FROM walmart_listing_attempts WHERE id=?', (sent['id'],)).fetchone()[0] == original_results
+    assert len(remote.posts) == 1
+
+
+def test_missing_main_in_latest_submission_is_reported(publishing, monkeypatch):
+    c, catalog, _, _, _, base, _ = publishing
+    doc, sku, sent = failed_images(publishing)
+    with catalog.connect() as db:
+        payload = json.loads(db.execute('SELECT payload_json FROM walmart_listing_attempts WHERE id=?', (sent['id'],)).fetchone()[0])
+        for item in payload['MPItem']:
+            if item['Orderable']['sku'] == sku:
+                del item['Visible']['Chairs']['mainImageUrl']
+        db.execute('UPDATE walmart_listing_attempts SET payload_json=? WHERE id=?', (json.dumps(payload), sent['id']))
+    monkeypatch.setattr('catalog.listing_media_diagnostics.probe', lambda url: dict(url=url,ok=True,message='passed'))
+    report = c.get(base + '/image-diagnostics', params={'sku': sku}).json()
+    assert report['submission']['attempt_id'] == sent['id']
+    assert report['submitted_summary'] == {'total': 1, 'passed': 0}
+    assert not report['checks'][0]['ok'] and '缺少主图' in report['checks'][0]['label']
+
+
+def test_jpeg_headers_alone_do_not_pass_pixel_decode(public_host):
+    output = io.BytesIO()
+    Image.new('RGB', (800, 1000), 'red').save(output, format='JPEG')
+    data = output.getvalue()[:-100]
+    # PIL verify() accepts this incomplete JPEG, but a downstream decoder fails.
+    with Image.open(io.BytesIO(data)) as image:
+        image.verify()
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, content=data, headers={'Content-Type': 'image/jpeg'}))
+    assert not probe(public_url(data), transport)['ok']

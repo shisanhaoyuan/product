@@ -34,3 +34,26 @@
 ## 反向代理等待时间
 
 后台浏览器最长等待 240 秒，HTTPS 站点的 `proxy_read_timeout` 和 `proxy_send_timeout` 应至少为 300 秒。宝塔生成的线上配置不随 Git 更新改变；本项目现有 HTTPS 配置是 `/www/server/panel/vhost/nginx/jiwu_https.conf`。修改前备份，修改后执行 `nginx -t`，成功再 `nginx -s reload`。不要替换其他站点的全局代理配置。
+
+## 图片返回 200，但平台仍报下载失败
+
+HTTP 200 只是响应状态，不能证明响应体完整发送。2026-11-30 的实际日志中，同一摘要图片出现 327159 / 740363 字节、376311 / 582944 字节两种记录；独立下载验证完整文件是后者，且 gzip 大小也不是前者。这些请求存在部分响应体发送，但旧日志没有耗时、Content-Length 与完成标记，不能仅凭记录断定由带宽、客户端超时或服务端中断中的哪一种引起。
+
+更新代码后，在宝塔终端执行：
+
+```sh
+cd /www/wwwroot/jiwu
+python3 deploy/configure_listing_media.py
+```
+
+脚本只针对 `jiwu_https.conf` 添加图片专用 location：关闭 JPEG/PNG 重复 gzip、保留 Content-Length、继续经过原有签名和已提交授权校验，增加 JSON 传输日志。先备份原配置，`nginx -t` 通过后重载；失败恢复原文件；已有人工图片配置则停止而不覆盖。Git 更新不会自动修改线上 Nginx，需要执行一次此脚本。
+
+```sh
+tail -n 60 /www/wwwlogs/jiwu_listing_media.log
+```
+
+检查 GET 请求的 `body_bytes_sent` 与 `content_length`、`completion`（正常为 `OK`）、`request_time`、`upstream_response_time`。HEAD/304 没有图片响应体，不按 GET 的字节数判断。需要同时对照具体 Feed ID、提交时间和原始平台错误，不能把一次图片请求关联到所有商品。
+
+新版“检查刊登图片”会核对最近一次 SKU 提交的主图、附图及色板图，显示提交时间、Feed ID、检查时间和通过数量；相同 URL 去重下载，最多三张并行。检查执行真实图片像素解码，不只解析文件头。检查结果不会覆盖平台审核状态。
+
+图片接口配置不能增加公网带宽，也不能延长沃尔玛自身的下载超时。如果多图片并发时仍出现传输不完整，结合云服务器出网带宽监控核实瓶颈，再选择扩容公网带宽或使用可被沃尔玛访问的图片 CDN/对象存储；不要通过关闭校验或把历史退回改成成功来掩盖失败。

@@ -22,7 +22,7 @@ async function check() {
   try {
     const result = await publishingApi.imageDiagnostics(props.bid, props.sku);
     if (id === requestId) {
-      if (result.revision !== props.revision) error.value = '资料已变化，请刷新后重新检查主图。';
+      if (result.revision !== props.revision) error.value = '资料已变化，请刷新后重新检查图片。';
       else report.value = result;
     }
   } catch (e) {
@@ -37,19 +37,27 @@ async function check() {
   <div class="listing-image-diagnostics">
     <div class="actions">
       <button class="btn" :disabled="disabled || busy" @click="check">
-        {{ busy ? '正在检查公网图片…' : '检查刊登主图' }}
+        {{ busy ? '正在检查公网图片…' : '检查刊登图片' }}
       </button>
-      <small class="muted">检查实际提交链接的无登录访问情况。页面预览可见不代表沃尔玛可以下载。</small>
+      <small class="muted">检查最近一次实际提交的主图、附图和色板图。下载检查通过不代表沃尔玛审核通过。</small>
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
     <div v-if="report" aria-live="polite">
+      <p v-if="report.submission" class="image-check-note">
+        提交时间：{{ new Date(report.submission.submitted_at).toLocaleString() }} ·
+        Feed ID：{{ report.submission.feed_id || '尚未取得' }}<br />
+        本次下载检查：{{ report.submitted_summary.passed }} / {{ report.submitted_summary.total }} 张通过 ·
+        检查时间：{{ new Date(report.checked_at).toLocaleString() }}<br />
+        本次检查不会修改平台审核结果。全部通过仍被退回时，需核对提交时的图片访问日志。
+      </p>
       <p v-if="report.error" role="alert">{{ report.error }}</p>
       <p v-if="report.changed_since_submission" class="image-check-note">
         当前主图与最近一次提交的主图链接不同；页面预览不能代表旧提交使用的图片。
       </p>
       <article v-for="check in report.checks" :key="check.label" :class="['image-check', { passed: check.ok }]">
-        <strong>{{ check.label }} · {{ check.ok ? '本次检查通过' : check.pending ? '尚未启用' : '检查异常' }}</strong>
+        <strong>{{ check.label }} · {{ check.ok ? '下载检查通过（非平台审核）' : check.pending ? '尚未启用' : '检查异常' }}</strong>
         <p>{{ check.message }}</p>
+        <small v-if="check.head_status || check.get_status">HEAD：{{ check.head_status ?? '未返回' }} · GET：{{ check.get_status ?? '未返回' }} · </small>
         <small v-if="check.width">{{ check.width }} × {{ check.height }} · {{ check.format }} · {{ Math.ceil((check.bytes || 0) / 1024) }} KB</small>
         <a v-if="check.url.startsWith('https://')" :href="check.url" target="_blank" rel="noopener noreferrer">{{ check.url }}</a>
       </article>

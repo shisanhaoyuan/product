@@ -1,4 +1,4 @@
-"""Read-only checks of the actual hero URL, without browser cookies or publishing."""
+"""Read-only checks of submitted images, without browser cookies or publishing."""
 import hashlib
 import io
 import ipaddress
@@ -7,6 +7,8 @@ import os
 import re
 import socket
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 import httpx
@@ -160,6 +162,9 @@ def probe(url, transport=None):
         with Image.open(io.BytesIO(data)) as picture:
             result.update(format=picture.format, width=picture.width, height=picture.height)
             picture.verify()
+        # JPEG verify() only inspects headers; decode pixels to detect truncated files.
+        with Image.open(io.BytesIO(data)) as picture:
+            picture.load()
         local = _LOCAL_PATH.fullmatch(urlsplit(url).path)
         if local and hashlib.sha256(data).hexdigest() != local[1]:
             result['message'] = '公开图片内容与保存的图片摘要不一致'
@@ -186,31 +191,61 @@ def probe(url, transport=None):
     return result
 
 
+def payload_images(item):
+    """Read exact serialized US/CA URLs, including localized arrays and swatches."""
+    values = []
+
+    def localized(value, label, path):
+        if isinstance(value, dict):
+            for language, translated in value.items():
+                localized(translated, f'{label}（{language}）', path + '.' + language)
+        elif isinstance(value, list):
+            for index, entry in enumerate(value):
+                localized(entry, f'{label} {index + 1}', path + f'.{index}')
+        else:
+            values.append(dict(label=label, path=path, url=value if isinstance(value, str) else ''))
+
+    sections = [('Orderable', item.get('Orderable', {}))]
+    sections.extend((f'Visible.{pt}', section) for pt, section in item.get('Visible', {}).items())
+    has_main = False
+    for path, section in sections:
+        if not isinstance(section, dict):
+            continue
+        for key, label in [('mainImageUrl', '最近一次实际提交的主图'),
+                           ('productSecondaryImageURL', '最近一次实际提交的附图')]:
+            if key in section:
+                has_main = has_main or key == 'mainImageUrl'
+                localized(section[key], label, path + '.' + key)
+        for index, swatch in enumerate(section.get('swatchImages') or []):
+            if isinstance(swatch, dict) and 'swatchImageUrl' in swatch:
+                localized(swatch['swatchImageUrl'], f'最近一次实际提交的色板图 {index + 1}',
+                          path + f'.swatchImages.{index}.swatchImageUrl')
+    if not has_main:
+        values.insert(0, dict(label='最近一次提交缺少主图', path='mainImageUrl', url=''))
+    return values
+
+
 def diagnose(catalog, doc, row):
     if not _SLOTS.acquire(blocking=False):
         raise HTTPException(429, '图片检查繁忙，请稍后重试')
     try:
         from .listing_vision import stable_feed_row
+        submitted = None
+        submitted_images = []
         with catalog.connect() as db:
             current = stable_feed_row(db, row)['visible'].get('mainImageUrl')
-            submitted = None
-            for attempt in db.execute('SELECT id,created_at,payload_json FROM walmart_listing_attempts '
+            for attempt in db.execute('SELECT id,created_at,feed_id,state,results_json,payload_json FROM walmart_listing_attempts '
                                       'WHERE batch_id=? ORDER BY created_at DESC,id DESC', (doc['batch_id'],)):
-                for item in json.loads(attempt['payload_json']).get('MPItem', []):
-                    if item.get('Orderable', {}).get('sku') != row['platform_sku']:
-                        continue
-                    # CA stores the hero in Orderable; US stores it under Visible/PT.
-                    for section in [item.get('Orderable', {}), *item.get('Visible', {}).values()]:
-                        url = section.get('mainImageUrl') if isinstance(section, dict) else None
-                        if isinstance(url, dict):
-                            url = url.get('en')
-                        if isinstance(url, str) and url:
-                            submitted = dict(url=url, attempt_id=attempt['id'],
-                                             submitted_at=attempt['created_at'])
-                            break
-                    break
-                if submitted:
-                    break
+                item = next((item for item in json.loads(attempt['payload_json']).get('MPItem', [])
+                             if item.get('Orderable', {}).get('sku') == row['platform_sku']), None)
+                if item is None:
+                    continue
+                submitted = dict(attempt_id=attempt['id'], submitted_at=attempt['created_at'],
+                                 feed_id=attempt['feed_id'], state=attempt['state'],
+                                 result_status=json.loads(attempt['results_json']).get(row['platform_sku'], {}).get('status', 'unknown'))
+                submitted_images = payload_images(item)
+                # Never fall back to an older successful hero when the latest payload lacks one.
+                break
         current_error = ''
         try:
             current_url = public_image(current, os.environ.get('CATALOG_PUBLIC_ORIGIN', ''))
@@ -218,18 +253,27 @@ def diagnose(catalog, doc, row):
             current_url = ''
             current_error = str(exc)
         checks = []
-        if submitted:
-            checks.append(dict(label='最近一次实际提交的主图') | submitted | probe(submitted['url']))
-        if current_url and (not submitted or current_url != submitted['url']):
+        # Bound image traffic across the two concurrent diagnostics; repeated URLs download once.
+        urls = list(dict.fromkeys(image['url'] for image in submitted_images if image['url']))
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix='image-diagnostics') as pool:
+            probed = dict(zip(urls, pool.map(probe, urls)))
+        for entry in submitted_images:
+            check = probed.get(entry['url'], dict(url='', ok=False, message='实际提交的图片地址为空或缺失'))
+            checks.append(entry | submitted | check)
+        hero_urls = [image['url'] for image in submitted_images if 'mainImageUrl' in image['path']]
+        if current_url and current_url not in hero_urls:
             local = _LOCAL_PATH.fullmatch(urlsplit(current_url).path)
             with catalog.connect() as db:
                 issued = not local or db.execute('SELECT 1 FROM walmart_listing_attempts WHERE payload_json LIKE ? LIMIT 1',
                                                  ('%'+local[0]+'%',)).fetchone()
             checks.append(dict(label='当前填写主图的刊登链接', **(probe(current_url) if issued else dict(
                 url=current_url, ok=False, pending=True, message='此图片尚未提交，公开链接按现有规则尚未启用；未将它误判为下载失败'))))
+        submitted_checks = checks[:len(submitted_images)]
         return dict(platform_sku=row['platform_sku'], revision=doc['revision'],
                     preview_url=row['visible'].get('mainImageUrl'), current_url=current_url,
-                    changed_since_submission=bool(submitted and current_url and current_url != submitted['url']),
+                    changed_since_submission=bool(submitted and current_url and current_url not in hero_urls),
+                    checked_at=datetime.now(timezone.utc).isoformat(), submission=submitted,
+                    submitted_summary=dict(total=len(submitted_checks), passed=sum(c['ok'] for c in submitted_checks)),
                     error=current_error, checks=checks)
     finally:
         _SLOTS.release()

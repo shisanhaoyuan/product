@@ -46,6 +46,9 @@ export interface Issue {
   details?: { path: string; message: string }[];
 }
 export interface ImageDiagnostics {
+  checked_at: string;
+  submission: { attempt_id: string; submitted_at: string; feed_id: string; state: string; result_status: string } | null;
+  submitted_summary: { total: number; passed: number };
   platform_sku: string;
   revision: number;
   preview_url: string;
