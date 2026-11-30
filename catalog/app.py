@@ -176,7 +176,8 @@ def create_app(database=None):
         result=await call_next(request)
         cacheable_image = (request.method == 'GET' and result.status_code in (200, 304)
                            and getattr(request.state, 'cacheable_product_image', False))
-        if protected and not cacheable_image:
+        cacheable_listing_image = public_listing_image and result.status_code in (200, 304)
+        if protected and not (cacheable_image or cacheable_listing_image):
             result.headers['Cache-Control']='no-store'
         result.headers['X-Content-Type-Options']='nosniff'
         result.headers['Referrer-Policy']='no-referrer'

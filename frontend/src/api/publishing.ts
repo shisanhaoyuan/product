@@ -45,6 +45,19 @@ export interface Issue {
   code?: string;
   details?: { path: string; message: string }[];
 }
+export interface ImageDiagnostics {
+  platform_sku: string;
+  revision: number;
+  preview_url: string;
+  current_url: string;
+  changed_since_submission: boolean;
+  error: string;
+  checks: {
+    label: string; url: string; ok: boolean; pending?: boolean; message: string;
+    head_status?: number | null; get_status?: number | null;
+    width?: number; height?: number; format?: string; bytes?: number;
+  }[];
+}
 export interface CanadaTaxCode {
   code: number;
   description: string;
@@ -217,6 +230,8 @@ const body = (method: string, data: unknown = {}) => ({
 });
 const path = (bid: string) => `/api/prelisting/batches/${encodeURIComponent(bid)}/walmart`;
 export const publishingApi = {
+  imageDiagnostics: (bid: string, sku: string) =>
+    request<ImageDiagnostics>(`/api/prelisting/batches/${bid}/walmart/image-diagnostics?sku=${encodeURIComponent(sku)}`),
   canadaTaxCodes: (bid: string, filters: { q?: string; offset?: number; code?: string }, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     for (const [key, value] of Object.entries(filters)) if (value !== undefined) params.set(key, String(value));

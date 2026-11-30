@@ -692,6 +692,17 @@ def assert_not_sending(db, store_id):
 def publishing_routes(catalog):
     router = APIRouter(prefix='/api/prelisting/batches/{bid}/walmart')
 
+    @router.get('/image-diagnostics')
+    def image_diagnostics(bid: str, sku: str = Query(..., min_length=1, max_length=200)):
+        from .listing_media_diagnostics import diagnose
+        with catalog.connect() as db:
+            batch(db, bid)
+            doc = document(db, bid)
+            row = next((r for r in json.loads(doc['rows_json']) if r['platform_sku'] == sku), None)
+            if row is None:
+                raise HTTPException(404, '该批次没有此商品')
+        return diagnose(catalog, doc, row)
+
     @router.get('/canada/tax-codes')
     def tax_codes(bid: str, q: str = Query('', max_length=200),
                   offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
@@ -1364,8 +1375,8 @@ def _refresh_attempt(catalog,bid,aid,request,poll_token,*,sync_inventory=True):
 def public_media_routes(catalog,storage):
     router=APIRouter()
 
-    @router.get('/api/listing-media/{digest}/{signature}')
-    def media(digest: str,signature: str):
+    @router.api_route('/api/listing-media/{digest}/{signature}', methods=['GET', 'HEAD'])
+    def media(digest: str,signature: str,request: Request):
         if not re.fullmatch('[a-f0-9]{64}',digest) or not re.fullmatch('[a-f0-9]{64}',signature):
             raise HTTPException(404)
         try:
@@ -1386,7 +1397,11 @@ def public_media_routes(catalog,storage):
                     raise HTTPException(503,'图片校验失败')
             else:
                 raise HTTPException(404)
-            return Response(content,media_type=mime,headers={'Cache-Control':'public, max-age=86400'})
+            headers={'Cache-Control':'public, max-age=86400', 'ETag':'"'+digest+'"',
+                     'Content-Length':str(len(content))}
+            if request.headers.get('if-none-match') in (headers['ETag'], 'W/'+headers['ETag'], '*'):
+                return Response(status_code=304,headers={k:v for k,v in headers.items() if k!='Content-Length'})
+            return Response(b'' if request.method=='HEAD' else content,media_type=mime,headers=headers)
         except (VaultError,StorageError):
             raise HTTPException(503,'图片暂不可用') from None
 

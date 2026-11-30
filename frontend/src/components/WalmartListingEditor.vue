@@ -35,6 +35,7 @@ import ProductImage from './ProductImage.vue';
 import ListingProductDetails from './ListingProductDetails.vue';
 import ProductStoreHistory from './ProductStoreHistory.vue';
 import ListingImagePicker from './ListingImagePicker.vue';
+import ListingImageDiagnostics from './ListingImageDiagnostics.vue';
 import WalmartResultReasons from './WalmartResultReasons.vue';
 function fixedOrigin(key: string, schema?: JsonSchema) {
   const normalize = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -1763,6 +1764,10 @@ onBeforeUnmount(() => {
                 张；编辑图片可自由增减。</small
               >
             </div>
+            <ListingImageDiagnostics
+              :bid="bid" :sku="current.platform_sku" :revision="doc.revision"
+              :preview-url="String(current.visible.mainImageUrl || '')" :disabled="busy || dirty || saving"
+            />
             <div class="listing-photo-gallery" data-listing-path="visible.mainImageUrl">
               <figure
                 v-for="(url, i) in photos"

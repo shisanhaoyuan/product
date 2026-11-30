@@ -457,9 +457,27 @@ def test_signed_local_images_only_public_after_explicit_submission(publishing,mo
     from urllib.parse import urlparse
     url=report['payloads'][row['platform_sku']]['Visible'][PT]['mainImageUrl'];path=urlparse(url).path
     assert path.startswith('/api/listing-media/') and c.get(path).status_code==404
+    assert c.head(path).status_code==404
     send(publishing,doc)
-    assert c.get(path).status_code==200
+    image=c.get(path)
+    assert image.status_code==200
+    head=c.head(path)
+    assert head.status_code==200 and head.content==b''
+    for key in ('content-type','content-length','etag','cache-control'):
+        assert head.headers[key]==image.headers[key]
+    assert image.headers['cache-control']=='public, max-age=86400'
+    assert int(head.headers['content-length'])==len(image.content)
+    assert c.get(path,headers={'If-None-Match':image.headers['etag']}).status_code==304
     assert c.get(path[:-1]+('a' if path[-1]!='a' else 'b')).status_code==404
+    # The public link must work for marketplace robots with no team session.
+    monkeypatch.setenv('CATALOG_AUTH_ENABLED','1')
+    anonymous=TestClient(create_app(catalog.path),base_url='https://catalog.example.test')
+    assert anonymous.get(row['visible']['mainImageUrl']).status_code==401
+    assert anonymous.head(path).status_code==200
+    assert anonymous.get(path).content==image.content
+    bad=path[:-1]+('a' if path[-1]!='a' else 'b')
+    assert anonymous.head(bad).status_code==404
+    assert anonymous.get(bad).headers['cache-control']=='no-store'
 
 
 def test_invalid_numbers_and_sku_changes_never_enter_payload(publishing):
