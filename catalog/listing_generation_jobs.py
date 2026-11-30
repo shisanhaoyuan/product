@@ -7,10 +7,11 @@ import uuid
 import asyncio
 import logging
 import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from fastapi import APIRouter, HTTPException, Request
 
-from .database import write_lock
+from .database import is_postgres, write_lock
 from .concurrency import BoundedExecutor, WorkQueueFull, background_call, setting
 from .walmart_markets import spec_version, session as market_session
 from .listing_ai_client import ListingAIClient, ListingAISettings, ListingAIError
@@ -31,6 +32,8 @@ POOL = BoundedExecutor(
     max_workers=setting('CATALOG_GENERATION_WORKERS', 10, maximum=20),
     max_pending=0,
     thread_name_prefix='listing-preparation')
+# Coordinators use POOL; rows from all running batches share these workers.
+SKU_POOL = ThreadPoolExecutor(max_workers=10, thread_name_prefix='listing-sku')
 _DISPATCH_LOCK = threading.Lock()
 _INFLIGHT = set()
 logger = logging.getLogger(__name__)
@@ -265,8 +268,30 @@ def checked_context(db, job, check_sources=True):
     return stored, bound
 
 
+class SerializedRemote:
+    def __init__(self, remote):
+        self.remote, self.lock = remote, threading.RLock()
+
+    def __getattr__(self, name):
+        target=getattr(self.remote,name)
+        if not callable(target):
+            return target
+        def invoke(*args, **kwargs):
+            with self.lock:
+                return target(*args, **kwargs)
+        return invoke
+
+
 def run_job(catalog, publisher, jid, ai):
     report = {}
+    job_lock = threading.RLock()
+    stopped = threading.Event()
+
+    def guarded_context(db, active_job):
+        if stopped.is_set() or getattr(catalog, '_closing', False):
+            raise ListingAIError('生成已停止，已保存资料保留')
+        return checked_context(db, active_job)
+
     try:
         with catalog.connect() as db:
             write_lock(db)
@@ -285,6 +310,11 @@ def run_job(catalog, publisher, jid, ai):
             job['resources_digest']=report.get('resources_digest')
             stored,bound=checked_context(db,job)
             basis=json.loads(stored['basis_json']);rows=json.loads(stored['rows_json'])
+            key_count=len(getattr(ai.settings,'keys',[]))
+            slots=key_count*getattr(ai.settings,'key_parallel',2) if key_count else 10
+            sku_parallel=min(len(rows) or 1, slots, setting('CATALOG_GENERATION_SKU_PARALLEL',
+                             10 if is_postgres(db) else 2, maximum=10))
+            report['sku_parallel']=sku_parallel
             report['total']=len(rows)
             db.execute("UPDATE listing_generation_jobs SET state='running',updated_at=? WHERE id=?",(int(time.time()),jid))
             sources={i['listing_id']:json.loads(db.execute('SELECT data_json FROM current_listings WHERE id=?',
@@ -293,65 +323,66 @@ def run_job(catalog, publisher, jid, ai):
             from .listing_variants import context
             family_history=context(db,rows,basis,stored['version'])['history']
 
-        def progress(sku,stage,message):
+        def progress(sku,stage,message,entry=None):
             if getattr(catalog, '_closing', False):
                 raise ListingAIError('服务正在重启，已保存资料保留，请重新生成未完成项')
-            entry=report['rows'].setdefault(sku,dict(state='running',preparation_state=stage,issues=[],fields={},rounds=[]))
-            entry['preparation_state']=stage
-            with catalog.connect() as db:
-                write_lock(db);checked_context(db,job)
-                db.execute('UPDATE listing_generation_jobs SET report_json=?,message=?,updated_at=? WHERE id=?',
-                    (encoded(report),message,int(time.time()),jid))
+            with job_lock:
+                if entry is None:
+                    entry=report['rows'].get(sku,dict(state='running',issues=[],fields={},rounds=[]))
+                entry['preparation_state']=stage
+                report['rows'][sku]=copy.deepcopy(entry)
+                with catalog.connect() as db:
+                    write_lock(db);guarded_context(db,job)
+                    db.execute('UPDATE listing_generation_jobs SET report_json=?,message=?,updated_at=? WHERE id=?',
+                        (encoded(report),message,int(time.time()),jid))
 
-        def save_row(updated, expected_identity):
-            sku=updated['platform_sku']
-            original=next(r for r in rows if r['platform_sku']==sku)
-            from .listing_variants import preserve_manual
-            preserve_manual(updated,original)
-            for key in ('platform_sku','listing_id','source_sku'):
-                if updated[key]!=original[key]:
-                    raise ListingAIError('生成结果改变商品身份，已停止保存')
-            if updated.get('target_stock')!=original.get('target_stock'):
-                raise ListingAIError('生成结果改变人工目标库存，已停止保存')
-            if updated['identification']!=expected_identity:
-                raise ListingAIError('AI 修改了真实编码或豁免绑定，已停止保存')
-            for key in ('price','msrp','inventory','sku','productIdentifiers'):
-                if updated['orderable'].get(key)!=original['orderable'].get(key):
-                    raise ListingAIError('生成结果改变价格或库存，已停止保存')
-            with catalog.connect() as db:
-                write_lock(db);stored,_=checked_context(db,job)
-                if latest_results(db,job['batch_id']).get(sku,{}).get('status','unsubmitted') not in EDITABLE:
-                    raise ListingAIError('商品已开始提交，停止写入生成资料')
-                title_changes=normalize_titles(db,[updated],basis,{},stored['version'])
-                if title_changes:
-                    change=title_changes[0]
-                    fields=report['rows'][sku].setdefault('fields',{})
-                    if change['before']!=change['after']:
-                        fields['visible.productName']=dict(kind='user_rule',
-                            value=change['after'],previous_value=change['before'],refs=[],reason='用户指定：目标品牌置于标题开头，移除已识别品牌')
-                    fields.update(change['origin_rule'])
-                live_rows=json.loads(stored['rows_json'])
-                for n,value in enumerate(live_rows):
-                    if value['platform_sku']==sku:
-                        live_rows[n]=updated
-                from .listing_variants import synchronize_types
-                synchronize_types(live_rows,latest_results(db,job['batch_id']),family_history,
-                    {updated['listing_id']:updated['product_type']} if updated['product_type'] else None)
-                # Persist the chosen type for every sibling immediately, including
-                # children whose own attribute generation has not run or failed.
-                shared={r['platform_sku']:r['product_type'] for r in live_rows}
-                for local in rows:
-                    local['product_type']=shared[local['platform_sku']]
-                updated['product_type']=shared[sku]
-                if live_rows!=json.loads(stored['rows_json']):
-                    db.execute('UPDATE walmart_listing_documents SET revision=revision+1,rows_json=?,validation_json=?,updated_at=? WHERE batch_id=?',
-                        (encoded(live_rows),'{}',now(),job['batch_id']))
-                    job['revision']+=1
-                db.execute('UPDATE listing_generation_jobs SET revision=?,report_json=?,updated_at=? WHERE id=?',
-                    (job['revision'],encoded(report),int(time.time()),jid))
-                reread=json.loads(document(db,job['batch_id'])['rows_json'])
-                if next(r for r in reread if r['platform_sku']==sku)!=updated:
-                    raise ListingAIError('生成资料保存回读不一致')
+        def save_row(updated, expected_identity, entry):
+            with job_lock:
+                sku=updated['platform_sku']
+                original=next(r for r in rows if r['platform_sku']==sku)
+                from .listing_variants import preserve_manual
+                preserve_manual(updated,original)
+                for key in ('platform_sku','listing_id','source_sku'):
+                    if updated[key]!=original[key]:
+                        raise ListingAIError('生成结果改变商品身份，已停止保存')
+                if updated.get('target_stock')!=original.get('target_stock'):
+                    raise ListingAIError('生成结果改变人工目标库存，已停止保存')
+                if updated['identification']!=expected_identity:
+                    raise ListingAIError('AI 修改了真实编码或豁免绑定，已停止保存')
+                for key in ('price','msrp','inventory','sku','productIdentifiers'):
+                    if updated['orderable'].get(key)!=original['orderable'].get(key):
+                        raise ListingAIError('生成结果改变价格或库存，已停止保存')
+                with catalog.connect() as db:
+                    write_lock(db);stored,_=guarded_context(db,job)
+                    if latest_results(db,job['batch_id']).get(sku,{}).get('status','unsubmitted') not in EDITABLE:
+                        raise ListingAIError('商品已开始提交，停止写入生成资料')
+                    title_changes=normalize_titles(db,[updated],basis,{},stored['version'])
+                    if title_changes:
+                        change=title_changes[0]
+                        fields=entry.setdefault('fields',{})
+                        if change['before']!=change['after']:
+                            fields['visible.productName']=dict(kind='user_rule',
+                                value=change['after'],previous_value=change['before'],refs=[],reason='用户指定：目标品牌置于标题开头，移除已识别品牌')
+                        fields.update(change['origin_rule'])
+                    live_rows=json.loads(stored['rows_json'])
+                    for n,value in enumerate(live_rows):
+                        if value['platform_sku']==sku:
+                            live_rows[n]=updated
+                    from .listing_variants import synchronize_types
+                    synchronize_types(live_rows,latest_results(db,job['batch_id']),family_history,
+                        {updated['listing_id']:updated['product_type']} if updated['product_type'] else None)
+                    # Persist the chosen type for every sibling immediately, including
+                    # children whose own attribute generation has not run or failed.
+                    if live_rows!=json.loads(stored['rows_json']):
+                        db.execute('UPDATE walmart_listing_documents SET revision=revision+1,rows_json=?,validation_json=?,updated_at=? WHERE batch_id=?',
+                            (encoded(live_rows),'{}',now(),job['batch_id']))
+                        job['revision']+=1
+                    report['rows'][sku]=copy.deepcopy(entry)
+                    db.execute('UPDATE listing_generation_jobs SET revision=?,report_json=?,updated_at=? WHERE id=?',
+                        (job['revision'],encoded(report),int(time.time()),jid))
+                    reread=json.loads(document(db,job['batch_id'])['rows_json'])
+                    if next(r for r in reread if r['platform_sku']==sku)!=updated:
+                        raise ListingAIError('生成资料保存回读不一致')
 
         from .listing_preparation_source import collect_before_generation
         stored=collect_before_generation(catalog,job,report,progress,checked_context)
@@ -360,7 +391,8 @@ def run_job(catalog, publisher, jid, ai):
             checked_context(db,job)
             sources={i['listing_id']:json.loads(db.execute('SELECT data_json FROM current_listings WHERE id=?',
                 (i['listing_id'],)).fetchone()[0]) for i in basis['items']}
-        with market_session(publisher,bound) as remote:
+        with market_session(publisher,bound) as upstream:
+            remote=SerializedRemote(upstream)
             if types is None:
                 types=taxonomy_options(remote.taxonomy())
             if nodes is None:
@@ -371,29 +403,39 @@ def run_job(catalog, publisher, jid, ai):
                 cache_put(db,bound,'taxonomy',types);cache_put(db,bound,'nodes',nodes)
             by_sku={v['platform_sku']:(i,v) for i in basis['items'] for v in i['variants']}
             family_types={}
-            for original in rows:
+            family_locks={r['listing_id']:threading.Lock() for r in rows}
+            metadata_lock=threading.Lock()
+            def process_row(original):
                 sku=original['platform_sku']
-                with catalog.connect() as db:
-                    write_lock(db);checked_context(db,job)
+                with job_lock:
+                    if stopped.is_set():
+                        return
+                    entry=copy.deepcopy(report['rows'].get(sku,dict(state='running',issues=[],fields={},rounds=[])))
+
+                def row_progress(stage,message):
+                    progress(sku,stage,message,entry)
+
+                with job_lock, catalog.connect() as db:
+                    write_lock(db);guarded_context(db,job)
                     status=latest_results(db,job['batch_id']).get(sku,{}).get('status','unsubmitted')
                 if status not in EDITABLE:
-                    report['rows'][sku]=dict(state='skipped',preparation_state='skipped',
-                        issues=[dict(path='',message='已有提交结果，保留并跳过')],fields={},rounds=[])
-                    continue
-                progress(sku,'collecting',f'正在补全 {sku} 的同 SKU 来源')
-                entry=report['rows'][sku];item,variant=by_sku[sku];updated=copy.deepcopy(original)
+                    entry.update(state='skipped',issues=[dict(path='',message='已有提交结果，保留并跳过')])
+                    row_progress('skipped','已有提交结果，保留并跳过')
+                    return
+                row_progress('collecting',f'正在补全 {sku} 的同 SKU 来源')
+                item,variant=copy.deepcopy(by_sku[sku]);updated=copy.deepcopy(original)
                 provenance={}
                 for path,evidence in report.get('previous_fields',{}).get(sku,{}).items():
                     parts=path.split('.',1)
                     value=original.get(parts[0]) if len(parts)==1 else original.get(parts[0],{}).get(parts[1])
                     if evidence.get('value')==value:
-                        provenance[path]=evidence
+                        provenance[path]=copy.deepcopy(evidence)
                 entry['fields']=provenance
                 issues=[];blockers=[];schema=None;facts={};expected_identity=copy.deepcopy(original['identification'])
                 try:
                     # Amazon quote collection is already complete and persisted above.
                     # Do not launch a second competing fetch of the same page during AI filling.
-                    if item.get('source') in ('Amazon', 'Amazon_CA') and 'source_collection' in entry:
+                    if item.get('source') in ('Amazon','Amazon_CA') and 'source_collection' in entry:
                         collection=entry['source_collection']
                         if collection.get('facts'):
                             facts,detail_collection=supplement_facts(catalog,sources[item['listing_id']],item,variant,ai,collection['facts'])
@@ -411,7 +453,7 @@ def run_job(catalog, publisher, jid, ai):
                     entry['collection']=collection
                     if collection.get('state')=='conflict':
                         blockers.append(dict(path='',message=collection['message'],source_digest=item['source_digest']))
-                    progress(sku,'collecting',f'正在采集并保存 {sku} 的图片')
+                    row_progress('collecting',f'正在采集并保存 {sku} 的图片')
                     from .source_images import collect_images, localize_row, recover_imported_images
                     urls=[updated['visible'].get('mainImageUrl',''),
                           *updated['visible'].get('productSecondaryImageURL',[]),
@@ -431,21 +473,22 @@ def run_job(catalog, publisher, jid, ai):
                     if image_collection['images']:
                         variant.setdefault('content',{})['images']=image_collection['images']
                         variant['_collected_images']=image_collection['images']
-                    progress(sku,'generating',f'正在生成 {sku} 刊登资料')
+                    row_progress('generating',f'正在生成 {sku} 刊登资料')
                     try:
                         lid=updated['listing_id']
-                        if lid in family_types:
-                            pt=family_types[lid]
-                            decision=dict(kind='family',reason='沿用同一来源商品整组已确定的类目',refs=[])
-                        else:
-                            choices={r['product_type'] for r in rows if r['listing_id']==lid and r['product_type']}
-                            if len(choices)>1:
-                                raise ListingAIError('同组子变体的类目不一致，请在商品类型中统一选择一次后重新生成')
-                            seed=copy.deepcopy(updated)
-                            if choices:
-                                seed['product_type']=next(iter(choices))
-                            pt,decision=choose_type(seed,item,facts,types,ai)
-                            family_types[lid]=pt
+                        with family_locks[lid]:
+                            if lid in family_types:
+                                pt=family_types[lid]
+                                decision=dict(kind='family',reason='沿用同一来源商品整组已确定的类目',refs=[])
+                            else:
+                                choices={r['product_type'] for r in rows if r['listing_id']==lid and r['product_type']}
+                                if len(choices)>1:
+                                    raise ListingAIError('同组子变体的类目不一致，请在商品类型中统一选择一次后重新生成')
+                                seed=copy.deepcopy(updated)
+                                if choices:
+                                    seed['product_type']=next(iter(choices))
+                                pt,decision=choose_type(seed,item,facts,types,ai)
+                                family_types[lid]=pt
                     except ListingAIError as exc:
                         issues.append(dict(path='product_type',message=str(exc)))
                         blockers.append(dict(path='product_type',value=updated['product_type'],message=str(exc),source_digest=item['source_digest']))
@@ -459,17 +502,19 @@ def run_job(catalog, publisher, jid, ai):
                     updated['product_type']=pt
                     if decision['kind']!='existing' or 'product_type' not in provenance:
                         provenance['product_type']=decision | {'value':pt}
-                    apply_prerequisites(catalog,bound,updated,item,nodes,remote,provenance,lambda db:checked_context(db,job))
+                    with job_lock:
+                        apply_prerequisites(catalog,bound,updated,item,nodes,remote,provenance,lambda db:guarded_context(db,job))
                     expected_identity=copy.deepcopy(updated['identification'])
                     if not updated['fulfillment_center_id'] and len(nodes)==1:
                         updated['fulfillment_center_id']=nodes[0]['id']
                         provenance['fulfillment_center_id']=dict(kind='user_rule',value=nodes[0]['id'],refs=[],reason='绑定店铺唯一启用发货仓')
-                    with catalog.connect() as db:
-                        schema=cache_value(db,bound,'spec',stored['version'],pt)
-                    if schema is None:
-                        schema=normalize_spec(remote.spec(pt,stored['version']),pt,stored['version'])
-                        with catalog.connect() as db:
-                            write_lock(db);checked_context(db,job);cache_put(db,bound,'spec',schema,stored['version'],pt)
+                    with metadata_lock:
+                        with job_lock, catalog.connect() as db:
+                            schema=cache_value(db,bound,'spec',stored['version'],pt)
+                        if schema is None:
+                            schema=normalize_spec(remote.spec(pt,stored['version']),pt,stored['version'])
+                            with job_lock, catalog.connect() as db:
+                                write_lock(db);guarded_context(db,job);cache_put(db,bound,'spec',schema,stored['version'],pt)
                     try:
                         if image_collection['images']:
                             visual,vision=image_evidence(catalog,updated,variant,ai,schema)
@@ -488,16 +533,16 @@ def run_job(catalog, publisher, jid, ai):
                         issues=[dict(path='',message=str(exc) if isinstance(exc,ListingAIError) else '资料生成失败，请检查来源和官方规格')]
                 entry['issues']=issues
                 entry['generation_issues']=copy.deepcopy(issues)
-                with catalog.connect() as db:
-                    write_lock(db);checked_context(db,job)
+                with job_lock, catalog.connect() as db:
+                    write_lock(db);guarded_context(db,job)
                     db.execute('''INSERT INTO listing_preparation_blockers VALUES(?,?,?) ON CONFLICT(batch_id,platform_sku)
                         DO UPDATE SET data_json=excluded.data_json''',(job['batch_id'],sku,encoded(blockers)))
-                save_row(updated,expected_identity)
+                save_row(updated,expected_identity,entry)
                 seen=set()
                 for round_number in range(MAX_REPAIR_ROUNDS+1):
-                    progress(sku,'validating',f'正在校验 {sku} 的上架资料')
-                    with catalog.connect() as db:
-                        snapshot,_=checked_context(db,job)
+                    row_progress('validating',f'正在校验 {sku} 的上架资料')
+                    with job_lock, catalog.connect() as db:
+                        snapshot,_=guarded_context(db,job)
                         validation=check_rows(db,snapshot,remote,bound,skus={sku})
                     current_errors=validation['rows'][sku]['errors']
                     # Collection conflicts and blocked prerequisites cannot be
@@ -509,28 +554,56 @@ def run_job(catalog, publisher, jid, ai):
                     if digest in seen or not repair_fields(updated,schema,current_errors,provenance):
                         break
                     seen.add(digest)
-                    progress(sku,'repairing',f'正在修复 {sku} 第{round_number+1}轮')
-                    with catalog.connect() as db:
-                        write_lock(db);checked_context(db,job)
+                    row_progress('repairing',f'正在修复 {sku} 第{round_number+1}轮')
+                    with job_lock, catalog.connect() as db:
+                        write_lock(db);guarded_context(db,job)
                         db.execute('INSERT INTO listing_preparation_rounds VALUES(?,?,?,?,?,?,?)',
                             (jid,sku,round_number+1,digest,'started',encoded({'errors':current_errors}),int(time.time())))
                     try:
                         candidate,repair=repair_row(updated,schema,current_errors,facts,ai,provenance,round_number+1)
                     except ListingAIError as exc:
                         repair=dict(state='failed',message=str(exc),issues=current_errors);candidate=updated
-                    with catalog.connect() as db:
-                        write_lock(db);checked_context(db,job)
+                    with job_lock, catalog.connect() as db:
+                        write_lock(db);guarded_context(db,job)
                         db.execute('UPDATE listing_preparation_rounds SET state=?,data_json=?,updated_at=? WHERE job_id=? AND platform_sku=? AND round=?',
                             (repair['state'],encoded(repair),int(time.time()),jid,sku,round_number+1))
                     entry['rounds'].append(repair)
                     if candidate==updated:
                         break
-                    updated=candidate;save_row(updated,expected_identity)
+                    updated=candidate;save_row(updated,expected_identity,entry)
                 entry['estimated']=sum(v.get('kind') in ('estimate','visual_inference') for v in provenance.values())
                 entry['state']='review' if entry['issues'] else 'complete'
                 entry['preparation_state']=('needs_prerequisite' if any(prerequisite_issue(i) for i in entry['issues']) else
                     'needs_review') if entry['issues'] else 'validating'
-                save_row(updated,expected_identity)
+                save_row(updated,expected_identity,entry)
+
+            remaining=iter(rows)
+            pending=set()
+            try:
+                for _ in range(sku_parallel):
+                    original=next(remaining,None)
+                    if original is not None:
+                        pending.add(SKU_POOL.submit(process_row,original))
+                while pending:
+                    done,pending=wait(pending,timeout=30,return_when=FIRST_COMPLETED)
+                    if not done:
+                        # Keep a healthy coordinator alive while workers wait for slow providers.
+                        with job_lock, catalog.connect() as db:
+                            write_lock(db);guarded_context(db,job)
+                            db.execute('UPDATE listing_generation_jobs SET updated_at=? WHERE id=?',(int(time.time()),jid))
+                    for future in done:
+                        future.result()
+                    for _ in done:
+                        original=next(remaining,None)
+                        if original is not None:
+                            pending.add(SKU_POOL.submit(process_row,original))
+            finally:
+                stopped.set()
+                for future in pending:
+                    future.cancel()
+                if pending:
+                    wait(pending)
+
             # This is exactly the validation used by the explicit Validate button.
             with catalog.connect() as db:
                 write_lock(db);checked_context(db,job)

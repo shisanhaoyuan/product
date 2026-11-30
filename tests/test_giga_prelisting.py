@@ -11,9 +11,9 @@ from test_prelisting import inputs, create
 
 
 @pytest.fixture
-def warehouse(tmp_path, settings):
+def warehouse(tmp_path, settings, request):
     app = create_app(tmp_path / 'giga-plans.db')
-    fake = FakeClient(('W1', 'W2'))
+    fake = FakeClient(getattr(request,'param',('W1', 'W2')))
     for p in fake.prices:
         p.update(price='67', shippingFee='2.33', packingFee='2.33', discountedPrice='37.99')
     for s in fake.stock:

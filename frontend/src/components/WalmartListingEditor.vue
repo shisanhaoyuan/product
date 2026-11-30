@@ -255,6 +255,11 @@ const generationProcessed = computed(() =>
     ['complete', 'review', 'failed', 'skipped'].includes(row.state),
   ).length,
 );
+const fillingCount = computed(() =>
+  Object.values(generation.value?.report.rows || {}).filter(row =>
+    row.state === 'running' && ['generating', 'validating', 'repairing'].includes(row.preparation_state || ''),
+  ).length,
+);
 const generationRow = computed(() => generation.value?.report.rows[activeSku.value]);
 const generationStale = computed(
   () => !generating.value && generation.value && generation.value.revision !== doc.value?.revision,
@@ -1103,7 +1108,10 @@ onBeforeUnmount(() => {
             <small v-if="generation"
               >已处理 {{ generationProcessed }} /
               {{ generation.report.total ?? doc.rows.length }} 个 SKU ·
-              {{ generation.report.model }}</small
+              {{ generation.report.model }}
+              <template v-if="generation.state === 'running' && generation.report.sku_parallel">
+                · 生成或校验中 {{ fillingCount }} 个 · 本批并发上限 {{ generation.report.sku_parallel }}
+              </template></small
             >
           </div>
           <button

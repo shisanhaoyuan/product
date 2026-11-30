@@ -1,0 +1,146 @@
+"""SKU isolation, parallel dispatch and guarded writes with fixture AI responses."""
+import threading
+import time
+from types import SimpleNamespace
+import pytest
+
+from catalog.listing_generation_jobs import run_job, start_job
+from catalog.walmart_listing_schema import sections
+from test_listing_generation import AI, generation_image_downloads
+from test_walmart_publishing import publishing, PT
+from test_giga_prelisting import warehouse
+from test_giga import settings
+from test_walmart_accounts import vault
+
+
+def extra_attribute(remote):
+    shape=sections(remote.schema,PT)['visible']
+    shape['properties']['operatorLabel']={'type':'string','minLength':1}
+    shape['required'].append('operatorLabel')
+
+
+class VariantAI(AI):
+    def __init__(self, barrier=None, action=None):
+        super().__init__()
+        self.barrier, self.action=barrier, action
+        self.lock=threading.Lock()
+        self.active=self.peak=0
+        self.visited=[]
+
+    def query(self,purpose,payload):
+        if purpose!='required_attributes' or 'visible.operatorLabel' not in payload['fields']:
+            return super().query(purpose,payload)
+        sku=payload['source_sku']
+        with self.lock:
+            self.active+=1;self.peak=max(self.peak,self.active);self.visited.append(sku)
+        try:
+            if self.barrier:
+                self.barrier.wait(timeout=30)
+            if self.action:
+                self.action(sku)
+            return dict(source_sku=sku,actions=[dict(field='visible.operatorLabel',value='Label '+sku,
+                kind='estimate',confidence=.8,refs=['content.copy.title'],reason='当前 SKU 的普通属性推断')])
+        finally:
+            with self.lock:self.active-=1
+
+
+def generate(env, ai):
+    c,catalog,_,_,batch,base,_=env
+    job=start_job(catalog,c.app.state.walmart_publisher,batch['id'],ai=ai,schedule=False)
+    run_job(catalog,c.app.state.walmart_publisher,job['id'],ai)
+    return c.get(base).json(),c.get(base+'/generation').json()['job']
+
+
+def test_two_skus_overlap_and_merge_without_mixing_fields(publishing):
+    c,catalog,_,_,batch,base,remote=publishing
+    extra_attribute(remote)
+    before=c.get(base).json()
+    ai=VariantAI(threading.Barrier(2))
+    doc,job=generate(publishing,ai)
+    assert job['state']=='complete',job
+    assert ai.peak==2 and set(ai.visited)=={'W1','W2'}
+    for old,row in zip(before['rows'],doc['rows']):
+        assert row['visible']['operatorLabel']=='Label '+row['source_sku']
+        for key in ('platform_sku','source_sku','listing_id','identification'):
+            assert row[key]==old[key]
+        for key in ('price','msrp'):
+            assert row['orderable'][key]==old['orderable'][key]
+    assert doc['validation']['valid_count']==2 and doc['validation']['current']
+    assert not remote.posts and not remote.stock
+    assert job['report']['sku_parallel']==2
+
+
+def test_serial_switch_retains_same_output_contract(publishing,monkeypatch):
+    monkeypatch.setenv('CATALOG_GENERATION_SKU_PARALLEL','1')
+    extra_attribute(publishing[-1])
+    ai=VariantAI()
+    doc,job=generate(publishing,ai)
+    assert job['state']=='complete' and job['report']['sku_parallel']==1
+    assert ai.peak==1 and len(ai.visited)==2
+    assert doc['validation']['valid_count']==2
+
+
+def test_manual_edit_while_both_skus_are_computing_stops_both_writes(publishing):
+    c,catalog,_,_,batch,base,remote=publishing
+    extra_attribute(remote)
+    edited=threading.Event()
+    def edit(sku):
+        if sku=='W1':
+            doc=c.get(base).json();doc['rows'][0]['visible']['productName']='Manual title retained'
+            response=c.patch(base,json={k:doc[k] for k in ('revision','version','rows')})
+            assert response.status_code==200,response.text
+            edited.set()
+        else:
+            assert edited.wait(8)
+    doc,job=generate(publishing,VariantAI(threading.Barrier(2),edit))
+    assert job['state']=='failed'
+    assert doc['rows'][0]['visible']['productName']=='NewBrand Manual title retained'
+    assert all('operatorLabel' not in row['visible'] for row in doc['rows'])
+    assert not remote.posts
+
+
+def test_store_rebinding_during_parallel_generation_prevents_saving(publishing):
+    c,catalog,_,_,batch,base,remote=publishing
+    extra_attribute(remote)
+    def rebind(sku):
+        if sku=='W1':
+            with catalog.connect() as db:
+                db.execute('UPDATE walmart_accounts SET revision=revision+1')
+        else:
+            changed.wait(8)
+        changed.set()
+    changed=threading.Event()
+    doc,job=generate(publishing,VariantAI(threading.Barrier(2),rebind))
+    assert job['state']=='failed'
+    assert all('operatorLabel' not in row['visible'] for row in doc['rows'])
+    assert not remote.posts
+
+
+
+@pytest.mark.parametrize('warehouse',[tuple(f'W{i}' for i in range(1,11))],indirect=True)
+def test_ten_items_concurrently_return_to_the_correct_sku(publishing,monkeypatch):
+    from catalog.database import is_postgres
+    with publishing[1].connect() as db:
+        if not is_postgres(db):
+            monkeypatch.setenv('CATALOG_GENERATION_SKU_PARALLEL','10')
+    extra_attribute(publishing[-1])
+    client,_,_,_,_,base,_=publishing
+    def wait_for_another_saved_row(sku):
+        if sku!='W1':
+            return
+        deadline=time.monotonic()+15
+        while time.monotonic()<deadline:
+            rows=client.get(base).json()['rows']
+            if any(r['visible'].get('operatorLabel') for r in rows if r['source_sku']!='W1'):
+                assert 'operatorLabel' not in next(r for r in rows if r['source_sku']=='W1')['visible']
+                return
+            time.sleep(.05)
+        pytest.fail('A slow SKU prevented faster results from being saved')
+    ai=VariantAI(threading.Barrier(10),wait_for_another_saved_row)
+    ai.settings=SimpleNamespace(model=ai.settings.model,keys=[f'test-{n}' for n in range(5)],key_parallel=2)
+    doc,job=generate(publishing,ai)
+    assert job['state']=='complete',job['message']
+    assert ai.peak==job['report']['sku_parallel']==10
+    assert len(set(ai.visited))==len(doc['rows'])==10
+    for row in doc['rows']:
+        assert row['visible']['operatorLabel']=='Label '+row['source_sku']
