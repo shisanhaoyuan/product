@@ -17,9 +17,99 @@ from .credential_vault import VaultError
 from .images import MAX_UPLOAD
 from .listing_ai_client import ListingAIError
 from .walmart_listing_schema import ensure_public_url, public_image
+from .prelisting import fingerprint
 
 _SLOTS = threading.BoundedSemaphore(2)
 _LOCAL_PATH = re.compile(r'/api/listing-media/([a-f0-9]{64})/([a-f0-9]{64})')
+
+
+def download_feedback_scope(error):
+    """Only download/setup failures; content/image-quality rejections stay blocking."""
+    code = error.get('code', '')
+    text = error.get('original', '').lower()
+    if code == 'ERR_EXT_DATA_0101178' or 'issue when we tried to download the image' in text:
+        return 'all'
+    if code == 'ERR_EXT_DATA_0101149' or 'main image url setup failed' in text or 'missing a primary image' in text:
+        return 'main'
+    return ''
+
+
+def recovery_context(db, row, result):
+    from .listing_vision import stable_feed_row
+    visible = stable_feed_row(db, row)['visible']
+    values = [('visible.mainImageUrl', visible.get('mainImageUrl'))]
+    if any(download_feedback_scope(e) == 'all' for e in result.get('errors', [])):
+        values.extend((f'visible.productSecondaryImageURL.{i}', url)
+                      for i, url in enumerate(visible.get('productSecondaryImageURL', [])))
+        values.extend((f'visible.swatchImages.{i}.swatchImageUrl', swatch.get('swatchImageUrl'))
+                      for i, swatch in enumerate(visible.get('swatchImages', [])) if isinstance(swatch, dict))
+    origin = os.environ.get('CATALOG_PUBLIC_ORIGIN', '')
+    return fingerprint(dict(result=result, images=values, origin=origin)), values
+
+
+def checked_payload_matches(proof, payload, product_type):
+    """Compare the probed URLs to the final US/CA serialized payload, exactly."""
+    def english(value):
+        return value['en'] if isinstance(value, dict) and 'en' in value else value
+    for check in proof.get('checks', []):
+        parts=check['path'].split('.')[1:]
+        section=payload.get('Orderable', {}) if parts[0] in payload.get('Orderable', {}) else payload.get('Visible', {}).get(product_type, {})
+        value=section
+        try:
+            for part in parts:
+                value=english(value)
+                value=value[int(part)] if isinstance(value,list) else value[part]
+        except (KeyError,IndexError,TypeError,ValueError):
+            return False
+        if english(value)!=check.get('url'):
+            return False
+    return bool(proof.get('checks'))
+
+
+def recheck_failed_images(catalog, doc, skus=None):
+    """Recheck selected failed SKU images without holding a DB transaction during I/O."""
+    from .walmart_publishing import latest_results, EDITABLE
+    with catalog.connect() as db:
+        latest = latest_results(db, doc['batch_id'])
+        candidates = []
+        for row in json.loads(doc['rows_json']):
+            sku = row['platform_sku']
+            result = latest.get(sku, {})
+            if (skus is not None and sku not in skus or result.get('status') not in EDITABLE
+                    or not any(download_feedback_scope(e) for e in result.get('errors', []))):
+                continue
+            attempt=db.execute('SELECT rows_json FROM walmart_listing_attempts WHERE id=?',
+                               (result['attempt_id'],)).fetchone()
+            original=next((r for r in json.loads(attempt[0]) if r['platform_sku']==sku),None) if attempt else None
+            fields=('mainImageUrl','productSecondaryImageURL','swatchImages') if any(
+                download_feedback_scope(e)=='all' for e in result.get('errors',[])) else ('mainImageUrl',)
+            if original and any(row['visible'].get(k)!=original['visible'].get(k) for k in fields):
+                # Replaced images already use the normal edit/validation path.
+                # A new private asset is intentionally not public until submission.
+                continue
+            key, values = recovery_context(db, row, result)
+            candidates.append((sku, key, values))
+    if not candidates:
+        return {}
+    if not _SLOTS.acquire(blocking=False):
+        raise HTTPException(429, '图片检查繁忙，请稍后重新校验')
+    try:
+        checked = {}; reports = {}
+        for sku, key, values in candidates:
+            checks = []
+            for path, value in values:
+                try:
+                    url = public_image(value, os.environ.get('CATALOG_PUBLIC_ORIGIN', ''))
+                    if url not in checked:
+                        checked[url] = probe(url)
+                    check = checked[url]
+                except (ValueError, VaultError) as exc:
+                    check = dict(ok=False, message=str(exc))
+                checks.append(dict(path=path, **check))
+            reports[sku] = dict(context=key, ok=bool(checks) and all(c['ok'] for c in checks), checks=checks)
+        return reports
+    finally:
+        _SLOTS.release()
 
 
 def check_target(url):

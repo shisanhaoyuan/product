@@ -150,6 +150,7 @@ export interface ListingDocument {
   brand: string;
   basis: PrelistingPreview;
   validation: {
+    image_rechecks?: Record<string, { ok: boolean }>;
     advisory?: boolean;
     refresh_error?: string;
     id?: string;

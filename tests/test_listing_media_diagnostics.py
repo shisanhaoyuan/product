@@ -122,3 +122,150 @@ def test_diagnostics_concurrency_is_bounded(publishing):
         assert result.status_code==429 and not remote.posts
     finally:
         _SLOTS.release();_SLOTS.release()
+
+
+def failed_images(env, *, extra_errors=None, secondary=False):
+    from catalog.walmart_listing_schema import upstream_reason
+    c,catalog,_,_,_,base,remote=env
+    if secondary:
+        remote.schema['properties']['MPItem']['items']['properties']['Visible']['properties']['Chairs']['properties']['productSecondaryImageURL']={
+            'type':'array','items':{'type':'string'}}
+    doc=ready(env)
+    if secondary:
+        doc['rows'][0]['visible']['productSecondaryImageURL']=['https://example.com/secondary.jpg']
+        doc=c.patch(base,json={k:doc[k] for k in ('revision','version','rows')}).json()
+        doc=c.post(base+'/validate',json={'revision':doc['revision']}).json()
+    sent=send(env,doc);sku=doc['rows'][0]['platform_sku']
+    errors=[{'code':'ERR_EXT_DATA_0101149','description':'Main image URL setup failed.'}]
+    if secondary:
+        errors.append({'code':'ERR_EXT_DATA_0101178','description':'There was an issue when we tried to download the image.'})
+    errors.extend(extra_errors or [])
+    result=dict(status='failed',ingestion_status='DATA_ERROR',message='failed',errors=upstream_reason(errors))
+    with catalog.connect() as db:
+        results=json.loads(db.execute('SELECT results_json FROM walmart_listing_attempts WHERE id=?',(sent['id'],)).fetchone()[0])
+        results[sku]=result
+        db.execute('UPDATE walmart_listing_attempts SET results_json=? WHERE id=?',(json.dumps(results),sent['id']))
+    return c.get(base).json(),sku,sent
+
+
+def test_same_url_recovered_images_can_validate_and_retry_without_rewriting_history(publishing,monkeypatch):
+    c,catalog,_,_,_,base,remote=publishing
+    doc,sku,sent=failed_images(publishing,secondary=True)
+    calls=[]
+    monkeypatch.setattr('catalog.listing_media_diagnostics.probe',lambda url:calls.append(url) or dict(url=url,ok=True,message='passed'))
+    checked=c.post(base+'/validate',json={'revision':doc['revision'],'skus':[sku]}).json()
+    assert checked['validation']['rows'][sku]['valid'],checked
+    assert len(calls)==2 and any('secondary' in url for url in calls)
+    assert len(remote.posts)==1  # Validation never publishes.
+    assert checked['results'][sku]['status']=='failed'  # History is not a false success.
+    again=send(publishing,checked,skus=[sku])
+    assert again['id']!=sent['id'] and again['state']=='processing' and len(remote.posts)==2
+    item=remote.feeds[again['feed_id']]['MPItem'][0]
+    assert calls==[item['Visible']['Chairs']['mainImageUrl'],*item['Visible']['Chairs']['productSecondaryImageURL']]
+    with catalog.connect() as db:
+        old=json.loads(db.execute('SELECT results_json FROM walmart_listing_attempts WHERE id=?',(sent['id'],)).fetchone()[0])
+    assert old[sku]['errors'][0]['code']=='ERR_EXT_DATA_0101149'
+
+
+def test_failed_secondary_still_blocks_with_specific_field(publishing,monkeypatch):
+    c,_,_,_,_,base,remote=publishing
+    doc,sku,_=failed_images(publishing,secondary=True)
+    monkeypatch.setattr('catalog.listing_media_diagnostics.probe',lambda url:dict(url=url,ok='secondary' not in url,message='GET HTTP 403'))
+    checked=c.post(base+'/validate',json={'revision':doc['revision'],'skus':[sku]}).json()
+    errors=checked['validation']['rows'][sku]['errors']
+    assert not checked['validation']['rows'][sku]['valid']
+    assert any(e['path']=='visible.productSecondaryImageURL.0' and '403' in e['message'] for e in errors)
+    assert len(remote.posts)==1
+
+
+def test_image_recovery_does_not_clear_non_download_rejections(publishing,monkeypatch):
+    c,_,_,_,_,base,remote=publishing
+    doc,sku,_=failed_images(publishing,extra_errors=[{'code':'CONTENT_QUALITY','description':'mainImageUrl has an unacceptable watermark'}])
+    monkeypatch.setattr('catalog.listing_media_diagnostics.probe',lambda url:dict(url=url,ok=True,message='passed'))
+    checked=c.post(base+'/validate',json={'revision':doc['revision'],'skus':[sku]}).json()
+    errors=checked['validation']['rows'][sku]['errors']
+    assert any('watermark' in e['message'] for e in errors)
+    assert not any('setup failed' in e['message'] for e in errors)
+
+
+def test_recovery_feedback_survives_edit_but_new_platform_failure_requires_recheck(publishing,monkeypatch):
+    c,catalog,_,_,_,base,remote=publishing
+    doc,sku,sent=failed_images(publishing)
+    calls=[]
+    monkeypatch.setattr('catalog.listing_media_diagnostics.probe',lambda url:calls.append(url) or dict(url=url,ok=True,message='passed'))
+    checked=c.post(base+'/validate',json={'revision':doc['revision'],'skus':[sku]}).json()
+    assert checked['validation']['rows'][sku]['valid']
+    checked['rows'][0]['orderable']['price']+=1
+    saved=c.patch(base,json={k:checked[k] for k in ('revision','version','rows')}).json()
+    assert saved['validation']['rows'][sku]['valid'] and len(calls)==1
+    assert saved['validation']['advisory'] and not saved['validation']['current']
+    with catalog.connect() as db:
+        results=json.loads(db.execute('SELECT results_json FROM walmart_listing_attempts WHERE id=?',(sent['id'],)).fetchone()[0])
+        results[sku]['errors'][0]['original']+=' Please try again.'
+        db.execute('UPDATE walmart_listing_attempts SET results_json=? WHERE id=?',(json.dumps(results),sent['id']))
+    saved['rows'][0]['orderable']['price']+=1
+    saved=c.patch(base,json={k:saved[k] for k in ('revision','version','rows')}).json()
+    assert not saved['validation']['rows'][sku]['valid'] and len(calls)==1
+    monkeypatch.setattr('catalog.listing_media_diagnostics.probe',lambda url:dict(url=url,ok=False,message='GET HTTP 404'))
+    checked=c.post(base+'/validate',json={'revision':saved['revision'],'skus':[sku]}).json()
+    assert not checked['validation']['rows'][sku]['valid']
+    assert any('404' in e['message'] for e in checked['validation']['rows'][sku]['errors'])
+
+
+def test_unselected_sku_never_runs_recovery_probes(publishing,monkeypatch):
+    c,_,_,_,_,base,remote=publishing
+    doc,sku,_=failed_images(publishing)
+    # Exercise the shared recovery function directly: selected SKU filtering occurs before I/O.
+    from catalog.listing_media_diagnostics import recheck_failed_images
+    from catalog.walmart_publishing import document
+    monkeypatch.setattr('catalog.listing_media_diagnostics.probe',lambda url:pytest.fail('unselected SKU probed'))
+    with publishing[1].connect() as db:
+        snapshot=document(db,publishing[4]['id'])
+    assert recheck_failed_images(publishing[1],snapshot,[])=={}
+
+
+@pytest.mark.parametrize('canadian',[False,True])
+def test_checked_urls_match_actual_market_payload_exactly(canadian):
+    from catalog.listing_media_diagnostics import checked_payload_matches
+    hero='https://catalog.example.test/exact.jpg?version=2'
+    side='https://catalog.example.test/side.jpg'
+    values=dict(mainImageUrl=hero,productSecondaryImageURL=[side],swatchImages=[dict(swatchImageUrl=side)])
+    payload={'Orderable':{},'Visible':{'Furniture':values}}
+    if canadian:
+        payload={'Orderable':{'mainImageUrl':hero,'productSecondaryImageURL':{'en':[side]}},
+                 'Visible':{'Furniture':{'swatchImages':values['swatchImages']}}}
+    proof={'checks':[dict(path='visible.mainImageUrl',url=hero),
+                     dict(path='visible.productSecondaryImageURL.0',url=side),
+                     dict(path='visible.swatchImages.0.swatchImageUrl',url=side)]}
+    assert checked_payload_matches(proof,payload,'Furniture')
+    (payload['Orderable'] if canadian else payload['Visible']['Furniture'])['mainImageUrl']=hero+'&changed=1'
+    assert not checked_payload_matches(proof,payload,'Furniture')
+
+
+def test_submission_stops_if_payload_url_differs_from_checked_url(publishing,monkeypatch):
+    from test_walmart_publishing import submission
+    c,catalog,_,_,b,base,remote=publishing
+    doc,sku,_=failed_images(publishing)
+    monkeypatch.setattr('catalog.listing_media_diagnostics.probe',lambda url:dict(url=url,ok=True,message='passed'))
+    doc=c.post(base+'/validate',json={'revision':doc['revision'],'skus':[sku]}).json()
+    with catalog.connect() as db:
+        report=json.loads(db.execute('SELECT validation_json FROM walmart_listing_documents WHERE batch_id=?',(b['id'],)).fetchone()[0])
+        report['payloads'][sku]['Visible']['Chairs']['mainImageUrl']='https://example.com/different.jpg'
+        db.execute('UPDATE walmart_listing_documents SET validation_json=? WHERE batch_id=?',(json.dumps(report),b['id']))
+    response=c.post(base+'/submit',json=submission(doc,skus=[sku]))
+    assert response.status_code==409 and '地址不一致' in response.json()['detail']
+    assert len(remote.posts)==1
+
+
+def test_replacing_hero_drops_previous_recovery_proof(publishing,monkeypatch):
+    c,_,_,_,_,base,remote=publishing
+    doc,sku,_=failed_images(publishing)
+    monkeypatch.setattr('catalog.listing_media_diagnostics.probe',lambda url:dict(url=url,ok=True,message='passed'))
+    doc=c.post(base+'/validate',json={'revision':doc['revision'],'skus':[sku]}).json()
+    assert doc['validation']['image_rechecks'][sku]['ok']
+    doc['rows'][0]['visible']['mainImageUrl']='https://example.com/replacement.jpg'
+    doc=c.patch(base,json={k:doc[k] for k in ('revision','version','rows')}).json()
+    doc=c.post(base+'/validate',json={'revision':doc['revision'],'skus':[sku]}).json()
+    assert doc['validation']['rows'][sku]['valid'] and sku not in doc['validation']['image_rechecks']
+    sent=send(publishing,doc,skus=[sku])
+    assert remote.feeds[sent['feed_id']]['MPItem'][0]['Visible']['Chairs']['mainImageUrl']=='https://example.com/replacement.jpg'

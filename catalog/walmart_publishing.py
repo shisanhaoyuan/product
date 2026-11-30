@@ -433,7 +433,7 @@ def approved_exemption(session, row, category_name, submission_id):
                for a in approval.get('gtinExemptions',[]) if isinstance(a,dict))
 
 
-def feedback_errors(db,doc,row,spec):
+def feedback_errors(db,doc,row,spec,image_rechecks=None):
     """Keep unresolved ingestion/publication feedback tied to the submitted SKU."""
     from .walmart_listing_schema import primary_image_error
     attempts=db.execute('SELECT * FROM walmart_listing_attempts WHERE batch_id=? ORDER BY created_at DESC,id DESC',(doc['batch_id'],)).fetchall()
@@ -447,7 +447,17 @@ def feedback_errors(db,doc,row,spec):
                 (result.get('status')=='failed' and result.get('ingestion_status')=='DATA_ERROR')):
             return []
         original=originals[0];issues=[]
+        from .listing_media_diagnostics import download_feedback_scope, recovery_context
+        proof=(image_rechecks or {}).get(sku,{})
+        context,_=recovery_context(db,row,result | {'attempt_id':a['id']}) if proof else ('',[])
+        proof_current=bool(proof) and proof.get('context')==context
         for error in result.get('errors',[]):
+            if download_feedback_scope(error) and proof_current:
+                if proof.get('ok'):
+                    continue  # Transport recovered; retain historical failure in attempts only.
+                issues.extend(dict(path=c['path'],message=('主图' if c['path']=='visible.mainImageUrl' else '附图')+'重新检查失败：'+c['message'])
+                              for c in proof.get('checks',[]) if not c['ok'])
+                continue
             text=error.get('original','');matched=[]
             for section,shape in sections(spec,row['product_type']).items():
                 if section not in ('visible','orderable'):
@@ -461,15 +471,16 @@ def feedback_errors(db,doc,row,spec):
                     issues.append(dict(path=section+'.'+key,message='平台处理反馈：'+error['message']+'；'+text[:400]))
             if not matched and all(row[k]==original.get(k) for k in ('visible','orderable','product_type','identification','extra')):
                 issues.append(dict(path='',message='平台退回原因尚未处理：'+error['message']))
-        return issues
+        return list({(i['path'],i['message']):i for i in issues}.values())
     return []
 
 
-def check_rows(db, doc, session, binding_row, skus=None, *, preview=False):
+def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image_rechecks=None):
     basis = unchanged_sources(db, doc)
     require_sources(basis['items'], market_of(binding_row))
     by_sku = {v['platform_sku']: (i,v) for i in basis['items'] for v in i['variants']}
     results, payloads, schema_digests, headers = {}, {}, {}, {}
+    image_rechecks=image_rechecks if image_rechecks is not None else json.loads(doc['validation_json']).get('image_rechecks',{})
     taxonomy = cache_value(db,binding_row,'taxonomy',age=3600)
     if taxonomy is None:
         raise HTTPException(409, '请先获取沃尔玛实际类目列表')
@@ -520,7 +531,7 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False):
         else:
             from .canada_tax_codes import errors as tax_errors
             errors.extend(tax_errors(row, schema))
-            errors.extend(feedback_errors(db,doc,row,schema))
+            errors.extend(feedback_errors(db,doc,row,schema,image_rechecks))
             schema_digests[pt] = fingerprint(schema)
             exempt = False
             if row['identification']['mode'] == 'exemption' and pt in types:
@@ -550,10 +561,10 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False):
         results[sku] = dict(valid=not errors,errors=errors)
     if preview:
         # Editing feedback has no validation ID, payloads or authorization to submit.
-        return dict(advisory=True,revision=doc['revision'],rows=results,
+        return dict(advisory=True,revision=doc['revision'],rows=results,image_rechecks=image_rechecks,
                     valid_count=sum(r['valid'] for r in results.values()))
     from .listing_prerequisites import resource_digest
-    return dict(variant_policy=POLICY,feedback_policy='publication_feedback_v1',content_policy='default8_manual_images_copy_origin_v3',title_policy=BRAND_POLICY,feedback_digest=fingerprint(latest_results(db,doc['batch_id'])),resources_digest=resource_digest(db,binding_row),id=uuid.uuid4().hex,revision=doc['revision'],at=int(time.time()),binding_revision=binding_row['revision'],
+    return dict(variant_policy=POLICY,feedback_policy='publication_feedback_v2',image_rechecks=image_rechecks,content_policy='default8_manual_images_copy_origin_v3',title_policy=BRAND_POLICY,feedback_digest=fingerprint(latest_results(db,doc['batch_id'])),resources_digest=resource_digest(db,binding_row),id=uuid.uuid4().hex,revision=doc['revision'],at=int(time.time()),binding_revision=binding_row['revision'],
                 partner_id=binding_row['partner_id'],rows=results,schema_digests=schema_digests,payloads=payloads,
                 feed_headers=headers, marketplace=market_of(binding_row), valid_count=sum(r['valid'] for r in results.values()))
 
@@ -645,8 +656,12 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
                 raise HTTPException(409,'所选商品正在处理或已发布，请取消选择后重试')
         doc=normalize_document_titles(db,doc,skus=skus)
         revision=doc['revision']
+    from .listing_media_diagnostics import recheck_failed_images
+    image_rechecks={**{sku:proof for sku,proof in json.loads(doc['validation_json']).get('image_rechecks',{}).items()
+                      if skus is not None and sku not in skus},
+                    **recheck_failed_images(catalog,doc,skus)}
     with catalog.connect() as db:
-        report=check_rows(db,doc,remote,bound,skus=skus)
+        report=check_rows(db,doc,remote,bound,skus=skus,image_rechecks=image_rechecks)
         if skus is not None:
             from .listing_prerequisites import validation_current
             previous=json.loads(doc['validation_json'])
@@ -808,7 +823,8 @@ def publishing_routes(catalog):
                 edited=document(db,bid)
                 try:
                     _, bound=binding(db,basis_store['id'])
-                    feedback=check_rows(db,edited,None,bound,preview=True)
+                    feedback=check_rows(db,edited,None,bound,preview=True,
+                        image_rechecks=json.loads(doc['validation_json']).get('image_rechecks',{}))
                 except (HTTPException,WalmartError,VaultError) as exc:
                     feedback=dict(advisory=True,revision=edited['revision'],
                         rows=json.loads(doc['validation_json']).get('rows',{}),
@@ -1062,6 +1078,11 @@ def publishing_routes(catalog):
                         if latest.get(sku,{}).get('status','unsubmitted') not in EDITABLE:
                             raise HTTPException(409,'所选 SKU 已成功、正在处理或结果未知，禁止重复提交')
                         row=all_rows[sku]
+                        from .listing_media_diagnostics import checked_payload_matches
+                        image_proof=report.get('image_rechecks',{}).get(sku,{})
+                        if image_proof.get('ok') and not checked_payload_matches(
+                                image_proof,report.get('payloads',{}).get(sku,{}),row['product_type']):
+                            raise HTTPException(409,'本次图片复查地址与实际提交地址不一致，请重新校验，未向沃尔玛提交')
                         source=db.execute('SELECT data_json FROM current_listings WHERE id=?',(row['listing_id'],)).fetchone()
                         branding=brand_errors(row['visible'],basis['brand'],source_brands(json.loads(source[0])) if source else [])
                         if branding:

@@ -785,6 +785,7 @@ async function validate() {
       const row = doc.value.rows.find((r) => r.product_type === type)!;
       specs.value[type] = await publishingApi.spec(props.bid, JSON.parse(JSON.stringify(row)));
     }
+    message.value = '正在校验选中商品；曾因图片下载失败的商品会同步复查当前图片链接…';
     install(await publishingApi.validate(props.bid, doc.value.revision, targets));
     selected.value = validSkus.value.filter(sku => targets.includes(sku));
     const failed = targets.filter(sku => !doc.value?.validation.rows?.[sku]?.valid);
@@ -794,6 +795,8 @@ async function validate() {
       activeSku.value = failed[0]!;
       message.value = `已校验选中的 ${targets.length} 个 SKU，${failed.length} 个需要补齐资料`;
     }
+    const recovered = targets.filter(sku => doc.value?.validation.image_rechecks?.[sku]?.ok).length;
+    if (recovered) message.value += `；${recovered} 个商品的图片下载复查通过，旧下载错误不再阻断重试，历史退回记录保留`;
   });
 }
 async function refreshSource() {
