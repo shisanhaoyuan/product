@@ -151,12 +151,15 @@ class PriceReview(Revision):
 class Submit(Revision):
     validation_id: str = Field(min_length=32, max_length=64)
     request_key: uuid.UUID
+    retry_attempt_id: str | None = Field(default=None, min_length=1, max_length=64)
     skus: list[str] = Field(min_length=1, max_length=1000)
     confirm_store_id: int = Field(gt=0)
     confirm_partner_id: str = Field(min_length=1, max_length=300)
 
     @model_validator(mode='after')
     def unique(self):
+        if self.retry_attempt_id and len(self.skus) != 1:
+            raise ValueError('审核页重试每次仅可提交当前 SKU')
         if len(set(self.skus)) != len(self.skus):
             raise ValueError('不能重复提交同一 SKU')
         return self
@@ -469,6 +472,10 @@ def feedback_errors(db,doc,row,spec,image_rechecks=None):
             for section,key in matched:
                 if original.get(section,{}).get(key)==row[section].get(key):
                     issues.append(dict(path=section+'.'+key,message='平台处理反馈：'+error['message']+'；'+text[:400]))
+            # 平台明确要求原样重发的系统故障没有待改字段；同一回执中的其他错误仍逐条校验。
+            if (not matched and re.fullmatch(r'EXT_SYSTEM_ERROR_[0-9]+', error.get('code', ''))
+                    and 'resubmit' in text.lower()):
+                continue
             if not matched and all(row[k]==original.get(k) for k in ('visible','orderable','product_type','identification','extra')):
                 issues.append(dict(path='',message='平台退回原因尚未处理：'+error['message']))
         return list({(i['path'],i['message']):i for i in issues}.values())
@@ -1034,7 +1041,7 @@ def publishing_routes(catalog):
     @router.post('/submit')
     def submit(bid: str,data: Submit,request: Request):
         admin(request)
-        request_hash=fingerprint(data.model_dump(mode='json'))
+        request_hash=fingerprint(data.model_dump(mode='json', exclude_none=True))
         with catalog.connect() as db:
             prior=db.execute('SELECT * FROM walmart_listing_attempts WHERE request_key=?',(str(data.request_key),)).fetchone()
             if prior:
@@ -1061,6 +1068,10 @@ def publishing_routes(catalog):
                         raise HTTPException(409,'资料、来源、规格或店铺配置已变化，请重新校验')
                     if data.confirm_store_id!=bound['store_id'] or data.confirm_partner_id!=bound['partner_id']:
                         raise HTTPException(409,'确认店铺与批次绑定不一致，未提交')
+                    if data.retry_attempt_id:
+                        from .walmart_review import require_retryable_row
+                        require_retryable_row(db, catalog.postgres, bid, bound['store_id'], bound['partner_id'],
+                                              data.skus[0], data.retry_attempt_id)
                     assert_not_sending(db,bound['store_id'])
                     latest=latest_results(db,bid);all_rows={r['platform_sku']:r for r in json.loads(doc['rows_json'])}
                     from .listing_variants import context as variant_context, plan as variant_plan, submission_errors

@@ -14,6 +14,7 @@ from .walmart_publication import normalize_saved_result
 
 Status = Literal['', 'processing', 'published', 'failed', 'ingested', 'unpublished',
                  'stock_pending', 'unknown', 'rejected']
+RETRYABLE = {'failed', 'rejected', 'unpublished'}
 LABELS = {
     'processing': '平台处理中', 'published': '已发布', 'failed': '审核失败',
     'ingested': '资料已接收，待发布', 'unpublished': '未发布',
@@ -86,7 +87,19 @@ def public_row(record):
     item['is_latest'] = item.pop('position') == 1
     item['can_refresh'] = bool(item['feed_id'] and item['binding_matches'])
     item['binding_matches'] = bool(item['binding_matches'])
+    item['can_retry'] = item['is_latest'] and item['binding_matches'] and item['status'] in RETRYABLE
     return item
+
+
+# 正式重试沿用审核队列的跨批次排序和绑定判断。调用方持有刊登写锁，核对后在同一事务创建新尝试。
+def require_retryable_row(db, postgres, bid, store_id, partner_id, sku, attempt_id):
+    row = db.execute(queue_sql(postgres) + """
+        SELECT batch_id,attempt_id,status,binding_matches FROM ranked
+        WHERE store_id=? AND partner_id=? AND platform_sku=? AND position=1
+    """, (store_id, partner_id, sku)).fetchone()
+    if (not row or row['batch_id'] != bid or row['attempt_id'] != attempt_id
+            or not row['binding_matches'] or row['status'] not in RETRYABLE):
+        raise HTTPException(409, '该商品的提交记录、审核状态或店铺绑定已变化，请刷新审核进度后再操作')
 
 
 def review_routes(catalog):

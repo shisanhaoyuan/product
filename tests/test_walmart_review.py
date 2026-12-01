@@ -4,7 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 from catalog.app import create_app
 from catalog.prelisting import encoded
-from test_walmart_publishing import publishing, ready, send
+from test_walmart_publishing import publishing, ready, send, submission
 from test_giga_prelisting import warehouse
 from test_giga import settings
 from test_walmart_accounts import vault
@@ -232,3 +232,49 @@ def test_prelisting_search_includes_prepared_document_fields(publishing):
     response = c.get('/api/prelisting/batches', params={'q': 'Unique edited cabinet'})
     assert response.status_code == 200, response.text
     assert [r['id'] for r in response.json()['items']] == [batch['id']]
+
+# 审核页按原尝试和单个 SKU 重试；双击、跨行或使用已有新回执的旧页面均不能多发 feed。
+def test_retry_only_selected_failed_sku_and_reject_stale_action(publishing):
+    c, catalog, _, _, _, base, remote = publishing
+    original = send(publishing, ready(publishing))
+    sku, sibling = original['skus']
+    assert not any(row['can_retry'] for row in queue(c)['items'])
+    platform_error = dict(code='EXT_SYSTEM_ERROR_67495100555860', message='沃尔玛系统处理异常',
+                          original='There was an unexpected error. Please try to resubmit this item again.')
+    outcome(catalog, original['id'], 'failed', ingestion_status='DATA_ERROR', errors=[platform_error])
+    assert all(row['can_retry'] for row in queue(c)['items'])
+    checked = c.post(base + '/validate', json={'revision': c.get(base).json()['revision'], 'skus': [sku]}).json()
+    assert checked['validation']['rows'][sku]['valid']
+    payload = submission(checked, skus=[sku], retry_attempt_id=original['id'])
+    assert c.post(base + '/submit', json=payload | {'skus': [sku, sibling]}).status_code == 422
+    assert c.post(base + '/submit', json=payload | {'retry_attempt_id': 'other-attempt'}).status_code == 409
+    response = c.post(base + '/submit', json=payload)
+    assert response.status_code == 200, response.text
+    retry = response.json()
+    assert retry['skus'] == [sku] and retry['id'] != original['id']
+    assert c.post(base + '/submit', json=payload).json()['id'] == retry['id']
+    assert len(remote.posts) == 2
+    rows = {row['platform_sku']: row for row in queue(c)['items']}
+    assert rows[sibling]['attempt_id'] == original['id'] and rows[sibling]['can_retry']
+    assert rows[sku]['attempt_id'] == retry['id'] and not rows[sku]['can_retry']
+    outcome(catalog, retry['id'], 'failed')
+    checked = c.post(base + '/validate', json={'revision': checked['revision'], 'skus': [sku]}).json()
+    assert checked['validation']['rows'][sku]['valid']
+    stale = submission(checked, skus=[sku], retry_attempt_id=original['id'])
+    assert c.post(base + '/submit', json=stale).status_code == 409
+    assert len(remote.posts) == 2
+
+
+# 同一回执同时含可重试的系统故障与可修正的资料错误时，后者继续逐字段阻止提交。
+def test_retry_keeps_actionable_field_error(publishing):
+    c, catalog, _, _, _, base, remote = publishing
+    original = send(publishing, ready(publishing))
+    outcome(catalog, original['id'], 'failed', ingestion_status='DATA_ERROR', errors=[
+        dict(code='EXT_SYSTEM_ERROR_123', message='沃尔玛系统异常', original='Please resubmit this item.'),
+        dict(code='REQUIRED', message='请修正商品名', original='Invalid productName'),
+    ])
+    sku = original['skus'][0]
+    checked = c.post(base + '/validate', json={'revision': c.get(base).json()['revision'], 'skus': [sku]}).json()
+    result = checked['validation']['rows'][sku]
+    assert not result['valid'] and any(issue['path'] == 'visible.productName' for issue in result['errors'])
+    assert len(remote.posts) == 1

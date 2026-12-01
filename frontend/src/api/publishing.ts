@@ -290,13 +290,14 @@ export const publishingApi = {
     request<ListingSpec>(path(bid) + '/spec', body('POST', row)),
   validate: (bid: string, revision: number, skus?: string[]) =>
     request<ListingDocument>(path(bid) + '/validate', body('POST', { revision, ...(skus ? { skus } : {}) })),
-  submit: (bid: string, doc: ListingDocument, skus: string[], key: string) =>
+  submit: (bid: string, doc: ListingDocument, skus: string[], key: string, retryAttemptId?: string) =>
     request<Attempt>(
       path(bid) + '/submit',
       body('POST', {
         revision: doc.revision,
         validation_id: doc.validation.id,
         request_key: key,
+        ...(retryAttemptId ? { retry_attempt_id: retryAttemptId } : {}),
         skus,
         confirm_store_id: doc.store.id,
         confirm_partner_id: doc.validation.partner_id,

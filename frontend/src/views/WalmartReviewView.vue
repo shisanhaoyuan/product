@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { reviewApi, type ReviewPage, type ReviewRow } from '../api/review';
+import { publishingApi } from '../api/publishing';
 import { useAuth } from '../composables/useAuth';
 import { errorMessage } from '../utils/display';
 import FilterSelect from '../components/FilterSelect.vue';
@@ -9,6 +10,7 @@ import ProductImage from '../components/ProductImage.vue';
 import WalmartResultReasons from '../components/WalmartResultReasons.vue';
 const { auth } = useAuth();
 const canPoll = computed(() => !auth.enabled || auth.user?.role === 'admin');
+const canEdit = computed(() => canPoll.value || auth.user?.role === 'editor');
 const data = ref<ReviewPage>();
 const page = ref(1),
   storeId = ref(''),
@@ -22,6 +24,15 @@ const loading = ref(false),
   message = ref('');
 const selected = ref<ReviewRow>(),
   detailDialog = ref<HTMLDialogElement>();
+const retryDialog = ref<HTMLDialogElement>();
+const retryTarget = ref<ReviewRow>();
+const retryStage = ref('');
+const retryError = ref('');
+// 后台轮询可能使弹窗里的旧记录失效，以当前列表中的同一条提交为准。
+const retryAvailable = computed(() => data.value?.items.some(
+  row => row.attempt_id === retryTarget.value?.attempt_id &&
+    row.platform_sku === retryTarget.value?.platform_sku && row.can_retry,
+));
 const labels: Record<string, string> = {
   processing: '平台处理中',
   published: '已发布',
@@ -101,6 +112,50 @@ async function open(row: ReviewRow) {
   await nextTick();
   detailDialog.value?.showModal();
 }
+/** 在失败行打开操作面板，保留本次目标店铺、SKU 和原提交编号。 */
+async function openRetry(row: ReviewRow) {
+  retryTarget.value = row;
+  retryError.value = '';
+  await nextTick();
+  retryDialog.value?.showModal();
+}
+
+/** 读取已保存的单件商品，刷新校验所需规格后，以原审核记录为条件正式提交。 */
+async function retrySubmission() {
+  const target = retryTarget.value;
+  if (!target || !canPoll.value || !retryAvailable.value || retryStage.value) return;
+  const { batch_id: bid, platform_sku: sku, attempt_id: aid } = target;
+  retryStage.value = '正在校验商品…';
+  retryError.value = '';
+  message.value = '';
+  try {
+    const draft = await publishingApi.read(bid);
+    const row = draft?.rows.find(item => item.platform_sku === sku);
+    if (!draft || !row || draft.results[sku]?.attempt_id !== aid)
+      throw new Error('商品或提交记录已变化，请刷新审核进度。');
+    await Promise.all([publishingApi.taxonomy(bid), publishingApi.nodes(bid)]);
+    if (row.product_type) await publishingApi.spec(bid, row);
+    const checked = await publishingApi.validate(bid, draft.revision, [sku]);
+    const result = checked.validation.rows?.[sku];
+    if (!result?.valid)
+      throw new Error(result?.errors.map(issue => [issue.path, issue.message].filter(Boolean).join('：')).join('\n')
+        || '商品校验未通过，请编辑商品资料后重试。');
+    if (!checked.validation.current || !checked.validation.id)
+      throw new Error('商品资料或店铺配置发生变化，请重新校验。');
+    if (!live) return;
+    retryStage.value = '正在提交沃尔玛…';
+    const attempt = await publishingApi.submit(bid, checked, [sku], crypto.randomUUID(), aid);
+    message.value = sku + '：' + (attempt.message || labels[attempt.state] || '请查看最新审核记录')
+      + (attempt.feed_id ? ' · Feed ID：' + attempt.feed_id : '');
+    retryDialog.value?.close();
+  } catch (e) {
+    retryError.value = errorMessage(e);
+  } finally {
+    if (live) await load(true);
+    retryStage.value = '';
+  }
+}
+
 async function poll(rows: ReviewRow[]) {
   if (busy.value) return;
   const ids = [...new Set(rows.filter((r) => r.can_refresh).map((r) => r.attempt_id))];
@@ -154,7 +209,7 @@ watch(query, () => {
 onMounted(() => {
   void load();
   timer = setInterval(() => {
-    if (!document.hidden && !busy.value && !loading.value) void load(true);
+    if (!document.hidden && !busy.value && !retryStage.value && !loading.value) void load(true);
   }, 15000);
 });
 onBeforeUnmount(() => {
@@ -307,6 +362,7 @@ onBeforeUnmount(() => {
             </td>
             <td>
               <div class="review-row-actions">
+                <button v-if="canEdit && row.can_retry" class="btn primary small" @click="openRetry(row)">重试</button>
                 <button class="btn small" @click="open(row)">查看详情</button
                 ><button
                   v-if="canPoll"
@@ -351,6 +407,25 @@ onBeforeUnmount(() => {
       </button>
     </div>
   </section>
+  <dialog ref="retryDialog" class="review-dialog review-retry-dialog" aria-labelledby="review-retry-title"
+    @cancel="retryStage && $event.preventDefault()">
+    <template v-if="retryTarget">
+      <div class="review-dialog-heading">
+        <h2 id="review-retry-title">重试上架</h2>
+        <button class="btn small" aria-label="关闭重试" :disabled="!!retryStage" @click="retryDialog?.close()"><AppIcon name="X" /></button>
+      </div>
+      <strong>{{ retryTarget.title || retryTarget.source_sku }}</strong>
+      <p>{{ retryTarget.store_name }} · <code>{{ retryTarget.platform_sku }}</code></p>
+      <p v-if="retryError" class="error-box review-error" role="alert">{{ retryError }}</p>
+      <p v-if="!retryAvailable" class="notice" role="status">此记录已更新，请关闭后查看最新审核进度。</p>
+      <p v-if="retryStage" role="status">{{ retryStage }}</p>
+      <div class="review-dialog-footer">
+        <RouterLink v-if="!retryStage && retryAvailable" class="btn small"
+          :to="{ path: `/prelisting/${retryTarget.batch_id}`, query: { sku: retryTarget.platform_sku } }">编辑商品资料</RouterLink>
+        <button v-if="canPoll" class="btn small primary" :disabled="!!retryStage || !retryAvailable" @click="retrySubmission">重新提交沃尔玛</button>
+      </div>
+    </template>
+  </dialog>
   <dialog
     ref="detailDialog"
     class="review-dialog"
@@ -725,6 +800,9 @@ button.review-product-photo:hover {
   padding: 28px;
   color: #34485e;
   box-sizing: border-box;
+}
+.review-retry-dialog {
+  width: min(480px, calc(100vw - 32px));
 }
 .review-dialog::backdrop {
   background: #20344a66;

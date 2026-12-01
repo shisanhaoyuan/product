@@ -25,6 +25,7 @@ export interface ReviewRow {
   updated_at: string;
   is_latest: boolean;
   can_refresh: boolean;
+  can_retry: boolean;
   binding_matches: boolean;
   polling_state: string | null;
   next_at: number | null;
