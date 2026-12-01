@@ -473,7 +473,7 @@ def feedback_errors(db,doc,row,spec,image_rechecks=None):
                 if original.get(section,{}).get(key)==row[section].get(key):
                     issues.append(dict(path=section+'.'+key,message='平台处理反馈：'+error['message']+'；'+text[:400]))
             # 平台明确要求原样重发的系统故障没有待改字段；同一回执中的其他错误仍逐条校验。
-            if (not matched and re.fullmatch(r'EXT_SYSTEM_ERROR_[0-9]+', error.get('code', ''))
+            if (not matched and re.fullmatch(r'EXT_SYSTEM_ERROR_[0-9]+', (error.get('code') or '').strip())
                     and 'resubmit' in text.lower()):
                 continue
             if not matched and all(row[k]==original.get(k) for k in ('visible','orderable','product_type','identification','extra')):

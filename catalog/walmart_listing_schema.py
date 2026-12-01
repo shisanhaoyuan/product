@@ -345,7 +345,7 @@ def upstream_reason(errors):
     for error in errors if isinstance(errors, list) else []:
         if not isinstance(error, dict):
             continue
-        code, original = str(error.get('code', ''))[:150], str(error.get('description', ''))[:1500]
+        code, original = str(error.get('code', '')).strip()[:150], str(error.get('description', ''))[:1500]
         text = (code + ' ' + original).lower()
         if any(s in text for s in ('gtin', 'upc', 'product id', 'productidentifier')):
             message = '商品编码或豁免未通过，请核对 GTIN／UPC 及品牌、类目'

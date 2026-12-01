@@ -524,3 +524,32 @@ def test_ca_review_queries_exact_list_sku_for_missing_detail_or_reason(ca_publis
         assert 'HTTP 404' in row['message'] and 'CONTENT_NOT_FOUND.GMP_ITEM_QUERY_API' in row['message']
         assert not row['errors']
     assert len(remote.posts)==1 and not any(r.method=='PUT' for r in remote.calls)
+
+
+# 线上加拿大回执的错误码尾随制表符。重试时必须兼容旧库中的原值，且只发送所选 SKU。
+def test_ca_retry_saved_system_error_with_trailing_tab(ca_publishing):
+    from catalog.walmart_publication import publication_errors
+    c, catalog, _, base, remote = ca_publishing
+    draft = ready_ca(ca_publishing)
+    original = c.post(base + '/submit', json=submission(draft)).json()
+    sku = original['skus'][0]
+    code = 'EXT_SYSTEM_ERROR_67495100555860'
+    description = ('There was an unexpected error that occurred while setting up this product. '
+                   'Please try to resubmit this item again.')
+    saved_error = dict(code=code + '\t', message='沃尔玛系统处理异常，确认失败后可重试', original=description)
+    results = original['results']
+    results[sku] = dict(status='failed', ingestion_status='DATA_ERROR', errors=[saved_error])
+    with catalog.connect() as db:
+        db.execute('UPDATE walmart_listing_attempts SET results_json=? WHERE id=?',
+                   (json.dumps(results), original['id']))
+    response = c.post(base + '/validate', json={'revision': draft['revision'], 'skus': [sku]})
+    assert response.status_code == 200, response.text
+    checked = response.json()
+    assert checked['validation']['rows'][sku]['valid'], checked['validation']['rows'][sku]['errors']
+    assert len(remote.posts) == 1
+    retry = c.post(base + '/submit', json=submission(checked, skus=[sku], retry_attempt_id=original['id']))
+    assert retry.status_code == 200, retry.text
+    assert retry.json()['id'] != original['id'] and retry.json()['skus'] == [sku]
+    assert len(remote.posts) == 2
+    # 新收到的同类回执在解析时清理边缘空白，保留沃尔玛原始说明。
+    assert publication_errors({'code': code + '\t', 'description': description}) == [saved_error | {'code': code}]
