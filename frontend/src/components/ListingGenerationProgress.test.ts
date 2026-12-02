@@ -30,3 +30,10 @@ it('retains stopped progress and identifies historical missing counts', async ()
   expect(partial).toContain('已处理 0 / 4 个 SKU · 0%');
   expect(await render({ source_targets: [{}] }, 'interrupted')).toContain('历史进度未记录');
 });
+
+// 库内资料全部就绪时来源进度已满，等待生成的行不增加 AI 进度。
+it('counts reused catalog data before AI filling starts', async () => {
+  const html = await render({ total: 1, rows: { a: { state: 'pending', source_collection: { method: 'catalog' } } } }, 'queued');
+  expect(html).toContain('已处理 1 / 1 个 SKU · 100%');
+  expect(html).toContain('已处理 0 / 1 个 SKU · 0%');
+});

@@ -204,20 +204,22 @@ def test_stale_stock_does_not_hide_platform_status(publishing, published):
                 'unpublishedReasons':{'reason':['Missing primary image']}}]})
         return original(request)
     c.app.state.walmart_publisher=WalmartPublishingClient(httpx.MockTransport(handler))
-    for path in (f"/api/walmart-review/attempts/{a['id']}/refresh", base+f"/attempts/{a['id']}/refresh"):
+    for sync, path in enumerate((f"/api/walmart-review/attempts/{a['id']}/refresh", base+f"/attempts/{a['id']}/refresh")):
         response=c.post(path)
         assert response.status_code==200,response.text
         for result in response.json()['results'].values():
             assert result['published_status']==published
             # A staging response containing rejection reasons is not a clean pending result.
             assert result['status']=={'PUBLISHED':'published','UNPUBLISHED':'unpublished','STAGE':'unknown'}[published]
-            assert not result['stock_verified']
-            assert '24 小时' in result['stock_message']
+            assert result['stock_verified'] is bool(sync)
+            assert '24 小时' not in result['stock_message']
             assert '过期' not in result['message']
             if published=='UNPUBLISHED': assert result['errors']
-    assert not any(r.method=='PUT' for r in remote.calls)
+        if not sync:
+            assert not any(r.method=='PUT' for r in remote.calls)
+    assert remote.stock=={sku:10 for sku in a['skus']}
     assert len(remote.posts)==1
-    assert all('24 小时' in r['stock_message'] for r in queue(c)['items'])
+    assert all(r['stock_verified'] for r in queue(c)['items'])
 
 
 def test_prelisting_search_includes_prepared_document_fields(publishing):

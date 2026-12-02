@@ -147,7 +147,12 @@ def public_job(row, db=None):
 
 def latest(db, bid):
     row = db.execute('SELECT * FROM listing_generation_jobs WHERE batch_id=? ORDER BY started_at DESC,id DESC LIMIT 1', (bid,)).fetchone()
-    if row and row['state'] in ('running','awaiting_sources') and row['updated_at'] < time.time()-(3600 if row['state']=='awaiting_sources' else 600):
+    # 升级前等待浏览器的任务携带旧的全量采集清单。已写入的回执仍留在商品库，重新生成时按行复用。
+    if row and row['state'] == 'awaiting_sources' and 'source_policy' not in json.loads(row['report_json']):
+        db.execute("UPDATE listing_generation_jobs SET state='interrupted',message=? WHERE id=? AND state='awaiting_sources'",
+                   ('采集策略已更新，点击重新生成即可使用商品库资料，仅补采缺项', row['id']))
+        row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=?', (row['id'],)).fetchone()
+    elif row and row['state'] in ('running','awaiting_sources') and row['updated_at'] < time.time()-(3600 if row['state']=='awaiting_sources' else 600):
         db.execute("UPDATE listing_generation_jobs SET state='interrupted',message=? WHERE id=? AND state IN ('queued','running','awaiting_sources')",
                    ('生成任务已中断，已保存的商品资料保留，请重新生成未完成项', row['id']))
         row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=?', (row['id'],)).fetchone()
@@ -194,12 +199,10 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
             version=stored['version'],rules=RULES_VERSION,model=vision_identity(ai),feedback=latest_results(db,bid),
             features=[getattr(ai.settings,'vision',False),getattr(ai.settings,'supplement',False)],resources=resource_digest(db,bound),
             schemas=schema_digests,partner=bound['partner_id'],binding_revision=bound['revision']))
-        # A new Amazon filling run must observe current quotes, even for identical inputs.
-        statuses=latest_results(db,bid)
-        amazon_editable=any(i.get('source') in ('Amazon', 'Amazon_CA') and any(
-            statuses.get(v['platform_sku'],{}).get('status','unsubmitted') in EDITABLE
-            for v in i['variants']) for i in basis['items'])
-        if (not amazon_editable and prior and prior['state']=='complete' and prior['input_hash']==identity
+        from .listing_shared_collection import plan_amazon_sources
+        from .listing_price_review import reviews
+        targets, catalog_rows = plan_amazon_sources(db, basis, latest_results(db,bid), reviews(db,stored))
+        if (not targets and prior and prior['state']=='complete' and prior['input_hash']==identity
                 and validation_current(db,stored,bound,json.loads(stored['validation_json']))
                 and all(r['state'] in ('complete','skipped') for r in json.loads(prior['report_json'])['rows'].values())):
             return public_job(prior)
@@ -220,18 +223,16 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
                         a=current.get(parts[0]) if len(parts)==1 else current.get(parts[0],{}).get(parts[1])
                         if a!=b:
                             evidence['manual_locked']=True
-        from .listing_shared_collection import source_targets
-        targets=source_targets(basis,statuses) if source_mode=='shared' else []
-        state='awaiting_sources' if targets else 'queued'
-        if targets:
+        state='awaiting_sources' if targets and source_mode=='shared' else 'queued'
+        if state=='awaiting_sources':
             # Earlier validation cannot authorize submission while new quotes are pending.
             db.execute('UPDATE walmart_listing_documents SET validation_json=? WHERE batch_id=?',('{}',bid))
         jid, timestamp = uuid.uuid4().hex, int(time.time())
         started = max(int(time.time()*1000), prior['started_at']+1 if prior else 0)
         db.execute('INSERT INTO listing_generation_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (jid,bid,state,stored['revision'],basis['store']['id'],bound['partner_id'],bound['revision'],identity,
-             actor_id,encoded({'rules_version':RULES_VERSION,'model':ai.settings.model,'rows':{},'previous_fields':previous_fields,'resources_digest':resource_digest(db,bound),'source_mode':source_mode,'source_targets':targets,'collected_sources':{},'total':len(json.loads(stored['rows_json'])),'source_digests':{i['listing_id']:i['source_digest'] for i in basis['items']}}),
-             '等待商品库采集会话；邮编失效时请在打开的网页设置当前站点配送地区' if targets else '已加入生成队列，等待后台采集、计算售价、AI 填充与校验',started,timestamp))
+             actor_id,encoded({'rules_version':RULES_VERSION,'model':ai.settings.model,'rows':catalog_rows,'previous_fields':previous_fields,'resources_digest':resource_digest(db,bound),'source_mode':source_mode,'source_policy':'catalog_first','source_targets':targets,'collected_sources':{},'total':len(json.loads(stored['rows_json'])),'source_digests':{i['listing_id']:i['source_digest'] for i in basis['items']}}),
+             f'已复用 {len(catalog_rows)} 个 SKU 的商品库资料，待补采 {len(targets)} 个 SKU' if targets else '已加入生成队列，使用商品库资料计算售价、AI 填充与校验',started,timestamp))
         row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone()
     if schedule and state=='queued':
         schedule_job(catalog,publisher,jid,ai)
@@ -458,14 +459,16 @@ def run_job(catalog, publisher, jid, ai):
                     from .source_images import collect_images, localize_row, recover_imported_images
                     urls=[updated['visible'].get('mainImageUrl',''),
                           *updated['visible'].get('productSecondaryImageURL',[]),
-                          *variant.get('content',{}).get('images',[])]
+                          *(variant.get('content',{}).get('images')
+                            or ((entry.get('source_collection') or {}).get('image_collection') or {}).get('images',[]))]
                     image_collection=collect_images(catalog,item['listing_id'],variant['sku'],urls)
                     if 'source_collection' in entry:
                         from .source_images import reuse_verified_source_gallery
                         image_collection=reuse_verified_source_gallery(
                             image_collection,entry['source_collection'],variant.get('asin',''))
-                    else:
-                        # The quote stage may already have tried this ASIN; never loop on a blocked page.
+                    # 库内旧图全部失效时，只对该 SKU 尝试恢复；本轮刚补采的页面不再重抓。
+                    if 'source_collection' not in entry or (entry['source_collection'].get('method') == 'catalog'
+                                                            and not image_collection['images']):
                         image_collection=recover_imported_images(catalog,item,variant,urls,image_collection)
                     entry['image_collection']=image_collection
                     localize_row(updated,image_collection)

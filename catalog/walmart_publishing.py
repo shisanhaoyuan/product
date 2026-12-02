@@ -12,7 +12,7 @@ import os
 import re
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Literal
 
@@ -41,7 +41,6 @@ from .walmart_listing_schema import (LABELS, feed_item, identifier_errors,
 ACTIVE = {'sending', 'unknown', 'processing'}
 RETRYABLE = {'failed'}
 EDITABLE = {'unsubmitted', 'failed', 'rejected', 'unpublished'}
-MAX_SOURCE_AGE = 86400
 
 
 def initialize(db):
@@ -419,12 +418,12 @@ def source_issues(item, variant, price_verified=False, target_stock=None):
         errors.append('缺少已核验的来源售价，不能提交')
     if target_stock is None and str(variant.get('stock')) != '10':
         errors.append('当前无可上架库存或库存未核验，请先更新来源库存')
-    try:
-        age=time.time() - datetime.fromisoformat(item['observed_at']).timestamp()
-        if age < -300:
-            errors.append('来源核验时间晚于当前时间，请核对来源时间')
-    except (ValueError, TypeError):
-        errors.append('来源核验时间无效，请重新采集／同步')
+    # 时间只作来源记录，不参与价格或库存的有效期判断；已填写但无法解析的记录单独提示修正。
+    if item.get('observed_at'):
+        try:
+            datetime.fromisoformat(item['observed_at'])
+        except (TypeError, ValueError):
+            errors.append('来源核验时间格式无效，请核对来源记录')
     return list(dict.fromkeys(errors))
 
 
@@ -1272,12 +1271,6 @@ def inventory_target(catalog,row):
         if type(quantity) is not int or not 0<=quantity<=999999999:
             raise WalmartError('目标库存必须为 0 到 999999999 的整数')
         return quantity
-    try:
-        age=time.time()-datetime.fromisoformat(source['observed_at']).timestamp()
-        if age>MAX_SOURCE_AGE or age < -300:
-            raise ValueError()
-    except (ValueError,TypeError,KeyError):
-        raise WalmartError('来源库存超过 24 小时未更新，暂不自动写入；请同步来源后查询并同步库存。不影响平台发布状态') from None
     if item['source'] in ('GigaB2B', 'GigaB2B_CA', 'Saleyee'):
         if item['source'] == 'Saleyee':
             from .saleyee_prelisting import prepare

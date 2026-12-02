@@ -159,5 +159,7 @@ export async function runBatchPreparation(
         message: `${errorMessage(error)}；可打开批次继续采集`,
       });
     }
+        undefined,
+        job.report.collected_sources,
   }
 }

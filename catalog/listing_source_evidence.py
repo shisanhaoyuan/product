@@ -68,6 +68,10 @@ def supplement_facts(catalog,source,item,variant,ai,amazon_details_data=None):
         if source['source'] in ('GigaB2B', 'GigaB2B_CA'):
             from .giga import GigaSettings,GigaCanadaSettings,GigaClient,indexed
             settings=GigaCanadaSettings() if source['source']=='GigaB2B_CA' else GigaSettings()
+    if source.get('source') in ('GigaB2B', 'GigaB2B_CA', 'Saleyee'):
+        from .listing_shared_collection import has_listing_content
+        if has_listing_content(variant.get('content') or {}):
+            return facts, dict(state='catalog', message='使用商品库已保存的供应商详情')
             with catalog.connect() as db:
                 stored=db.execute('SELECT namespace FROM listings WHERE id=?',(item['listing_id'],)).fetchone()
             if not settings.configured or not stored or stored['namespace']!=settings.namespace:

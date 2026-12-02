@@ -350,7 +350,9 @@ async function generate(foregroundFirst = false) {
       sourceCollection = new AbortController();
       try {
         const receipts = await collectListingSources(generation.value.report.source_targets || [], sourceCollection.signal,
-          text => { collectionMessage.value = text; }, foregroundFirst, jobId, sku => localSources.value.add(sku));
+          // 显示员工设备上的采集进度。
+          text => { collectionMessage.value = text; }, foregroundFirst, jobId, /* 按 SKU 记录本地已完成采集的行。 */ sku => localSources.value.add(sku),
+          generation.value.report.collected_sources);
         if (!live) return;
         generation.value = await publishingApi.resumeSources(props.bid, generation.value.id, receipts);
         collectionMessage.value = '';
@@ -1094,20 +1096,20 @@ onBeforeUnmount(() => {
           <div>
             <strong>{{
               generating
-                ? '正在采集并生成刊登资料'
+                ? '正在准备刊登资料'
                 : generation
                   ? '刊登资料生成结果'
-                  : '自动采集并生成刊登资料'
+                  : '生成刊登资料'
             }}</strong>
             <p>
               {{
                 collectionMessage || generation?.message ||
                 (aiReady
-                  ? '首次进入填写页面自动采集并生成；再次进入保留结果，需要更新时点击重新采集'
+                  ? '首次进入时使用商品库资料生成，之后可手动重新生成'
                   : 'AI 未配置，来源资料仍可正常查看和编辑')
               }}
             </p>
-            <p class="muted">商品库同一会话采集 → 计算售价 → AI 填充 → 校验；邮编失效时打开网页设置当前站点配送邮编，完成后自动继续。</p>
+            <p class="muted">优先使用当前 SKU 的商品库资料。仅当缺少必要来源信息时补采，然后计算售价、AI 填充并校验。</p>
             <small v-if="generation"
               >{{ generation.report.model }}
               <template v-if="generation.state === 'running' && generation.report.sku_parallel">
@@ -1121,7 +1123,7 @@ onBeforeUnmount(() => {
             :disabled="busy || saving || (generating && !awaitingSources)"
             @click="generate()"
           >
-            {{ awaitingSources ? '继续采集并生成' : generation ? '重新采集并生成' : '采集并生成' }}
+            {{ awaitingSources ? '继续补采并生成' : generation ? '重新生成' : '生成刊登资料' }}
           </button>
         </div>
         <ListingGenerationProgress

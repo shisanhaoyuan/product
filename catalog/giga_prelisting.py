@@ -16,7 +16,7 @@ def has_text(value):
 
 
 def prepare(item, source, multiplier):
-    errors, warnings = [], ['使用大建云仓 API 来源快照；正式提交前需重新同步价格和库存，校验沃尔玛类目及必填项']
+    errors, warnings = [], ['价格和库存取自大建云仓商品库记录，提交前校验沃尔玛类目及必填项']
     facts = obj(source.get('source_facts'))
     giga = obj(facts.get('giga'))
     detail, price, inventory = (obj(giga.get(key)) for key in ('detail', 'price', 'inventory'))

@@ -29,7 +29,7 @@ const bars = computed(() => {
     !sources.size &&
     ['interrupted', 'failed'].includes(props.job?.state ?? '');
   return [
-    { label: '来源采集', done: Math.min(sources.size, total), total, unknown },
+    { label: '来源资料', done: Math.min(sources.size, total), total, unknown },
     { label: 'AI 填充', done: Math.min(terminal.length, total), total, unknown: false },
   ];
 });

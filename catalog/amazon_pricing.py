@@ -23,6 +23,20 @@ def price_plan(db, listing_id, product, variant, multiplier):
     from .prelisting import money
     market=source_market(product['source'])
     config=market_config(market)
+# 定价和资料生成使用相同的 ASIN/子 SKU 范围。仅唯一对应父 ASIN 的子项能复用父级回执。
+def latest_capture(db, listing_id, product, variant):
+    asin = variant.get('asin')
+    children = product.get('variants') or []
+    scopes = [variant['sku'] if children else '']
+    if children and product.get('asin') == asin and sum(v.get('asin') == asin for v in children) == 1:
+        scopes.append('')
+    marks = ','.join('?' for _ in scopes)
+    return db.execute(f"""SELECT data_json FROM source_captures WHERE listing_id=? AND asin=?
+        AND variant_sku IN ({marks}) ORDER BY captured_at DESC,id DESC LIMIT 1""",
+        (listing_id, asin, *scopes)).fetchone()
+
+
+# 按变体身份读取最近报价，返回计价依据、目标售价及缺价或需补采的原因。
     asin = variant.get('asin')
     child = bool(product.get('variants'))
     sku = variant['sku'] if child else ''
@@ -32,14 +46,7 @@ def price_plan(db, listing_id, product, variant, multiplier):
     try:
         if not asin or not re.fullmatch('[A-Z0-9]{10}', asin):
             raise ValueError('缺少明确的 Amazon ASIN，无法采集原价')
-        scopes = [sku]
-        # Parent observations apply only to the one child with exactly this ASIN.
-        if child and product.get('asin') == asin and sum(v.get('asin') == asin for v in product['variants']) == 1:
-            scopes.append('')
-        marks = ','.join('?' for _ in scopes)
-        capture = db.execute(f'''SELECT data_json FROM source_captures
-            WHERE listing_id=? AND asin=? AND variant_sku IN ({marks})
-            ORDER BY captured_at DESC,id DESC LIMIT 1''', (listing_id, asin, *scopes)).fetchone()
+        capture = latest_capture(db, listing_id, product, variant)
         facts = json.loads(capture[0]) if capture else variant.get('source_facts') or {}
         if facts.get('asin') and facts['asin'] != asin:
             raise ValueError('来源 ASIN 与当前商品不一致，请重新采集')

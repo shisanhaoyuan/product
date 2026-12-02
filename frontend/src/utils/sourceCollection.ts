@@ -227,16 +227,22 @@ export async function collectListingSources(
   progress: (message: string) => void,
   foregroundFirst = false,
   jobId?: string,
-  onCollected?: (sku: string) => void,
+  onCollected?: /* 通知界面某目标已取得回执，供去重后的采集进度同步。 */ (sku: string) => void,
+  completed: Record<string, string> = {},
 ) {
   const receipts: Record<string, string> = {};
-  for (const [index, target] of targets.entries()) {
+  const remaining = targets.filter(target => {
+    const receipt = completed[target.platform_sku];
+    if (receipt) receipts[target.platform_sku] = receipt;
+    return !receipt;
+  });
+  for (const [index, target] of remaining.entries()) {
     signal.throwIfAborted();
     // Storefront identity is persisted independently of whether a price was found.
     // A valid Canadian page may have currency=null when its offer is unavailable.
     const context = await catalogApi.sourceContext(target.listing_id, signal);
     signal.throwIfAborted();
-    progress(`使用商品库采集会话：${target.sku || target.asin} · ${index + 1}/${targets.length}`);
+    progress(`正在补采 ${target.sku || target.asin} · ${index + 1}/${remaining.length}`);
     const job = jobId ? { jobId, platformSku: target.platform_sku } : undefined;
     const record =
       foregroundFirst && index === 0

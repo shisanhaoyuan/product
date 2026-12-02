@@ -486,3 +486,19 @@ it('does not use quote currency to override the Canadian storefront ZIP check', 
     new AbortController().signal, vi.fn(),
   )).rejects.toThrow('M5V 3L9');
 });
+
+// 恢复中断的采集时保留已收到的回执，仅向商品库请求余下的子项。
+it('resumes with saved receipts and only collects the remaining SKU', async () => {
+  const { collectListingSources } = await import('./sourceCollection');
+  const targets = [
+    { platform_sku: 'one', listing_id: 'a', sku: 'red', asin: 'B000000001' },
+    { platform_sku: 'two', listing_id: 'b', sku: 'blue', asin: 'B000000002' },
+  ];
+  mock.capture.mockResolvedValue({ asin: 'B000000002', capture_id: 'new',
+    status: 'captured', delivery_location: '10001' });
+  const signal = new AbortController().signal;
+  const receipts = await collectListingSources(targets, signal, vi.fn(), false, 'job', undefined, { one: 'saved' });
+  expect(receipts).toEqual({ one: 'saved', two: 'new' });
+  expect(mock.capture).toHaveBeenCalledExactlyOnceWith('b', 'blue', signal, { jobId: 'job', platformSku: 'two' });
+  expect(mock.context).not.toHaveBeenCalledWith('a', signal);
+});

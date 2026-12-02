@@ -35,7 +35,8 @@ def execute(env, ai=None):
     return c.get(base).json(),status
 
 
-def test_each_filling_run_fetches_all_children_before_pricing_and_ai(amazon,monkeypatch):
+# 一轮填充先逐子项采集最新资料，再定价并请求模型。
+def test_filling_collects_missing_children_and_reuses_them_on_next_run(amazon,monkeypatch):
     c,catalog,_,_,b,base,remote=amazon
     patch_rows(c,base,empty_prices)
     fetched=[]
@@ -61,9 +62,8 @@ def test_each_filling_run_fetches_all_children_before_pricing_and_ai(amazon,monk
         assert all(json.loads(r[1])['method']=='generation_background' for r in captures)
     # A completed run is not reused: the current source price wins.
     again,second=execute(amazon)
-    assert second['id']!=status['id']
-    assert len(fetched)==4
-    assert all(r['orderable']['price']==108.99 for r in again['rows'])
+    assert second['state']=='complete' and len(fetched)==2
+    assert sorted(r['orderable']['price'] for r in again['rows'])==[87.99,96.99]
     assert not remote.posts and not remote.stock
 
 
@@ -132,8 +132,8 @@ def test_capture_saved_in_catalog_before_generation_rebases_old_document(amazon,
     assert len(fetched)==2
     doc,status=execute(amazon)
     assert status['state']=='complete',status
-    assert len(fetched)==4
-    assert all(row['orderable']['price']==96.99 for row in doc['rows'])
+    assert len(fetched)==2
+    assert all(row['orderable']['price']==87.99 for row in doc['rows'])
 
 
 def test_two_variants_of_one_product_use_their_own_captured_prices(publishing,monkeypatch):
@@ -178,7 +178,8 @@ def test_wraith_recovery_flows_into_pricing_and_ai(amazon,monkeypatch):
     assert all(row['source_collection']['method']=='wraith_background' for row in status['report']['rows'].values())
 
 
-def test_confirmed_manual_price_is_recollected_when_filling_again(amazon,monkeypatch):
+# 再次生成保留仍有效的人工确认价格。
+def test_confirmed_manual_price_is_reused_when_filling_again(amazon,monkeypatch):
     c,_,_,_,_,base,_=amazon
     doc=c.get(base).json()
     for row in doc['rows']:
@@ -192,9 +193,9 @@ def test_confirmed_manual_price_is_recollected_when_filling_again(amazon,monkeyp
     monkeypatch.setattr('catalog.images.fetch_amazon_page',fetch)
     after,status=execute(amazon)
     assert status['state']=='complete',status
-    assert len(fetched)==2
-    assert all(row['orderable']['price']==96.99 for row in after['rows'])
-    assert not after['source_price_reviews']
+    assert not fetched
+    assert all(row['orderable']['price']==87.99 for row in after['rows'])
+    assert len(after['source_price_reviews'])==2
 
 
 def test_quote_and_image_collection_complete_before_ai_for_each_child(amazon,monkeypatch):
@@ -244,20 +245,20 @@ def test_quote_and_image_collection_complete_before_ai_for_each_child(amazon,mon
     assert cover['image'] in urls and c.get(cover['image']).status_code==200
 
 
-def test_failed_new_capture_clears_old_successful_price(amazon,monkeypatch):
+# 来源网页随后不可用时，已完整入库的商品仍按已保存的价格生成，不会因再次填充失去报价。
+def test_complete_catalog_prices_survive_unavailable_source_site(amazon,monkeypatch):
     monkeypatch.setattr('catalog.images.fetch_amazon_page',lambda asin:page(asin,offer(original='89.99')))
     before,_=execute(amazon)
     assert all(r['orderable']['price']==107.99 for r in before['rows'])
-    def fetch(asin):
-        if asin.endswith('70'): raise HumanVerificationRequired('captcha')
-        return page(asin,offer(original='80.00'))
-    monkeypatch.setattr('catalog.images.fetch_amazon_page',fetch)
+    calls=[]
+    def unavailable(asin):
+        """记录任何未预期的商品页访问。"""
+        calls.append(asin)
+        raise HumanVerificationRequired('captcha')
+    monkeypatch.setattr('catalog.images.fetch_amazon_page',unavailable)
     after,status=execute(amazon)
-    assert status['state']=='complete',status
-    rows={r['source_sku']:r for r in after['rows']}
-    assert 'price' not in rows['child-70']['orderable']
-    assert rows['child-71']['orderable']['price']==96.99
-    assert not after['source_price_reviews']
+    assert status['state']=='complete' and not calls
+    assert all(r['orderable']['price']==107.99 for r in after['rows'])
 
 
 def test_fresh_ordinary_offer_without_reference_fills_price(amazon,monkeypatch):

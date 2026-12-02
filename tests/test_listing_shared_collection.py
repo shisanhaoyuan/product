@@ -160,3 +160,60 @@ def test_partial_progress_is_durable_scoped_and_counted_once(amazon):
         assert saved()=={first['platform_sku']:result.json()['capture_id']}
     c.post(base+f"/generation/{job['id']}/cancel-sources").raise_for_status()
     assert len(saved())==1
+
+
+# 旧回执可跨生成任务复用，未取得同 SKU 报价的商品独立补采，补采后原样交接到 AI。
+@pytest.mark.parametrize('cached_count', [1, 2])
+def test_generation_reuses_catalog_and_requests_only_missing_skus(amazon, cached_count, monkeypatch):
+    from catalog.source_capture import amazon_source, save_capture
+    c, catalog, _, _, batch, base, _ = amazon
+    rows = c.get(base).json()['rows']
+    publisher = c.app.state.walmart_publisher
+    for row in rows[:cached_count]:
+        sku = row['source_sku']
+        listing = catalog.get(row['listing_id'])
+        asin = next(v['asin'] for v in listing['variants'] if v['sku'] == sku)
+        quote = amazon_source(page(asin, offer(original='89.99')), asin)
+        with catalog.connect() as db:
+            save_capture(catalog, db, row['listing_id'], sku, asin, quote, None,
+                         f'https://www.amazon.com/dp/{asin}', 'browser',
+                         observed_at='2020-01-01T00:00:00+00:00')
+    job = start_job(catalog, publisher, batch['id'], ai=AI(), schedule=False)
+    cached = {row['platform_sku'] for row in rows[:cached_count]}
+    assert set(job['report']['rows']) == cached
+    assert {t['platform_sku'] for t in job['report']['source_targets']} == {
+        r['platform_sku'] for r in rows[cached_count:]}
+    calls = []
+    def unexpected_fetch(*args):
+        """记录生成阶段误触发的外部商品页请求。"""
+        calls.append(args)
+        raise AssertionError('资料已在商品库中')
+    monkeypatch.setattr('catalog.images.fetch_amazon_page', unexpected_fetch)
+    if cached_count < len(rows):
+        assert job['state'] == 'awaiting_sources'
+        receipts = capture_all(amazon, job)
+        job = resume_sources(catalog, publisher, batch['id'], job['id'], receipts, ai=AI(), schedule=False)
+    assert job['state'] == 'queued'
+    run_job(catalog, publisher, job['id'], AI())
+    final = c.get(base + '/generation').json()['job']
+    assert final['state'] == 'complete' and not calls
+    assert all(final['report']['rows'][sku]['source_collection']['method'] == 'catalog' for sku in cached)
+    with catalog.connect() as db:
+        assert db.execute('SELECT COUNT(*) FROM source_captures').fetchone()[0] == len(rows)
+
+
+# 升级时终止仍等待全量回执的旧清单，下次生成使用已经采集入库的子项。
+def test_legacy_waiting_job_replans_from_saved_catalog(amazon):
+    c, catalog, _, _, batch, base, _ = amazon
+    old = begin(amazon)
+    first, second = old['report']['source_targets']
+    capture_all(amazon, {'report': {'source_targets': [first]}})
+    report = old['report'].copy()
+    report.pop('source_policy')
+    with catalog.connect() as db:
+        db.execute('UPDATE listing_generation_jobs SET report_json=? WHERE id=?',
+                   (json.dumps(report), old['id']))
+    assert c.get(base + '/generation').json()['job']['state'] == 'interrupted'
+    new = start_job(catalog, c.app.state.walmart_publisher, batch['id'], ai=AI(), schedule=False)
+    assert new['id'] != old['id']
+    assert new['report']['source_targets'] == [second]

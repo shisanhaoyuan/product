@@ -16,12 +16,53 @@ class SourceReceipts(BaseModel):
     captures: dict[str, str] = Field(max_length=5000)
 
 
-def source_targets(basis, statuses):
+# 判断是否有足以生成文案的来源事实。标题外可使用描述、卖点或结构化参数，三者无需全部存在。
+def has_listing_content(content, facts=None):
+    from .listing_generation import empty
+    saved = facts or {}
+    copy = content.get('copy') or {}
+    extra = saved.get('content.copy') or {}
+    return (any(not empty(c.get('title')) for c in (copy, extra))
+            and (any(not empty(c.get(k)) for c in (copy, extra) for k in ('features', 'description'))
+                 or not empty(content.get('attributes')) or not empty(saved.get('content.attributes'))))
+
+
+# 按每个可编辑子项检查库内报价、资料和图库；保存可复用的证据，让执行线程无需再次访问商品页。
+def plan_amazon_sources(db, basis, statuses, price_reviews):
+    from .amazon_pricing import latest_capture
     from .walmart_publishing import EDITABLE
-    return [dict(platform_sku=v['platform_sku'],listing_id=i['listing_id'],
-                 sku=v.get('capture_sku') or '',asin=v['asin'],marketplace=source_market(i['source']))
-            for i in basis['items'] if i.get('source') in ('Amazon', 'Amazon_CA') for v in i['variants']
-            if statuses.get(v['platform_sku'],{}).get('status','unsubmitted') in EDITABLE]
+    targets, rows = [], {}
+    for item in basis['items']:
+        if item['source'] not in ('Amazon', 'Amazon_CA'):
+            continue
+        lid = item['listing_id']
+        product = json.loads(db.execute('SELECT data_json FROM current_listings WHERE id=?', (lid,)).fetchone()[0])
+        market = source_market(item['source'])
+        for variant in item['variants']:
+            sku, asin = variant['platform_sku'], variant['asin']
+            if statuses.get(sku, {}).get('status', 'unsubmitted') not in EDITABLE:
+                continue
+            record = latest_capture(db, lid, product, variant)
+            quote = json.loads(record[0]) if record else {}
+            if quote.get('asin') != asin or not location_matches(quote.get('delivery_location'), market):
+                quote = {}
+            facts = quote.get('listing_facts') or {}
+            gallery = quote.get('image_collection') or {}
+            content = variant.get('content') or {}
+            # 亚马逊页面通常没有可核实的库存数量，缺库存交给库存校验，反复抓同一网页不能补出数量。
+            needs_capture = ((variant.get('price') is None and sku not in price_reviews)
+                             or not has_listing_content(content, facts)
+                             or not (content.get('images') or gallery.get('images')))
+            if needs_capture and re.fullmatch('[A-Z0-9]{10}', asin or ''):
+                targets.append(dict(platform_sku=sku, listing_id=lid, sku=variant.get('capture_sku') or '',
+                                    asin=asin, marketplace=market))
+            else:
+                collection = dict(state='catalog', method='catalog', asin=asin, facts=facts,
+                                  image_collection=gallery, capture_id=quote.get('capture_id'),
+                                  message=('缺少可定位的 ASIN，请核对该商品的来源资料' if needs_capture
+                                           else '使用商品库已保存的同 SKU 资料'))
+                rows[sku] = dict(state='pending', issues=[], fields={}, rounds=[], source_collection=collection)
+    return targets, rows
 
 
 def record_source_progress(db,jid,platform_sku,actor_id,lid,sku,asin,capture):
@@ -43,7 +84,7 @@ def record_source_progress(db,jid,platform_sku,actor_id,lid,sku,asin,capture):
 def checked_receipts(db, job, report, receipts):
     targets=report.get('source_targets',[])
     if set(receipts)!={t['platform_sku'] for t in targets}:
-        raise HTTPException(409,'本轮采集尚未完成，请继续采集当前批次所有子商品')
+        raise HTTPException(409,'本轮采集尚未完成，请继续补采本批缺少资料的商品')
     result={}
     for target in targets:
         row=db.execute('SELECT * FROM source_captures WHERE id=?',

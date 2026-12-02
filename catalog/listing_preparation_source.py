@@ -73,7 +73,8 @@ def collect_before_generation(catalog, job, report, progress, checked_context):
         stored,_=checked_context(db,job)
         basis=json.loads(stored['basis_json']);statuses=latest_results(db,job['batch_id'])
     targets=[(i,v) for i in basis['items'] if i.get('source') in ('Amazon', 'Amazon_CA') for v in i['variants']
-             if statuses.get(v['platform_sku'],{}).get('status','unsubmitted') in EDITABLE]
+             if statuses.get(v['platform_sku'],{}).get('status','unsubmitted') in EDITABLE
+             and not report['rows'].get(v['platform_sku'], {}).get('source_collection')]
     for index,(item,variant) in enumerate(targets):
         sku=variant['platform_sku'];asin=variant['asin']
         progress(sku,'collecting',f'后台采集报价 {index+1}/{len(targets)}：{variant["sku"]}')
@@ -86,7 +87,7 @@ def collect_before_generation(catalog, job, report, progress, checked_context):
             progress(sku,'collecting',f'正在采集 {variant["sku"]} 的商品图片')
             from .source_images import collect_amazon_images
             quote['image_collection']=collect_amazon_images(catalog,item['listing_id'],variant['sku'],asin,html)
-            captured=quote
+            captured=quote | {'listing_facts':facts}
             message=('后台报价采集完成' if quote['status']=='captured' else
                      '后台报价尚未完整核验；继续 AI 填充，售价可人工核对')
             outcome=dict(state=quote['status'],message=message,asin=asin,facts=facts,method=method,image_collection=quote['image_collection'])

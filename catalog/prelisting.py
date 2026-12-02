@@ -323,7 +323,7 @@ def build_preview(catalog, db, data, exclude_batch=None):
         require_sources([d], marketplace)
         is_supplier = d['source'] in ('GigaB2B', 'GigaB2B_CA', 'Saleyee')
         key = (seller_key(d['source']), claim_identity(d))
-        errors, warnings = [], ['使用历史核验记录；正式执行前需重新采集价格和库存']
+        errors, warnings = [], ['价格和库存取自商品库已保存的记录']
         edits = d.get('local_edit', {})
         capture_only = bool(edits.get('changes')) and not edits.get('conflicts') and not edits.get('source_changed') and all(
             c.get('capture_asin') for c in edits['changes'])
