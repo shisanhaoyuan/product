@@ -12,7 +12,7 @@ from referencing.exceptions import NoSuchResource
 
 from .walmart_listing_schema import LABELS, sections, precise_validator
 
-POLICY = 'source_parent_variants_source_dimensions_v4'
+POLICY = 'source_parent_variants_product_dimensions_v5'
 SYSTEM_FIELDS = ('variantGroupId', 'variantAttributeNames', 'isPrimaryVariant')
 EDITABLE = {'unsubmitted', 'failed', 'rejected', 'unpublished'}
 ALIASES = {
@@ -109,8 +109,14 @@ def source_value(content, axis, shape):
     attrs = content.get('attributes') or {}
     if not isinstance(attrs, dict):
         return None
-    from .listing_variant_rules import name
-    from .listing_source_attributes import unwrap
+    from .listing_variant_rules import adapt, name
+    from .listing_source_attributes import product_dimension, unwrap
+    if axis == 'size':
+        physical = product_dimension(attrs)
+        if physical:
+            candidate = adapt(physical, shape)
+            if candidate is not None:
+                return candidate
     names = {name(k) for k in (*ALIASES.get(axis, (axis,)), shape.get('title', axis))}
     values = []
     for key,value in attrs.items():
@@ -137,17 +143,18 @@ def source_value(content, axis, shape):
             value = [value]
     if valid_attribute(shape, value):
         return value
-    from .listing_variant_rules import adapt
     return adapt(value, shape) if isinstance(value, str) else None
 
 
-def fill_shared_attributes(rows, basis, schemas, latest, content=None):
+def fill_shared_attributes(rows, basis, schemas, latest, content=None, history=None):
     """One canonical visible value per store SKU, shared by both editors.
 
     Fill gaps from this child's own source attributes, even if another family
-    member was reviewed. Never replace a saved value or an explicitly cleared
-    field, and never borrow a sibling's color/size/material.
+    member was reviewed. Measured size also corrects older automatic labels.
+    Keep reviewed and submitted values and do not borrow sibling facts.
     """
+    from .listing_source_attributes import product_dimension
+    from .listing_variant_rules import adapt
     content = content if content is not None else {v['platform_sku']: v.get('content') or {}
                for item in basis['items'] for v in item['variants']}
     for row in rows:
@@ -155,10 +162,19 @@ def fill_shared_attributes(rows, basis, schemas, latest, content=None):
             continue
         axes, props = allowed_axes(schemas.get(row['product_type']), row['product_type'])
         reviewed = set(row.get('variant_reviewed_fields') or [])
+        own = content.get(row['platform_sku'], {})
         for key in dict.fromkeys((*SHARED_ATTRIBUTES, *axes)):
-            if key not in props or key in reviewed or row['visible'].get(key) not in (None, '', [], {}):
+            if key not in props or key in reviewed:
                 continue
-            value = source_value(content.get(row['platform_sku'], {}), key, props[key])
+            if row['visible'].get(key) not in (None, '', [], {}):
+                # 老草稿也可能已有 Large(Cover Only)；只有同一子项的实测尺寸可替换自动值。
+                if key != 'size' or row.get('variant_manual') or row['platform_sku'] in (history or {}):
+                    continue
+                physical = product_dimension(own.get('attributes') or {})
+                if physical and (candidate := adapt(physical, props[key])) is not None:
+                    row['visible'][key] = candidate
+                continue
+            value = source_value(own, key, props[key])
             if value is not None:
                 row['visible'][key] = copy.deepcopy(value)
 
@@ -176,7 +192,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
     source_content = contents(basis, sources)
     if apply:
         synchronize_types(rows, latest, history, product_types=product_types)
-        fill_shared_attributes(rows, basis, schemas, latest, source_content)
+        fill_shared_attributes(rows, basis, schemas, latest, source_content, history)
     groups = []
     for item in basis['items']:
         lid = item['listing_id']

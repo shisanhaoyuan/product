@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { GenerationJob, ListingDocument } from '../api/publishing';
-import { shouldPrepareOnEntry } from './listingPreparation';
+import { pendingFilledReview, shouldPrepareOnEntry } from './listingPreparation';
 
 function document(): ListingDocument {
   return {
@@ -59,4 +59,28 @@ describe('automatic preparation on editor entry', () => {
     expect(shouldPrepareOnEntry(doc, null)).toBe(true);
     expect(shouldPrepareOnEntry(null, null)).toBe(false);
   });
+});
+
+it('filters only editable complete rows still awaiting formal validation', () => {
+  const doc = document();
+  doc.revision = 4;
+  const check = { valid: true, errors: [] };
+  doc.validation = {revision:4, current:false, advisory:true, rows:{sku:check}};
+  expect(pendingFilledReview(doc, null, 'sku')).toBe(true);
+  doc.validation.current = true;
+  expect(pendingFilledReview(doc, null, 'sku')).toBe(false);
+  doc.validation.rows!.sku = {valid:false, diagnostic_only:true, errors:[]};
+  expect(pendingFilledReview(doc, null, 'sku')).toBe(true);
+  doc.validation.rows!.sku!.errors.push({path:'visible.size', message:'缺少尺寸'});
+  expect(pendingFilledReview(doc, null, 'sku')).toBe(false);
+  doc.validation.rows = {};
+  const job: GenerationJob = { id:'job', batch_id:'batch', state:'complete', message:'', revision:4,
+    report:{rows:{sku:{state:'complete', preparation_state:'needs_validation', issues:[], fields:{}}}} };
+  expect(pendingFilledReview(doc, job, 'sku')).toBe(true);
+  doc.revision++;
+  expect(pendingFilledReview(doc, job, 'sku')).toBe(false);
+  expect(pendingFilledReview(doc, null, 'sku')).toBe(false);
+  doc.results.sku = {status:'processing'} as ListingDocument['results'][string];
+  doc.validation = {revision:5, current:false, rows:{sku:check}};
+  expect(pendingFilledReview(doc, null, 'sku')).toBe(false);
 });

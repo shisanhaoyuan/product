@@ -104,6 +104,17 @@ def main():
                 expect(table_second).to_have_value('Blue')
                 # Saving uses the real local API and must retain this exact SKU value.
                 expect(page.locator('.listing-save-state')).to_have_text('资料已保存')
+                # 保存后的预检行在当前页面即可筛出，并能一次勾选这些可校验 SKU。
+                report = client.get(base).json()['validation']
+                pending = [sku for sku, item in report['rows'].items() if item['valid']]
+                assert report['advisory'] and pending
+                status_filter = page.get_by_label('筛选批次商品')
+                status_filter.select_option(label='填写完整待校验')
+                expect(page.locator('.listing-sku-card')).to_have_count(len(pending))
+                expect(page.locator('.listing-sku-card').first).to_contain_text('填写完整待校验')
+                page.get_by_label('全选当前筛选商品进行校验').check()
+                expect(page.get_by_label('全选当前筛选商品进行校验')).to_be_checked()
+                status_filter.select_option('all')
                 page.reload()
                 expect(table_first).to_have_value('Table Coffee')
                 expect(detail).to_have_value('Table Coffee')

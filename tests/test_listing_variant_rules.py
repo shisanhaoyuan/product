@@ -235,3 +235,42 @@ def test_shared_child_attributes_survive_save_reopen_and_validation(variant_publ
         assert values == {first['platform_sku']: 'User Brown', second['platform_sku']: 'Blue'}
         assert {m['platform_sku']: m['values']['color']
                 for m in document['variant_groups'][0]['members']} == values
+
+
+def test_physical_dimensions_supersede_generated_size_and_match_same_child():
+    """库内实测尺寸进入 size，关联子项身份，修复旧草稿并在反复校验后保持稳定。"""
+    from catalog.listing_generation import mapped_value
+    rows, basis, schemas = setup_rules([{'Size': 'Large(Cover Only)'}, {'Size': 'Medium(Cover Only)'}],
+                                        {'size': {'type': 'string', 'maxLength': 100}})
+    for row, variant in zip(rows, basis['items'][0]['variants']):
+        row['visible'].update(size=variant['content']['attributes']['Size'], variantAttributeNames=['size'])
+    sources = {'parent': {'variants': [
+        {'sku': 'child-1', 'source_facts': {'raw_attributes': {'Product Dimensions': '60D × 60W × 75H cm'}}},
+        {'sku': 'child-0', 'attributes': {'Product Dimensions': '73.7D x 73.7W x 81.3H centimetres'}}]}}
+    group = plan(rows, basis, schemas, sources=sources, apply=True)[0]
+    assert not group['errors'] and group['axes'] == ['size']
+    assert [r['visible']['size'] for r in rows] == ['73.7 x 73.7 x 81.3', '60 x 60 x 75']
+    assert group['rule_mappings'][0]['source'] == 'Product Dimensions'
+    assert mapped_value('size', {'type': 'string'}, {'content.attributes': sources['parent']['variants'][1]['attributes']}) == (
+        '73.7 x 73.7 x 81.3', ['content.attributes'])
+    before = copy.deepcopy(rows)
+    assert not plan(rows, basis, schemas, sources=sources, apply=True)[0]['errors'] and rows == before
+    rows[1]['variant_manual'] = True
+    rows[1]['variant_reviewed_fields'] = ['size']
+    rows[1]['visible']['size'] = 'Reviewed'
+    plan(rows, basis, schemas, sources=sources, apply=True)
+    assert rows[1]['visible']['size'] == 'Reviewed'
+
+
+def test_dimensions_do_not_supply_packaging_sibling_or_invalid_size():
+    """缺失或规格不接受实测数值时保留本行合法的尺码，重复尺寸仍需其他真实差异。"""
+    from catalog.listing_variants import source_value
+    from catalog.listing_source_attributes import product_dimension
+    attrs = {'Product Dimensions': '10 x 20 x 30 inches', 'Size': 'Large'}
+    assert source_value({'attributes': attrs}, 'size', {'type': 'string', 'enum': ['Large']}) == 'Large'
+    assert product_dimension({'Package Dimensions': '10 x 20 x 30 inches'}) is None
+    assert product_dimension({'Product Dimensions': '10 cm x 20 inches'}) is None
+    rows, basis, schemas = setup_rules([attrs, dict(attrs, Size='Medium')], {'size': {'type': 'string'}})
+    group = plan(rows, basis, schemas, apply=True)[0]
+    assert group['errors'] and not group['axes']
+    assert [r['visible']['size'] for r in rows] == ['10 x 20 x 30'] * 2

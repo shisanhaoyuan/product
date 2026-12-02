@@ -25,7 +25,7 @@ import { listingSourceImages } from '../utils/listingSourceImages';
 import { listingAsins, listingIdentityLabel } from '../utils/listingIdentity';
 import { listingProductGroups } from '../utils/listingProductGroups';
 import { claimAutomaticCollection } from '../utils/automaticCollection';
-import { shouldPrepareOnEntry } from '../utils/listingPreparation';
+import { pendingFilledReview, shouldPrepareOnEntry } from '../utils/listingPreparation';
 import { completeGroupCandidates, toggleVariantSelection, reviewVariantValue, reviewedVariantAttributes } from '../utils/listingVariants';
 import { collectMissingPrices, preferLocalSourceBrowser } from '../utils/sourceCollection';
 import { applyListingDefaults, setFamilyProductType } from '../utils/listingDefaults';
@@ -728,11 +728,14 @@ function toggleSubmission(sku: string, event: Event) {
 }
 // 勾选范围仅保留当前可提交项。
 const selectedValid = computed(() => selected.value.filter(/* 取已勾选与当前可提交集合的交集。 */ (s) => validSkus.value.includes(s)));
+// 列表筛选和行标签共享同一份已保存草稿的判定。
+const filledPendingSkus = computed(() => new Set(dirty.value || !doc.value ? [] :
+  doc.value.rows.filter(row => pendingFilledReview(doc.value!, generation.value, row.platform_sku)).map(row => row.platform_sku)));
 // 按状态和筛选项决定本页展示行。
 const rowsToShow = computed(() =>
   (doc.value?.rows || []).filter(/* 按选择的状态筛出可见行，问题项检查对应 SKU 的反馈。 */ (r) => {
-    if (statusFilter.value === 'issues')
-      return doc.value?.validation.rows?.[r.platform_sku]?.valid === false;
+    if (statusFilter.value === 'pending_validation') return filledPendingSkus.value.has(r.platform_sku);
+    if (statusFilter.value === 'issues') return !!doc.value?.validation.rows?.[r.platform_sku]?.errors.length;
     if (statusFilter.value === 'failed')
       return ['failed', 'rejected', 'unpublished', 'stock_pending'].includes(
         doc.value?.results[r.platform_sku]?.status || '',
@@ -1523,6 +1526,7 @@ onBeforeUnmount(() => {
           </div>
           <select v-model="statusFilter" aria-label="筛选批次商品">
             <option value="all">全部商品</option>
+            <option value="pending_validation">填写完整待校验</option>
             <option value="issues">资料待补齐</option>
             <option value="failed">处理异常</option>
           </select>
@@ -1587,13 +1591,14 @@ onBeforeUnmount(() => {
                     'seller-risk-label':
                       ['failed', 'unpublished', 'rejected'].includes(
                         doc.results[row.platform_sku]?.status || '',
-                      ) || doc.validation.rows?.[row.platform_sku]?.valid === false,
+                      ) || !!doc.validation.rows?.[row.platform_sku]?.errors.length,
                   }"
                   >{{
                     doc.results[row.platform_sku]
                       ? (statusLabels[doc.results[row.platform_sku].status] || '待确认') +
-                        (eligible.some(/* 只显示当前版本中属于该 SKU 的实际校验结果。 */ r => r.platform_sku === row.platform_sku) && validationCurrent && doc.validation.rows?.[row.platform_sku] && !doc.validation.rows[row.platform_sku].diagnostic_only
+                        (filledPendingSkus.has(row.platform_sku) ? ' · 填写完整待校验' : eligible.some(/* 只显示当前版本中属于该 SKU 的实际校验结果。 */ r => r.platform_sku === row.platform_sku) && validationCurrent && doc.validation.rows?.[row.platform_sku] && !doc.validation.rows[row.platform_sku].diagnostic_only
                           ? (doc.validation.rows[row.platform_sku].valid ? ' · 本次校验通过' : ' · 本次校验未通过') : '')
+                      : filledPendingSkus.has(row.platform_sku) ? '填写完整待校验'
                       : doc.validation.rows?.[row.platform_sku]?.valid === false
                         ? (doc.validation.rows[row.platform_sku].errors.length ? '资料待补齐' : '待校验')
                         : doc.validation.rows?.[row.platform_sku]?.valid

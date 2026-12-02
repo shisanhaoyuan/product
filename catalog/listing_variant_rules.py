@@ -148,18 +148,27 @@ def mapped_source(rows, content, allowed, props):
     Empty/missing/ambiguous columns cannot manufacture differences.
     """
     from .listing_variants import value_key
+    from .listing_source_attributes import PRODUCT_DIMENSIONS, product_dimension
     by_sku = {}
+    measured = {}
     for row in rows:
         attrs = content.get(row['platform_sku'], {}).get('attributes') or {}
         columns = {}
+        physical = product_dimension(attrs) if 'size' in allowed else None
+        if physical and adapt(physical, props['size']) is not None:
+            measured[row['platform_sku']] = physical
         for label, value in attrs.items() if isinstance(attrs, dict) else []:
             key, text = name(label), text_value(value)
+            if key in PRODUCT_DIMENSIONS:
+                continue
             if not key or not text or key in EXCLUDED or re.search(r'sku|asin|ean|upc|gtin|identifier|url|price|inventory|stock|brand|seller', key):
                 continue
             if key in columns and columns[key]['value'] != text:
                 columns[key] = dict(label=label, value=None)
             else:
                 columns[key] = dict(label=label, value=text)
+        if row['platform_sku'] in measured:
+            columns['size'] = dict(label='Product Dimensions', value=physical)
         by_sku[row['platform_sku']] = columns
     common = set.intersection(*(set(v) for v in by_sku.values())) if by_sku else set()
     columns = {}
@@ -177,9 +186,11 @@ def mapped_source(rows, content, allowed, props):
         if any(v is None for v in values.values()):
             return False
         targets[target] = values
-        mappings.append(dict(source=column['label'], target=target, method=method,
+        measured_size = target == 'size' and source == 'size' and bool(measured)
+        mappings.append(dict(source=('Product Dimensions / Size' if len(measured) < len(rows) else 'Product Dimensions')
+                             if measured_size else column['label'], target=target, method=method,
                              source_values=column['values'], values=values,
-                             reason='来源同名属性' if method == 'exact' else '按 Skill 使用本地语义近似匹配；保留来源原值，非 AI 评分',
+                             reason='按同一子 SKU 的商品尺寸去除单位；缺少实测尺寸时沿用该子项规格' if measured_size else '来源同名属性' if method == 'exact' else '按 Skill 使用本地语义近似匹配；保留来源原值，非 AI 评分',
                              local_evidence=evidence or []))
         return True
 
@@ -210,7 +221,7 @@ def mapped_source(rows, content, allowed, props):
         else:
             overflow.append(source)
     for source in overflow:
-        candidates = sorted((k for k in targets if custom_field(k, props[k])), key=lambda k: (name(k) != 'color', k))
+        candidates = sorted((k for k in targets if custom_field(k, props[k]) and not (k == 'size' and measured)), key=lambda k: (name(k) != 'color', k))
         for target in candidates:
             combined = {}
             for sku, base in targets[target].items():
