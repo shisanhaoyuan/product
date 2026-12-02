@@ -148,6 +148,12 @@ class Revision(Input):
     revision: int = Field(ge=1)
 
 
+class FillMissingStock(Revision):
+    """将运营指定的数量应用于本次校验中缺少目标库存的可编辑行。"""
+    validation_id: str = Field(min_length=32, max_length=64)
+    quantity: int = Field(ge=0, le=999999999, strict=True)
+
+
 # 在指定草稿修订上校验所选平台 SKU。
 class ValidationSelection(Revision):
     skus: list[str] | None = Field(default=None, min_length=1, max_length=1000)
@@ -261,6 +267,19 @@ def source_category_hints(source):
     return list(dict.fromkeys(v.strip() for v in values if isinstance(v, str) and v.strip()))
 
 
+def missing_stock_rows(rows, report, latest):
+    """按目标库存字段的正式校验错误筛选，每个 SKU 最多一次，保留已有手填值（包括零）。"""
+    eligible = []
+    for row in rows:
+        sku = row['platform_sku']
+        if row.get('target_stock') is not None or latest.get(sku, {}).get('status', 'unsubmitted') not in EDITABLE:
+            continue
+        result = report.get('rows', {}).get(sku, {})
+        if not result.get('diagnostic_only') and any(e.get('path') == 'target_stock' for e in result.get('errors', [])):
+            eligible.append(row)
+    return eligible
+
+
 # 将持久化草稿、校验、来源及平台结果整理为完整编辑器响应。
 def public_document(db, bid):
     row = db.execute('SELECT * FROM walmart_listing_documents WHERE batch_id=?', (bid,)).fetchone()
@@ -304,18 +323,22 @@ def public_document(db, bid):
     pool=dict(db.execute("SELECT count(*) AS total,COALESCE(sum(CASE WHEN source_sku='' AND (brand='' OR brand=?) THEN 1 ELSE 0 END),0) AS available FROM listing_real_identifiers",(p['brand'],)).fetchone())
     from .listing_price_review import reviews
     from .listing_variants import synchronize
-    groups=synchronize(db,json.loads(row['rows_json']),basis,row['version'],latest_results(db,bid))
+    rows = json.loads(row['rows_json'])
+    latest = latest_results(db, bid)
+    groups=synchronize(db,rows,basis,row['version'],latest)
+    if validation['current']:
+        validation['missing_stock_count'] = len(missing_stock_rows(rows, validation, latest))
     ca_bundle=cache_value(db,account,'ca_bundle') if market_of(account)=='CA' else None
     ca_info=({'version':ca_bundle['version'],'product_types':len(ca_bundle['specs']),
               'source':ca_bundle.get('source',{'kind':'store_import'})} if ca_bundle else None)
-    return dict(revision=row['revision'], version=row['version'], rows=json.loads(row['rows_json']),
+    return dict(revision=row['revision'], version=row['version'], rows=rows,
                 marketplace=market_of(account), currency='CAD' if market_of(account)=='CA' else 'USD',
                 canada_specs_ready=bool(ca_bundle) if market_of(account)=='CA' else True,
                 canada_specification=ca_info,
                 variant_groups=groups,
                 source_price_reviews=reviews(db,row),
                 basis=basis, validation=validation, labels=LABELS,
-                store=p['store'], brand=p['brand'], specs=cached_specs, requirements=requirements, updated_at=row['updated_at'], results=latest_results(db, bid),
+                store=p['store'], brand=p['brand'], specs=cached_specs, requirements=requirements, updated_at=row['updated_at'], results=latest,
                 attempts=attempts,identifier_pool=pool)
 
 
@@ -905,6 +928,31 @@ def publishing_routes(catalog):
                            (encoded(feedback),bid))
                 event(db,bid,request,'edit',{'revision':doc['revision']+1,'before':old,'after':rows,'rule_changes':rule_changes,'variant_rules':{g['listing_id']:g['rule_mappings'] for g in variant_groups}})
             return public_document(db,bid)
+
+    @router.post('/fill-missing-stock')
+    def fill_missing_stock(bid: str, data: FillMissingStock, request: Request):
+        """核对批次、草稿版本和审核结果，一次保存缺库存行并记录操作，返回待复核的新版本。"""
+        from .listing_prerequisites import validation_current
+        with catalog.connect() as db:
+            write_lock(db)
+            batch(db, bid)
+            doc = document(db, bid)
+            revision_check(doc, data.revision)
+            if db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')", (bid,)).fetchone():
+                raise HTTPException(409, '该批次正在采集或生成，请完成后再填充库存')
+            store_id = json.loads(doc['basis_json'])['store']['id']
+            report = json.loads(doc['validation_json'])
+            if report.get('id') != data.validation_id or not validation_current(db, doc, account(db, store_id), report):
+                raise HTTPException(409, '批次审核结果已变化，请重新审核后再填充库存')
+            rows = json.loads(doc['rows_json'])
+            eligible = missing_stock_rows(rows, report, latest_results(db, bid))
+            for row in eligible:
+                row['target_stock'] = data.quantity
+            if eligible:
+                db.execute('UPDATE walmart_listing_documents SET rows_json=?,revision=revision+1,validation_json=?,updated_at=? WHERE batch_id=?',
+                           (encoded(rows), '{}', now(), bid))
+                event(db, bid, request, 'fill_missing_stock', dict(quantity=data.quantity, skus=[r['platform_sku'] for r in eligible]))
+            return dict(updated=len(eligible), revision=doc['revision'] + int(bool(eligible)))
 
     # 在缺少可核实来源报价时保存本 SKU 的人工确认及价格依据。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/verify-source-price。

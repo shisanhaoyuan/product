@@ -21,6 +21,7 @@ def main():
              for n, status in [(1, 'draft'), (2, 'confirmed')]]
     generated, validated, deleted, cancel_requests = [], [], [], []
     jobs = {}
+    stock_writes = []
     source_count = 0
     errors = []
     queries = []
@@ -28,11 +29,12 @@ def main():
     # 组装指定批次的模拟草稿，供读取与校验动作复用。
     def document(bid, validation=False):
         valid = bid == 'batch-1'
-        return dict(revision=4, rows=[dict(platform_sku='SKU-' + bid)], labels={'color': '颜色'},
-                    validation=dict(current=True, rows={
+        needs_stock = validation and not valid and not stock_writes
+        return dict(revision=5 if stock_writes and not valid else 4, rows=[dict(platform_sku='SKU-' + bid)], labels={'color': '颜色'},
+                    validation=dict(current=True, id='v'*32, missing_stock_count=int(needs_stock), rows={
                         'SKU-' + bid: dict(valid=valid if validation else True,
                                           errors=[] if valid or not validation else [
-                                              dict(path='visible.color', message='请选择商品颜色')])}))
+                                              dict(path='visible.color', message='请选择商品颜色')] + ([dict(path='target_stock', message='库存缺失')] if needs_stock else []))}))
 
     # 按请求路径模拟批次接口响应并记录界面发出的实际操作。
     def handler(route):
@@ -72,6 +74,10 @@ def main():
                                      message='生成完成：1 个 SKU 可提交', report=dict(rows={}))
                     return route.fulfill(json={**jobs[bid], 'state': 'queued', 'message': '已加入生成队列'})
                 return route.fulfill(json=dict(ai={'configured': True}, job=jobs.get(bid)))
+            if path.endswith('/fill-missing-stock'):
+                assert bid == 'batch-2' and not stock_writes
+                stock_writes.append(route.request.post_data_json)
+                return route.fulfill(json=dict(updated=1, revision=5))
             if path.endswith('/validate'):
                 validated.append((bid, route.request.post_data_json))
                 return route.fulfill(json=document(bid, validation=True))
@@ -146,6 +152,11 @@ def main():
         expect(page.locator('.batch-preparation-state.review')).to_have_count(1)
         assert sorted(bid for bid, _ in validated) == ['batch-1', 'batch-2']
         assert all(payload == {'revision': 4} for _, payload in validated)
+        page.get_by_label('每个 SKU 的上架库存').fill('23')
+        page.get_by_role('button', name='一键补填库存（1 个 SKU）').click()
+        expect(page.get_by_text('已为 1 个 SKU 填写库存 23。', exact=False)).to_be_visible()
+        assert stock_writes == [dict(revision=4, validation_id='v'*32, quantity=23)]
+        assert validated[-1] == ('batch-2', {'revision':5})
         page.get_by_text('查看 1 项具体原因', exact=True).click()
         expect(page.get_by_text('SKU-batch-2 · 颜色：请选择商品颜色', exact=True)).to_be_visible()
         expect(page.get_by_role('button', name='取消批次', exact=True)).to_have_count(0)

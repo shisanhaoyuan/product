@@ -178,6 +178,7 @@ export interface ListingDocument {
     partner_id?: string;
     binding_revision?: number;
     valid_count?: number;
+    missing_stock_count?: number;
     current?: boolean;
     rows?: Record<string, { valid: boolean; errors: Issue[]; diagnostic_only?: boolean }>;
   };
@@ -332,6 +333,10 @@ export const publishingApi = {
   /** 按草稿版本校验当前选择的 SKU，返回更新后的文档和逐行结论。POST 请求，返回 ListingDocument。 */
   validate: (bid: string, revision: number, skus?: string[]) =>
     request<ListingDocument>(path(bid) + '/validate', body('POST', { revision, ...(skus ? { skus } : {}) })),
+  /** 按本次正式校验定位缺失库存，服务端按版本更新可编辑行。 */
+  fillMissingStock: (bid: string, revision: number, validationId: string, quantity: number) =>
+    request<{ updated: number; revision: number }>(path(bid) + '/fill-missing-stock',
+      body('POST', { revision, validation_id: validationId, quantity })),
   /** 提交本次选择及请求标识，返回可追踪的平台提交尝试。POST 请求，返回 Attempt。 */
   submit: (bid: string, doc: ListingDocument, skus: string[], key: string, retryAttemptId?: string) =>
     request<Attempt>(

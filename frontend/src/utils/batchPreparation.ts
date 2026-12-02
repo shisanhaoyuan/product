@@ -20,6 +20,7 @@ export interface BatchPreparationResult {
     | 'skipped';
   message: string;
   jobId?: string;
+  stockFill?: { count: number; revision: number; validationId: string };
   errors?: string[];
 }
 type Update = /* 回传单个批次更新的回调约定。 */ (result: BatchPreparationResult) => void;
@@ -44,7 +45,7 @@ function stopAfter(error: unknown) {
 }
 
 /** 统计一份刊登文档逐行校验的通过数及原因。 */
-function validationResult(id: string, doc: ListingDocument): BatchPreparationResult {
+export function validationResult(id: string, doc: ListingDocument): BatchPreparationResult {
   const entries = Object.entries(doc.validation.rows || {});
   const valid = entries.filter(/* 仅统计通过校验的结果。 */ ([, result]) => result.valid).length;
   const errors = entries.flatMap(/* 展开每行的校验错误供批次摘要显示。 */ ([sku, result]) =>
@@ -66,6 +67,9 @@ function validationResult(id: string, doc: ListingDocument): BatchPreparationRes
     id,
     state: complete ? 'complete' : 'review',
     message: `审核${complete ? '通过' : '未通过'}：${valid} / ${doc.rows.length} 个 SKU 通过`,
+    ...(doc.validation.current && doc.validation.id && doc.validation.missing_stock_count
+      ? {stockFill: {count: doc.validation.missing_stock_count, revision: doc.revision, validationId: doc.validation.id}}
+      : {}),
     errors: [...new Set(errors)],
   };
 }

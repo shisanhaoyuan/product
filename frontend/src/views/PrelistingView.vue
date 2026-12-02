@@ -19,6 +19,7 @@ import {
   forEachBatch,
   generationResult,
   runBatchPreparation,
+  validationResult,
 } from '../utils/batchPreparation';
 import type { BatchPreparationResult } from '../utils/batchPreparation';
 const route = useRoute();
@@ -158,6 +159,35 @@ async function prepareSelected(mode: 'generate' | 'validate') {
       bulkRunning.value = false;
       if (mode === 'generate') void pollPreparation();
     }
+  }
+}
+const fillingStock = ref(false);
+const stockQuantities = ref<Record<string, string | number>>({});
+
+/** 保存本批自定义库存后按新修订重新审核，单独反馈已保存但复核未完成的情况。 */
+async function fillMissingStock(result: BatchPreparationResult) {
+  const scope = result.stockFill;
+  const value = stockQuantities.value[result.id];
+  const quantity = Number(value);
+  if (!scope || bulkRunning.value || busy.value || value == null || value === '' ||
+      !Number.isInteger(quantity) || quantity < 0 || quantity > 999999999) return;
+  bulkRunning.value = true;
+  fillingStock.value = true;
+  let updated: number | undefined;
+  updatePreparation({ id: result.id, state: 'starting', message: '正在保存上架库存…' });
+  try {
+    const saved = await publishingApi.fillMissingStock(result.id, scope.revision, scope.validationId, quantity);
+    updated = saved.updated;
+    updatePreparation({ id: result.id, state: 'starting', message: '库存已保存，正在重新审核…' });
+    const doc = await publishingApi.validate(result.id, saved.revision);
+    const checked = validationResult(result.id, doc);
+    updatePreparation({ ...checked, message: `已为 ${updated} 个 SKU 填写库存 ${quantity}。${checked.message}` });
+  } catch (e) {
+    const message = updated === undefined ? '请重新审核本批次以确认当前库存。' : `已保存 ${updated} 个 SKU 的库存，请重新审核。`;
+    updatePreparation({ id: result.id, state: 'failed', message: message + errorMessage(e) });
+  } finally {
+    bulkRunning.value = false;
+    fillingStock.value = false;
   }
 }
 /** 切换指定批次是否在本次操作集合内。 */
@@ -512,7 +542,7 @@ onBeforeUnmount(() => {
           }}
           个已结束</span
         >
-        <button v-if="bulkRunning" class="btn small" @click="preparationController?.abort()">
+        <button v-if="bulkRunning && !fillingStock" class="btn small" @click="preparationController?.abort()">
           停止后续操作
         </button>
       </div>
@@ -534,6 +564,13 @@ onBeforeUnmount(() => {
           preparationLabels[result.state]
         }}</span>
         <p>{{ result.message }}</p>
+        <form v-if="canEdit && result.stockFill" class="stock-fill" @submit.prevent="fillMissingStock(result)">
+          <label>每个 SKU 的上架库存
+            <input v-model="stockQuantities[result.id]" type="number" min="0" max="999999999" step="1" required
+              :disabled="bulkRunning || busy" placeholder="输入数量" />
+          </label>
+          <button type="submit" class="btn small" :disabled="bulkRunning || busy">一键补填库存（{{ result.stockFill.count }} 个 SKU）</button>
+        </form>
         <details v-if="result.errors?.length">
           <summary>查看 {{ result.errors.length }} 项具体原因</summary>
           <ul>
@@ -638,6 +675,9 @@ onBeforeUnmount(() => {
   </dialog>
 </template>
 <style scoped>
+.stock-fill { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; grid-column: 1 / -1; }
+.stock-fill input { width: 7em; margin-left: 4px; }
+
 .sku-check-status { display: block; }
 @media (max-width: 800px) {
   .page-heading {

@@ -876,3 +876,39 @@ def test_batch_list_reads_saved_json_with_nul_in_product_copy(publishing):
             result = db.execute(f"SELECT ({stored_jsonb('body')})->>'text' FROM (SELECT ?::text AS body) s",
                                 (encoded({'text': '|'.join(texts)}),)).fetchone()
             assert result[0] == '|'.join(texts).replace(chr(0), '�')
+
+
+@pytest.mark.parametrize('existing,quantity', [(None, 27), (0, 7), (12, 0)])
+def test_fill_missing_stock_from_review(publishing, existing, quantity):
+    """历史批次补库存后可复核，保留手填值及其他错误，旧审核不能重放。"""
+    c, catalog, _, _, b, base, remote = publishing
+    doc = ready(publishing)
+    bid = b['id']
+    with catalog.connect() as db:
+        basis = doc['basis']
+        for item in basis['items']:
+            for variant in item['variants']:
+                variant['stock'] = None
+        rows = doc['rows']
+        if existing is not None:
+            rows[1]['target_stock'] = existing
+        rows[0]['orderable'].pop('ShippingWeight')
+        db.execute("UPDATE walmart_listing_documents SET basis_json=?,rows_json=?,validation_json='{}',revision=revision+1 WHERE batch_id=?",
+                   (encoded(basis), encoded(rows), bid))
+    checked = c.post(base+'/validate', json={'revision':doc['revision']+1}).json()
+    n = 2 if existing is None else 1
+    assert checked['validation']['missing_stock_count'] == n
+    payload = dict(revision=checked['revision'], validation_id=checked['validation']['id'], quantity=quantity)
+    endpoint = base+'/fill-missing-stock'
+    for invalid in (-1, 0.5, True, 1000000000):
+        assert c.post(endpoint, json=payload | {'quantity':invalid}).status_code == 422
+    assert c.post(endpoint, json=payload | {'validation_id':'0'*32}).status_code == 409
+    saved = c.post(endpoint, json=payload)
+    assert saved.status_code == 200 and saved.json()['updated'] == n
+    assert c.post(endpoint, json=payload).status_code == 409
+    final = c.post(base+'/validate', json={'revision':saved.json()['revision']}).json()
+    assert [r['target_stock'] for r in final['rows']] == [quantity, quantity if existing is None else existing]
+    assert final['validation']['missing_stock_count'] == 0
+    diagnostics = final['validation']['rows']
+    assert all(e['path'] != 'target_stock' for r in diagnostics.values() for e in r['errors'])
+    assert not diagnostics[rows[0]['platform_sku']]['valid'] and not remote.posts
