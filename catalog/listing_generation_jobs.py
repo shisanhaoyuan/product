@@ -1,3 +1,5 @@
+# 批次状态保存在数据库，SKU 的生成工作在线程池执行。
+# 运营的批次上限与单个密钥的请求上限分别计算。
 """Durable preparation jobs. Never call submit/stock APIs or hold a DB lock during AI."""
 import copy
 import json
@@ -40,6 +42,7 @@ _INFLIGHT = set()
 logger = logging.getLogger(__name__)
 
 
+# 执行已调度的生成任务，结束时释放进程内占用，关闭中的库在最后一项退出后回收。
 def _scheduled(catalog, publisher, jid, ai):
     try:
         if not getattr(catalog, '_closing', False):
@@ -53,6 +56,7 @@ def _scheduled(catalog, publisher, jid, ai):
             catalog.close()
 
 
+# 阻止此库再派发新任务，等待仍在使用连接的线程退出后关闭连接池。
 def stop_generation(catalog):
     with _DISPATCH_LOCK:
         catalog._closing = True
@@ -61,6 +65,7 @@ def stop_generation(catalog):
         catalog.close()
 
 
+# 对数据库中的任务尝试派发一次，执行器满时保留持久化排队状态。
 def schedule_job(catalog, publisher, jid, ai):
     """The DB is the queue. A full executor leaves the durable job queued."""
     key = (str(catalog.path), jid)
@@ -78,6 +83,7 @@ def schedule_job(catalog, publisher, jid, ai):
     return True
 
 
+# 恢复超时任务的状态，并按运营与入队顺序尝试派发可运行批次。
 def dispatch_queued(catalog, publisher):
     if not ListingAISettings().configured:
         return
@@ -101,6 +107,7 @@ def dispatch_queued(catalog, publisher):
             break
 
 
+# 后台循环检查持久化队列，应用关闭时响应取消并停止新一轮调度。
 async def serve_generation(app):
     while True:
         try:
@@ -113,6 +120,7 @@ async def serve_generation(app):
         await asyncio.sleep(2)
 
 
+# 建立生成任务、前置条件及恢复所需的数据结构。
 def initialize(db):
     db.execute('''CREATE TABLE IF NOT EXISTS listing_generation_jobs(
         id TEXT PRIMARY KEY,batch_id TEXT NOT NULL REFERENCES prelisting_batches(id),
@@ -126,6 +134,7 @@ def initialize(db):
     initialize_preparation(db)
 
 
+# 从任务记录生成可展示的状态、行级报告及进度信息。
 def public_job(row, db=None):
     if not row:
         return None
@@ -145,6 +154,7 @@ def public_job(row, db=None):
         'report':report}
 
 
+# 按批次定位最近的生成任务，供刷新、重进或恢复页面使用。
 def latest(db, bid):
     row = db.execute('SELECT * FROM listing_generation_jobs WHERE batch_id=? ORDER BY started_at DESC,id DESC LIMIT 1', (bid,)).fetchone()
     # 升级前等待浏览器的任务携带旧的全量采集清单。已写入的回执仍留在商品库，重新生成时按行复用。
@@ -159,6 +169,7 @@ def latest(db, bid):
     return row
 
 
+# 冻结本次批次版本、来源与操作者，建立待采集或可排队的持久化任务。
 def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, source_mode='shared'):
     ai = ai or ListingAIClient()
     with catalog.connect() as db:
@@ -239,6 +250,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
     return public_job(row)
 
 
+# 根据设置判断是否自动准备新建批次，并复用已有任务身份。
 def auto_start(catalog, publisher, bid, actor_id=None):
     try:
         if ListingAISettings().configured:
@@ -248,6 +260,8 @@ def auto_start(catalog, publisher, bid, actor_id=None):
         return
 
 
+# 保存前再次核对任务所依赖的草稿与来源，生成期间的人工修改会使旧结果失效。
+# 核对草稿版本、店铺绑定和来源快照，使旧生成结果不能覆盖人工变更。
 def checked_context(db, job, check_sources=True):
     active = db.execute('SELECT state FROM listing_generation_jobs WHERE id=?', (job['id'],)).fetchone()
     if not active or active['state'] not in ('queued','running','awaiting_sources'):
@@ -271,24 +285,29 @@ def checked_context(db, job, check_sources=True):
 
 
 class SerializedRemote:
+    # 为共用的远端客户端建立串行访问保护，允许各 SKU 的其他步骤并行。
     def __init__(self, remote):
         self.remote, self.lock = remote, threading.RLock()
 
+    # 将底层远端方法包装为受锁保护的调用，减少共享客户端的状态竞争。
     def __getattr__(self, name):
         target=getattr(self.remote,name)
         if not callable(target):
             return target
+        # 在共享客户端锁内执行目标远端方法，并把结果或异常传回当前线程。
         def invoke(*args, **kwargs):
             with self.lock:
                 return target(*args, **kwargs)
         return invoke
 
 
+# 领取一个可执行批次，协调逐 SKU 的采集、生成、修复、校验及事务写回。
 def run_job(catalog, publisher, jid, ai):
     report = {}
     job_lock = threading.RLock()
     stopped = threading.Event()
 
+    # 在每次重新取得草稿前检查停止信号和当前任务上下文。
     def guarded_context(db, active_job):
         if stopped.is_set() or getattr(catalog, '_closing', False):
             raise ListingAIError('生成已停止，已保存资料保留')
@@ -306,6 +325,8 @@ def run_job(catalog, publisher, jid, ai):
                 return  # Leave this user's next batch queued; other operators may run.
             oldest = db.execute("SELECT id FROM listing_generation_jobs WHERE state='queued' AND " + condition +
                                 ' ORDER BY started_at,id LIMIT 1', params).fetchone()
+            # 每位运营的批次按入队顺序开始。
+            # 达到批次上限的运营稍后重试，不会因此占住其他运营的配额。
             if oldest[0] != jid:
                 return  # A newly submitted batch cannot jump this user's queue.
             job=dict(row);report=json.loads(job['report_json'])
@@ -325,6 +346,7 @@ def run_job(catalog, publisher, jid, ai):
             from .listing_variants import context
             family_history=context(db,rows,basis,stored['version'])['history']
 
+        # 把指定 SKU 的阶段、消息及报告写入当前任务，使进度可跨页面恢复。
         def progress(sku,stage,message,entry=None):
             if getattr(catalog, '_closing', False):
                 raise ListingAIError('服务正在重启，已保存资料保留，请重新生成未完成项')
@@ -338,6 +360,8 @@ def run_job(catalog, publisher, jid, ai):
                     db.execute('UPDATE listing_generation_jobs SET report_json=?,message=?,updated_at=? WHERE id=?',
                         (encoded(report),message,int(time.time()),jid))
 
+        # 在锁内重读最新草稿，仅替换目标 SKU 并递增版本，写完回读以检验一致性。
+        # 对照原行保护人工库存、售价、真实编码和豁免。落库前再次读取平台状态，已开始提交的行必须停止写入。
         def save_row(updated, expected_identity, entry):
             with job_lock:
                 sku=updated['platform_sku']
@@ -366,6 +390,7 @@ def run_job(catalog, publisher, jid, ai):
                             fields['visible.productName']=dict(kind='user_rule',
                                 value=change['after'],previous_value=change['before'],refs=[],reason='用户指定：目标品牌置于标题开头，移除已识别品牌')
                         fields.update(change['origin_rule'])
+                    # 锁内重新读取整份草稿，只替换本工作线程负责的行，避免较慢的 SKU 把其他线程已保存的结果覆盖。
                     live_rows=json.loads(stored['rows_json'])
                     for n,value in enumerate(live_rows):
                         if value['platform_sku']==sku:
@@ -405,8 +430,11 @@ def run_job(catalog, publisher, jid, ai):
                 cache_put(db,bound,'taxonomy',types);cache_put(db,bound,'nodes',nodes)
             by_sku={v['platform_sku']:(i,v) for i in basis['items'] for v in i['variants']}
             family_types={}
+            # 类目按父商品协调。
+            # 两个子项可并行生成属性，但首次确定共享类目时需要在同族内同步。
             family_locks={r['listing_id']:threading.Lock() for r in rows}
             metadata_lock=threading.Lock()
+            # 取本行独立副本执行生成，按家族协调类目，并依当前可编辑状态决定是否写回。
             def process_row(original):
                 sku=original['platform_sku']
                 with job_lock:
@@ -414,6 +442,7 @@ def run_job(catalog, publisher, jid, ai):
                         return
                     entry=copy.deepcopy(report['rows'].get(sku,dict(state='running',issues=[],fields={},rounds=[])))
 
+                # 将当前线程的 SKU 与阶段绑定后上报进度，避免进度记在其他行。
                 def row_progress(stage,message):
                     progress(sku,stage,message,entry)
 
@@ -425,6 +454,8 @@ def run_job(catalog, publisher, jid, ai):
                     row_progress('skipped','已有提交结果，保留并跳过')
                     return
                 row_progress('collecting',f'正在补全 {sku} 的同 SKU 来源')
+                # 每个工作线程独占本行和来源的副本。
+                # 模型调用期间其他 SKU 可以独立修改自己的字段。
                 item,variant=copy.deepcopy(by_sku[sku]);updated=copy.deepcopy(original)
                 provenance={}
                 for path,evidence in report.get('previous_fields',{}).get(sku,{}).items():
@@ -507,6 +538,7 @@ def run_job(catalog, publisher, jid, ai):
                     if decision['kind']!='existing' or 'product_type' not in provenance:
                         provenance['product_type']=decision | {'value':pt}
                     with job_lock:
+                        # 在执行前置资源写入时重新核对本任务的草稿和归属。
                         apply_prerequisites(catalog,bound,updated,item,nodes,remote,provenance,lambda db:guarded_context(db,job))
                     expected_identity=copy.deepcopy(updated['identification'])
                     if not updated['fulfillment_center_id'] and len(nodes)==1:
@@ -581,6 +613,7 @@ def run_job(catalog, publisher, jid, ai):
                     'needs_review') if entry['issues'] else 'validating'
                 save_row(updated,expected_identity,entry)
 
+            # 每当一个 SKU 返回就补入下一项，慢商品不会阻止同批其他商品完成。
             remaining=iter(rows)
             pending=set()
             try:
@@ -596,6 +629,7 @@ def run_job(catalog, publisher, jid, ai):
                             write_lock(db);guarded_context(db,job)
                             db.execute('UPDATE listing_generation_jobs SET updated_at=? WHERE id=?',(int(time.time()),jid))
                     for future in done:
+                        # 在协调线程取出结果，让工作线程的异常进入批次的失败处理。
                         future.result()
                     for _ in done:
                         original=next(remaining,None)
@@ -659,15 +693,20 @@ def run_job(catalog, publisher, jid, ai):
                 (message,encoded(report),int(time.time()),jid))
 
 
+# 注册本批次生成状态、显式启动和采集交接的接口。
 def generation_routes(catalog, publisher):
     router = APIRouter(prefix='/api/prelisting/batches/{bid}/walmart/generation')
 
+    # 返回此批次最近生成任务与 AI 配置摘要，供界面判断应继续采集还是轮询。
+    # HTTP 接口 GET /api/prelisting/batches/{bid}/walmart/generation。
     @router.get('')
     def read(bid: str):
         with catalog.connect() as db:
             write_lock(db);batch(db,bid)
             return dict(job=public_job(latest(db,bid),db),ai=ListingAISettings().public())
 
+    # 为指定批次和操作人创建或恢复生成，返回可轮询的任务状态。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/generation。
     @router.post('')
     def start(bid: str,request: Request):
         # Re-read app.state so tests and provider adapters can inject their client.
@@ -676,11 +715,16 @@ def generation_routes(catalog, publisher):
 
     from .listing_shared_collection import SourceReceipts, resume_sources
 
+    # 用当前批次、任务和逐 SKU 采集回执验证本轮结果，成功后继续排队生成。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/generation/{jid}/sources。
     @router.post('/{jid}/sources')
     def resume(bid: str, jid: str, data: SourceReceipts, request: Request):
         return resume_sources(catalog,request.app.state.walmart_publisher,bid,jid,data.captures,
                               getattr(request.state,'user',{}).get('id'))
 
+    # 终止尚在等待来源采集的任务并更新状态，已经写好的资料仍可查看。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/generation/{jid}/cancel-sources。
+    # 显式错误：409 该采集任务不属于当前批次或操作者；409 任务已进入生成阶段，请刷新查看进度。
     @router.post('/{jid}/cancel-sources')
     def cancel_sources(bid: str, jid: str, request: Request):
         with catalog.connect() as db:

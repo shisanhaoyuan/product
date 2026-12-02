@@ -1,3 +1,4 @@
+# 以单个 SKU 的失败、重试与部分提交推进审核队列，检验尚未提交的行与结果未知的行仍可区分。
 """Queue is a read projection; polling cannot submit feeds or change inventory."""
 import json
 import pytest
@@ -11,12 +12,14 @@ from test_walmart_accounts import vault
 from test_auth import team, login, ORIGIN, PASSWORD
 
 
+# 查询审核列表并取得可断言的分页结果。
 def queue(c, **params):
     response=c.get('/api/walmart-review',params=params)
     assert response.status_code==200,response.text
     return response.json()
 
 
+# 在隔离库中构造特定的提交和平台反馈状态。
 def outcome(catalog,aid,status,**extra):
     with catalog.connect() as db:
         a=db.execute('SELECT rows_json FROM walmart_listing_attempts WHERE id=?',(aid,)).fetchone()
@@ -24,6 +27,7 @@ def outcome(catalog,aid,status,**extra):
         db.execute('UPDATE walmart_listing_attempts SET results_json=? WHERE id=?',(encoded(results),aid))
 
 
+# 提交进入审核队列，失败后回到可重试状态。
 def test_submission_moves_to_review_failure_returns_retry_moves_back(publishing):
     c,catalog,_,_,b,base,remote=publishing
     assert queue(c)['total']==0
@@ -48,6 +52,7 @@ def test_submission_moves_to_review_failure_returns_retry_moves_back(publishing)
     assert c.get('/api/prelisting/batches').json()['total']==0
 
 
+# 部分提交保留未选任务，未知结果不得标成失败。
 def test_partial_submission_keeps_unsubmitted_work_and_unknown_is_not_failure(publishing):
     c,catalog,_,_,b,base,remote=publishing
     doc=ready(publishing);a=send(publishing,doc,skus=[doc['rows'][0]['platform_sku']])
@@ -59,6 +64,7 @@ def test_partial_submission_keeps_unsubmitted_work_and_unknown_is_not_failure(pu
     assert queue(c,status='unknown')['total']==1
 
 
+# 审核图按真实提交 SKU 匹配并保留历史。
 def test_review_images_match_submitted_skus_and_preserve_history(publishing):
     c,catalog,_,_,b,base,remote=publishing
     attempt=send(publishing,ready(publishing))
@@ -85,6 +91,7 @@ def test_review_images_match_submitted_skus_and_preserve_history(publishing):
     assert all(r['image_url']=='' for r in queue(c,history=True)['items'] if r['attempt_id']==attempt['id'])
 
 
+# 列表筛选、分页和绑定隔离均只读本地状态。
 def test_filters_pagination_binding_scopes_and_read_does_not_contact_platform(publishing):
     c,catalog,_,_,b,base,remote=publishing
     doc=ready(publishing);a=send(publishing,doc)
@@ -109,6 +116,7 @@ def test_filters_pagination_binding_scopes_and_read_does_not_contact_platform(pu
     assert len(remote.posts)==1
 
 
+# 查询结果和查询失败都应保留原提交回执。
 def test_readonly_poll_and_failed_poll_preserve_original_results(publishing):
     c,catalog,_,_,b,base,remote=publishing
     a=send(publishing,ready(publishing));before=catalog.export()
@@ -123,6 +131,7 @@ def test_readonly_poll_and_failed_poll_preserve_original_results(publishing):
     assert c.post('/api/walmart-review/attempts/missing/refresh').status_code==404
 
 
+# 已保存的系统问题可回到预上架处理且不发起写入。
 def test_saved_system_problem_returns_to_prelisting_without_remote_write(publishing):
     c,catalog,_,_,b,base,remote=publishing
     a=send(publishing,ready(publishing))
@@ -138,6 +147,7 @@ def test_saved_system_problem_returns_to_prelisting_without_remote_write(publish
     assert len(remote.calls)==before and len(remote.posts)==1
 
 
+# 只读用户可看审核结果，仅管理员可请求平台刷新。
 def test_viewer_read_and_admin_only_polling(publishing,monkeypatch):
     c,catalog,_,_,b,base,remote=publishing
     a=send(publishing,ready(publishing))
@@ -151,6 +161,7 @@ def test_viewer_read_and_admin_only_polling(publishing,monkeypatch):
     assert response.status_code==403
 
 
+# 混合结果只解除失败项的锁定，成功项不被解锁。
 def test_mixed_results_return_only_failed_count_without_unlocking_success(publishing):
     c,catalog,_,_,b,base,remote=publishing
     a=send(publishing,ready(publishing))
@@ -170,6 +181,8 @@ def test_mixed_results_return_only_failed_count_without_unlocking_success(publis
     assert len(remote.posts)==1
 
 
+# 同号商品可以属于两个店铺，按 SKU 单独去重会隐藏其中一个店铺的实际处理结果。
+# 同 SKU 跨店展示独立，搜索串按字面匹配。
 def test_same_sku_across_stores_never_collapses_and_search_is_literal(publishing):
     c,catalog,_,_,b,base,remote=publishing
     a=send(publishing,ready(publishing))
@@ -185,6 +198,7 @@ def test_same_sku_across_stores_never_collapses_and_search_is_literal(publishing
     assert 'payload_json' not in str(queue(c)) and 'encrypted_credentials' not in str(queue(c))
 
 
+# 过期库存提示不能遮盖平台发布状态。
 @pytest.mark.parametrize('published', ['PUBLISHED', 'UNPUBLISHED', 'STAGE'])
 def test_stale_stock_does_not_hide_platform_status(publishing, published):
     import httpx
@@ -197,6 +211,7 @@ def test_stale_stock_does_not_hide_platform_status(publishing, published):
             value=json.loads(record['data_json']);value['observed_at']='2020-01-01T00:00:00+00:00'
             db.execute('UPDATE listings SET data_json=? WHERE id=?',(json.dumps(value),record['id']))
     original=remote.handler
+    # 模拟远端查询返回新状态以检验旧库存提示的优先级。
     def handler(request):
         if request.url.path.startswith('/v3/items/') and request.url.path != '/v3/items/spec':
             sku=request.url.path.split('/')[-1]
@@ -222,6 +237,7 @@ def test_stale_stock_does_not_hide_platform_status(publishing, published):
     assert all(r['stock_verified'] for r in queue(c)['items'])
 
 
+# 预上架搜索也包含已准备的草稿字段。
 def test_prelisting_search_includes_prepared_document_fields(publishing):
     c, catalog, _, _, batch, _, _ = publishing
     doc = ready(publishing)

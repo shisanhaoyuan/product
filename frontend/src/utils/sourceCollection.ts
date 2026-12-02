@@ -1,3 +1,5 @@
+// 按来源、商品和变体组织采集目标，已取得报价或图库的项目可跳过。
+// 异常须区分失败和结果未确定。
 import { catalogApi, type GenerationCapture } from '../api/client';
 import type { PrelistingPreview } from '../api/types';
 import { errorMessage } from './display';
@@ -5,6 +7,7 @@ import { captureInBrowser } from './browserCapture';
 import { claimAutomaticCollection } from './automaticCollection';
 
 const browserPreferenceKey = 'jiwu-source-browser-v2';
+/** 读取员工对本机采集的偏好，以供选择采集执行方式。 */
 export function prefersLocalSourceBrowser() {
   try {
     return localStorage.getItem(browserPreferenceKey) !== 'no';
@@ -12,6 +15,7 @@ export function prefersLocalSourceBrowser() {
     return true;
   }
 }
+/** 保存本次对本机采集方式所作的选择。 */
 export function preferLocalSourceBrowser(value: boolean) {
   try {
     localStorage.setItem(browserPreferenceKey, value ? 'yes' : 'no');
@@ -19,6 +23,7 @@ export function preferLocalSourceBrowser(value: boolean) {
     /* Optional preference. */
   }
 }
+/** 在员工浏览器中抓取指定商品来源，并将结果交给当前档案接口。 */
 export async function collectSourceInBrowser(
   listingId: string,
   sku: string | undefined,
@@ -51,6 +56,9 @@ export async function collectSourceInBrowser(
   return result;
 }
 
+// 网络异常可能发生在后端已经保存采集结果之后。
+// 标记这种情况可让调用方先核对，避免重复采集。
+/** 识别响应丢失或网关错误等结果不确定情况，防止重复采集已保存页面。 */
 function captureOutcomeUnknown(error: unknown) {
   return (
     error instanceof TypeError ||
@@ -60,11 +68,12 @@ function captureOutcomeUnknown(error: unknown) {
 const interruptedMessage =
   '本轮后续采集已暂停：上一条请求结果未知，后台可能仍在处理。请稍后查看记录，避免连续重试。';
 
+/** 按当前模式为指定商品或子 SKU 采集来源，接受取消及人工处理通知。 */
 export async function collectSource(
   listingId: string,
   sku: string | undefined,
   signal: AbortSignal,
-  onVerification: () => void = () => {},
+  onVerification: /* 等待人工处理时向上层界面发出状态通知。 */ () => void = /* 调用方未提供时忽略进度通知。 */ () => {},
   asin?: string,
   job?: GenerationCapture,
 ) {
@@ -78,7 +87,7 @@ export async function collectSource(
     result.asin &&
     (result.wraith_test?.status === 'location_unverified' ||
       result.wraith_test?.location_verified === false ||
-      result.issues?.some((issue) => issue.includes('配送地区')))
+      result.issues?.some(/* 识别报告中配送地区不符的提示。 */ (issue) => issue.includes('配送地区')))
   ) {
     onVerification();
     return collectSourceInBrowser(listingId, sku, result.asin, signal, false, job);
@@ -94,10 +103,11 @@ export async function collectSource(
   return result;
 }
 
+/** 仅为符合条件且缺少价格的来源项执行补采，汇总成功与具体错误。 */
 export async function collectMissingPrices(
   preview: PrelistingPreview,
   signal: AbortSignal,
-  progress: (message: string) => void,
+  progress: /* 向列表或编辑器反馈补采当前进行到的项目。 */ (message: string) => void,
 ) {
   const errors: string[] = [];
   const seen = new Set<string>();
@@ -115,6 +125,7 @@ export async function collectMissingPrices(
           item.listing_id,
           variant.capture_sku || undefined,
           signal,
+          // 反馈本子项设置配送邮编的人工操作。
           () => progress(`${variant.sku} 需要浏览器协助；如已打开 Amazon，请设置当前站点配送邮编…`),
           variant.asin,
         );
@@ -131,6 +142,7 @@ export async function collectMissingPrices(
   return { attempted: seen.size, errors };
 }
 
+/** 检查来源记录是否已有本轮可用的报价信息。 */
 export function hasCapturedPrice(
   record: import('../api/types').SourceCapture | null,
   asin: string,
@@ -151,17 +163,19 @@ export function hasCapturedPrice(
   );
 }
 
+/** 核对当前记录是否已有可复用的采集图片结果。 */
 export function hasCollectedImages(record: import('../api/types').SourceCapture | null) {
   return !!record?.image_collection?.images.length;
 }
 
+/** 对一件商品的采集目标逐项处理并回传最新记录。 */
 export async function collectProductSources(
   listingId: string,
   targets: { sku?: string; asin: string }[],
   signal: AbortSignal,
   missingOnly: boolean,
-  progress: (message: string) => void,
-  onRecord: (sku: string | undefined, record: import('../api/types').SourceCapture) => void,
+  progress: /* 向调用方更新当前商品的来源采集阶段。 */ (message: string) => void,
+  onRecord: /* 让调用方采用刚保存的来源记录并更新档案。 */ (sku: string | undefined, record: import('../api/types').SourceCapture) => void,
 ) {
   const errors: string[] = [];
   const seen = new Set<string>();
@@ -196,6 +210,7 @@ export async function collectProductSources(
         listingId,
         target.sku,
         signal,
+        // 等待浏览器时展示商品身份及站点邮编说明。
         () =>
           progress(`${label} 等待浏览器协助：请在 Amazon 设置当前站点配送邮编，完成后自动继续…`),
         target.asin,
@@ -221,10 +236,11 @@ export async function collectProductSources(
 }
 
 // Both catalog and filling use collectSource, including its remembered browser and manual handoff.
+/** 按刊登任务目标逐个采集来源，按平台 SKU 返回回执 ID 供恢复生成。 */
 export async function collectListingSources(
   targets: { platform_sku: string; listing_id: string; sku: string; asin: string }[],
   signal: AbortSignal,
-  progress: (message: string) => void,
+  progress: /* 将逐 SKU 的当前采集情况反馈给任务界面。 */ (message: string) => void,
   foregroundFirst = false,
   jobId?: string,
   onCollected?: /* 通知界面某目标已取得回执，供去重后的采集进度同步。 */ (sku: string) => void,
@@ -258,6 +274,7 @@ export async function collectListingSources(
             target.listing_id,
             target.sku || undefined,
             signal,
+            // 向生成流程反馈暂停等待本地邮编设置。
             () =>
               progress(
                 '等待浏览器设置：请在打开的 Amazon 网页设置当前站点配送邮编，完成后自动继续',

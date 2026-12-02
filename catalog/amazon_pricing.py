@@ -1,3 +1,5 @@
+# 先确定该商品可用的参考价或普通售价，再据此计算预上架价格。
+# 来源价格和目标售价分别保存。
 """Amazon prelisting uses the captured reference price or verified ordinary offer."""
 from .amazon_markets import source_market, market_config, location_matches
 import json
@@ -5,11 +7,13 @@ import re
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 
 
+# 将来源计价基数乘倍率，向下取整后加 0.99 作为自动售价。
 def selling_price(basis, multiplier):
     """Automatic Amazon prices keep the multiplied dollar part and end in .99."""
     return (basis * multiplier).to_integral_value(rounding=ROUND_FLOOR) + Decimal('.99')
 
 
+# 没有可用划线价时，检查观察到的普通售价是否来自可确定的商品报价。
 def regular_price_basis(facts):
     """No usable reference: retain the uniquely captured ordinary item price."""
     return (facts.get('original_price') in (None, '') and facts.get('currency') in ('USD','CAD')
@@ -19,10 +23,6 @@ def regular_price_basis(facts):
             and facts.get('offer_scope', '').startswith(('main_offer', 'sellers_on_amazon_list:')))
 
 
-def price_plan(db, listing_id, product, variant, multiplier):
-    from .prelisting import money
-    market=source_market(product['source'])
-    config=market_config(market)
 # 定价和资料生成使用相同的 ASIN/子 SKU 范围。仅唯一对应父 ASIN 的子项能复用父级回执。
 def latest_capture(db, listing_id, product, variant):
     asin = variant.get('asin')
@@ -37,6 +37,10 @@ def latest_capture(db, listing_id, product, variant):
 
 
 # 按变体身份读取最近报价，返回计价依据、目标售价及缺价或需补采的原因。
+def price_plan(db, listing_id, product, variant, multiplier):
+    from .prelisting import money
+    market=source_market(product['source'])
+    config=market_config(market)
     asin = variant.get('asin')
     child = bool(product.get('variants'))
     sku = variant['sku'] if child else ''
@@ -58,6 +62,7 @@ def latest_capture(db, listing_id, product, variant):
             result['source_price'] = f"{money(facts.get('price')):.2f}"
         except (ValueError, InvalidOperation):
             pass
+        # 使用现价作为依据时保留独立的价格来源标识，以便运营区分确有划线价与仅取得当前售价。
         ordinary = regular_price_basis(facts)
         if facts.get('original_price') in (None, '') and not ordinary:
             raise ValueError('缺少来源采集原价，请采集卖家与报价后重新计算')

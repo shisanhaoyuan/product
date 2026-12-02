@@ -1,3 +1,5 @@
+# 预上架先冻结所选来源及子变体，后续确认可核对版本。
+# 批次计划和平台的实际提交各有单独的记录。
 """Reviewable listing plans. No publisher or external side effects live here."""
 import hashlib
 import json
@@ -25,14 +27,17 @@ SCREENSHOT_STORES = [
 ]
 
 
+# 按稳定键序序列化计划数据，供哈希、保存与回执比较。
 def encoded(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 
+# 对计划的规范 JSON 求摘要，用来识别预览后内容是否变化。
 def fingerprint(value):
     return hashlib.sha256(encoded(value).encode()).hexdigest()
 
 
+# 初始化预上架批次、占用关系及已有版本的兼容数据。
 def initialize(db):
     if not is_postgres(db):
         db.executescript('''
@@ -69,23 +74,28 @@ def initialize(db):
     db.execute('INSERT INTO migrations VALUES(20) ON CONFLICT DO NOTHING')
 
 
+# 预上架写入模型的公共边界，拒绝未声明的请求字段。
 class StrictInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
 
+# 在建立或维护店铺时接收并规范化店铺 SKU 编码。
 class StoreCodeInput(StrictInput):
     sku_code: str | None = Field(default=None, pattern=r'^[A-Z0-9]{2}$')
 
+    # 规范店铺代码为大写并去除首尾空格。
     @field_validator('sku_code', mode='before')
     @classmethod
     def normalize_code(cls, value):
         return value.strip().upper() if isinstance(value, str) else value
 
 
+# 新建本地店铺时接收店名、平台显示名和可选 SKU 店铺编码。
 class StoreInput(StoreCodeInput):
     name: str = Field(min_length=1, max_length=100)
     marketplace_name: str = Field(default='', max_length=100)
 
+    # 按输入字段清理店铺名称或代码，保留允许的取值。
     @field_validator('name', 'marketplace_name')
     @classmethod
     def clean(cls, value, info):
@@ -95,9 +105,11 @@ class StoreInput(StoreCodeInput):
         return value
 
 
+# 对已存在的目标店铺作部分更新，要求至少传入一项修改。
 class StoreState(StoreCodeInput):
     active: bool | None = None
 
+    # 验证一次店铺更新至少提供了合理的改动。
     @model_validator(mode='after')
     def changes(self):
         if not self.model_fields_set or ('active' in self.model_fields_set and self.active is None):
@@ -105,6 +117,7 @@ class StoreState(StoreCodeInput):
         return self
 
 
+# 定义按筛选条件选取商品时使用的来源、价库及其他查询范围。
 class Filters(StrictInput, ProductRanges):
     source: Literal['', 'Amazon', 'Amazon_CA', 'GigaB2B', 'GigaB2B_CA', 'Saleyee'] = ''
     deduplicate: bool = False
@@ -117,6 +130,7 @@ class Filters(StrictInput, ProductRanges):
     return_address: str = Field(default='', pattern='^([a-f0-9]{64})?$')
     multi: str = Field(default='', max_length=30000)
 
+    # 校验并归一化批量筛选的多选参数。
     @field_validator('multi')
     @classmethod
     def valid_multi(cls, value):
@@ -134,6 +148,7 @@ class Filters(StrictInput, ProductRanges):
 
     _identifiers = field_validator('identifiers')(normalize_identifiers)
 
+    # 校验上架次数区间的上下边界关系。
     @model_validator(mode='after')
     def listing_count_range(self):
         if self.listing_count_min is not None and self.listing_count_max is not None and self.listing_count_min > self.listing_count_max:
@@ -141,10 +156,12 @@ class Filters(StrictInput, ProductRanges):
         return self
 
 
+# 限定预上架选品范围，可按实际商品标识或列表筛选条件选择。
 class SelectionInput(StrictInput):
     listing_ids: list[str] | None = Field(default=None, min_length=1, max_length=500)
     filters: Filters | None = None
 
+    # 检查商品 ID 与筛选范围的选择关系，避免选集不明确。
     @model_validator(mode='after')
     def selection(self):
         if (self.listing_ids is None) == (self.filters is None):
@@ -154,6 +171,7 @@ class SelectionInput(StrictInput):
         return self
 
 
+# 生成预览所需的店铺、选品范围、品牌、定价与模板设置。
 class PlanInput(StrictInput):
     listing_ids: list[str] | None = Field(default=None, min_length=1, max_length=500)
     variant_skus: dict[str, list[str]] | None = None
@@ -163,6 +181,7 @@ class PlanInput(StrictInput):
     multiplier: Decimal = Field(gt=0, le=100, max_digits=8, decimal_places=4)
     template_batches: dict[str, str] = Field(default_factory=dict, max_length=500)
 
+    # 清理待刊登品牌输入，供预览及模板替换使用。
     @field_validator('brand')
     @classmethod
     def brand_name(cls, value):
@@ -170,6 +189,7 @@ class PlanInput(StrictInput):
             raise ValueError('品牌不能为空')
         return value.strip()
 
+    # 核对建批请求选择的商品及变体范围，拒绝自相矛盾的组合。
     @model_validator(mode='after')
     def selection(self):
         if any(not k or len(k)>100 or not v or len(v)>100 for k,v in self.template_batches.items()):
@@ -191,19 +211,23 @@ class PlanInput(StrictInput):
         return self
 
 
+# 在预览参数上附带摘要和请求标识，供正式建批时核对和去重。
 class CreateInput(PlanInput):
     preview_hash: str = Field(pattern=r'^[a-f0-9]{64}$')
     request_key: uuid.UUID
 
 
+# 声明单个批次要执行的状态操作。
 class BatchAction(StrictInput):
     action: Literal['confirm', 'cancel', 'upgrade_skus']
 
 
+# 将同一种批次操作限定到一组明确且不重复的批次 ID。
 class BatchBulkAction(StrictInput):
     ids: list[str] = Field(min_length=1,max_length=100)
     action: Literal['delete','restore']
 
+    # 检查批量操作的批次 ID 列表，防止重复操作同一批次。
     @field_validator('ids')
     @classmethod
     def unique_ids(cls, values):
@@ -212,6 +236,7 @@ class BatchBulkAction(StrictInput):
         return values
 
 
+# 按金额精度验证输入，只有明确允许时接受零值。
 def money(value, *, zero=False):
     try:
         result = Decimal(str(value))
@@ -222,6 +247,7 @@ def money(value, *, zero=False):
     return result
 
 
+# 用可核验的来源报价和倍率计算变体价格，失败时保留具体缺项。
 def planned_price(row, check, multiplier, variant):
     """Use an explicit SKU audit, never infer a base by dividing a marked-up price."""
     try:
@@ -263,6 +289,9 @@ def planned_price(row, check, multiplier, variant):
         return dict(base=None, landed=None, original=None, price=None, error=str(exc))
 
 
+# 显式勾选时逐个检查 ID。
+# 跨页全选则按原筛选条件重新取商品，才能纳入当前页以外的匹配项。
+# 按显式商品 ID 或筛选条件取得本批范围，核对每个要求的商品仍然存在。
 def selected_rows(catalog, db, data):
     if data.listing_ids is not None:
         placeholders = ','.join('?' for _ in data.listing_ids)
@@ -290,6 +319,7 @@ def selected_rows(catalog, db, data):
     return rows
 
 
+# 按当前子项选图，仅在身份吻合时采用父商品图库。
 def variant_images(product, variant):
     """Use current images for this ASIN; explicit child edits take precedence."""
     images = variant.get('images') or []
@@ -303,6 +333,9 @@ def variant_images(product, variant):
     return list(dict.fromkeys(images))
 
 
+# 按选中范围汇总来源、价格和库存。
+# 先生成可审查的预览，再由创建流程写入批次和占用关系。
+# 为所有勾选商品组装目标店铺、价格、库存、子变体和问题清单。
 def build_preview(catalog, db, data, exclude_batch=None):
     from .listing_prerequisites import pool_lookup
     from .amazon_pricing import price_plan as amazon_price
@@ -409,6 +442,8 @@ def build_preview(catalog, db, data, exclude_batch=None):
     return result, rows
 
 
+# 预留 SKU 和编码的分配发生在后续步骤，从指纹中剔除后才可比较预览时的业务内容。
+# 比较预览业务内容时排除稍后才分配的平台编号及编码。
 def preview_fingerprint(result):
     hash_input = {k: v for k, v in result.items() if k != 'preview_hash'} | {'items': [item | {'variants': [
         {k: value for k, value in v.items() if k not in ('platform_sku','assigned_identifier')} for v in item['variants']
@@ -416,6 +451,7 @@ def preview_fingerprint(result):
     return fingerprint(hash_input)
 
 
+# 为旧草稿迁移已预留的平台 SKU，检查冲突后才应用。
 def upgrade_draft_skus(db, current):
     if current['status'] != 'draft':
         raise HTTPException(409, '只有未确认批次可以升级 SKU；历史确认或取消记录保持原样')
@@ -461,16 +497,20 @@ def upgrade_draft_skus(db, current):
     return True
 
 
+# 注册店铺维护、选择预览及批次创建、查询与管理端点。
 def prelisting_routes(catalog):
     router = APIRouter()
 
+    # 从请求上下文提取当前操作人，用于本次批次的记录。
     def actor(request):
         return getattr(request.state, 'user', {}).get('id')
 
+    # 将批次状态操作与账号、时间一起写入事件表。
     def event(db, bid, request, action, at):
         db.execute('INSERT INTO prelisting_events(batch_id,at,actor_id,action) VALUES(?,?,?,?)',
                    (bid, at, actor(request), action))
 
+    # 按 ID 整理当前批次、设置及预览数据，供列表操作回显。
     def batch(db, bid):
         row = db.execute('SELECT * FROM prelisting_batches WHERE id=?', (bid,)).fetchone()
         if not row:
@@ -479,6 +519,8 @@ def prelisting_routes(catalog):
         return dict(id=row['id'], status=row['status'], created_at=row['created_at'], updated_at=row['updated_at'],deleted_at=trash[0] if trash else None,
                     preview=json.loads(row['preview_json']), execution_enabled=False)
 
+    # 列出本地刊登店铺及生成设置，供运营选择目标店铺。
+    # HTTP 接口 GET /api/listing-stores。
     @router.get('/api/listing-stores')
     def stores():
         with catalog.connect() as db:
@@ -490,6 +532,10 @@ def prelisting_routes(catalog):
                     'default_brand':preparation_settings(db,bound).get('default_brand','') if bound else ''})
             return result
 
+    # 新增店铺并分配唯一店铺代码，冲突时拒绝创建。
+    # HTTP 接口 POST /api/listing-stores。
+    # 请求体按 StoreInput 校验，字段包括 sku_code、name、marketplace_name。
+    # 显式错误：409 SKU 店铺编码已被其他店铺使用；409 店铺已经存在，请使用已有店铺。
     @router.post('/api/listing-stores', status_code=201)
     def add_store(data: StoreInput):
         try:
@@ -506,6 +552,10 @@ def prelisting_routes(catalog):
         except INTEGRITY_ERRORS:
             raise HTTPException(409, '店铺已经存在，请使用已有店铺')
 
+    # 更新店铺启用状态或代码，检查是否与已有预留冲突。
+    # HTTP 接口 PATCH /api/listing-stores/{store_id}。
+    # 请求体按 StoreState 校验，字段包括 sku_code、active。
+    # 显式错误：404 店铺不存在；409 该店铺已分配 SKU，不能更改其编码；409 SKU 店铺编码已被其他店铺使用。
     @router.patch('/api/listing-stores/{store_id}')
     def store_status(store_id: int, data: StoreState):
         with catalog.connect() as db:
@@ -523,6 +573,10 @@ def prelisting_routes(catalog):
                 db.execute('UPDATE listing_stores SET active=? WHERE id=?', (int(data.active), store_id))
             return {'ok': True}
 
+    # 将显式勾选或筛选范围解析为可选择的商品和子变体，返回总数。
+    # HTTP 接口 POST /api/prelisting/selection。
+    # 请求体按 SelectionInput 校验，字段包括 listing_ids、filters。
+    # 显式错误：409 部分所选商品不存在，请刷新商品库；422 每批请选择 1–500 个商品；请缩小筛选范围。
     @router.post('/api/prelisting/selection')
     def selection(data: SelectionInput):
         if data.listing_ids is not None:
@@ -551,12 +605,18 @@ def prelisting_routes(catalog):
                     image=(v.get('images') or [fallback_image])[0],attributes=v.get('attributes',{})) for v in raw_variants]))
         return dict(items=items,total=len(items))
 
+    # 在稳定读快照中生成价格和子项预览，供创建前核对。
+    # HTTP 接口 POST /api/prelisting/preview。
+    # 请求体按 PlanInput 校验，字段包括 listing_ids、variant_skus、filters、store_id、brand、multiplier。
     @router.post('/api/prelisting/preview')
     def preview(data: PlanInput):
         with catalog.connect() as db:
             read_snapshot(db)
             return build_preview(catalog, db, data)[0]
 
+    # 查询当前商品范围可复用的刊登模板与版本。
+    # HTTP 接口 POST /api/prelisting/templates。
+    # 请求体按 PlanInput 校验，字段包括 listing_ids、variant_skus、filters、store_id、brand、multiplier。
     @router.post('/api/prelisting/templates')
     def templates(data: PlanInput):
         from .listing_templates import template_options
@@ -564,6 +624,10 @@ def prelisting_routes(catalog):
             read_snapshot(db)
             return template_options(db, selected_rows(catalog, db, data), data)
 
+    # 按请求键和预览摘要创建批次，冻结来源并建立占用，重复请求可返回原结果。
+    # HTTP 接口 POST /api/prelisting/batches。
+    # 请求体按 CreateInput 校验，字段包括 listing_ids、variant_skus、filters、store_id、brand、multiplier。
+    # 显式错误：409 重复请求的参数发生变化，请重新预览；409 商品、名单或店铺状态已变化，请重新预览；409 包含重复或已在未取消批次中的商品，请调整选择。
     @router.post('/api/prelisting/batches', status_code=201)
     def create(data: CreateInput, request: Request, background_tasks: BackgroundTasks):
         request_hash = fingerprint(data.model_dump(mode='json'))
@@ -604,10 +668,14 @@ def prelisting_routes(catalog):
                 from .listing_templates import create_document
                 create_document(catalog, db, bid, data, actor(request))
             from .listing_generation_jobs import auto_start
+            # 复用模板的批次已有复制的文案，只有常规新建批次才在此安排自动生成。
             if not data.template_batches:
                 background_tasks.add_task(auto_start,catalog,request.app.state.walmart_publisher,bid,actor(request))
             return batch(db, bid)
 
+    # 按时间、店铺、品牌或处理状态分页读取批次，区分仍待提交或需重试的行。
+    # HTTP 接口 GET /api/prelisting/batches。
+    # 显式错误：422 开始时间不能晚于结束时间。
     @router.get('/api/prelisting/batches')
     def batches(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
                 status:Literal['','draft','confirmed','cancelled','review_failed']='',store_id:int=Query(0,ge=0),
@@ -633,6 +701,7 @@ def prelisting_routes(catalog):
             pending=f"(SELECT count(*) FROM walmart_listing_documents d CROSS JOIN {doc_rows} WHERE d.batch_id=b.id AND NOT EXISTS (SELECT 1 FROM expanded e WHERE e.batch_id=b.id AND e.platform_sku={sku}))"
             if not trash:
                 where.append(f"(NOT EXISTS (SELECT 1 FROM walmart_listing_attempts a WHERE a.batch_id=b.id) OR {failed}>0 OR {pending}>0)")
+            # 审核失败按各 SKU 最新尝试统计，同一批次可同时留有未提交与已退回的行。
             if status=='review_failed':where.append(f'{failed}>0')
             elif status:where.append('b.status=?');args.append(status)
             if store_id:where.append(f'{store_expr}=?');args.append(str(store_id))
@@ -659,6 +728,10 @@ def prelisting_routes(catalog):
                                   brand=p['brand'],multiplier=p['multiplier'],total=p['total'],ready_count=p['ready_count'],variant_count=p['variant_count'],review_failed_count=r['review_failed_count'],unsubmitted_count=r['unsubmitted_count']))
             return dict(items=items,total=total,page=page,page_size=page_size)
 
+    # 在事务内核对所选全部批次后批量执行删除或恢复，防止部分成功。
+    # HTTP 接口 POST /api/prelisting/batches/bulk-action。
+    # 请求体按 BatchBulkAction 校验，字段包括 ids、action。
+    # 显式错误：409 所选批次已有沃尔玛提交记录，请在审核进度中处理，不能直接删除。
     @router.post('/api/prelisting/batches/bulk-action')
     def bulk_action(data:BatchBulkAction,request:Request):
         with catalog.connect() as db:
@@ -686,11 +759,17 @@ def prelisting_routes(catalog):
                 event(db,bid,request,'trash' if data.action=='delete' else 'restore',at);changed+=1
             return dict(changed=changed)
 
+    # 读取单个批次的设置、状态和冻结的商品资料。
+    # HTTP 接口 GET /api/prelisting/batches/{bid}。
     @router.get('/api/prelisting/batches/{bid}')
     def detail(bid: str):
         with catalog.connect() as db:
             return batch(db, bid)
 
+    # 按目标批次执行指定状态操作，核对现有状态、来源和占用关系。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/action。
+    # 请求体按 BatchAction 校验，字段包括 action。
+    # 显式错误：409 批次已移入回收站，请先恢复记录；409 该批次已有沃尔玛提交记录，不能取消或重新分配 SKU；请在上架资料中修正失败项；409 已取消的批次不能确认，请重新创建。
     @router.post('/api/prelisting/batches/{bid}/action')
     def action(bid: str, data: BatchAction, request: Request):
         with catalog.connect() as db:

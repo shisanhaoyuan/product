@@ -1,3 +1,4 @@
+# 用本轮浏览器回执恢复生成，再替换为过期或其他商品的采集记录，验证复用与拒绝两条路径。
 import json
 import pytest
 from fastapi import HTTPException
@@ -13,6 +14,7 @@ from test_walmart_accounts import vault
 from test_source_capture import page, offer
 
 
+# 创建等待员工端来源回执的生成任务。
 def begin(env):
     c,catalog,_,_,b,base,_=env
     job=start_job(catalog,c.app.state.walmart_publisher,b['id'],ai=AI(),schedule=False,source_mode='shared')
@@ -22,6 +24,7 @@ def begin(env):
     return job
 
 
+# 通过商品库的采集入口为全部目标生成回执。
 def capture_all(env,job,location='10001',other_sellers=False):
     c,*_=env
     receipts={}
@@ -37,11 +40,13 @@ def capture_all(env,job,location='10001',other_sellers=False):
     return receipts
 
 
+# 复用已回传商品库的浏览器报价，避免二次采集。
 @pytest.mark.parametrize('other_sellers', [False, True])
 def test_catalog_browser_quotes_are_used_without_a_second_collection(amazon,monkeypatch,other_sellers):
     c,catalog,_,_,b,base,_=amazon
     job=begin(amazon)
     captures=capture_all(amazon,job,other_sellers=other_sellers)
+    # 若资料生成绕过共享回执重复采集则令用例失败。
     def fail(*args,**kwargs):raise AssertionError('Filling must not start a separate Amazon browser')
     monkeypatch.setattr('catalog.images.fetch_amazon_page',fail)
     monkeypatch.setattr('catalog.amazon_browser.fetch_page',fail)
@@ -59,6 +64,7 @@ def test_catalog_browser_quotes_are_used_without_a_second_collection(amazon,monk
         assert db.execute('SELECT COUNT(*) FROM source_captures').fetchone()[0]==2
 
 
+# 过期来源或无关商品不能恢复本轮填充。
 @pytest.mark.parametrize('invalid', ['old','wrong_sku','wrong_postcode','missing','other_actor','superseded'])
 def test_unrelated_or_stale_sources_cannot_resume_filling(amazon,invalid):
     c,catalog,_,_,b,base,_=amazon
@@ -78,6 +84,7 @@ def test_unrelated_or_stale_sources_cannot_resume_filling(amazon,invalid):
     assert c.get(base+'/generation').json()['job']['state']=='awaiting_sources'
 
 
+# 浏览器回传不能覆盖期间的人工草稿改动。
 def test_concurrent_draft_edit_cannot_be_overwritten_by_browser_collection(amazon):
     c,catalog,_,_,b,base,_=amazon
     job=begin(amazon);captures=capture_all(amazon,job)
@@ -88,6 +95,7 @@ def test_concurrent_draft_edit_cannot_be_overwritten_by_browser_collection(amazo
     assert c.get(base).json()['rows'][0]['orderable']['price']==333
 
 
+# 邮编失效后允许人工完成采集并恢复原任务。
 def test_invalid_zip_then_manual_capture_can_resume_same_job(amazon,monkeypatch):
     c,catalog,_,_,b,base,_=amazon
     job=begin(amazon)
@@ -97,6 +105,7 @@ def test_invalid_zip_then_manual_capture_can_resume_same_job(amazon,monkeypatch)
     assert resumed['state']=='queued'
 
 
+# 通过 HTTP 启动生成时可复用采集结果并取消等待。
 def test_http_generation_uses_shared_capture_and_can_cancel_wait(amazon,monkeypatch):
     import catalog.listing_generation_jobs as jobs
     c,catalog,_,_,b,base,_=amazon
@@ -112,6 +121,7 @@ def test_http_generation_uses_shared_capture_and_can_cancel_wait(amazon,monkeypa
     assert retry['id']!=job['id'] and retry['state']=='awaiting_sources'
 
 
+# 两次采集之间的商品库变更应被识别。
 def test_changed_catalog_between_captures_is_not_silently_accepted(amazon):
     c,catalog,_,_,b,base,_=amazon
     job=begin(amazon)
@@ -125,6 +135,7 @@ def test_changed_catalog_between_captures_is_not_silently_accepted(amazon):
         resume_sources(catalog,c.app.state.walmart_publisher,b['id'],job['id'],receipts,ai=AI(),schedule=False)
 
 
+# 邮编已核验但无价格时必须报告缺价。
 def test_missing_price_report_does_not_claim_postal_verification_means_price_success(amazon):
     c,catalog,_,_,b,base,_=amazon
     job=begin(amazon);receipts={}
@@ -141,6 +152,9 @@ def test_missing_price_report_does_not_claim_postal_verification_means_price_suc
     assert all('本轮未取得可用价格' in row['source_collection']['message'] for row in report['rows'].values())
 
 
+# 进度必须可从服务端恢复。
+# 同一行重复回执或其他任务的回执都不能使已处理数增加。
+# 分段采集进度按归属持久化，同一子项只计一次。
 def test_partial_progress_is_durable_scoped_and_counted_once(amazon):
     c,_,_,_,_,base,_=amazon
     job=begin(amazon)
@@ -149,6 +163,7 @@ def test_partial_progress_is_durable_scoped_and_counted_once(amazon):
     body=dict(variant_sku=first['sku'],source_url='https://www.amazon.com/dp/'+first['asin'],
               html=page(first['asin'],offer()))
     headers={'X-Generation-Job':job['id'],'X-Generation-SKU':first['platform_sku']}
+    # 重新读取生成报告中已持久化的采集进度。
     def saved():
         return c.get(base+'/generation').json()['job']['report']['collected_sources']
     c.post(url,json=body,headers=headers|{'X-Generation-SKU':second['platform_sku']}).raise_for_status()

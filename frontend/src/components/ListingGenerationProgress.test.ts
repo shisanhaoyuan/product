@@ -1,9 +1,12 @@
+// 同一 SKU 同时出现于本地和服务端进度时只能计一次。
+// 中断的旧任务需区分已有计数与未知进度。
 import { renderToString } from '@vue/server-renderer';
 import { createSSRApp } from 'vue';
 import { expect, it } from 'vitest';
 import type { GenerationJob } from '../api/publishing';
 import ListingGenerationProgress from './ListingGenerationProgress.vue';
 
+// 以指定任务状态及报告渲染采集和填充进度。
 function render(report: object, state = 'running', localSources = new Set<string>()) {
   const job = { state, report } as GenerationJob;
   return renderToString(
@@ -11,6 +14,7 @@ function render(report: object, state = 'running', localSources = new Set<string
   );
 }
 
+// 来源只计一次，多个未完成的填充各自统计。
 it('counts each source once and keeps unfinished concurrent fills separate', async () => {
   const html = await render(
     {
@@ -24,6 +28,7 @@ it('counts each source once and keeps unfinished concurrent fills separate', asy
   expect(html).toContain('已处理 1 / 4 个 SKU · 25%');
 });
 
+// 保留已停止任务的进度并标出旧记录缺失的计数。
 it('retains stopped progress and identifies historical missing counts', async () => {
   const partial = await render({ collected_sources: { a: 'receipt' } }, 'interrupted');
   expect(partial).toContain('已处理 1 / 4 个 SKU · 25%');

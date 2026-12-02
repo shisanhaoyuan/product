@@ -1,3 +1,5 @@
+# 先把当前子商品的证据映射到官方字段，再让模型处理仍缺失的内容。
+# 校验依赖本行选定的商品类型。
 """SKU-scoped deterministic mappings and bounded AI proposals over official schemas."""
 import copy
 import json
@@ -19,6 +21,7 @@ PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatch
 CONTENT_FIELDS = {'productName','brand','shortDescription','keyFeatures','mainImageUrl','productSecondaryImageURL'}
 
 
+# 识别缺失标量或空结构，合法的零与布尔值需单独判断。
 def empty(value):
     if value is None:
         return True
@@ -29,12 +32,16 @@ def empty(value):
     return False
 
 
+# 统一大小写、连词与空白，用于类目和属性的语义匹配。
 def norm(value):
     return re.sub(r'\s+', ' ', str(value).casefold().replace('&', ' and ')).strip()
 
 
+# 模式校验能确认数据类型，这里另行检查候选值与来源事实的语义是否相符，避免把有效格式写到错误字段。
+# 在模式校验之外检查字段值的语义冲突，返回能供修复流程使用的原因。
 def semantic_patch_error(path, value, facts, previous=None, *, estimated=False):
     """Reject known invalid shortcuts even when they satisfy a schema enum."""
+    # 从嵌套事实中收集可比较文字，把视觉推断和直接来源分开处理。
     def values(data):
         if isinstance(data, dict):
             return ' '.join(values(v) for k,v in data.items() if k != 'visual_evidence')
@@ -56,6 +63,7 @@ def semantic_patch_error(path, value, facts, previous=None, *, estimated=False):
     return ''
 
 
+# 从模型列出的候选中比较证据及可信度，只采纳符合规格的最高优先项。
 def ranked_action(action, definition, facts):
     """Select the highest-confidence valid proposal, never enum order/default scores."""
     if not isinstance(action,dict):
@@ -81,9 +89,11 @@ def ranked_action(action, definition, facts):
                     estimated=candidate.get('kind')=='estimate')):
             continue
         valid.append(candidate)
+    # 取合法候选中置信度最高的一项。
     return (max(valid,key=lambda c:c['confidence']) | {'field':action.get('field')}) if valid else {}
 
 
+# 从图片证据识别可能的床尺寸，返回符合字段定义的候选或空值。
 def visual_bed_size(key, definition, facts):
     if key.casefold()!='bedsize':
         return None
@@ -104,9 +114,11 @@ def visual_bed_size(key, definition, facts):
         candidates.append(dict(value=value,kind='visual_inference',confidence=confidence,
             refs=['visual_evidence.'+str(index)],reason=observation['reason'],
             selection_policy='user_authorized_highest_confidence'))
+    # 在有视觉证据的候选中按置信度择优。
     return max(candidates,key=lambda c:c['confidence']) if candidates else None
 
 
+# 把底层校验错误按可编辑字段汇总，减少重复提示并保留定位路径。
 def summarize_generation_issues(issues):
     """One navigable issue per field, keeping every distinct raw reason as detail.
 
@@ -127,12 +139,16 @@ def summarize_generation_issues(issues):
             entry['details'].append(original)
         # Keep the latest specific explanation instead of a second generic
         # "required"/"minLength" error for the same unresolved field.
+        # 识别应由具体字段原因取代的通用缺项消息。
         generic = lambda text: any(v in text for v in ('缺少必填项', '内容不足', 'AI 属性值、证据'))
         if generic(entry['message']) or not generic(issue['message']):
             entry['message'] = issue['message']
     return list(grouped.values())
 
 
+# 模型给出的证据引用要能回到该 SKU 的资料。
+# 无效引用不能当作字段取值的依据。
+# 检查模型声明的来源引用是否确实存在于当前 SKU 的事实集合。
 def fact_reference_exists(facts, ref):
     """Resolve actual dotted fact paths, including dotted root keys and list indexes.
 
@@ -143,6 +159,7 @@ def fact_reference_exists(facts, ref):
     if not isinstance(ref,str) or not ref or len(ref)>500:
         return False
 
+    # 沿证据路径查找嵌套数据，路径无法还原时报告引用无效。
     def resolve(value, path):
         if not path:
             return not empty(value)
@@ -163,6 +180,8 @@ def fact_reference_exists(facts, ref):
     return resolve(facts,ref)
 
 
+# 按当前已经填入的值确定生效的必填项，先填控制字段可能会激活新的条件字段。
+# 结合当前取值解析正式规格的必填集合，包含已触发的条件字段。
 def required_keys(schema, value):
     result = set(schema.get('required', []))
     for branch in schema.get('allOf', []):
@@ -180,6 +199,8 @@ def required_keys(schema, value):
     return result
 
 
+# 从本行所属商品和变体建立输入，后续映射和模型提议均以这份资料为依据。
+# 合并本商品和当前子项的冻结资料，生成后续字段映射限定的证据集。
 def source_facts(source, item, variant):
     """Never attach a parent's/another variant's facts to a child."""
     content = variant.get('content') or {}
@@ -226,15 +247,18 @@ def source_facts(source, item, variant):
     return facts
 
 
+# 按品牌和文案规则调整当前行已有内容，并记录字段处理依据。
 def prepare_copy(row, facts, provenance):
     """Normalize source copy, with the explicit title-brand exception for all drafts."""
     original = facts.get('content.copy') or {}
     brand = row['visible'].get('brand', '')
     old_brand = facts.get('source_brand', '')
     forbidden = re.compile(r'\b(?:manufacturer|warranty|UPC|EAN|GTIN|ASIN|best sellers rank|customer reviews)\b', re.I)
+    # 清理当前行文案中的重复品牌或多余文字，保留其描述结构。
     def clean(text, description=False):
         text = plain(text)
         if old_brand and brand and norm(old_brand) != norm(brand):
+            # 用目标品牌的字面值替换命中的来源品牌。
             text = re.sub(r'(?<!\w)' + re.escape(old_brand) + r'(?!\w)', lambda _:brand,text,flags=re.I)
         if description:
             parts = re.split(r'\n+|(?<=[.!?])\s+',text)
@@ -257,13 +281,16 @@ def prepare_copy(row, facts, provenance):
             provenance['visible.'+field] = dict(kind='user_rule',value=cleaned,refs=['content.copy'],reason='品牌同步与来源文案清理，保留事实')
 
 
+# 从来源资料提取适合目标字段的文案及引用，再验证其规格类型。
 def source_copy(key, schema, facts, brand):
     """Recover missing copy using this SKU only, including a feature-based description."""
     original = facts.get('content.copy') or {}
     old_brand = facts.get('source_brand', '')
+    # 拆分并清理来源文案后按顺序去重，再供目标规格作候选。
     def clean(value):
         value = plain(value)
         if old_brand and brand:
+            # 将来源复制文案中的旧品牌替换为目标品牌原文。
             value = re.sub(r'(?<!\w)'+re.escape(old_brand)+r'(?!\w)',lambda _:brand,value,flags=re.I)
         sentences = re.split(r'\n+|(?<=[.!?])\s+',value)
         return '\n'.join(dict.fromkeys(v.strip() for v in sentences if v.strip() and not re.search(
@@ -296,6 +323,8 @@ def source_copy(key, schema, facts, brand):
     return (candidate_value(schema,value), refs) if not empty(value) and refs else (None, [])
 
 
+# 类目提议必须能在官方类型集合中定位；恢复候选同样受此范围约束。
+# 依据官方目录与当前 SKU 证据选择商品类型，歧义或无合法匹配时进入恢复流程。
 def choose_type(row, item, facts, types, ai):
     hints = {norm(v) for value in [item.get('category', ''), *item.get('category_hints', [])]
              for v in [value, re.split(r'>+|/|→|\||::', value)[-1]] if v}
@@ -318,6 +347,7 @@ def choose_type(row, item, facts, types, ai):
     candidates = ranked[:60]
     official_names = {t['name'] for t in types}
 
+    # 只接受能唯一反查到本次官方目录的类型名。
     def official_type(value):
         if not isinstance(value, str) or not value.strip():
             return ''
@@ -326,6 +356,7 @@ def choose_type(row, item, facts, types, ai):
         matches = [name for name in official_names if norm(name) == norm(value)]
         return matches[0] if len(matches) == 1 else ''
 
+    # 将当前 SKU、官方候选与尝试次数提交给模型，取得类目建议及理由。
     def request(options, attempt):
         return ai.query('product_type', dict(source_sku=row['source_sku'], facts=facts,
         candidates=options, existing=row['product_type'], rules=RULES, selection_attempt=attempt,
@@ -366,6 +397,7 @@ def choose_type(row, item, facts, types, ai):
     return pt, dict(kind='ai_source', reason=proposal['reason'], refs=refs, confidence=confidence)
 
 
+# 按输入单位与目标单位转换尺寸或重量，不能确认换算时返回空值。
 def converted(value, unit, target, weight=False):
     factors = {'lb': Decimal('1'), 'lbs': Decimal('1'), 'kg': Decimal('2.2046226218'), 'g': Decimal('0.0022046226218')} if weight else {
         'in': Decimal('1'), 'inch': Decimal('1'), 'inches': Decimal('1'), 'cm': Decimal('0.3937007874'), 'mm': Decimal('0.03937007874'), 'ft': Decimal('12')}
@@ -376,6 +408,7 @@ def converted(value, unit, target, weight=False):
         return None
 
 
+# 将候选值按字段定义规范化并验证，失败时不给上游一个伪有效值。
 def candidate_value(schema, value):
     if value is None:
         return None
@@ -387,6 +420,7 @@ def candidate_value(schema, value):
     return value if precise_validator(schema).is_valid(value) else None
 
 
+# 为规格字段查找确定性的来源映射，返回字段值和对应的证据引用。
 def mapped_value(key, schema, facts):
     aliases = {
         'color': ['detail.mainColor'], 'material': ['detail.mainMaterial'],
@@ -432,6 +466,8 @@ def mapped_value(key, schema, facts):
     return None, []
 
 
+# 除字段值外还维护其来源，后续修复可以据此判断哪些字段允许调整。
+# 逐轮填充当前 SKU 的规格字段，记录采用的来源、估算及遗留问题。
 def fill_row(row, schema, facts, ai, provenance):
     reviewed_original = copy.deepcopy(row)
     row = copy.deepcopy(row)
@@ -641,6 +677,7 @@ def fill_row(row, schema, facts, ai, provenance):
     return row, problems + copy_problems
 
 
+# 对生成后的实际行执行最终规格及业务校验，返回可定位的错误列表。
 def validate_generated(row, schema, version, origin):
     errors = [dict(path='identification', message=m) for m in identifier_errors(row['identification'])]
     from .canada_tax_codes import errors as tax_errors

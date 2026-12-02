@@ -1,3 +1,5 @@
+# 以采集回执把浏览器结果交给本轮生成。
+# 前端的已处理数量用于展示，恢复任务时还要逐项校验。
 from .amazon_markets import source_market, location_matches
 """Consume this filling run's catalog captures without starting another browser session."""
 import json
@@ -12,6 +14,7 @@ from .database import write_lock
 from .prelisting import encoded
 
 
+# 生成任务恢复所需的逐项来源采集回执。
 class SourceReceipts(BaseModel):
     captures: dict[str, str] = Field(max_length=5000)
 
@@ -65,6 +68,7 @@ def plan_amazon_sources(db, basis, statuses, price_reviews):
     return targets, rows
 
 
+# 在采集事务内核对操作人、任务和商品，将合格回执计入该 SKU 进度。
 def record_source_progress(db,jid,platform_sku,actor_id,lid,sku,asin,capture):
     # Same transaction as the capture. Progress is informational; resume still verifies all receipts.
     job=db.execute("SELECT actor_id,report_json FROM listing_generation_jobs WHERE id=? AND state='awaiting_sources'",(jid,)).fetchone()
@@ -81,6 +85,7 @@ def record_source_progress(db,jid,platform_sku,actor_id,lid,sku,asin,capture):
         return
 
 
+# 逐个校验回执的新旧、归属、邮编以及采集期间来源摘要的变化。
 def checked_receipts(db, job, report, receipts):
     targets=report.get('source_targets',[])
     if set(receipts)!={t['platform_sku'] for t in targets}:
@@ -94,6 +99,7 @@ def checked_receipts(db, job, report, receipts):
                 or datetime.fromisoformat(row['captured_at']).timestamp()*1000 < job['started_at']):
             raise HTTPException(409,'采集记录不属于本轮商品和操作者，请重新采集')
         # A concurrently captured quote must not silently replace the acknowledged one in pricing.
+        # 生成必须使用操作员刚确认的那份报价；并发采集产生更新回执后，旧回执已经过期。
         newest=db.execute('SELECT id FROM source_captures WHERE listing_id=? AND asin=? ORDER BY captured_at DESC,id DESC LIMIT 1',
                           (target['listing_id'],target['asin'])).fetchone()
         if not newest or newest['id']!=row['id']:
@@ -120,6 +126,7 @@ def checked_receipts(db, job, report, receipts):
     return result
 
 
+# 校验全部目标回执后刷新草稿版本并进入排队状态，重传相同回执可复用结果。
 def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=None, schedule=True):
     from .listing_generation_jobs import checked_context, public_job, schedule_job
     from .listing_ai_client import ListingAIClient, ListingAIError
@@ -147,11 +154,13 @@ def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=Non
         db.execute("UPDATE listing_generation_jobs SET state='queued',report_json=?,message=?,updated_at=? WHERE id=?",
                    (encoded(report),'本轮商品库采集完成，开始计算售价和生成资料',int(time.time()),jid))
         row=db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone()
+    # 事务提交后才启动调度，使执行线程能读到已保存的回执和新版本。
     if schedule:
         schedule_job(catalog,publisher,jid,ai)
     return public_job(row)
 
 
+# 按平台 SKU 把已确认的采集事实写入生成报告，并刷新相应行的来源定价。
 def apply_sources(catalog, job, report, progress, checked_context):
     from .listing_preparation_source import refresh_amazon
     with catalog.connect() as db:

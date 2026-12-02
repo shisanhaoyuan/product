@@ -1,3 +1,5 @@
+# 按同一 SKU 补充描述性资料。
+# 价格、库存等时效性数据继续使用本轮已固定的来源值。
 """Read-only, same-SKU supplements; prices/inventory and catalog edits stay frozen."""
 import copy
 import json
@@ -8,6 +10,7 @@ from .listing_ai_client import ListingAIError
 from .prelisting import fingerprint
 
 
+# 识别会随市场变化的动态字段，防止补资料时改写已冻结的价格库存。
 def volatile_attribute(path):
     if not path.startswith('.content.attributes.'):
         return False
@@ -17,6 +20,7 @@ def volatile_attribute(path):
                    'ratings', 'numberofratings', 'numberofreviews', 'reviewcount', 'ratingcount'}
 
 
+# 从亚马逊来源页面结果提取当前商品的描述性事实。
 def amazon_details(html,asin):
     from .images import needs_verification, HumanVerificationRequired, ProductHTML
     from .source_capture import Document
@@ -59,19 +63,20 @@ def amazon_details(html,asin):
             'content.attributes':attrs}
 
 
+# 按同一 SKU 汇总可核对的补充事实及冲突，保留已有交易字段。
 def supplement_facts(catalog,source,item,variant,ai,amazon_details_data=None):
     facts=source_facts(source,item,variant)
     if not getattr(ai.settings,'supplement',False) and amazon_details_data is None:
         return facts,dict(state='disabled')
+    if source.get('source') in ('GigaB2B', 'GigaB2B_CA', 'Saleyee'):
+        from .listing_shared_collection import has_listing_content
+        if has_listing_content(variant.get('content') or {}):
+            return facts, dict(state='catalog', message='使用商品库已保存的供应商详情')
     from .images import HumanVerificationRequired,fetch_amazon_page
     try:
         if source['source'] in ('GigaB2B', 'GigaB2B_CA'):
             from .giga import GigaSettings,GigaCanadaSettings,GigaClient,indexed
             settings=GigaCanadaSettings() if source['source']=='GigaB2B_CA' else GigaSettings()
-    if source.get('source') in ('GigaB2B', 'GigaB2B_CA', 'Saleyee'):
-        from .listing_shared_collection import has_listing_content
-        if has_listing_content(variant.get('content') or {}):
-            return facts, dict(state='catalog', message='使用商品库已保存的供应商详情')
             with catalog.connect() as db:
                 stored=db.execute('SELECT namespace FROM listings WHERE id=?',(item['listing_id'],)).fetchone()
             if not settings.configured or not stored or stored['namespace']!=settings.namespace:
@@ -105,6 +110,7 @@ def supplement_facts(catalog,source,item,variant,ai,amazon_details_data=None):
         conflicts=[]
         copy_differences=[]
         dynamic_changes=[]
+        # 将一组新事实按来源与已有值比较，记录可补入的键或冲突。
         def merge(old,new,path):
             if isinstance(old,dict) and isinstance(new,dict):
                 result=copy.deepcopy(old)

@@ -1,3 +1,4 @@
+# 按子商品提供不同报价或缺价结果，确认先收集来源再计算价格，生成不会覆盖人工目标库存。
 import json
 
 from catalog.images import HumanVerificationRequired
@@ -11,6 +12,7 @@ from test_walmart_accounts import vault
 from test_source_capture import page, offer
 
 
+# 读取当前草稿、应用指定行变更，再按版本保存。
 def patch_rows(c, base, change):
     doc=c.get(base).json()
     change(doc['rows'])
@@ -19,12 +21,14 @@ def patch_rows(c, base, change):
     return result.json()
 
 
+# 清除各行的价格以制造待补价状态。
 def empty_prices(rows):
     for row in rows:
         row['orderable']['price']=0
         row['orderable'].pop('msrp',None)
 
 
+# 在给定模型与采集设置下执行生成并读取结果。
 def execute(env, ai=None):
     c,catalog,_,_,b,base,_=env
     ai=ai or AI()
@@ -40,11 +44,13 @@ def test_filling_collects_missing_children_and_reuses_them_on_next_run(amazon,mo
     c,catalog,_,_,b,base,remote=amazon
     patch_rows(c,base,empty_prices)
     fetched=[]
+    # 记录各子项请求顺序并返回最新报价。
     def fetch(asin):
         fetched.append(asin)
         return page(asin,offer(original=('72.89' if asin.endswith('70') else '80.00') if len(fetched)<=2 else '90.00'))
     monkeypatch.setattr('catalog.images.fetch_amazon_page',fetch)
     ai=AI()
+    # 在 AI 首次请求时断言两个子项均已采完。
     def before_ai():
         assert len(fetched)==2
         rows=c.get(base).json()['rows']
@@ -60,16 +66,18 @@ def test_filling_collects_missing_children_and_reuses_them_on_next_run(amazon,mo
         captures=db.execute('SELECT variant_sku,data_json FROM source_captures').fetchall()
         assert {r[0] for r in captures}=={'child-70','child-71'}
         assert all(json.loads(r[1])['method']=='generation_background' for r in captures)
-    # A completed run is not reused: the current source price wins.
+    # 第二次填充直接复用同 SKU 已有报价。
     again,second=execute(amazon)
     assert second['state']=='complete' and len(fetched)==2
     assert sorted(r['orderable']['price'] for r in again['rows'])==[87.99,96.99]
     assert not remote.posts and not remote.stock
 
 
+# 单个子项需人工处理时其他子项仍可继续填充。
 def test_captcha_does_not_block_other_child_or_ai(amazon,monkeypatch):
     c,_,_,_,_,base,_=amazon
     patch_rows(c,base,empty_prices)
+    # 仅让指定子项需人工接管，另一项正常报价。
     def fetch(asin):
         if asin.endswith('70'): raise HumanVerificationRequired('captcha')
         return page(asin,offer(original='80.00'))
@@ -85,12 +93,15 @@ def test_captcha_does_not_block_other_child_or_ai(amazon,monkeypatch):
     assert 'price' in str(doc['validation']['rows'][rows['child-70']['platform_sku']]['errors'])
 
 
+# 新采集价格重算草稿售价，同时保留手工建议价及已提交行。
 def test_fresh_capture_reprices_manual_draft_but_preserves_msrp_and_submitted_rows(amazon,monkeypatch):
     c,_,_,_,_,base,remote=amazon
+    # 设置人工售价和建议价以测试采集后的保护行为。
     def change(rows):
         rows[0]['orderable'].update(price=123.45,msrp=150)
         rows[1]['orderable'].update(price=222,msrp=250)
     before=patch_rows(c,base,change)
+    # 提供可核对的划线原价。
     monkeypatch.setattr('catalog.images.fetch_amazon_page',lambda asin:page(asin,offer(original='72.89')))
     doc,status=execute(amazon)
     assert status['state']=='complete',status
@@ -103,10 +114,13 @@ def test_fresh_capture_reprices_manual_draft_but_preserves_msrp_and_submitted_ro
     assert len(remote.posts)==1
 
 
+# 采集中途发生并发编辑时停止写回采集及重算结果。
 def test_concurrent_edit_during_fetch_stops_capture_and_reprice(amazon,monkeypatch):
     c,catalog,_,_,_,base,_=amazon
     patch_rows(c,base,empty_prices)
+    # 在采集尚未返回时写入一次并发编辑。
     def fetch(asin):
+        # 采集尚在进行时写入新的人工售价。
         patch_rows(c,base,lambda rows:rows[0]['orderable'].update(price=333))
         return page(asin,offer())
     monkeypatch.setattr('catalog.images.fetch_amazon_page',fetch)
@@ -117,10 +131,12 @@ def test_concurrent_edit_during_fetch_stops_capture_and_reprice(amazon,monkeypat
         assert db.execute('SELECT COUNT(*) FROM source_captures').fetchone()[0]==0
 
 
+# 生成前已写入商品库的新资料应同步到旧草稿。
 def test_capture_saved_in_catalog_before_generation_rebases_old_document(amazon,monkeypatch):
     c,_,_,_,_,base,_=amazon
     before=patch_rows(c,base,empty_prices)
     fetched=[]
+    # 记录生成前再次读取来源的具体 ASIN。
     def fetch(asin):
         fetched.append(asin)
         return page(asin,offer(original='72.89' if len(fetched)<=2 else '80.00'))
@@ -136,6 +152,7 @@ def test_capture_saved_in_catalog_before_generation_rebases_old_document(amazon,
     assert all(row['orderable']['price']==87.99 for row in doc['rows'])
 
 
+# 同商品的两个变体按各自采集价格定价。
 def test_two_variants_of_one_product_use_their_own_captured_prices(publishing,monkeypatch):
     from catalog.models import ImportBundle
     from test_prelisting import product, inputs, create
@@ -154,6 +171,7 @@ def test_two_variants_of_one_product_use_their_own_captured_prices(publishing,mo
     ready(env)
     patch_rows(c,base,empty_prices)
     fetched=[]
+    # 给两个变体提供不同的实际报价。
     def fetch(asin):
         fetched.append(asin)
         return page(asin,offer(original='72.89' if asin.endswith('70') else '80.00'))
@@ -165,12 +183,15 @@ def test_two_variants_of_one_product_use_their_own_captured_prices(publishing,mo
     assert len({r['listing_id'] for r in doc['rows']})==1
 
 
+# 人工接管恢复后的采集结果进入定价和生成流程。
 def test_wraith_recovery_flows_into_pricing_and_ai(amazon,monkeypatch):
     c,_,_,_,_,base,_=amazon
     patch_rows(c,base,empty_prices)
+    # 模拟普通读取需要人工处理。
     def blocked(asin):raise HumanVerificationRequired('Amazon 要求人机验证')
     monkeypatch.setattr('catalog.images.fetch_amazon_page',blocked)
     monkeypatch.setenv('CATALOG_AMAZON_BROWSER_PYTHON','configured')
+    # 准备重复填充可读取的正常原价。
     monkeypatch.setattr('catalog.amazon_browser.fetch_page',lambda asin:page(asin,offer(original='72.89')))
     doc,status=execute(amazon)
     assert status['state']=='complete',status
@@ -187,6 +208,7 @@ def test_confirmed_manual_price_is_reused_when_filling_again(amazon,monkeypatch)
         assert result.status_code==200,result.text
         doc=result.json()
     fetched=[]
+    # 记录价格已确认后是否仍重新读取来源。
     def fetch(asin):
         fetched.append(asin)
         return page(asin,offer(original='80.00'))
@@ -198,19 +220,23 @@ def test_confirmed_manual_price_is_reused_when_filling_again(amazon,monkeypatch)
     assert len(after['source_price_reviews'])==2
 
 
+# 每个子项的报价和图片就绪后再发起其 AI 请求。
 def test_quote_and_image_collection_complete_before_ai_for_each_child(amazon,monkeypatch):
     import io
     from PIL import Image
     c,catalog,_,_,_,base,_=amazon
+    # 将各草稿图库替换为过期 ERP 图片。
     def expired_erp_galleries(rows):
         for row in rows:
             row['visible']['mainImageUrl']='https://pg-cdn-a2.datacaciques.com/'+row['source_sku']+'.jpg'
             row['visible']['productSecondaryImageURL']=[]
     patch_rows(c,base,expired_erp_galleries)
     fetched=[];downloads=[]
+    # 分别记录子商品的报价采集顺序。
     def fetch(asin):
         fetched.append(asin)
         return page(asin,offer())+f'<img id="landingImage" data-old-hires="https://m.media-amazon.com/images/I/{asin}.jpg">'
+    # 记录实际下载并模拟失效 ERP 图片。
     def download(url):
         # Old invalid links fail; valid current-ASIN galleries replace them.
         from catalog.listing_ai_client import ListingAIError
@@ -223,6 +249,7 @@ def test_quote_and_image_collection_complete_before_ai_for_each_child(amazon,mon
     monkeypatch.setattr('catalog.images.fetch_amazon_page',fetch)
     monkeypatch.setattr('catalog.listing_vision.fetch_image',download)
     ai=AI()
+    # 在 AI 开始前确认报价和图片阶段均已结束。
     def hook():
         assert len(fetched)==2 and len(downloads)==2
         with catalog.connect() as db:
@@ -261,8 +288,10 @@ def test_complete_catalog_prices_survive_unavailable_source_site(amazon,monkeypa
     assert all(r['orderable']['price']==107.99 for r in after['rows'])
 
 
+# 没有划线价时正常报价可用于定价。
 def test_fresh_ordinary_offer_without_reference_fills_price(amazon,monkeypatch):
     content=offer(price='143.99').replace('<span class="a-price a-text-price"><span class="a-offscreen">$43.99</span></span>','')
+    # 返回含指定报价和图库的来源页。
     monkeypatch.setattr('catalog.images.fetch_amazon_page',lambda asin:page(asin,content))
     doc,status=execute(amazon)
     assert status['state']=='complete',status
@@ -272,9 +301,12 @@ def test_fresh_ordinary_offer_without_reference_fills_price(amazon,monkeypatch):
 
 
 
+# 重新采集和填充仍应保留人工库存。
 def test_fresh_quote_and_ai_preserve_manual_target_inventory(amazon,monkeypatch):
     c,_,_,_,_,base,_=amazon
+    # 设定各子项的人工库存。
     patch_rows(c,base,lambda rows:[r.update(target_stock=17) for r in rows])
+    # 返回新报价供复核人工库存保留。
     monkeypatch.setattr('catalog.images.fetch_amazon_page',lambda asin:page(asin,offer()))
     doc,status=execute(amazon)
     assert status['state']=='complete',status

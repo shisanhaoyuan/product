@@ -1,3 +1,5 @@
+# 先取本行来源采集结果，再计算价格并刷新草稿。
+# 文本生成阶段使用已确定的来源与价格口径。
 """Ordered source collection and deterministic pricing before AI touches listing text."""
 from .amazon_markets import source_market, product_url
 import copy
@@ -12,6 +14,7 @@ from .walmart_accounts import now
 from .listing_ai_client import ListingAIError
 
 
+# 解析正数金额，无效、非有限或非正取值不能作为计算依据。
 def positive(value):
     try:
         return Decimal(str(value)).is_finite() and Decimal(str(value)) > 0
@@ -19,6 +22,8 @@ def positive(value):
         return False
 
 
+# 仅对满足刷新条件的行重算，生成中的目标 SKU 与其他行的手工改价需要分别处理。
+# 根据已核实的来源刷新亚马逊草稿，按行保留应受保护的价格和库存。
 def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_sku=None):
     from .walmart_publishing import batch, document, fresh_basis, latest_results, EDITABLE
     old=json.loads(doc['basis_json'])
@@ -62,6 +67,7 @@ def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_sku=N
     return document(db,doc['batch_id'])
 
 
+# 在 AI 文本生成之前取得本轮来源，记录采集结果并据此更新价格。
 def collect_before_generation(catalog, job, report, progress, checked_context):
     if report.get('source_mode') == 'shared':
         from .listing_shared_collection import apply_sources

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+// 两条进度均以 SKU 为单位。
+// 采集看回执，填充看行是否结束，失败与待复核也属于已处理。
 import { computed } from 'vue';
 import type { GenerationJob } from '../api/publishing';
 
@@ -7,10 +9,12 @@ const props = defineProps<{
   rowCount: number;
   localSources: Set<string>;
 }>();
+// 按任务回报分别计算采集和填充进度，并兼容缺少计数的历史任务。
 const bars = computed(() => {
   const report = props.job?.report;
   const total = report?.total ?? props.rowCount;
   const rows = Object.entries(report?.rows ?? {});
+  // 浏览器和服务器可能同时报告同一 SKU，先取并集再计数，刷新页面也能恢复已记录的进度。
   const sources = new Set([
     ...props.localSources,
     ...Object.keys(report?.collected_sources ?? {}),
@@ -19,9 +23,10 @@ const bars = computed(() => {
   for (const [sku, row] of rows) {
     if (row.source_collection || row.collection || row.state === 'skipped') sources.add(sku);
   }
-  const terminal = rows.filter(([, row]) =>
+  const terminal = rows.filter(/* 完成、待复核、失败和跳过都算已结束填充。 */ ([, row]) =>
     ['complete', 'review', 'failed', 'skipped'].includes(row.state),
   );
+  // 旧任务中断时可能只记了目标清单，缺少回执的情况下无法还原当时的完成数。
   const unknown =
     !!report?.source_targets?.length &&
     !report.collected_sources &&

@@ -1,3 +1,5 @@
+# 根据云仓商品快照准备刊登行。
+# 售价与库存取云仓口径，身份匹配使用供应商商品标识。
 """Prepare GIGA source snapshots without applying Amazon/ERP evidence rules."""
 import re
 from decimal import Decimal, ROUND_HALF_UP
@@ -5,16 +7,21 @@ from decimal import Decimal, ROUND_HALF_UP
 from .giga_presentation import summary, obj
 
 
+# 历史占用表将身份列命名为 asin。
+# 对无 ASIN 的云仓商品需编码供应商身份，才能沿用按店铺查重的流程。
+# 为占用表生成来源身份，无 ASIN 的供应商商品使用带类型的 SKU 标识。
 def claim_identity(item):
     # The existing claim column is named asin; GIGA has no ASIN.
     return 'sku:' + item['sku'] if item['source'] in ('GigaB2B', 'GigaB2B_CA', 'Saleyee') else item['asin']
 
 
+# 判断来源字段是否包含可用文本，供缺项校验。
 def has_text(value):
     import html
     return bool(html.unescape(re.sub('<[^>]*>', '', str(value or ''))).replace('\xa0', ' ').strip())
 
 
+# 按区域市场核对 SKU、价格、库存与商品资格，返回预上架行与缺项。
 def prepare(item, source, multiplier):
     errors, warnings = [], ['价格和库存取自大建云仓商品库记录，提交前校验沃尔玛类目及必填项']
     facts = obj(source.get('source_facts'))

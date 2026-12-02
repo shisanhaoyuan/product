@@ -1,3 +1,5 @@
+# 草稿、提交尝试和平台结果各自持久化。
+# 发出平台请求前先记录发送状态，以便超时后核对是否已受理。
 """Versioned listing documents and durable, store-scoped Marketplace submissions.
 
 The transaction commits a 'sending' record BEFORE the external POST. A crash or
@@ -43,6 +45,7 @@ RETRYABLE = {'failed'}
 EDITABLE = {'unsubmitted', 'failed', 'rejected', 'unpublished'}
 
 
+# 初始化刊登草稿、提交尝试、结果及公网图片关联的持久化结构。
 def initialize(db):
     statements = [
         '''CREATE TABLE IF NOT EXISTS walmart_listing_documents(
@@ -81,10 +84,12 @@ def initialize(db):
     db.execute('INSERT INTO migrations VALUES(16) ON CONFLICT DO NOTHING')
 
 
+# 刊登请求的公共模型，拒绝未声明字段。
 class Input(BaseModel):
     model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
 
+# 该平台 SKU 使用的商品标识码模式及对应值。
 class Identification(Input):
     mode: Literal['identifier', 'exemption'] = 'identifier'
     type: Literal['GTIN', 'UPC', 'EAN', 'ISBN'] = 'EAN'
@@ -92,6 +97,7 @@ class Identification(Input):
     submission_id: str = Field(default='', max_length=150)
 
 
+# 保存一条刊登草稿所需的父子身份、商品类型、编码及各规格区段。
 class ListingRow(Input):
     platform_sku: str = Field(min_length=1, max_length=50)
     listing_id: str = Field(min_length=1, max_length=100)
@@ -106,8 +112,10 @@ class ListingRow(Input):
     orderable: dict[str, Any]
     extra: dict[str, Any] = Field(default_factory=dict)
 
+    # 校验草稿行中的嵌套字段可安全序列化，并符合输入边界。
     @model_validator(mode='after')
     def safe_json(self):
+        # 递归验证输入的嵌套 JSON 成员，限制非法结构进入刊登文档。
         def check(value,depth=0):
             if depth>15:
                 raise ValueError('属性嵌套过深')
@@ -128,25 +136,30 @@ class ListingRow(Input):
         return self
 
 
+# 将一组草稿行按客户端所见修订号和规格版本保存。
 class Save(Input):
     revision: int = Field(ge=1)
     version: str = Field(min_length=1, max_length=80, pattern=r'^[0-9]+\.[A-Za-z0-9_.-]+$')
     rows: list[ListingRow] = Field(min_length=1, max_length=1000)
 
 
+# 要求写入或校验操作针对员工当前所见的草稿版本。
 class Revision(Input):
     revision: int = Field(ge=1)
 
 
+# 在指定草稿修订上校验所选平台 SKU。
 class ValidationSelection(Revision):
     skus: list[str] | None = Field(default=None, min_length=1, max_length=1000)
 
 
+# 针对一个平台 SKU 确认来源价格，可提交人工查到的原价。
 class PriceReview(Revision):
     platform_sku: str = Field(min_length=1, max_length=50)
     original_price: Decimal | None = Field(default=None, gt=0, le=10000000, decimal_places=2)
 
 
+# 把指定修订、校验凭据、选中 SKU 和幂等键绑定为一次真实提交请求。
 class Submit(Revision):
     validation_id: str = Field(min_length=32, max_length=64)
     request_key: uuid.UUID
@@ -155,6 +168,7 @@ class Submit(Revision):
     confirm_store_id: int = Field(gt=0)
     confirm_partner_id: str = Field(min_length=1, max_length=300)
 
+    # 检查选中 SKU 的唯一性，拒绝重复成员。
     @model_validator(mode='after')
     def unique(self):
         if self.retry_attempt_id and len(self.skus) != 1:
@@ -164,20 +178,24 @@ class Submit(Revision):
         return self
 
 
+# 将人工确认的远端 feed ID 关联到原来结果不确定的提交尝试。
 class Reconcile(Input):
     feed_id: str = Field(min_length=1, max_length=300, pattern=r'^[!-~]+$')
 
 
+# 为当前批次的操作写入审计，包括操作人及必要上下文。
 def event(db, bid, request, action, details=None):
     db.execute('INSERT INTO walmart_listing_events VALUES(?,?,?,?,?,?)',
                (uuid.uuid4().hex, bid, getattr(request.state, 'user', {}).get('id'), action, now(), encoded(details or {})))
 
 
+# 检查请求的管理权限，限制能触发平台写入的身份。
 def admin(request):
     if request.app.state.auth and getattr(request.state, 'user', {}).get('role') != 'admin':
         raise HTTPException(403, '正式提交和处理结果同步需要管理员权限')
 
 
+# 按批次 ID 取回可用于刊登的批次并核对当前状态。
 def batch(db, bid):
     row = db.execute('SELECT * FROM prelisting_batches WHERE id=?', (bid,)).fetchone()
     if not row:
@@ -187,6 +205,7 @@ def batch(db, bid):
     return dict(row)
 
 
+# 取得店铺授权和凭据，必要时对照预期合作方确认绑定未变。
 def binding(db, store_id, expected_partner=None):
     target = dict(store(db, store_id))
     row = account(db, store_id)
@@ -200,6 +219,7 @@ def binding(db, store_id, expected_partner=None):
     return target, bound
 
 
+# 读取当前批次的刊登文档，供保存与校验共用。
 def document(db, bid):
     row = db.execute('SELECT * FROM walmart_listing_documents WHERE batch_id=?', (bid,)).fetchone()
     if not row:
@@ -207,11 +227,13 @@ def document(db, bid):
     return dict(row)
 
 
+# 比较草稿版本与请求版本，拒绝并发编辑产生的过期写入。
 def revision_check(doc, revision):
     if doc['revision'] != revision:
         raise HTTPException(409, '上架资料已被其他操作修改，请刷新后重试')
 
 
+# 汇总本批各平台 SKU 最近一次提交结果。
 def latest_results(db, bid):
     result = {}
     for attempt in db.execute('SELECT * FROM walmart_listing_attempts WHERE batch_id=? ORDER BY created_at,id', (bid,)):
@@ -221,12 +243,14 @@ def latest_results(db, bid):
     return result
 
 
+# 将内部提交记录整理为对外可展示的尝试状态和逐项结果。
 def public_attempt(row):
     return {k: row[k] for k in ('id','store_id','partner_id','binding_revision','document_revision',
                                 'state','feed_id','message','created_at','updated_at')} | {
         'results': {sku: normalize_saved_result(r) for sku, r in json.loads(row['results_json']).items()}, 'skus': [r['platform_sku'] for r in json.loads(row['rows_json'])]}
 
 
+# 从来源资料的不同类目字段汇总候选线索。
 def source_category_hints(source):
     """Carry actual source labels, never treat a supplier category code as Walmart's."""
     fields = source.get('fields') or {}
@@ -237,6 +261,7 @@ def source_category_hints(source):
     return list(dict.fromkeys(v.strip() for v in values if isinstance(v, str) and v.strip()))
 
 
+# 将持久化草稿、校验、来源及平台结果整理为完整编辑器响应。
 def public_document(db, bid):
     row = db.execute('SELECT * FROM walmart_listing_documents WHERE batch_id=?', (bid,)).fetchone()
     if not row:
@@ -294,9 +319,13 @@ def public_document(db, bid):
                 attempts=attempts,identifier_pool=pool)
 
 
+# 刷新来源前后比较商品、变体和平台 SKU 的组合。
+# 身份变化要求重新建批，避免把旧草稿绑定到新子项。
+# 重建最新预览并核对来源及变体身份，只有身份对应不变才允许刷新。
 def fresh_basis(catalog, db, record):
     old = json.loads(record['preview_json'])
     prepared, _ = build_preview(catalog, db, PlanInput.model_validate_json(record['settings_json']), exclude_batch=record['id'])
+    # 用父商品、来源子 SKU 和平台 SKU 比较两次预览的身份集合。
     identities = lambda p: {(i['listing_id'], v['sku'], v.get('platform_sku')) for i in p['items'] for v in i['variants']}
     if identities(old) != identities(prepared) or any(not v.get('platform_sku') for i in prepared['items'] for v in i['variants']):
         raise HTTPException(409, '来源 SKU、平台 SKU 或变体对应关系已改变，请核查后重新创建批次')
@@ -311,6 +340,7 @@ def fresh_basis(catalog, db, record):
     return prepared
 
 
+# 把冻结的预览转换为按平台 SKU 独立的默认草稿行。
 def default_rows(preview):
     result = []
     for item in preview['items']:
@@ -356,6 +386,7 @@ def default_rows(preview):
     return result
 
 
+# 按店铺绑定、规格版本、类型和有效期读取缓存，兼容加拿大本地规格。
 def cache_value(db, binding_row, kind, version='', pt='', age=86400):
     if market_of(binding_row)=='CA' and kind in ('spec','taxonomy'):
         bundle=cache_value(db,binding_row,'ca_bundle') or {}
@@ -374,6 +405,7 @@ def cache_value(db, binding_row, kind, version='', pt='', age=86400):
     return None
 
 
+# 将取得的平台元数据按绑定及类型更新缓存。
 def cache_put(db, account_row, kind, value, version='', pt=''):
     db.execute('''INSERT INTO walmart_listing_metadata VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(store_id,partner_id,kind,version,product_type)
@@ -381,6 +413,7 @@ def cache_put(db, account_row, kind, value, version='', pt=''):
         (account_row['store_id'],account_row['partner_id'],kind,version,pt,encoded(value),int(time.time())))
 
 
+# 把发货节点接口的不同结构整理为统一候选。
 def normalize_nodes(raw):
     if not isinstance(raw,list):
         raise WalmartError('沃尔玛发货仓响应格式异常')
@@ -388,6 +421,7 @@ def normalize_nodes(raw):
             for n in raw if isinstance(n,dict) and n.get('status')=='ACTIVE' and n.get('shipNode')]
 
 
+# 逐件核对当前来源摘要与草稿依据，发生变化时要求重新读取。
 def unchanged_sources(db, doc):
     basis = json.loads(doc['basis_json'])
     for item in basis['items']:
@@ -397,6 +431,7 @@ def unchanged_sources(db, doc):
     return basis
 
 
+# 汇总该子项来源身份、价格和库存等准备问题，供行级校验显示。
 def source_issues(item, variant, price_verified=False, target_stock=None):
     # Presentation gaps can be filled in this document. Core evidence cannot be overridden here.
     ignored = ('缺少标题，', '缺少描述，', '缺少卖点，', '缺少商品图片，', '缺少UPC / GTIN', '来源类目缺失，')
@@ -427,6 +462,7 @@ def source_issues(item, variant, price_verified=False, target_stock=None):
     return list(dict.fromkeys(errors))
 
 
+# 核对指定商品类目及品牌所用的豁免是否已得到平台批准。
 def approved_exemption(session, row, category_name, submission_id):
     approval=session.exemptions(row['product_type'],str(row['visible'].get('brand','')),submission_id)
     expected=dict(productType=row['product_type'],brand=row['visible'].get('brand',''),
@@ -435,6 +471,8 @@ def approved_exemption(session, row, category_name, submission_id):
                for a in approval.get('gtinExemptions',[]) if isinstance(a,dict))
 
 
+# 历史平台报错需与当前行和已复检的图片对应，再决定是否仍阻止本次提交。
+# 将历史拒绝原因与当前行及图片复检证据对照，确定仍有效的问题。
 def feedback_errors(db,doc,row,spec,image_rechecks=None):
     """Keep unresolved ingestion/publication feedback tied to the submitted SKU."""
     from .walmart_listing_schema import primary_image_error
@@ -481,6 +519,7 @@ def feedback_errors(db,doc,row,spec,image_rechecks=None):
     return []
 
 
+# 对选中 SKU 运行正式规格及业务校验，返回逐行结果与可定位的错误。
 def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image_rechecks=None):
     basis = unchanged_sources(db, doc)
     require_sources(basis['items'], market_of(binding_row))
@@ -575,6 +614,7 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
                 feed_headers=headers, marketplace=market_of(binding_row), valid_count=sum(r['valid'] for r in results.values()))
 
 
+# 清理可编辑行的品牌或标题内容，并为变更保留依据。
 def normalize_titles(db, rows, basis, latest, version=None):
     changes=[]
     for row in rows:
@@ -609,6 +649,7 @@ def normalize_titles(db, rows, basis, latest, version=None):
     return changes
 
 
+# 在文档级统一执行标题规范及可选的规格清理，按选择限制处理范围。
 def normalize_document_titles(db, doc, *, clean_schema=True, skus=None):
     """Caller holds write lock. Explicit user rule also applies to existing drafts."""
     basis=unchanged_sources(db,doc)
@@ -647,6 +688,9 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None):
     return document(db,doc['batch_id'])
 
 
+# 校验可能包含耗时的图片复查。
+# 写回结果时再检查草稿版本，防止校验结论落到后来编辑过的资料上。
+# 按请求版本校验文档，远端或图片检查结束后再次校验版本再保存。
 def validate_document(catalog, bid, revision, remote, bound, *, allow_generation=True, skus=None):
     """Shared, read-only upstream validation with guarded persistence afterward."""
     with catalog.connect() as db:
@@ -695,6 +739,7 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
     return report
 
 
+# 根据批次和尝试 ID 取得确属此批的提交记录。
 def attempt(db, bid, aid):
     r = db.execute('SELECT * FROM walmart_listing_attempts WHERE id=? AND batch_id=?',(aid,bid)).fetchone()
     if not r:
@@ -702,6 +747,7 @@ def attempt(db, bid, aid):
     return dict(r)
 
 
+# 发现同一店铺还有正在发送的尝试时阻止并发重复发送。
 def assert_not_sending(db, store_id):
     if db.execute("SELECT 1 FROM walmart_listing_attempts WHERE store_id=? AND state='sending'",(store_id,)).fetchone():
         raise HTTPException(409,'该店铺有正在提交或中断的请求，请先查询／核对原提交记录')
@@ -710,9 +756,13 @@ def assert_not_sending(db, store_id):
         raise HTTPException(409,'该店铺正在同步上架结果及库存，请稍后再修改绑定或提交')
 
 
+# 注册草稿读取、保存、校验、平台提交及后续状态核对端点。
 def publishing_routes(catalog):
     router = APIRouter(prefix='/api/prelisting/batches/{bid}/walmart')
 
+    # 按批次与 SKU 对照草稿、实际载荷及公网图片检查结果。
+    # HTTP 接口 GET /api/prelisting/batches/{bid}/walmart/image-diagnostics。
+    # 显式错误：404 该批次没有此商品。
     @router.get('/image-diagnostics')
     def image_diagnostics(bid: str, sku: str = Query(..., min_length=1, max_length=200)):
         from .listing_media_diagnostics import diagnose
@@ -724,6 +774,9 @@ def publishing_routes(catalog):
                 raise HTTPException(404, '该批次没有此商品')
         return diagnose(catalog, doc, row)
 
+    # 在本批加拿大税码库中按文字或编码分页检索可用项。
+    # HTTP 接口 GET /api/prelisting/batches/{bid}/walmart/canada/tax-codes。
+    # 显式错误：409 加拿大税码库仅适用于加拿大店铺。
     @router.get('/canada/tax-codes')
     def tax_codes(bid: str, q: str = Query('', max_length=200),
                   offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
@@ -736,12 +789,16 @@ def publishing_routes(catalog):
         from .canada_tax_codes import search
         return search(q, offset, limit, code)
 
+    # 返回当前批次的刊登草稿及准备、校验和平台处理状态。
+    # HTTP 接口 GET /api/prelisting/batches/{bid}/walmart。
     @router.get('')
     def read(bid: str):
         with catalog.connect() as db:
             batch(db,bid)
             return public_document(db,bid)
 
+    # 依据冻结预览及店铺绑定建立可编辑的刊登资料。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/prepare。
     @router.post('/prepare')
     def prepare(bid: str, request: Request):
         with catalog.connect() as db:
@@ -764,6 +821,10 @@ def publishing_routes(catalog):
             event(db,bid,request,'prepare')
             return public_document(db,bid)
 
+    # 为符合条件的当前草稿行分配真实商品编码，返回更新的草稿。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/identifiers/allocate。
+    # 请求体按 Revision 校验，字段包括 revision。
+    # 显式错误：409 资料正在生成，请结束后再分配编码。
     @router.post('/identifiers/allocate')
     def allocate_identifiers(bid:str,data:Revision,request:Request):
         with catalog.connect() as db:
@@ -774,6 +835,10 @@ def publishing_routes(catalog):
             result=allocate_document_identifiers(db,doc,getattr(request.state,'user',{}).get('id'))
             return result | {'document':public_document(db,bid)}
 
+    # 按版本保存编辑内容，保护已提交的行以及不应被覆盖的业务字段。
+    # HTTP 接口 PATCH /api/prelisting/batches/{bid}/walmart。
+    # 请求体按 Save 校验，字段包括 revision、version、rows。
+    # 显式错误：409 加拿大资料版本须与已导入官方规格一致，请在当前批次重新导入规格；422 美国站须使用正式的 5.0 商品规格版本；409 不能修改 SKU、店铺及商品对应关系，或增删批次商品。
     @router.patch('')
     def save(bid: str, data: Save, request: Request):
         with catalog.connect() as db:
@@ -792,6 +857,7 @@ def publishing_routes(catalog):
                     r.pop('variant_manual',None)
                 if r.get('target_stock') is None:
                     r.pop('target_stock',None)
+            # 按相同身份顺序比较新旧草稿，避免行序变化造成误判。
             key=lambda r:(r['platform_sku'],r['listing_id'],r['source_sku'])
             if len({key(r) for r in rows})!=len(rows) or {key(r) for r in old}!={key(r) for r in rows}:
                 raise HTTPException(409,'不能修改 SKU、店铺及商品对应关系，或增删批次商品')
@@ -840,6 +906,10 @@ def publishing_routes(catalog):
                 event(db,bid,request,'edit',{'revision':doc['revision']+1,'before':old,'after':rows,'rule_changes':rule_changes,'variant_rules':{g['listing_id']:g['rule_mappings'] for g in variant_groups}})
             return public_document(db,bid)
 
+    # 在缺少可核实来源报价时保存本 SKU 的人工确认及价格依据。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/verify-source-price。
+    # 请求体按 PriceReview 校验，字段包括 revision、platform_sku、original_price。
+    # 显式错误：409 资料正在生成，请结束后再确认；409 该商品已提交或正在处理，不能修改验证记录；404 商品不属于当前批次。
     @router.post('/verify-source-price')
     def verify_source_price(bid: str, data: PriceReview, request: Request):
         from .listing_price_review import ACTION, eligible, review_key, reviews
@@ -884,6 +954,10 @@ def publishing_routes(catalog):
                            (encoded(rows),'{}',now(),bid))
             return public_document(db,bid)
 
+    # 从当前商品档案重新取得来源，并在身份和状态允许时更新草稿。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/refresh-source。
+    # 请求体按 Revision 校验，字段包括 revision。
+    # 显式错误：409 存在未结束的提交，请先查询处理结果。
     @router.post('/refresh-source')
     def refresh_source(bid: str,data: Revision,request: Request):
         with catalog.connect() as db:
@@ -907,12 +981,16 @@ def publishing_routes(catalog):
             event(db,bid,request,'refresh_source',{'previous_basis':fingerprint(json.loads(doc['basis_json'])),'new_basis':fingerprint(basis)})
             return public_document(db,bid)
 
+    # 为当前批次解析发布客户端及授权绑定，按需比对预期合作方。
     def context(request,bid,expected_partner=None):
         with catalog.connect() as db:
             b=batch(db,bid);p=json.loads(b['preview_json'])
             _,bound=binding(db,p['store']['id'],expected_partner)
         return bound,market_session(request.app.state.walmart_publisher,bound)
 
+    # 读取上传的加拿大类目规格，限制大小并交给店铺绑定保存流程。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/canada/specifications。
+    # 显式错误：413 加拿大规格文件不能超过 15 MB。
     @router.post('/canada/specifications')
     async def import_canadian_specs(bid: str, request: Request):
         admin(request)
@@ -925,6 +1003,7 @@ def publishing_routes(catalog):
         from .concurrency import background_call
         return await background_call(persist_canadian_specs, bid, request, bytes(raw))
 
+    # 校验加拿大规格包后写入该店铺缓存，并处理现有草稿的规格版本。
     def persist_canadian_specs(bid, request, raw):
         try:
             from .walmart_canada import import_specs
@@ -964,6 +1043,9 @@ def publishing_routes(catalog):
             event(db,bid,request,'import_canada_specs',{'version':bundle['version'],'product_types':sorted(bundle['specs'])})
             return public_document(db,bid)
 
+    # 取得目标店铺当前可用的正式商品类型树，优先使用适配的缓存。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/taxonomy。
+    # 显式错误：409 店铺绑定已变化，请刷新。
     @router.post('/taxonomy')
     def taxonomy(bid: str,request: Request):
         try:
@@ -982,6 +1064,10 @@ def publishing_routes(catalog):
         except (WalmartError,VaultError) as exc:
             raise HTTPException(400,str(exc)) from None
 
+    # 按商品行和类目读取正式规格，用于字段编辑与本地校验。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/spec。
+    # 请求体按 ListingRow 校验，字段包括 platform_sku、listing_id、source_sku、product_type、fulfillment_center_id、variant_manual。
+    # 显式错误：409 SKU 不属于该批次；422 请选择实际沃尔玛类目，请先获取类目列表；409 店铺绑定已变化，请刷新。
     @router.post('/spec')
     def spec(bid: str,data: ListingRow,request: Request):
         try:
@@ -1006,6 +1092,9 @@ def publishing_routes(catalog):
         except (WalmartError,VaultError) as exc:
             raise HTTPException(400,str(exc)) from None
 
+    # 查询当前绑定的可用发货节点并返回统一格式。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/nodes。
+    # 显式错误：409 店铺绑定已变化，请刷新。
     @router.post('/nodes')
     def nodes(bid: str,request: Request):
         try:
@@ -1025,6 +1114,10 @@ def publishing_routes(catalog):
         except (WalmartError,VaultError) as exc:
             raise HTTPException(400,str(exc)) from None
 
+    # 校验本次勾选的 SKU 集合并返回保存后的逐行结果及复检状态。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/validate。
+    # 请求体按 ValidationSelection 校验，字段包括 revision、skus。
+    # 使用当前绑定和规格进行校验，按批次保存并返回最新文档。该调用不会向平台创建 feed。
     @router.post('/validate')
     def validate(bid: str,data: ValidationSelection,request: Request):
         try:
@@ -1037,6 +1130,11 @@ def publishing_routes(catalog):
         except (WalmartError,VaultError) as exc:
             raise HTTPException(400,str(exc)) from None
 
+    # 按请求标识、版本和绑定核对选中行，落库发送记录后才调用平台并返回尝试。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/submit。
+    # 请求体按 Submit 校验，字段包括 revision、validation_id、request_key、skus、confirm_store_id、confirm_partner_id。
+    # 显式错误：409 提交请求编号已使用且参数不同，请刷新；409 请求编号冲突；409 资料、来源、规格或店铺配置已变化，请重新校验。
+    # 管理员用 request_key 标识本次写请求。相同参数重试返回原尝试，换批次或换参数复用同一键会返回 409。
     @router.post('/submit')
     def submit(bid: str,data: Submit,request: Request):
         admin(request)
@@ -1144,6 +1242,7 @@ def publishing_routes(catalog):
                 try:
                     feed_id=remote.submit(payload,aid);state='processing';message='沃尔玛已接收，等待逐项处理'
                     results={r['platform_sku']:dict(status='processing',message=message,errors=[]) for r in chosen}
+                # 传输中断可能发生在平台接收之后，这时保留未知状态，供原提交核对 feed。
                 except SubmissionUnknown as exc:
                     feed_id='';state='unknown';message=str(exc)
                 except WalmartError as exc:
@@ -1161,11 +1260,17 @@ def publishing_routes(catalog):
         except (WalmartError,VaultError) as exc:
             raise HTTPException(400,str(exc)) from None
 
+    # 对指定提交尝试重新读取平台处理及商品发布结果。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/attempts/{aid}/refresh。
     @router.post('/attempts/{aid}/refresh')
     def refresh(bid: str,aid: str,request: Request):
         admin(request)
         return refresh_attempt(catalog,bid,aid,request)
 
+    # 在远端结果不确定时手动关联已核实的 feed，使原尝试可继续追踪。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/attempts/{aid}/reconcile。
+    # 请求体按 Reconcile 校验，字段包括 feed_id。
+    # 显式错误：409 只有结果未知且尚未关联编号的请求可关联原沃尔玛批次；409 沃尔玛批次文件名与本次提交编号不匹配，不能将旧批次冒认为本次提交；409 原批次商品清单不完整或与本次 SKU 不一致，未关联；请等待平台返回完整明细。
     @router.post('/attempts/{aid}/reconcile')
     def reconcile(bid: str,aid: str,data: Reconcile,request: Request):
         admin(request)
@@ -1201,6 +1306,8 @@ def publishing_routes(catalog):
     return router
 
 
+# 人工补录远端 feed 时先确认归属，避免把其他店铺或提交的结果套到当前尝试。
+# 按合作方及 feed 记录核实人工关联的远端提交属于当前店铺。
 def verify_feed_owner(remote, feed_id, partner_id):
     records=remote.feed_owner(feed_id).get('results',{}).get('feed',[])
     same=[r for r in records if r.get('feedId')==feed_id]
@@ -1213,6 +1320,8 @@ def verify_feed_owner(remote, feed_id, partner_id):
     return same[0]
 
 
+# feed 可包含多个 SKU 和多页处理结果，读取明细后按各行匹配，避免批次级状态遮盖具体的商品失败。
+# 分页读取 feed 的逐项处理结果，核对每页确属同一 feed。
 def read_feed(remote, feed_id):
     summary=None;details=[];offset=0
     while True:
@@ -1238,6 +1347,7 @@ def read_feed(remote, feed_id):
     return summary,details
 
 
+# 为本次尝试取得查询锁后刷新远端结果，结束时释放查询权。
 def refresh_attempt(catalog,bid,aid,request,*,sync_inventory=True):
     token=uuid.uuid4().hex
     with catalog.connect() as db:
@@ -1255,6 +1365,7 @@ def refresh_attempt(catalog,bid,aid,request,*,sync_inventory=True):
             db.execute('DELETE FROM walmart_listing_polls WHERE attempt_id=? AND token=?',(aid,token))
 
 
+# 为已提交行确定当前目标库存及其来源依据。
 def inventory_target(catalog,row):
     """Before a stock PUT, reread the exact SKU's current source, never another row."""
     with catalog.connect() as db:
@@ -1289,6 +1400,7 @@ def inventory_target(catalog,row):
     return int(stock)
 
 
+# 持有查询权时合并逐 SKU 的接收、发布和必要库存结果并保存。
 def _refresh_attempt(catalog,bid,aid,request,poll_token,*,sync_inventory=True):
     with catalog.connect() as db:
         a=attempt(db,bid,aid)
@@ -1391,9 +1503,14 @@ def _refresh_attempt(catalog,bid,aid,request,poll_token,*,sync_inventory=True):
         raise HTTPException(400,str(exc)) from None
 
 
+# 平台直接从此路由读取刊登图片；资源摘要和签名共同定位本次公开的内容。
+# 注册通过摘要和签名读取刊登图片的公开端点。
 def public_media_routes(catalog,storage):
     router=APIRouter()
 
+    # 校验签名与图片发布记录后响应 GET 或 HEAD，GET 返回对应图片字节。
+    # HTTP 接口 GET/HEAD /api/listing-media/{digest}/{signature}。
+    # 显式错误：503 图片校验失败；503 图片暂不可用。
     @router.api_route('/api/listing-media/{digest}/{signature}', methods=['GET', 'HEAD'])
     def media(digest: str,signature: str,request: Request):
         signature, dot, extension = signature.partition('.')
