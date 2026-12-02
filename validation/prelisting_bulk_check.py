@@ -1,3 +1,4 @@
+# 通过模拟批次接口验证预上架列表的批量选择和操作，不会触发真实生成或平台提交。
 """Browser acceptance with mocked batch APIs; never generates or publishes real items."""
 import json
 import os
@@ -12,6 +13,7 @@ OUTPUT = Path(os.environ.get('CATALOG_TEST_OUTPUT', '/tmp/jiwu-prelisting-bulk')
 OUTPUT.mkdir(parents=True, exist_ok=True)
 
 
+# 用模拟批次接口运行浏览器端批量选择、填充和审核的验收。
 def main():
     items = [dict(id=f'batch-{n}', status=status, created_at=f'2026-11-{24-n}T02:00:00Z',
                   store=f'测试店铺 {n}', brand='TestBrand', multiplier='1.4', total=1,
@@ -19,9 +21,11 @@ def main():
              for n, status in [(1, 'draft'), (2, 'confirmed')]]
     generated, validated, deleted, cancel_requests = [], [], [], []
     jobs = {}
+    source_count = 0
     errors = []
     queries = []
 
+    # 组装指定批次的模拟草稿，供读取与校验动作复用。
     def document(bid, validation=False):
         valid = bid == 'batch-1'
         return dict(revision=4, rows=[dict(platform_sku='SKU-' + bid)], labels={'color': '颜色'},
@@ -30,8 +34,11 @@ def main():
                                           errors=[] if valid or not validation else [
                                               dict(path='visible.color', message='请选择商品颜色')])}))
 
+    # 按请求路径模拟批次接口响应并记录界面发出的实际操作。
     def handler(route):
         path = urlsplit(route.request.url).path
+        if path == '/api/prelisting/generation-progress':
+            return route.fulfill(json={'batch-1': dict(state='running', total=1, sources=source_count, filled=0)})
         if path == '/api/prelisting/batches':
             query = parse_qs(urlsplit(route.request.url).query)
             queries.append(query)
@@ -71,11 +78,24 @@ def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel='chrome', headless=True)
         page = browser.new_page(viewport={'width': 1440, 'height': 1080}, timezone_id='Asia/Shanghai')
+        # 捕获浏览器脚本异常，验收结束时统一检查。
         page.on('pageerror', lambda error: errors.append(str(error)))
         page.route('**/api/**', handler)
         page.goto(BASE + '/#/prelisting')
         expect(page.get_by_role('heading', name='预上架批次', exact=True)).to_be_visible()
         expect(page.get_by_label('选择批次 batch-1')).not_to_be_checked()
+        # 另一浏览器会话打开列表时只查询状态，两边都能观察同一任务的后续进度。
+        observer = browser.new_page()
+        observer.route('**/api/**', handler)
+        observer.goto(BASE + '/#/prelisting')
+        for view in (page, observer):
+            expect(view.locator('.batch-progress progress').first).to_have_attribute('value', '0')
+        source_count = 1
+        for view in (page, observer):
+            expect(view.locator('.batch-progress progress').first).to_have_attribute('value', '1', timeout=10000)
+            expect(view.locator('.batch-progress progress').nth(1)).to_have_attribute('value', '0')
+        observer.close()
+        assert not generated and not validated and not cancel_requests
         time_filter = page.locator('summary[aria-label^="创建时间"]')
         time_filter.click()
         page.get_by_label('创建开始时间', exact=True).fill('2026-11-23T00:00')

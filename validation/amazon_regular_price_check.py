@@ -1,3 +1,4 @@
+# 在浏览器中运行真实报价解析器，重现页面存在重复价格节点时的选价，并与预期金额对照。
 """Exercise the actual browser extractors against duplicate Amazon price IDs."""
 import ast
 from pathlib import Path
@@ -8,9 +9,11 @@ sys.path.insert(0, str(ROOT))
 from catalog.source_capture import amazon_source
 
 ASIN = 'B0HJ4NFJ4V'
+# 生成浏览器价格节点样例，区分报价类型与展示文字。
 def amount(value):
     return f'<span class="a-price"><span class="a-offscreen">${value}</span></span>'
 
+# 把模拟报价包装成测试商品页，供实际插件解析器读取。
 def markup():
     return f'''<style>.hidden-price {{display:none}}</style><input id="ASIN" value="{ASIN}">
     <span id="glow-ingress-line2">New York 10001</span><img id="landingImage" src="https://m.media-amazon.com/images/I/fixture.jpg"><h1 id="productTitle">Nightstand</h1>
@@ -44,12 +47,15 @@ extractor = next(n.value for n in ast.walk(tree) if isinstance(n, ast.Constant)
 with sync_playwright() as p:
     browser = p.chromium.launch(channel='chrome', headless=True)
     context = browser.new_context()
+    # 用固定商品页面回应浏览器请求，使验收结果可重复。
     context.route('https://www.amazon.com/**', lambda r:r.fulfill(body=markup(),content_type='text/html'))
     page = context.new_page()
     page.goto(f'https://www.amazon.com/dp/{ASIN}')
     for name in ('offers.js','product.js','gallery.js','location-state.js'):
         page.add_script_tag(path=str(ROOT/'browser-helper'/name))
     page.evaluate('globalThis.jiwuReadOffer = jiwuOfferReader(); globalThis.jiwuOfferHTML = jiwuReadOffer();')
+    # 服务器也是轮询共享读取器，只有其返回报价片段才执行最终提取。
+    page.wait_for_function('!!(globalThis.jiwuOfferHTML = jiwuReadOffer())', polling=100)
     backend = page.evaluate('() => {' + extractor)
     page.evaluate('''() => {window.submissions=[];window.chrome={runtime:{sendMessage:async d=> {
       if(d.action==='task')return {asin:'B0HJ4NFJ4V',mode:'source'};
@@ -65,4 +71,42 @@ with sync_playwright() as p:
         assert result['currency']=='USD' and result['status']=='captured', (name,result)
         assert '76.49' not in html and '$0.00' not in html
         print(f'{name}: current=85.49, original=89.99, Prime and hidden prices excluded')
+    # 加拿大普通价标题的 aria-expanded 在子节点，促销倒计时每秒刷新。
+    # 用可控的页面时钟覆盖“展开有价格”和“只展示购物车提示”两种结果。
+    for show_amount in (True, False):
+        ca = context.new_page()
+        ca.clock.install()
+        ca.route('https://www.amazon.ca/**', lambda route: route.fulfill(
+            content_type='text/html', body=f'''<input id="ASIN" value="{ASIN}">
+            <span id="glow-ingress-line2">Toronto M5V 3L9</span><div id="rightCol"><div id="desktop_buybox">
+            <div id="primeSavingsUpsellAccordionRow">Prime Member Price {amount('12.99')}</div>
+            <div id="newAccordionRow_1"><div role="button" class="a-accordion-row" aria-expanded="false">
+              <span>Non-Deal Price</span><span class="ordinary" hidden>{amount('18.99') if show_amount else 'To see product details, add this item to your cart.'}</span>
+            </div><a id="sellerProfileTriggerId">Store</a>
+            <div id="deliveryBlockMessage">FREE delivery tomorrow</div><span id="clock"></span></div></div></div>
+            <script>let seconds = 1000;
+            setInterval(() => document.getElementById('clock').textContent = --seconds, 1000);
+            document.querySelector('[role="button"]').onclick = event => {{
+              event.currentTarget.setAttribute('aria-expanded', 'true');
+              event.currentTarget.querySelector('.ordinary').hidden = false;
+            }};</script>'''))
+        ca.goto(f'https://www.amazon.ca/dp/{ASIN}')
+        for name in ('offers.js', 'product.js', 'gallery.js', 'location-state.js'):
+            ca.add_script_tag(path=str(ROOT / 'browser-helper' / name))
+        ca.evaluate('''() => { window.submissions = []; window.chrome = { runtime: {sendMessage: async d => {
+          if (d.action === 'task') return {asin: 'B0HJ4NFJ4V', mode: 'source', marketplace: 'CA'};
+          if (d.action === 'page') { submissions.push(d); return {accepted: true}; }
+        }}}; }''')
+        ca.add_script_tag(path=str(ROOT / 'browser-helper/amazon.js'))
+        ca.clock.run_for(45000)
+        submissions = ca.evaluate('submissions.map(s => s.html)')
+        assert len(submissions) == 1
+        parsed = amazon_source(submissions[0], ASIN, 'CA')
+        assert parsed['seller'] == 'Store' and '12.99' not in submissions[0], parsed
+        assert parsed['price'] == ('18.99' if show_amount else None), parsed
+        assert parsed['status'] == ('captured' if show_amount else 'partial'), parsed
+        if not show_amount:
+            assert any('购物车' in issue for issue in parsed['issues'])
+        print('CA dynamic non-deal row:', parsed['status'], parsed['price'])
+        ca.close()
     browser.close()

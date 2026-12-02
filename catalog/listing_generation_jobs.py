@@ -139,6 +139,8 @@ def public_job(row, db=None):
     if not row:
         return None
     report = json.loads(row['report_json'])
+    lease = report.pop('source_lease', {})
+    report['source_busy'] = row['state'] == 'awaiting_sources' and lease.get('until', 0) > time.time()
     if db is not None:
         stored=document(db,row['batch_id'])
         bound=db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(row['store_id'],)).fetchone()
@@ -155,10 +157,14 @@ def public_job(row, db=None):
 
 
 # 按批次定位最近的生成任务，供刷新、重进或恢复页面使用。
-def latest(db, bid):
+def latest(db, bid, recover=False):
     row = db.execute('SELECT * FROM listing_generation_jobs WHERE batch_id=? ORDER BY started_at DESC,id DESC LIMIT 1', (bid,)).fetchone()
-    # 升级前等待浏览器的任务携带旧的全量采集清单。已写入的回执仍留在商品库，重新生成时按行复用。
-    if row and row['state'] == 'awaiting_sources' and 'source_policy' not in json.loads(row['report_json']):
+    legacy = row and row['state'] == 'awaiting_sources' and 'source_policy' not in json.loads(row['report_json'])
+    if not recover:
+        # 查询只展示旧清单的重新生成指引；实际迁移与新任务创建在同一个写事务中进行。
+        return (dict(row) | dict(state='interrupted', message='采集策略已更新，请重新生成以复用商品库资料')
+                if legacy else row)
+    if legacy:
         db.execute("UPDATE listing_generation_jobs SET state='interrupted',message=? WHERE id=? AND state='awaiting_sources'",
                    ('采集策略已更新，点击重新生成即可使用商品库资料，仅补采缺项', row['id']))
         row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=?', (row['id'],)).fetchone()
@@ -178,7 +184,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         _,current_bound=binding(db,json.loads(current['preview_json'])['store']['id'])
         if current_bound['marketplace']=='CA' and not current_bound.get('_ca_bundle'):
             raise HTTPException(409,'加拿大官方规格未就绪，请重新部署或导入完整 MP_ITEM_INTL 规格')
-        prior = latest(db,bid)
+        prior = latest(db,bid,recover=True)
         if prior and prior['state'] in ('queued','running','awaiting_sources'):
             return public_job(prior)
         active = db.execute("SELECT COUNT(*) FROM listing_generation_jobs WHERE state IN ('queued','running','awaiting_sources')").fetchone()[0]
@@ -702,7 +708,7 @@ def generation_routes(catalog, publisher):
     @router.get('')
     def read(bid: str):
         with catalog.connect() as db:
-            write_lock(db);batch(db,bid)
+            batch(db,bid)
             return dict(job=public_job(latest(db,bid),db),ai=ListingAISettings().public())
 
     # 为指定批次和操作人创建或恢复生成，返回可轮询的任务状态。
@@ -713,14 +719,23 @@ def generation_routes(catalog, publisher):
         return start_job(catalog,request.app.state.walmart_publisher,bid,
                          getattr(request.state,'user',{}).get('id'),source_mode='shared')
 
-    from .listing_shared_collection import SourceReceipts, resume_sources
+    from .listing_shared_collection import SourceReceipts, resume_sources, source_lease, check_source_lease
+
+    # 领取、续租和释放本批次的独占采集会话；查看进度不调用此接口。
+    @router.post('/{jid}/source-session/{action}')
+    def session_action(bid: str, jid: str, action: str, request: Request):
+        with catalog.connect() as db:
+            write_lock(db)
+            return source_lease(db, bid, jid, getattr(request.state, 'user', {}).get('id'),
+                                request.headers.get('X-Generation-Session'), action)
+
 
     # 用当前批次、任务和逐 SKU 采集回执验证本轮结果，成功后继续排队生成。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/generation/{jid}/sources。
     @router.post('/{jid}/sources')
     def resume(bid: str, jid: str, data: SourceReceipts, request: Request):
         return resume_sources(catalog,request.app.state.walmart_publisher,bid,jid,data.captures,
-                              getattr(request.state,'user',{}).get('id'))
+                              getattr(request.state,'user',{}).get('id'),token=request.headers.get('X-Generation-Session', ''))
 
     # 终止尚在等待来源采集的任务并更新状态，已经写好的资料仍可查看。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/generation/{jid}/cancel-sources。
@@ -734,6 +749,9 @@ def generation_routes(catalog, publisher):
                 raise HTTPException(409,'该采集任务不属于当前批次或操作者')
             if row['state']!='awaiting_sources':
                 raise HTTPException(409,'任务已进入生成阶段，请刷新查看进度')
+            report = json.loads(row['report_json'])
+            if (report.get('source_lease') or {}).get('until', 0) > time.time():
+                check_source_lease(report, request.headers.get('X-Generation-Session'))
             db.execute("UPDATE listing_generation_jobs SET state='interrupted',message=?,updated_at=? WHERE id=?",
                        ('本轮采集已停止，可重新采集；商品库已取得的记录保留',int(time.time()),jid))
             return public_job(db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone())

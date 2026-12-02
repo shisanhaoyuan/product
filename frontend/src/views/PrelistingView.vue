@@ -1,13 +1,15 @@
 <script setup lang="ts">
+// 按条件查询批次并维护勾选集合，批量生成、校验等操作须从当前选择取得目标。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
-import { prelistingApi } from '../api/prelisting';
+import { prelistingApi, type BatchGenerationProgress } from '../api/prelisting';
 import type { BatchPage, PrelistingBatch, ListingStore } from '../api/types';
 import { useAuth } from '../composables/useAuth';
 import { errorMessage } from '../utils/display';
 import PrelistingPreview from '../components/PrelistingPreview.vue';
 import WalmartListingEditor from '../components/WalmartListingEditor.vue';
 import FilterSelect from '../components/FilterSelect.vue';
+import BatchGenerationProgressCell from '../components/BatchGenerationProgressCell.vue';
 import AppIcon from '../components/AppIcon.vue';
 import DateTimeRangeFilter from '../components/DateTimeRangeFilter.vue';
 import { dateTimeRangeQuery } from '../utils/dateTimeRange';
@@ -21,6 +23,7 @@ import {
 import type { BatchPreparationResult } from '../utils/batchPreparation';
 const route = useRoute();
 const { auth } = useAuth();
+// 按当前角色控制预上架编辑。
 const canEdit = computed(
   () => !auth.enabled || ['admin', 'editor'].includes(auth.user?.role || ''),
 );
@@ -43,10 +46,13 @@ const stores = ref<ListingStore[]>([]),
 const bulkDialog = ref<HTMLDialogElement>();
 const bulkMode = ref<'delete' | 'restore'>('delete');
 const bulkIds = ref<string[]>([]);
-const selectable = computed(() => data.value?.items.map((row) => row.id) || []);
+// 从本页结果提取可选批次 ID。
+const selectable = computed(() => data.value?.items.map(/* 提取本页可选择的批次 ID。 */ (row) => row.id) || []);
+// 核对本页批次是否全部选中。
 const allSelected = computed(
-  () => !!selectable.value.length && selectable.value.every((id) => selected.value.includes(id)),
+  () => !!selectable.value.length && selectable.value.every(/* 所有本页 ID 都已选中时标记全选。 */ (id) => selected.value.includes(id)),
 );
+// 区分部分勾选与全选。
 const partlySelected = computed(() => !!selected.value.length && !allSelected.value);
 const bulkRunning = ref(false),
   preparationMode = ref<'generate' | 'validate'>('generate'),
@@ -67,14 +73,16 @@ let preparationController: AbortController | undefined;
 let preparationTimer: ReturnType<typeof setTimeout> | undefined;
 let pollingPreparation = false;
 let live = true;
+/** 将单批次的异步准备结果合入当前列表。 */
 function updatePreparation(result: BatchPreparationResult) {
   if (!live) return;
-  preparationResults.value = preparationResults.value.map((row) =>
+  preparationResults.value = preparationResults.value.map(/* 只替换同 ID 批次的准备状态。 */ (row) =>
     row.id === result.id ? result : row,
   );
   if (activeGeneration(result.state) && !preparationTimer && !pollingPreparation)
-    preparationTimer = setTimeout(() => void pollPreparation(), 2500);
+    preparationTimer = setTimeout(/* 安排下一次批次准备轮询。 */ () => void pollPreparation(), 2500);
 }
+/** 定时获取所关注批次的准备状态并更新对应行。 */
 async function pollPreparation() {
   if (pollingPreparation || !live) return;
   pollingPreparation = true;
@@ -82,13 +90,15 @@ async function pollPreparation() {
   preparationTimer = undefined;
   try {
     await forEachBatch(
-      preparationResults.value.filter((row) => activeGeneration(row.state)),
+      preparationResults.value.filter(/* 筛出生成状态仍活跃的批次。 */ (row) => activeGeneration(row.state)),
+      // 按并发额度逐批获取服务端最新生成记录。
       async (row) => {
         try {
           const value = await publishingApi.generation(row.id);
           if (
             !live ||
             !preparationResults.value.some(
+              // 确认回报仍匹配当前批次和任务 ID。
               (current) => current.id === row.id && current.jobId === row.jobId,
             )
           )
@@ -105,6 +115,7 @@ async function pollPreparation() {
           if (
             live &&
             preparationResults.value.some(
+              // 错误反馈同样须属于原任务。
               (current) => current.id === row.id && current.jobId === row.jobId,
             )
           )
@@ -119,9 +130,11 @@ async function pollPreparation() {
   } finally {
     pollingPreparation = false;
   }
-  if (live && preparationResults.value.some((row) => activeGeneration(row.state)))
-    preparationTimer = setTimeout(() => void pollPreparation(), 2500);
+  if (live && preparationResults.value.some(/* 判断是否还有生成任务需要继续轮询。 */ (row) => activeGeneration(row.state)))
+    preparationTimer = setTimeout(/* 活跃任务在下一间隔继续查询。 */ () => void pollPreparation(), 2500);
 }
+// 批量生成与批量审核从同一勾选集合取数，再按操作模式选择接口。
+/** 将当前勾选批次交给生成或审核流程，保留分批进度。 */
 async function prepareSelected(mode: 'generate' | 'validate') {
   if (busy.value || bulkRunning.value || !selected.value.length) return;
   clearTimeout(preparationTimer);
@@ -132,9 +145,9 @@ async function prepareSelected(mode: 'generate' | 'validate') {
   const ids = [...selected.value];
   preparationMode.value = mode;
   preparationNames.value = Object.fromEntries(
-    (data.value?.items || []).map((row) => [row.id, `${row.store} / ${row.brand}`]),
+    (data.value?.items || []).map(/* 按批次关联店铺及品牌以供进度展示。 */ (row) => [row.id, `${row.store} / ${row.brand}`]),
   );
-  preparationResults.value = ids.map((id) => ({ id, state: 'waiting', message: '等待开始' }));
+  preparationResults.value = ids.map(/* 为所选批次建立等待中的初始进度。 */ (id) => ({ id, state: 'waiting', message: '等待开始' }));
   bulkRunning.value = true;
   error.value = '';
   message.value = '';
@@ -147,20 +160,24 @@ async function prepareSelected(mode: 'generate' | 'validate') {
     }
   }
 }
+/** 切换指定批次是否在本次操作集合内。 */
 function toggle(id: string) {
   selected.value = selected.value.includes(id)
-    ? selected.value.filter((value) => value !== id)
+    ? selected.value.filter(/* 取消某批勾选时保留其余 ID。 */ (value) => value !== id)
     : [...selected.value, id];
 }
+/** 切换当前页可操作批次的选中状态。 */
 function togglePage() {
   selected.value = allSelected.value ? [] : [...selectable.value];
 }
+/** 记录待批量处理的批次并打开确认弹窗。 */
 function confirmBulk(ids = selected.value) {
   if (busy.value || bulkRunning.value || !ids.length) return;
   bulkIds.value = [...ids];
   bulkMode.value = trash.value ? 'restore' : 'delete';
   bulkDialog.value?.showModal();
 }
+/** 对已确认的批次集合办理删除或恢复并刷新列表。 */
 async function bulkAction() {
   if (busy.value || !bulkIds.value.length) return;
   busy.value = true;
@@ -170,6 +187,7 @@ async function bulkAction() {
     bulkDialog.value?.close();
     if (bulkMode.value === 'delete')
       preparationResults.value = preparationResults.value.filter(
+        // 排除本次批量清理已处理的记录。
         (row) => !bulkIds.value.includes(row.id),
       );
     await load();
@@ -184,17 +202,45 @@ async function bulkAction() {
     busy.value = false;
   }
 }
+// 识别需要兼容处理的旧版 SKU 批次。
 const legacySkuBatch = computed(
   () =>
     !!batch.value &&
     !['my_store_random6_v1', 'my_store_random6_v2'].includes(batch.value.preview.sku_rule || ''),
 );
+// 判断当前草稿是否需要升级旧 SKU 格式。
 const needsMixedSku = computed(
   () => batch.value?.status === 'draft' && batch.value.preview.sku_rule === 'my_store_random6_v1',
 );
 let controller: AbortController | undefined;
+const pageProgress = ref<Record<string, BatchGenerationProgress>>();
+const progressUnavailable = ref(false);
+let progressTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** 仅轮询当前可见批次的计数；沿用列表请求的取消信号，翻页后丢弃旧响应。 */
+async function pollPageProgress(ids: string[], signal: AbortSignal) {
+  if (!ids.length || signal.aborted) return;
+  try {
+    const result = await prelistingApi.generationProgress(ids, signal);
+    if (signal.aborted) return;
+    pageProgress.value = result;
+    progressUnavailable.value = false;
+  } catch {
+    if (!signal.aborted) progressUnavailable.value = true;
+  } finally {
+    if (!signal.aborted) {
+      // 分散多台设备同时打开列表的查询；网络暂时不可用时放慢重试。
+      const delay = (progressUnavailable.value ? 9000 : 4500) + Math.random() * 1000;
+      progressTimer = setTimeout(() => void pollPageProgress(ids, signal), delay);
+    }
+  }
+}
+/** 按当前筛选、时间范围及页码读取预上架列表。 */
 async function load() {
   controller?.abort();
+  clearTimeout(progressTimer);
+  pageProgress.value = undefined;
+  progressUnavailable.value = false;
   const current = new AbortController();
   controller = current;
   loading.value = true;
@@ -220,7 +266,10 @@ async function load() {
         await load();
         return;
       }
-      if (!current.signal.aborted) data.value = result;
+      if (!current.signal.aborted) {
+        data.value = result;
+        if (!trash.value) void pollPageProgress(result.items.map(item => item.id), current.signal);
+      }
     }
   } catch (e) {
     if (!current.signal.aborted) error.value = errorMessage(e);
@@ -228,6 +277,7 @@ async function load() {
     if (!current.signal.aborted) loading.value = false;
   }
 }
+/** 对当前批次执行确认或升级 SKU 等动作，显示服务端结果。 */
 async function act(action: 'confirm' | 'upgrade_skus') {
   if (!batch.value || busy.value) return;
   busy.value = true;
@@ -245,31 +295,34 @@ async function act(action: 'confirm' | 'upgrade_skus') {
     busy.value = false;
   }
 }
+/** 在当前筛选条件下切换页码并重读列表。 */
 function next(offset: number) {
   page.value += offset;
   void load();
 }
 watch(
+  // 同时监听预上架路径和查询参数。
   () => route.fullPath,
+  // 从列表进入本批详情仍在同一视图内，保留已经启动的批量采集。
   () => {
-    if (route.params.id) preparationController?.abort();
     page.value = 1;
     void load();
   },
   { immediate: true },
 );
-watch([status, storeId, trash, createdStart, createdEnd], () => {
+watch([status, storeId, trash, createdStart, createdEnd], /* 筛选变化后从第一页重取。 */ () => {
   page.value = 1;
   void load();
 });
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
-watch(query, () => {
+watch(query, /* 合并连续输入的搜索请求。 */ () => {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => {
+  searchTimer = setTimeout(/* 搜索文字稳定后回到第一页加载。 */ () => {
     page.value = 1;
     void load();
   }, 250);
 });
+// 打开页面后获取目标店铺列表。
 onMounted(async () => {
   try {
     stores.value = await prelistingApi.stores();
@@ -277,11 +330,13 @@ onMounted(async () => {
     error.value = errorMessage(e);
   }
 });
+// 离开时取消批量准备、轮询及列表请求。
 onBeforeUnmount(() => {
   live = false;
   preparationController?.abort();
   clearTimeout(preparationTimer);
   controller?.abort();
+  clearTimeout(progressTimer);
   clearTimeout(searchTimer);
 });
 </script>
@@ -318,7 +373,7 @@ onBeforeUnmount(() => {
       label="目标店铺"
       :options="[
         { value: '', label: '全部店铺' },
-        ...stores.map((store) => ({ value: String(store.id), label: store.name })),
+        ...stores.map(/* 将可管理店铺转换为按 ID 筛选的选项。 */ (store) => ({ value: String(store.id), label: store.name })),
       ]"
     />
     <div class="batch-search">
@@ -344,7 +399,7 @@ onBeforeUnmount(() => {
       :start="createdStart"
       :end="createdEnd"
       @apply="
-        (start, end) => {
+        /* 一次应用创建时间的两个边界。 */ (start, end) => {
           createdStart = start;
           createdEnd = end;
         }
@@ -451,7 +506,7 @@ onBeforeUnmount(() => {
         <span
           >{{ preparationResults.length }} 个批次 ·
           {{
-            preparationResults.filter((row) =>
+            preparationResults.filter(/* 只显示与当前准备状态相符的批次。 */ (row) =>
               ['complete', 'review', 'failed', 'skipped'].includes(row.state),
             ).length
           }}
@@ -498,6 +553,7 @@ onBeforeUnmount(() => {
             <th>商品 / SKU 行</th>
             <th>预检查通过</th>
             <th>本地准备状态</th>
+            <th v-if="!trash">生成进度</th>
             <th></th>
           </tr>
         </thead>
@@ -522,6 +578,10 @@ onBeforeUnmount(() => {
                 >审核失败 · {{ row.review_failed_count }} 个 SKU</strong
               ><span v-else>{{ labels[row.status] }}</span
               ><small v-if="row.unsubmitted_count"> · {{ row.unsubmitted_count }} 个尚未提交</small>
+            </td>
+            <td v-if="!trash" class="batch-progress">
+              <BatchGenerationProgressCell :progress="pageProgress?.[row.id]" :count="row.variant_count"
+                :loaded="!!pageProgress" :unavailable="progressUnavailable" />
             </td>
             <td>
               <RouterLink class="detail-link" :to="'/prelisting/' + row.id">检查批次 ↗</RouterLink>

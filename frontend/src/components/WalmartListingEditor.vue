@@ -3,6 +3,7 @@
 import ListingGenerationProgress from './ListingGenerationProgress.vue';
 import CollectorPluginLinks from './CollectorPluginLinks.vue';
 import { sourceInfo } from '../utils/productSources';
+import { collectAndResume, localSourceSession } from '../utils/listingSourceSession';
 import { computed, nextTick, onMounted, ref, watch, onBeforeUnmount } from 'vue';
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router';
 import {
@@ -26,7 +27,7 @@ import { listingProductGroups } from '../utils/listingProductGroups';
 import { claimAutomaticCollection } from '../utils/automaticCollection';
 import { shouldPrepareOnEntry } from '../utils/listingPreparation';
 import { completeGroupCandidates, toggleVariantSelection, reviewVariantValue, reviewedVariantAttributes } from '../utils/listingVariants';
-import { collectMissingPrices, collectListingSources, preferLocalSourceBrowser } from '../utils/sourceCollection';
+import { collectMissingPrices, preferLocalSourceBrowser } from '../utils/sourceCollection';
 import { applyListingDefaults, setFamilyProductType } from '../utils/listingDefaults';
 import ListingSchemaField from './ListingSchemaField.vue';
 import ListingVariantGroup from './ListingVariantGroup.vue';
@@ -283,6 +284,7 @@ async function closeCodePool() {
 const collectingSources = ref(false);
 const collectionMessage = ref('');
 // 判断生成任务是否正在等待来源采集。
+const otherSourceSession = computed(() => generation.value?.report.source_busy && !collectingSources.value && !localSourceSession(generation.value.id));
 const awaitingSources = computed(() => generation.value?.state === 'awaiting_sources');
 // 判断任务是否处于执行状态。
 const generating = computed(() => ['awaiting_sources', 'queued', 'running'].includes(generation.value?.state || ''));
@@ -361,22 +363,27 @@ async function pollResults() {
 }
 let generationTimer: ReturnType<typeof setTimeout> | undefined;
 
-/** 查询当前批次生成任务，刷新逐行进度与已结束的资料。 */
+let generationRequest = 0;
+/** 仅最新一次读取能更新本页状态。暂时断网时保留上次进度并继续轮询。 */
 async function pollGeneration() {
   clearTimeout(generationTimer);
-  const status = await publishingApi.generation(props.bid);
-  if (!live) return;
-  const wasRunning = generating.value;
-  generation.value = status.job;
-  aiReady.value = status.ai.configured;
-  if (!dirty.value && (generating.value || wasRunning)) await load();
-  if (wasRunning && !generating.value && canEdit.value) await loadMetadata();
-  if (generating.value)
-    generationTimer = setTimeout(/* 按任务间隔重新查询生成进度。 */ () => {
-      pollGeneration().catch(/* 回显生成轮询的错误原因。 */ (e) => {
-        error.value = errorMessage(e);
-      });
-    }, 2500);
+  const sequence = ++generationRequest;
+  try {
+    const status = await publishingApi.generation(props.bid);
+    if (!live || sequence !== generationRequest) return;
+    const wasRunning = generating.value;
+    generation.value = status.job;
+    aiReady.value = status.ai.configured;
+    // 五位运营可同时查看同一批。只在草稿版本变化或任务结束时重新下载整份商品资料。
+    if (!dirty.value && (generating.value || wasRunning) &&
+        (status.job?.revision !== doc.value?.revision || (wasRunning && !generating.value))) await load();
+    if (wasRunning && !generating.value && canEdit.value) await loadMetadata();
+  } finally {
+    if (live && sequence === generationRequest)
+      generationTimer = setTimeout(() => {
+        pollGeneration().catch(e => { if (live) error.value = errorMessage(e); });
+      }, generating.value ? 2500 : 12000);
+  }
 }
 /** 启动或恢复当前批次的来源采集与 AI 填充，更新行级报告。 */
 async function generate(foregroundFirst = false) {
@@ -394,13 +401,10 @@ async function generate(foregroundFirst = false) {
       }
       collectingSources.value = true;
       sourceCollection = new AbortController();
+      void pollGeneration().catch(e => { if (live) error.value = errorMessage(e); });
       try {
-        const receipts = await collectListingSources(generation.value.report.source_targets || [], sourceCollection.signal,
-          // 显示员工设备上的采集进度。
-          text => { collectionMessage.value = text; }, foregroundFirst, jobId, /* 按 SKU 记录本地已完成采集的行。 */ sku => localSources.value.add(sku),
-          generation.value.report.collected_sources);
-        if (!live) return;
-        generation.value = await publishingApi.resumeSources(props.bid, generation.value.id, receipts);
+        generation.value = await collectAndResume(props.bid, generation.value, sourceCollection.signal,
+          text => { collectionMessage.value = text; }, foregroundFirst, sku => localSources.value.add(sku));
         collectionMessage.value = '';
       } finally { collectingSources.value = false; }
     }
@@ -413,7 +417,7 @@ async function cancelSourceCollection() {
   if (job?.state !== 'awaiting_sources') return;
   sourceCollection?.abort();
   try {
-    generation.value = await publishingApi.cancelSources(props.bid, job.id);
+    generation.value = await publishingApi.cancelSources(props.bid, job.id, localSourceSession(job.id));
     collectionMessage.value = '';
     await pollGeneration();
   } catch (e) { error.value = errorMessage(e); }
@@ -1112,7 +1116,7 @@ onMounted(async () => {
     canEdit.value &&
     aiReady.value &&
     doc.value.canada_specs_ready !== false &&
-    (awaitingSources.value || shouldPrepareOnEntry(doc.value, generation.value)) &&
+    shouldPrepareOnEntry(doc.value, generation.value) &&
     claimAutomaticCollection('listing', [props.bid, generation.value?.id || 'first'])
   )
     void generate();
@@ -1247,7 +1251,7 @@ onBeforeUnmount(() => {
           <button
             v-if="canEdit"
             class="btn"
-            :disabled="busy || saving || (generating && !awaitingSources)"
+            :disabled="busy || saving || (generating && !awaitingSources) || otherSourceSession"
             @click="generate()"
           >
             {{ awaitingSources ? '继续补采并生成' : generation ? '重新生成' : '生成刊登资料' }}
@@ -1259,9 +1263,10 @@ onBeforeUnmount(() => {
           :local-sources="activeSourceJob === generation?.id ? localSources : new Set<string>()"
         />
         <div v-if="awaitingSources" class="notice">
-          <p>正在沿用商品库的采集方式。若邮编失效，可打开同一浏览器设置；浏览器会保留 Cookie，后续子商品继续使用。</p>
-          <button class="btn" :disabled="busy || collectingSources" @click="setSourceLocation">打开网页设置当前站点配送邮编 并继续</button>
-          <button class="btn" @click="cancelSourceCollection">停止本轮采集</button>
+          <p v-if="otherSourceSession">另一页面正在采集，本页会自动更新进度。</p>
+          <p v-else>正在沿用商品库的采集方式。若邮编失效，可打开同一浏览器设置；浏览器会保留 Cookie，后续子商品继续使用。</p>
+          <button class="btn" :disabled="busy || collectingSources || otherSourceSession" @click="setSourceLocation">打开网页设置当前站点配送邮编 并继续</button>
+          <button class="btn" :disabled="otherSourceSession" @click="cancelSourceCollection">停止本轮采集</button>
           <CollectorPluginLinks />
         </div>
         <div class="preparation-summary">

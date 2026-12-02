@@ -162,18 +162,19 @@ def test_partial_progress_is_durable_scoped_and_counted_once(amazon):
     url=f"/api/products/{first['listing_id']}/source-capture/browser"
     body=dict(variant_sku=first['sku'],source_url='https://www.amazon.com/dp/'+first['asin'],
               html=page(first['asin'],offer()))
-    headers={'X-Generation-Job':job['id'],'X-Generation-SKU':first['platform_sku']}
+    headers={'X-Generation-Job':job['id'],'X-Generation-SKU':first['platform_sku'], 'X-Generation-Session':'a'*32}
+    c.post(base+f"/generation/{job['id']}/source-session/claim",headers=headers).raise_for_status()
     # 重新读取生成报告中已持久化的采集进度。
     def saved():
         return c.get(base+'/generation').json()['job']['report']['collected_sources']
-    c.post(url,json=body,headers=headers|{'X-Generation-SKU':second['platform_sku']}).raise_for_status()
+    assert c.post(url,json=body,headers=headers|{'X-Generation-SKU':second['platform_sku']}).status_code==409
     c.post(url,json=body|{'html':body['html'].replace('10001','98101')},headers=headers).raise_for_status()
     assert saved()=={}
     for _ in range(2):
         result=c.post(url,json=body,headers=headers)
         result.raise_for_status()
         assert saved()=={first['platform_sku']:result.json()['capture_id']}
-    c.post(base+f"/generation/{job['id']}/cancel-sources").raise_for_status()
+    c.post(base+f"/generation/{job['id']}/cancel-sources",headers=headers).raise_for_status()
     assert len(saved())==1
 
 
@@ -232,3 +233,151 @@ def test_legacy_waiting_job_replans_from_saved_catalog(amazon):
     new = start_job(catalog, c.app.state.walmart_publisher, batch['id'], ai=AI(), schedule=False)
     assert new['id'] != old['id']
     assert new['report']['source_targets'] == [second]
+
+
+# 模拟两台使用同一账号的设备，查看、重复领取、迟到回执和取消都不能打断原页面。
+def test_second_device_only_observes_and_expired_session_can_resume(amazon):
+    from catalog.prelisting import encoded
+    c, catalog, _, _, batch, base, _ = amazon
+    job = begin(amazon)
+    url = base + '/generation/' + job['id']
+    first, second = job['report']['source_targets']
+    a, b = ({'X-Generation-Session': char * 32} for char in ('a', 'b'))
+
+    def capture(target, device):
+        """模拟由指定执行页面交回带任务身份的商品页。"""
+        return c.post(f"/api/products/{target['listing_id']}/source-capture/browser", json={
+            'variant_sku': target['sku'], 'source_url': 'https://www.amazon.com/dp/' + target['asin'],
+            'html': page(target['asin'], offer())}, headers=device | {
+                'X-Generation-Job': job['id'], 'X-Generation-SKU': target['platform_sku']})
+
+    assert capture(first, {}).status_code == 409
+    c.post(url + '/source-session/claim', headers=a).raise_for_status()
+    with catalog.connect() as db:
+        db.execute("UPDATE listing_generation_jobs SET updated_at=1 WHERE id=?", (job['id'],))
+    observed = c.get(base+'/generation').json()['job']
+    assert observed['state'] == 'awaiting_sources' and observed['report']['source_busy']
+    assert 'source_lease' not in observed['report']
+    with catalog.connect() as db:
+        assert db.execute('SELECT updated_at FROM listing_generation_jobs WHERE id=?',(job['id'],)).fetchone()[0] == 1
+    c.post(base+'/prepare').raise_for_status()
+    assert c.post(url+'/source-session/claim', headers=b).status_code == 409
+    assert c.post(url+'/cancel-sources', headers=b).status_code == 409
+    assert c.post(url+'/sources', json={'captures': {}}, headers=b).status_code == 409
+    assert capture(first, b).status_code == 409
+    c.post(url+'/source-session/renew', headers=a).raise_for_status()
+    receipt = capture(first, a).json()['capture_id']
+    summary = c.get('/api/prelisting/generation-progress',params={'ids': batch['id']}).json()[batch['id']]
+    assert summary == dict(state='awaiting_sources', sources=1, filled=0, total=2)
+    with catalog.connect() as db:
+        report = json.loads(db.execute('SELECT report_json FROM listing_generation_jobs WHERE id=?',(job['id'],)).fetchone()[0])
+        report['source_lease']['until'] = 0
+        db.execute('UPDATE listing_generation_jobs SET report_json=? WHERE id=?',(encoded(report), job['id']))
+    claim = c.post(url+'/source-session/claim', headers=b).json()
+    assert claim['completed'] == {first['platform_sku']: receipt}
+    assert capture(second, a).status_code == 409
+    assert c.post(url+'/source-session/release', headers=a).status_code == 409
+    second_receipt = capture(second, b).json()['capture_id']
+    with catalog.connect() as db:
+        assert db.execute('SELECT COUNT(*) FROM source_captures').fetchone()[0] == 2
+    receipts = claim['completed'] | {second['platform_sku']: second_receipt}
+    resume_sources(catalog, c.app.state.walmart_publisher, batch['id'], job['id'], receipts,
+                   ai=AI(), schedule=False, token=b['X-Generation-Session'])
+    run_job(catalog, c.app.state.walmart_publisher, job['id'], AI())
+    assert c.get('/api/prelisting/generation-progress',params={'ids': batch['id']}).json()[batch['id']] == dict(
+        state='complete', sources=2, filled=2, total=2)
+
+
+# 五个真实测试账号同时领取独立批次；一台设备失联时其余四批继续交回各自的 SKU。
+def test_five_operators_collect_independently_and_recover_one_session(publishing, monkeypatch):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    import httpx
+    from catalog.app import create_app
+    from catalog.models import ImportBundle
+    from test_auth import ORIGIN, PASSWORD, login
+    from test_prelisting import create, inputs, product
+
+    c, catalog, *_ = publishing
+    goods = [product(index, brand='NewBrand') for index in range(90, 95)]
+    catalog.ingest(ImportBundle(namespace='five-operators', label='test', listings=goods))
+    with catalog.connect() as db:
+        ids = {json.loads(row['data_json'])['asin']: row['id'] for row in db.execute('SELECT id,data_json FROM current_listings')}
+    batches = [create(c, inputs(c, filters=None, listing_ids=[ids[good.asin]]))[0] for good in goods]
+    monkeypatch.setenv('CATALOG_AUTH_ENABLED', '1')
+    monkeypatch.setenv('CATALOG_PUBLIC_ORIGIN', ORIGIN)
+    team = create_app(catalog.path)
+    team.state.walmart_publisher = c.app.state.walmart_publisher
+    monkeypatch.setattr('catalog.listing_generation_jobs.schedule_job', lambda *args: True)
+    clients = []
+    for index in range(5):
+        name = f'operator{index}'
+        team.state.auth.create_user(name, PASSWORD, 'editor', temporary=False)
+        clients.append(login(team, name)[0])
+
+    async def work(index, http, barrier):
+        """五个请求同时入场，首位模拟中断，其余设备完成采集交接。"""
+        client, batch = http[index], batches[index]
+        base = f"/api/prelisting/batches/{batch['id']}/walmart/generation"
+        await asyncio.wait_for(barrier.wait(), timeout=15)
+        started = await client.post(base)
+        started.raise_for_status()
+        job = started.json()
+        target, = job['report']['source_targets']
+        assert target['asin'] == goods[index].asin
+        url = base + '/' + job['id']
+        headers = {'X-Generation-Session': str(index) * 32}
+        (await client.post(url + '/source-session/claim', headers=headers)).raise_for_status()
+        await asyncio.wait_for(barrier.wait(), timeout=15)
+        page_result = await client.post(f"/api/products/{target['listing_id']}/source-capture/browser",
+            headers=headers | {'X-Generation-Job': job['id'], 'X-Generation-SKU': target['platform_sku']},
+            json=dict(variant_sku=target['sku'], source_url='https://www.amazon.com/dp/'+target['asin'],
+                      html=page(target['asin'], offer())))
+        page_result.raise_for_status()
+        receipts = {target['platform_sku']: page_result.json()['capture_id']}
+        if index:
+            resumed = await client.post(url+'/sources', headers=headers, json={'captures': receipts})
+            assert resumed.json()['state'] == 'queued', resumed.text
+        return url, receipts
+
+    async def run_five():
+        """在同一个 ASGI 事件循环并发发送五个独立用户会话，与实际服务的连接模型一致。"""
+        http = [httpx.AsyncClient(transport=httpx.ASGITransport(app=team), base_url=ORIGIN,
+                                  cookies=client.cookies, headers=client.headers) for client in clients]
+        barrier = asyncio.Barrier(5)
+        try:
+            return await asyncio.gather(*(work(i, http, barrier) for i in range(5)))
+        finally:
+            for client in http:
+                await client.aclose()
+
+    def fill(result):
+        """用测试模型执行一批生成、逐 SKU 保存与最终校验。"""
+        endpoint, _ = result
+        run_job(catalog, team.state.walmart_publisher, endpoint.split('/')[-1], AI())
+
+    try:
+        results = asyncio.run(run_five())
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            list(workers.map(fill, results[1:]))
+        summary = clients[0].get('/api/prelisting/generation-progress', params={'ids': [b['id'] for b in batches]}).json()
+        assert [summary[b['id']]['state'] for b in batches] == ['awaiting_sources'] + ['complete'] * 4
+        assert [summary[b['id']]['filled'] for b in batches] == [0, 1, 1, 1, 1]
+        assert all(v['sources'] == 1 for v in summary.values())
+        url, receipts = results[0]
+        assert clients[1].post(url+'/cancel-sources').status_code == 409
+        with catalog.connect() as db:
+            job_id = url.split('/')[-1]
+            data = json.loads(db.execute('SELECT report_json FROM listing_generation_jobs WHERE id=?',(job_id,)).fetchone()[0])
+            data['source_lease']['until'] = 0
+            db.execute('UPDATE listing_generation_jobs SET report_json=? WHERE id=?', (json.dumps(data), job_id))
+        header = {'X-Generation-Session': 'f' * 32}
+        assert clients[0].post(url+'/source-session/claim',headers=header).json()['completed'] == receipts
+        assert clients[0].post(url+'/sources',headers=header,json={'captures': receipts}).json()['state'] == 'queued'
+        fill(results[0])
+        final = clients[0].get('/api/prelisting/generation-progress', params={'ids': [b['id'] for b in batches]}).json()
+        assert all(final[b['id']] == dict(state='complete', total=1, sources=1, filled=1) for b in batches)
+    finally:
+        for client in clients:
+            client.close()
+        team.state.catalog.close()

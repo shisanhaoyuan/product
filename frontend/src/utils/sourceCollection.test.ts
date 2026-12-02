@@ -434,13 +434,14 @@ it('manual listing ZIP setup is foreground for the first child only', async () =
       capture_id: page.asin,
     }));
     const signal = new AbortController().signal;
+    const progress = vi.fn();
     await collectListingSources(
       [
         { platform_sku: 'one', listing_id: 'a', sku: 'red', asin: 'B000000001' },
         { platform_sku: 'two', listing_id: 'a', sku: 'blue', asin: 'B000000002' },
       ],
       signal,
-      vi.fn(),
+      progress,
       true,
     );
     expect(mock.page.mock.calls[0]).toEqual([
@@ -448,7 +449,7 @@ it('manual listing ZIP setup is foreground for the first child only', async () =
       signal,
       'source',
       true,
-      undefined,
+      expect.any(Function),
       'US',
     ]);
     expect(mock.page.mock.calls[1]).toEqual([
@@ -456,9 +457,14 @@ it('manual listing ZIP setup is foreground for the first child only', async () =
       signal,
       'source',
       false,
-      undefined,
+      expect.any(Function),
       'US',
     ]);
+    expect(mock.context).toHaveBeenCalledTimes(2);
+    mock.page.mock.calls[0]![4]('verification');
+    mock.page.mock.calls[1]![4]('location');
+    expect(progress).toHaveBeenCalledWith(expect.stringContaining('B000000001 · Amazon 采集页正在等待人工验证'));
+    expect(progress).toHaveBeenCalledWith(expect.stringContaining('B000000002 · 请在 Amazon 采集页确认配送邮编 10001'));
     expect(mock.capture).not.toHaveBeenCalled();
   } finally {
     vi.unstubAllGlobals();

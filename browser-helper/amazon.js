@@ -1,15 +1,18 @@
-(() => {
+// 监听当前商品页面并将采集结果回传插件。
+// 加载中的临时空值和需要员工处理的页面状态要分开报告。
+(/* 初始化此标签页的采集观察器，人工操作期间保留任务归属。 */ () => {
   // Observe the page only. All CAPTCHA interaction remains with the user.
   let running = false, misses = 0, imageWait = 0, imageStable = 0, lastGallery = '';
-  let lastSource = '', sourceStable = 0;
   const locationState = globalThis.jiwuLocationState();
+  /** 判断候选元素在本页是否可见，为采集状态的判断提供依据。 */
   const visible = node => node && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
-  const sourceSnippet = globalThis.jiwuOfferReader();
+  let sourceSnippet;
+  /** 结束本轮页面监听及定时工作，避免任务完成后继续报告旧状态。 */
   function stop() {
     clearInterval(timer);
     document.getElementById('jiwu-location-help')?.remove();
   }
-  const timer = setInterval(async () => {
+  const timer = setInterval(/* 前一轮观察结束后再读取任务，避免定时回调重叠。 */ async () => {
     if (running) return;
     running = true;
     try {
@@ -20,21 +23,21 @@
         await chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', action: 'attention', reason: 'verification' });
         return;
       }
-      const asins = [...document.querySelectorAll('input#ASIN')].map(el => el.value);
+      const asins = [...document.querySelectorAll('input#ASIN')].map(/* 从商品输入节点读取身份候选。 */ el => el.value);
       const asin = asins[0];
-      if (asin !== task.asin || asins.some(value => value !== asin) ||
+      if (asin !== task.asin || asins.some(/* 身份候选不一致时停止将本页作为目标商品。 */ value => value !== asin) ||
           !new RegExp(`/(?:[^/]+/)?dp/${asin}/?$`).test(location.pathname)) return;
       if (document.querySelector('form[action*="validateCaptcha"], input#captchacharacters')) return;
       const asinInput = document.createElement('input');
       asinInput.id = 'ASIN'; asinInput.setAttribute('value', asin);
       if (task.mode === 'source' || task.mode === 'import') {
         const delivery = [...document.querySelectorAll('#glow-ingress-line2, #contextualIngressPtLabel_deliveryShortLine')]
-          .filter(visible).map(node => node.textContent).join(' ');
+          .filter(visible).map(/* 读取配送摘要的文本。 */ node => node.textContent).join(' ');
         const locationStatus = locationState(delivery, document.readyState === 'complete', Date.now(), task.marketplace);
         if (locationStatus === 'pending') return;
         if (locationStatus === 'invalid') {
           await chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', action: 'attention', reason: 'location' });
-          lastSource = ''; sourceStable = 0;
+          sourceSnippet = undefined;
           if (!document.getElementById('jiwu-location-help')) {
             const banner = document.createElement('div');
             banner.id = 'jiwu-location-help';
@@ -45,10 +48,10 @@
           return;
         }
         document.getElementById('jiwu-location-help')?.remove();
+        // 邮编核对后才启动报价等待。读取器自行等待异步报价，促销倒计时变化不应阻止回传。
+        sourceSnippet ??= globalThis.jiwuOfferReader();
         const snippet = sourceSnippet();
-        sourceStable = snippet && snippet === lastSource ? sourceStable + 1 : 0;
-        lastSource = snippet;
-        if (!snippet || sourceStable < 2) return;
+        if (!snippet) return;
         const gallery = globalThis.jiwuImageGallery();
         if (gallery.signature === lastGallery) imageStable++;
         else imageStable = 0;
@@ -74,5 +77,5 @@
     } catch { stop(); }
     finally { running = false; }
   }, 1500);
-  setTimeout(() => stop(), 600000);
+  setTimeout(/* 超时后停止本页观察。 */ () => stop(), 600000);
 })();

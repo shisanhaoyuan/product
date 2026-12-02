@@ -1,3 +1,4 @@
+# 覆盖单位换算、规格条件必填和模型提案，检验无效值及跨商品身份被拒绝，新增条件字段可继续填充。
 import copy
 import json
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from test_giga_prelisting import warehouse
 from test_giga import settings
 
 
+# 在需要平台草稿的用例中以本地图片替代网络下载。
 @pytest.fixture(autouse=True)
 def generation_image_downloads(request, monkeypatch):
     # Full generation now removes failed image URLs. Supply actual test image bytes
@@ -27,14 +29,17 @@ def generation_image_downloads(request, monkeypatch):
     from test_images import picture
     monkeypatch.setenv('CATALOG_PUBLIC_ORIGIN', 'https://catalog.example.test')
     monkeypatch.setattr('catalog.listing_vision.fetch_image',
+                        # 仅允许指定测试主机返回本地图片。
                         lambda url: picture() if urlsplit(url).hostname == 'example.com' else fetch_image(url))
 
 
 class AI:
     settings = SimpleNamespace(model='gpt-6-astra')
+    # 初始化各阶段模型调用历史。
     def __init__(self):
         self.calls=[]
         self.hook=None
+    # 按生成阶段提供可断言的结构化响应。
     def query(self, purpose, payload):
         self.calls.append((purpose,payload))
         if self.hook:
@@ -55,6 +60,7 @@ class AI:
         return dict(source_sku=payload['source_sku'],actions=actions,missing=[])
 
 
+# 构造草稿、冻结来源及单个待生成 SKU。
 def listing():
     preview={'brand':'NewBrand','items':[{'listing_id':'id','variants':[
         dict(sku='W1',platform_sku='MY171234AB',price='10',content={
@@ -63,6 +69,7 @@ def listing():
     return row
 
 
+# 来源字段映射、单位换算及条件必填衔接。
 def test_schema_mapping_units_and_conditionals():
     schema=spec();row=listing();ai=AI();audit={}
     facts={'detail.assembledHeight':'82.55','detail.assembledLengthUnit':'cm','detail.weight':10,'detail.weightUnit':'kg','content.copy':{'title':'Chair'}}
@@ -80,9 +87,11 @@ def test_schema_mapping_units_and_conditionals():
     assert mapped_value('material',{'type':'array','items':{'type':'string'}},{'detail.mainMaterial':'Wood'})[0]==['Wood']
 
 
+# 拒绝模型提案中的身份变更、非法选项及受保护字段估算。
 def test_ai_rejects_identity_injection_invalid_values_and_legal_estimates():
     row=listing();schema=spec();facts={'content.copy':{'title':'Chair'}}
     class Evil(AI):
+        # 返回另一 SKU 的操作以验证隔离。
         def query(self,purpose,payload):
             return dict(source_sku='WRONG',actions=[])
     result,issues=fill_row(row,schema,facts,Evil(),{})
@@ -90,12 +99,14 @@ def test_ai_rejects_identity_injection_invalid_values_and_legal_estimates():
     assert result['visible']['assembledProductHeight']=={'measure':22,'unit':'in'}
     assert any('SKU' in i['message'] for i in issues)
     class Price(AI):
+        # 尝试改写受保护的价格字段。
         def query(self,purpose,payload):
             return dict(source_sku='W1',actions=[dict(field='orderable.price',value=1)])
     result,issues=fill_row(row,schema,facts,Price(),{})
     assert result['orderable']['price']==10 and any('未知' in i['message'] for i in issues)
 
 
+# 类目候选受证据范围及室内外语义限制。
 def test_category_checks_scope_candidates_and_indoor_conflict():
     row=listing();row['product_type']=''
     item={'category':'Furniture > Primary Living Space > Sofas'}
@@ -109,6 +120,7 @@ def test_category_checks_scope_candidates_and_indoor_conflict():
         source_facts({'source':'GigaB2B','sku':'OTHER','source_facts':{}},item,{'sku':'W1'})
 
 
+# 证据路径只接受真实存在且非空的值。
 @pytest.mark.parametrize('ref,valid',[
     ('content.copy',True),('content.copy.title',True),('content.copy.features',True),
     ('content.copy.features.0',True),('content.attributes.Use Case',True),
@@ -126,6 +138,7 @@ def test_fact_reference_resolves_only_real_nonempty_paths(ref,valid):
     assert fact_reference_exists(facts,ref)==valid
 
 
+# 根据组合沙发证据修正错误户外类目且保持身份。
 def test_sectional_sofa_nested_refs_correct_outdoor_type_without_identity_changes():
     row=listing();row['product_type']='Outdoor Sofas'
     before=copy.deepcopy(row)
@@ -137,6 +150,7 @@ def test_sectional_sofa_nested_refs_correct_outdoor_type_without_identity_change
         ('Outdoor Sofas','Outdoor Seating Furniture'),('Sofas & Couches','Indoor Seating Furniture'),
         ('Sectional Sofas','Indoor Seating Furniture')]]
     class Nested(AI):
+        # 返回带嵌套值的类目属性候选。
         def query(self,purpose,payload):
             return dict(source_sku='W1',product_type='Sectional Sofas',confidence=.99,
                 refs=['content.copy.title','content.copy.features','content.attributes.Use Case','category'],
@@ -149,8 +163,10 @@ def test_sectional_sofa_nested_refs_correct_outdoor_type_without_identity_change
         choose_type(row,item,facts,types,Nested())
 
 
+# 必填属性的嵌套来源引用必须指到真实叶子值。
 def test_required_attributes_accept_real_leaf_refs_and_reject_missing_leaf():
     class Nested(AI):
+        # 返回嵌套字段操作以复核字段边界。
         def query(self,purpose,payload):
             return dict(source_sku='W1',actions=[dict(field='visible.assembledProductHeight',
                 value={'measure':32.5,'unit':'in'},kind='source',confidence=.99,
@@ -166,12 +182,14 @@ def test_required_attributes_accept_real_leaf_refs_and_reject_missing_leaf():
     assert 'confidence' not in audit['visible.assembledProductHeight']
 
 
+# 已有错误类型仍将类目选择失败定位到类型本身。
 def test_category_failure_points_to_type_even_with_existing_wrong_type(publishing,monkeypatch):
     c,catalog,_,_,b,base,_=publishing
     before=c.get(base).json()
     for row in before['rows']:
         row['product_type']='Outdoor Sofas'
     assert c.patch(base,json={k:before[k] for k in ('revision','version','rows')}).status_code==200
+    # 模拟模型引用了不存在的类目依据。
     def fail(*args):
         raise ListingAIError('AI 类目依据引用不存在或内容为空，未采用结果')
     monkeypatch.setattr('catalog.listing_generation_jobs.choose_type',fail)
@@ -187,6 +205,7 @@ def test_category_failure_points_to_type_even_with_existing_wrong_type(publishin
     assert after==before['rows']  # Only the verified image localization precedes category choice.
 
 
+# 后台任务保留身份与价格且只保存草稿。
 def test_persistent_job_preserves_identity_prices_and_never_publishes(publishing):
     c,catalog,_,_,b,base,remote=publishing
     before=c.get(base).json();ai=AI()
@@ -207,6 +226,7 @@ def test_persistent_job_preserves_identity_prices_and_never_publishes(publishing
     assert c.get(base).json()['rows']==doc['rows']
 
 
+# 类目恢复后继续走官方规格并保存文档。
 def test_category_recovery_continues_to_official_spec_and_saves_document(publishing):
     c,catalog,_,_,b,base,remote=publishing
     before=c.get(base).json()
@@ -221,6 +241,7 @@ def test_category_recovery_continues_to_official_spec_and_saves_document(publish
         db.execute('UPDATE walmart_listing_documents SET basis_json=? WHERE batch_id=?',
                    (json.dumps(basis),b['id']))
     class RetryCategory(AI):
+        # 模拟类目首次选择无效后的再次选择。
         def query(self,purpose,payload):
             result=super().query(purpose,payload)
             if purpose=='product_type' and payload['selection_attempt']==1:
@@ -241,6 +262,7 @@ def test_category_recovery_continues_to_official_spec_and_saves_document(publish
     assert not remote.posts
 
 
+# 单条卖点拆分结果可持久化及重开。
 def test_skill_single_feature_split_persists_and_reopens_without_submission(publishing):
     from catalog.walmart_listing_schema import sections
     c,catalog,_,_,b,base,remote=publishing
@@ -267,10 +289,12 @@ def test_skill_single_feature_split_persists_and_reopens_without_submission(publ
     assert c.get(base).json()['rows']==saved and not remote.posts
 
 
+# 并发人工编辑阻止过期写回，已有来源映射仍保留。
 def test_concurrent_edit_rejected_and_completed_source_maps_kept(publishing):
     c,catalog,_,_,b,base,_=publishing
     ai=AI()
     job=start_job(catalog,c.app.state.walmart_publisher,b['id'],ai=ai,schedule=False)
+    # 在生成进行时通过真实草稿接口作人工编辑。
     def edit():
         doc=c.get(base).json();doc['rows'][0]['visible']['productName']='Manual title'
         assert c.patch(base,json={k:doc[k] for k in ['revision','version','rows']}).status_code==200
@@ -280,8 +304,10 @@ def test_concurrent_edit_rejected_and_completed_source_maps_kept(publishing):
     assert c.get(base).json()['rows'][0]['visible']['productName']=='NewBrand Manual title'
 
 
+# 流式模型结果须完整，返回错误不暴露凭据。
 def test_client_stream_validates_completion_and_redacts_errors():
     settings=SimpleNamespace(configured=True,key='not-a-real-key',base_url='https://example.test/v1',model='gpt-6-astra',stream=True)
+    # 检查模型请求内容并模拟流式完成响应。
     def transport(req):
         body=json.loads(req.content)
         assert body['model']=='gpt-6-astra' and req.headers['Authorization']=='Bearer not-a-real-key'
@@ -290,20 +316,24 @@ def test_client_stream_validates_completion_and_redacts_errors():
     for response in [httpx.Response(401,text='not-a-real-key'),httpx.Response(302,headers={'location':'https://evil.test'}),
                      httpx.Response(200,text='data: {"choices":[{"delta":{"content":"{}"}}]}\n\ndata: [DONE]\n\n')]:
         with pytest.raises(ListingAIError) as e:
+            # 向模型客户端返回预设的流式或异常响应。
             ListingAIClient(settings,httpx.MockTransport(lambda r:response)).query('test',{})
         assert 'not-a-real-key' not in str(e.value)
 
 
+# 中断的旧执行器不能覆盖新任务。
 def test_interrupted_worker_cannot_resume_or_overwrite_new_job(publishing):
     c,catalog,_,_,b,base,_=publishing
     ai=AI();publisher=c.app.state.walmart_publisher
     old=start_job(catalog,publisher,b['id'],ai=ai,schedule=False)
     replacement=[]
     before=c.get(base).json()['rows']
+    # 修改任务时限并模拟另一个执行者恢复任务。
     def expire_and_restart():
         with catalog.connect() as db:
             db.execute('UPDATE listing_generation_jobs SET updated_at=0 WHERE id=?',(old['id'],))
-        assert c.get(base+'/generation').json()['job']['state']=='interrupted'
+        # 查看状态不回收旧任务，显式重启时才在写事务内替换它。
+        assert c.get(base+'/generation').json()['job']['state']=='running'
         replacement.append(start_job(catalog,publisher,b['id'],ai=AI(),schedule=False))
     ai.hook=expire_and_restart
     run_job(catalog,publisher,old['id'],ai)
@@ -314,12 +344,14 @@ def test_interrupted_worker_cannot_resume_or_overwrite_new_job(publishing):
         assert db.execute('SELECT state FROM listing_generation_jobs WHERE id=?',(old['id'],)).fetchone()[0]=='interrupted'
 
 
+# 来源或绑定变化须停止旧任务写回。
 @pytest.mark.parametrize('change',['source','binding'])
 def test_source_and_binding_changes_stop_writes(publishing,change):
     c,catalog,fake,settings,b,base,_=publishing
     ai=AI();publisher=c.app.state.walmart_publisher
     job=start_job(catalog,publisher,b['id'],ai=ai,schedule=False)
     before=c.get(base).json()['rows']
+    # 在生成期间替换来源资料或变动店铺绑定。
     def change_binding():
         if change=='source':
             from catalog.giga import sync_page
@@ -334,6 +366,7 @@ def test_source_and_binding_changes_stop_writes(publishing,change):
     assert c.get(base).json()['rows']==before
 
 
+# 规格未变化时已完成生成可幂等复用。
 def test_complete_generation_is_idempotent_until_schema_changes(publishing):
     c,catalog,_,_,b,base,_=publishing
     ready(publishing)
@@ -352,6 +385,7 @@ def test_complete_generation_is_idempotent_until_schema_changes(publishing):
     assert start_job(catalog,publisher,b['id'],ai=ai,schedule=False)['id']!=job['id']
 
 
+# AI 失败仍保留确定性来源映射和条件缺项。
 def test_ai_failure_keeps_source_mapping_and_conditional_requirements(publishing):
     c,catalog,fake,settings,b,base,remote=publishing
     # Same SKU source facts, independently known and available before generation.
@@ -360,6 +394,7 @@ def test_ai_failure_keeps_source_mapping_and_conditional_requirements(publishing
         row['visible']['isProp65WarningRequired']='Yes'
     assert c.patch(base,json={k:doc[k] for k in ('revision','version','rows')}).status_code==200
     class Offline(AI):
+        # 模拟 AI 服务离线。
         def query(self,purpose,payload):
             raise ListingAIError('AI 请求失败（HTTP 503）')
     # Type is exact-matched from source; missing ordinary dimensions will invoke AI.
@@ -375,6 +410,7 @@ def test_ai_failure_keeps_source_mapping_and_conditional_requirements(publishing
     assert not remote.posts and not remote.stock
 
 
+# 单变体资料不能借用其他子项事实。
 def test_single_variant_facts_never_borrow_another_child():
     item={'category':'Chairs'}
     source={'source':'Amazon','brand':'OldBrand','variants':[
@@ -385,6 +421,7 @@ def test_single_variant_facts_never_borrow_another_child():
     assert 'red' not in json.dumps(facts)
 
 
+# 默认规则回读可审计，重复生成不反复改写。
 def test_skill_defaults_persisted_readback_cleanup_audit_and_repeat_noop(publishing):
     from catalog.walmart_listing_schema import sections
     c,catalog,_,_,b,base,remote=publishing
@@ -424,6 +461,7 @@ def test_skill_defaults_persisted_readback_cleanup_audit_and_repeat_noop(publish
     assert not remote.posts and not remote.stock
 
 
+# 同字段多个问题汇总后原始原因和审计仍可查。
 def test_same_field_reports_are_grouped_without_losing_original_reasons_or_audit():
     issues=[
         dict(path='visible.bedSize',message='未提供睡眠区域尺寸'),
@@ -449,6 +487,7 @@ def test_same_field_reports_are_grouped_without_losing_original_reasons_or_audit
     assert json.loads(stored['report_json'])==report
 
 
+# 不同字段和全局失败不能误合并。
 def test_issue_grouping_does_not_merge_different_fields_or_global_failures():
     issues=[dict(path='',message='来源过期'),dict(path='',message='AI 失败'),
         dict(path='visible.keyFeatures.0',message='第一条无效'),
@@ -457,6 +496,7 @@ def test_issue_grouping_does_not_merge_different_fields_or_global_failures():
     assert len(summarize_generation_issues(issues))==5
 
 
+# 同一未决样式只问一次，不随意给默认值。
 def test_unresolved_style_only_queried_once_not_arbitrarily_defaulted():
     from catalog.walmart_listing_schema import sections
     shape=spec();visible=sections(shape,PT)['visible']
@@ -464,6 +504,7 @@ def test_unresolved_style_only_queried_once_not_arbitrarily_defaulted():
         visible['properties'][key]={'type':'string','enum':options}
         visible['required'].append(key)
     class Missing(AI):
+        # 模拟必填资料不完整的模型回复。
         def query(self,purpose,payload):
             result=super().query(purpose,payload)
             result['missing']=[dict(field=field,reason='同 SKU 未提供此结构，无法合理估算')
@@ -475,6 +516,7 @@ def test_unresolved_style_only_queried_once_not_arbitrarily_defaulted():
     assert len([i for i in issues if i['path']=='visible.bedSize'])==1
 
 
+# 后续轮次只补新激活的条件字段。
 def test_later_pass_analyzes_new_conditional_fields_without_requerying_old_fields():
     from catalog.walmart_listing_schema import sections
     shape=spec();visible=sections(shape,PT)['visible']
@@ -483,6 +525,7 @@ def test_later_pass_analyzes_new_conditional_fields_without_requerying_old_field
     visible['allOf'].append({'if':{'required':['color'],'properties':{'color':{'const':'Black'}}},
                              'then':{'required':['finish']}})
     class Conditional(AI):
+        # 构造触发条件字段校验的模型结果。
         def query(self,purpose,payload):
             result=super().query(purpose,payload)
             for field,value in [('visible.color','Black'),('visible.finish','Matte')]:
@@ -496,6 +539,7 @@ def test_later_pass_analyzes_new_conditional_fields_without_requerying_old_field
     assert row['visible']['finish']=='Matte' and not issues
 
 
+# 亚马逊标题可召回初选前六十名之外的官方类目。
 def test_amazon_title_retrieves_official_type_outside_first_sixty():
     row = listing()
     row['product_type'] = ''
@@ -504,6 +548,7 @@ def test_amazon_title_retrieves_official_type_outside_first_sixty():
     types.append(dict(name='Cat Trees', group='Pet Supplies', category='Animals'))
 
     class TitleAI(AI):
+        # 核对候选类目确实来自本变体的标题。
         def query(self, purpose, payload):
             assert payload['candidates'][0]['name'] == 'Cat Trees'
             assert len(payload['candidates']) == 60

@@ -68,6 +68,39 @@ def plan_amazon_sources(db, basis, statuses, price_reviews):
     return targets, rows
 
 
+# 浏览器必须先通过服务端领取任务；旧页面或迟到请求不能绕过设备间互斥。
+def check_source_lease(report, token):
+    lease = report.get('source_lease')
+    if not lease:
+        raise HTTPException(409, '请刷新页面并继续补采，先领取本批次的采集执行权')
+    if lease['token'] != token or lease['until'] <= time.time():
+        raise HTTPException(409, '采集由另一页面执行或本页执行权已到期，请刷新进度')
+
+
+# 同一事务内领取、续期或释放某批次的浏览器执行权。失联后其他页面可显式继续。
+def source_lease(db, bid, jid, actor_id, token, action):
+    if not re.fullmatch('[a-f0-9]{32}', token or ''):
+        raise HTTPException(422, '无效的采集会话')
+    job = db.execute('SELECT * FROM listing_generation_jobs WHERE batch_id=? AND id=?', (bid, jid)).fetchone()
+    if not job or job['actor_id'] != actor_id or job['state'] != 'awaiting_sources':
+        raise HTTPException(409, '该采集任务已结束或属于其他操作者')
+    report = json.loads(job['report_json'])
+    lease = report.get('source_lease') or {}
+    stamp = int(time.time())
+    if action == 'claim':
+        if lease.get('until', 0) > stamp and lease.get('token') != token:
+            raise HTTPException(409, '另一页面正在采集，可在本页查看进度')
+    elif action in ('renew', 'release'):
+        if lease.get('token') != token or lease.get('until', 0) <= stamp:
+            raise HTTPException(409, '本页已失去采集执行权，请刷新进度')
+    else:
+        raise HTTPException(422, '无效的采集操作')
+    report['source_lease'] = dict(token=token, until=0 if action == 'release' else stamp + 120)
+    db.execute('UPDATE listing_generation_jobs SET report_json=?,updated_at=? WHERE id=?',
+               (encoded(report), stamp, jid))
+    return {'completed': report.get('collected_sources', {})} if action == 'claim' else {}
+
+
 # 在采集事务内核对操作人、任务和商品，将合格回执计入该 SKU 进度。
 def record_source_progress(db,jid,platform_sku,actor_id,lid,sku,asin,capture):
     # Same transaction as the capture. Progress is informational; resume still verifies all receipts.
@@ -127,7 +160,7 @@ def checked_receipts(db, job, report, receipts):
 
 
 # 校验全部目标回执后刷新草稿版本并进入排队状态，重传相同回执可复用结果。
-def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=None, schedule=True):
+def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=None, schedule=True, token=None):
     from .listing_generation_jobs import checked_context, public_job, schedule_job
     from .listing_ai_client import ListingAIClient, ListingAIError
     ai=ai or ListingAIClient()
@@ -141,6 +174,8 @@ def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=Non
             if report.get('source_capture_ids')==receipts and row['state'] in ('queued','running','complete'):
                 return public_job(row)
             raise HTTPException(409,'采集任务状态已变化，请刷新页面')
+        if token is not None or 'source_lease' in report:
+            check_source_lease(report, token)
         try:
             checked_context(db,dict(row),check_sources=False)
         except ListingAIError as exc:

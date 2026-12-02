@@ -1,6 +1,9 @@
+// 约定草稿行、任务进度和平台尝试的返回结构。
+// 后续操作同时携带批次和相应版本或 SKU 选择。
 import { request } from './client';
 import type { PrelistingPreview, ListingStore } from './types';
 
+/** 表示编辑器需要的 JSON 规格片段，包括嵌套属性、枚举及条件约束。 */
 export interface JsonSchema {
   type?: string;
   title?: string;
@@ -18,8 +21,10 @@ export interface JsonSchema {
   maximum?: number;
   multipleOf?: number;
   format?: string;
+  /** 保留官方规格新出现的关键字，读取扩展字段时由调用方先判断值的类型。 */
   [key: string]: unknown;
 }
+/** 一条平台 SKU 的可编辑草稿，区分身份、商品类型和可发布字段。 */
 export interface ListingRow {
   platform_sku: string;
   listing_id: string;
@@ -39,12 +44,14 @@ export interface ListingRow {
   orderable: Record<string, unknown>;
   extra: Record<string, unknown>;
 }
+/** 定位刊登或校验问题的字段路径及原因。 */
 export interface Issue {
   path: string;
   message: string;
   code?: string;
   details?: { path: string; message: string }[];
 }
+/** 按 SKU 返回公网图片的实际检查结果及草稿版本。 */
 export interface ImageDiagnostics {
   checked_at: string;
   submission: { attempt_id: string; submitted_at: string; feed_id: string; state: string; result_status: string } | null;
@@ -61,6 +68,7 @@ export interface ImageDiagnostics {
     width?: number; height?: number; format?: string; bytes?: number;
   }[];
 }
+/** 加拿大税务矩阵中的一条可检索编码及说明。 */
 export interface CanadaTaxCode {
   code: number;
   description: string;
@@ -69,12 +77,14 @@ export interface CanadaTaxCode {
   source_row: number;
   available: boolean;
 }
+/** 税务矩阵分页查询结果，保留来源与可用条目。 */
 export interface CanadaTaxCodes {
   source: { version: string; count: number; sheet: string; filename: string };
   items: CanadaTaxCode[];
   total: number;
   offset: number;
 }
+/** 记录单 SKU 的接收、发布及相关操作结果。 */
 export interface ListingResult {
   status: string;
   message: string;
@@ -84,6 +94,7 @@ export interface ListingResult {
   errors: { code: string; message: string; original: string }[];
   attempt_id?: string;
 }
+/** 一次平台提交的本地回执，关联 feed、处理状态与逐行结果。 */
 export interface Attempt {
   id: string;
   state: string;
@@ -97,6 +108,7 @@ export interface Attempt {
   results: Record<string, ListingResult>;
   polling?: { state: string; next_at: number; tries: number; last_error: string } | null;
 }
+/** 描述变体维度如何映射到已选类目的正式字段。 */
 export interface ListingVariantRule {
   source: string;
   target: string;
@@ -105,6 +117,7 @@ export interface ListingVariantRule {
   source_values: Record<string, string>;
   values: Record<string, unknown>;
 }
+/** 同一来源父商品在目标店铺的变体集合、维度和重试范围。 */
 export interface ListingVariantGroup {
   retry_skus?: string[];
   submission_mode?: 'together' | 'individual' | 'pending';
@@ -127,6 +140,7 @@ export interface ListingVariantGroup {
   errors: Issue[];
   locked: boolean;
 }
+/** 单个批次的完整草稿与版本，汇集来源、逐行校验及提交历史。 */
 export interface ListingDocument {
   marketplace?: 'US' | 'CA';
   currency?: 'USD' | 'CAD';
@@ -171,22 +185,26 @@ export interface ListingDocument {
   attempts: Attempt[];
   updated_at: string;
 }
+/** 平台商品类型目录中的选项，供共享类目选择使用。 */
 export interface ProductType {
   name: string;
   category: string;
   group: string;
   description: string;
 }
+/** 店铺可用于履约与库存的发货节点。 */
 export interface ShipNode {
   id: string;
   name: string;
   type: string;
 }
+/** 当前市场及商品类型的完整规格和版本。 */
 export interface ListingSpec {
   sections: Record<string, JsonSchema>;
   digest: string;
   labels: Record<string, string>;
 }
+/** 持久化生成任务的状态与逐 SKU 的采集、填充及诊断报告。 */
 export interface GenerationJob {
   id: string;
   revision: number;
@@ -194,6 +212,7 @@ export interface GenerationJob {
   state: 'awaiting_sources' | 'queued' | 'running' | 'complete' | 'failed' | 'interrupted';
   message: string;
   report: {
+    source_busy?: boolean;
     collected_sources?: Record<string, string>;
     source_capture_ids?: Record<string, string>;
     sku_parallel?: number;
@@ -232,20 +251,25 @@ export interface GenerationJob {
     >;
   };
 }
+/** 以 JSON 编码刊登写请求的参数。 */
 const body = (method: string, data: unknown = {}) => ({
   method,
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify(data),
 });
+/** 根据批次 ID 构造该批次的沃尔玛刊登接口前缀。 */
 const path = (bid: string) => `/api/prelisting/batches/${encodeURIComponent(bid)}/walmart`;
 export const publishingApi = {
+  /** 查询指定平台 SKU 对应的主图及附图诊断。GET 请求，返回 ImageDiagnostics。 */
   imageDiagnostics: (bid: string, sku: string) =>
     request<ImageDiagnostics>(`/api/prelisting/batches/${bid}/walmart/image-diagnostics?sku=${encodeURIComponent(sku)}`),
+  /** 检索本批对应加拿大市场的正式税码库。 */
   canadaTaxCodes: (bid: string, filters: { q?: string; offset?: number; code?: string }, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     for (const [key, value] of Object.entries(filters)) if (value !== undefined) params.set(key, String(value));
     return request<CanadaTaxCodes>(path(bid) + '/canada/tax-codes?' + params, { signal });
   },
+  /** 按草稿版本确认指定 SKU 的来源价格。POST 请求，返回 ListingDocument。 */
   verifySourcePrice: (
     bid: string,
     revision: number,
@@ -256,40 +280,58 @@ export const publishingApi = {
       path(bid) + '/verify-source-price',
       body('POST', { revision, platform_sku, ...(original_price ? { original_price } : {}) }),
     ),
+  /** 读取本批最近的生成任务及 AI 配置状态。GET 请求。 */
   generation: (bid: string) =>
     request<{
       job: GenerationJob | null;
       ai: { configured: boolean; model: string; host: string };
     }>(path(bid) + '/generation'),
+  /** 启动本批资料生成并取得任务记录。POST 请求，返回 GenerationJob。 */
   generate: (bid: string) => request<GenerationJob>(path(bid) + '/generation', body('POST')),
-  resumeSources: (bid: string, jid: string, captures: Record<string, string>) =>
+  /** 领取、续期或释放本页的补采执行权；首次领取返回已保存的回执。 */
+  sourceSession: (bid: string, jid: string, action: 'claim' | 'renew' | 'release', token: string) =>
+    request<{ completed?: Record<string, string> }>(`${path(bid)}/generation/${encodeURIComponent(jid)}/source-session/${action}`,
+      { method: 'POST', headers: { 'X-Generation-Session': token }, signal: AbortSignal.timeout(15000) }),
+  /** 只允许当前采集会话交回全套回执，随后服务端继续生成。 */
+  resumeSources: (bid: string, jid: string, captures: Record<string, string>, token: string) =>
     request<GenerationJob>(
       `${path(bid)}/generation/${encodeURIComponent(jid)}/sources`,
-      body('POST', { captures }),
+      { ...body('POST', { captures }), headers: { 'Content-Type': 'application/json', 'X-Generation-Session': token } },
     ),
-  cancelSources: (bid: string, jid: string) =>
+  /** 停止指定任务等待采集的阶段。POST 请求，返回 GenerationJob。 */
+  cancelSources: (bid: string, jid: string, token = '') =>
     request<GenerationJob>(
       `${path(bid)}/generation/${encodeURIComponent(jid)}/cancel-sources`,
-      body('POST'),
+      { method: 'POST', headers: { 'X-Generation-Session': token } },
     ),
+  /** 取得当前批次已有草稿，无可用文档时依接口契约处理。GET 请求，返回 ListingDocument | null。 */
   read: (bid: string) => request<ListingDocument | null>(path(bid)),
+  /** 依据预上架计划准备刊登草稿。POST 请求，返回 ListingDocument。 */
   prepare: (bid: string) => request<ListingDocument>(path(bid) + '/prepare', body('POST')),
+  /** 上传目标店铺使用的加拿大官方规格文件。POST 请求，返回 ListingDocument。 */
   importCanadaSpecs: (bid: string, specifications: unknown) =>
     request<ListingDocument>(path(bid) + '/canada/specifications', body('POST', specifications)),
+  /** 携带草稿版本保存人工修改后的行。PATCH 请求，返回 ListingDocument。 */
   save: (bid: string, doc: ListingDocument) =>
     request<ListingDocument>(
       path(bid),
       body('PATCH', { revision: doc.revision, version: doc.version, rows: doc.rows }),
     ),
+  /** 刷新本批的来源资料及按规则计算的价格。POST 请求，返回 ListingDocument。 */
   refreshSource: (bid: string, revision: number) =>
     request<ListingDocument>(path(bid) + '/refresh-source', body('POST', { revision })),
+  /** 读取与目标店铺市场相符的类目目录。POST 请求。 */
   taxonomy: (bid: string) =>
     request<{ items: ProductType[] }>(path(bid) + '/taxonomy', body('POST')),
+  /** 获取店铺可用的发货节点。POST 请求。 */
   nodes: (bid: string) => request<{ items: ShipNode[] }>(path(bid) + '/nodes', body('POST')),
+  /** 按当前商品行与类型请求正式字段规格。POST 请求，返回 ListingSpec。 */
   spec: (bid: string, row: ListingRow) =>
     request<ListingSpec>(path(bid) + '/spec', body('POST', row)),
+  /** 按草稿版本校验当前选择的 SKU，返回更新后的文档和逐行结论。POST 请求，返回 ListingDocument。 */
   validate: (bid: string, revision: number, skus?: string[]) =>
     request<ListingDocument>(path(bid) + '/validate', body('POST', { revision, ...(skus ? { skus } : {}) })),
+  /** 提交本次选择及请求标识，返回可追踪的平台提交尝试。POST 请求，返回 Attempt。 */
   submit: (bid: string, doc: ListingDocument, skus: string[], key: string, retryAttemptId?: string) =>
     request<Attempt>(
       path(bid) + '/submit',
@@ -303,8 +345,10 @@ export const publishingApi = {
         confirm_partner_id: doc.validation.partner_id,
       }),
     ),
+  /** 刷新单个提交尝试对应的 feed 与商品结果。POST 请求，返回 Attempt。 */
   refresh: (bid: string, aid: string) =>
     request<Attempt>(`${path(bid)}/attempts/${encodeURIComponent(aid)}/refresh`, body('POST')),
+  /** 人工核对后，把已知 feed 与结果不确定的原尝试关联。POST 请求，返回 Attempt。 */
   reconcile: (bid: string, aid: string, feed_id: string) =>
     request<Attempt>(
       `${path(bid)}/attempts/${encodeURIComponent(aid)}/reconcile`,

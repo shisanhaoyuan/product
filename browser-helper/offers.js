@@ -1,19 +1,30 @@
+// 报价列表按异步页面状态读取。
+// 保留当前商品及卖家范围，避免将加载中的结果当成最终报价。
 // Stateful, read-only offer expansion. Shared with the server browser.
+/** 构造本页的报价读取器，保留异步加载的卖家与报价状态。 */
 globalThis.jiwuOfferReader = function () {
   // display:contents / zero-height wrappers can have visible descendants.
+  /** 在报价区域内判断候选节点是否可见。 */
   const visible = node => node && !node.hidden && getComputedStyle(node).display !== 'none' &&
     getComputedStyle(node).visibility !== 'hidden' && (node.getClientRects().length ||
-      [...node.querySelectorAll('*')].some(child => child.getClientRects().length && getComputedStyle(child).visibility !== 'hidden'));
+      [...node.querySelectorAll('*')].some(/* 子节点实际可见时也视为报价区域可见。 */ child => child.getClientRects().length && getComputedStyle(child).visibility !== 'hidden'));
   const started = Date.now();
   let quoteSignature = '', quoteStable = 0;
 
   let regularSelected = false, opened = false, ticks = 0, last = '', stable = 0;
-  return function () {
+  return /* 逐次读取当前页面已展示的报价和身份片段。 */ function () {
     const regular = [...document.querySelectorAll('#rightCol label, #rightCol button, #rightCol a, #rightCol span')]
-      .find(node => visible(node) && /^Regular\s+Price$/i.test(node.textContent.trim()));
-    if (!regularSelected && regular) { regularSelected = true; regular.click(); return ''; }
+      .find(/* 定位可见的常规价格标签。 */ node => visible(node) && /^(?:Regular|Non[-\s]Deal)\s+Price$/i.test(node.textContent.trim()));
+    if (!regularSelected && regular) {
+      regularSelected = true;
+      const header = regular.closest('.a-accordion-row');
+      if (!(header?.getAttribute('aria-expanded') === 'true' || header?.closest('.a-accordion-active'))) {
+        (header || regular).click();
+        return '';
+      }
+    }
     const entries = [...new Set([...document.querySelectorAll('#aod-ingress-link, #olpLinkWidget_feature_div a, #buybox-see-all-buying-choices a, [data-action="show-all-offers-display"]'),
-      ...[...document.querySelectorAll('a,button')].filter(node => /^(?:Other sellers on Amazon|See All Buying Options)$/i.test(node.textContent.trim()))])].filter(visible);
+      ...[...document.querySelectorAll('a,button')].filter(/* 找出其他卖家或购买选项入口。 */ node => /^(?:Other sellers on Amazon|See All Buying Options)$/i.test(node.textContent.trim()))])].filter(visible);
     const panel = document.querySelector('#aod-offer-list');
     const panelVisible = panel && (visible(panel) || visible(panel.closest('#aod-container')));
     let incomplete = false;
@@ -38,28 +49,31 @@ globalThis.jiwuOfferReader = function () {
         if (stable < 2) { if (ticks < 24) return ''; incomplete = true; }
       }
     }
+    /** 剔除不属于有效报价范围的节点，防止误读无关金额。 */
     function excluded(node) {
       for (let p = node; p; p = p.parentElement) {
         if (/primeSavings|recommend|sponsored/i.test(p.id || '')) return true;
-        if (p.matches('.a-accordion-row') && !p.matches('.a-accordion-active')) return true;
+        if (p.matches('.a-accordion-row') && !(p.getAttribute('aria-expanded') === 'true' ||
+            (p.getAttribute('aria-expanded') !== 'false' && p.closest('.a-accordion-active')))) return true;
         const style = getComputedStyle(p);
         // a-offscreen is an accessible price, not an inactive offer.
         if (p.hidden || style.display === 'none' || style.visibility === 'hidden') return true;
       }
       return false;
     }
+    /** 复制指定报价节点的内容以供解析，避免破坏页面原结构。 */
     function clone(node) {
       const result = node.cloneNode(true), originals = [...node.querySelectorAll('*')], copies = [...result.querySelectorAll('*')];
-      originals.forEach((child, i) => { if (excluded(child)) copies[i].remove(); });
+      originals.forEach(/* 只从副本剔除无关报价内容。 */ (child, i) => { if (excluded(child)) copies[i].remove(); });
       // Keep only identity inputs. No cart/session tokens leave the browser.
-      result.querySelectorAll('input').forEach(input => {
+      result.querySelectorAll('input').forEach(/* 副本中的输入框仅保留商品标识。 */ input => {
         if (!/^(?:asin|items\[0\.base\]\[asin\])$/i.test(input.name || '')) input.remove();
       });
       // Seller and delivery text can live inside buttons. Keep their text, strip actions.
-      result.querySelectorAll('script,style,iframe').forEach(node => node.remove());
+      result.querySelectorAll('script,style,iframe').forEach(/* 从副本移除无关节点。 */ node => node.remove());
       for (const el of [result, ...result.querySelectorAll('*')]) {
         for (const attr of [...el.attributes]) {
-          if (!['id','class','style','hidden','aria-hidden','data-a-strike','tabular-attribute-name',
+          if (!['id','class','style','hidden','aria-hidden','aria-expanded','data-a-strike','tabular-attribute-name',
                 'data-csa-c-delivery-price','name','value','data-asin'].includes(attr.name)) el.removeAttribute(attr.name);
         }
       }
@@ -70,10 +84,10 @@ globalThis.jiwuOfferReader = function () {
       '#merchant-info', '#merchantInfoFeature_feature_div', '#tabular-buybox', '#sellerProfileTriggerId', '[tabular-attribute-name="Sold by"]', '#deliveryBlockMessage', '#deliveryMessageMirId',
       '#price_inside_buybox', '#newBuyBoxPrice', '#priceblock_ourprice', '#priceblock_dealprice',
       '[id^="mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE"]'];
-    const nodes = [...new Set(selectors.flatMap(s => [...document.querySelectorAll(s)]))].filter(node => visible(node) && !excluded(node));
-    for (const node of nodes) if (!nodes.some(other => other !== node && other.contains(node))) wrapper.append(clone(node));
+    const nodes = [...new Set(selectors.flatMap(/* 汇集各报价区域中的候选节点。 */ s => [...document.querySelectorAll(s)]))].filter(/* 仅保留当前可见且属于报价的节点。 */ node => visible(node) && !excluded(node));
+    for (const node of nodes) if (!nodes.some(/* 排除已包含在另一个候选区域中的重复片段。 */ other => other !== node && other.contains(node))) wrapper.append(clone(node));
     const priceNodes = wrapper.querySelectorAll('.a-price, .a-offscreen, .apex-pricetopay-accessibility-label, .apex-basisprice-offscreen-label, #price_inside_buybox, #priceblock_ourprice, #priceblock_dealprice');
-    const hasPrice = [...priceNodes].some(node => /(?:\$|CAD|USD)\s*[0-9]/.test(node.textContent));
+    const hasPrice = [...priceNodes].some(/* 检查报价文本是否有明确币种或金额标记。 */ node => /(?:\$|CAD|USD)\s*[0-9]/.test(node.textContent));
     const unavailable = /currently unavailable|out of stock/i.test(document.querySelector('#availability')?.textContent || '');
     const signature = wrapper.textContent;
     quoteStable = signature === quoteSignature ? quoteStable + 1 : 0;
@@ -82,7 +96,11 @@ globalThis.jiwuOfferReader = function () {
     // then preserve partial data and diagnostics instead of dropping the product.
     const elapsed = Date.now() - started;
     if (elapsed < 30000 && (!hasPrice && !unavailable || document.readyState !== 'complete' || quoteStable < 2)) return '';
-    wrapper.setAttribute('data-collector-offer-state', hasPrice ? 'price_present' : unavailable ? 'unavailable' : 'price_missing_after_wait');
+    let state = 'price_missing_after_wait';
+    if (hasPrice) state = 'price_present';
+    else if (unavailable) state = 'unavailable';
+    else if (/to see (?:product details|(?:the )?price),? add this item to your cart/i.test(wrapper.textContent)) state = 'cart_disclosure';
+    wrapper.setAttribute('data-collector-offer-state', state);
     wrapper.setAttribute('data-collector-offer-nodes', String(nodes.length));
     const location = document.querySelector('#glow-ingress-line2, #contextualIngressPtLabel_deliveryShortLine');
     if (incomplete) wrapper.setAttribute('data-offers-incomplete', 'true');

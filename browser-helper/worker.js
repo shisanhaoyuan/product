@@ -1,12 +1,15 @@
+// 通过会话存储把商品库标签页、采集标签页与请求 ID 对应起来，即使后台工作线程挂起也能恢复任务。
 const channel = 'catalog-capture-v1';
+/** 将商品库标签页 ID 转成扩展会话中的任务键，隔离同时打开的页面。 */
 const jobKey = (id) => 'capture:' + id;
 // Persist jobs across service-worker suspension; never transfer Amazon cookies.
+/** 清理已完成的扩展任务，把带 requestId 的结果发回原商品库标签页。 */
 async function finish(key, job, result) {
   await chrome.storage.session.remove(key);
-  await chrome.tabs.sendMessage(job.owner, { channel, requestId: job.requestId, ...result }).catch(() => {});
+  await chrome.tabs.sendMessage(job.owner, { channel, requestId: job.requestId, ...result }).catch(/* 标签清理失败时仍继续结束任务。 */ () => {});
 }
-chrome.runtime.onMessage.addListener((data, sender, reply) => {
-  (async () => {
+chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集消息并保留异步回执端口。 */ (data, sender, reply) => {
+  (/* 核对发送方、页面和任务归属后处理对应操作。 */ async () => {
     if (data?.channel !== channel || !sender.tab || sender.frameId !== 0) return {};
     const origin = new URL(sender.url).origin;
     if (!['https://www.amazon.com', 'https://www.amazon.ca'].includes(origin)) {
@@ -21,10 +24,12 @@ chrome.runtime.onMessage.addListener((data, sender, reply) => {
         await chrome.storage.session.set({ [key]: { ...old, revealed: true } });
         return {};
       }
+      // 只取消同一次请求。
+      // 已经展示给员工的采集标签页由员工控制，后台创建且未展示的页可以关闭。
       if (data.action === 'cancel') {
         if (old?.requestId === data.requestId) {
           await chrome.storage.session.remove(key);
-          if (!old.revealed) await chrome.tabs.remove(old.amazon).catch(() => {});
+          if (!old.revealed) await chrome.tabs.remove(old.amazon).catch(/* 标签页操作失败时继续处理本次回执。 */ () => {});
         }
         return {};
       }
@@ -48,14 +53,14 @@ chrome.runtime.onMessage.addListener((data, sender, reply) => {
       if (job.expires < Date.now()) { await finish(key, job, { error: '验证等待已超时，请重新抓取。' }); break; }
       if (data.action === 'task') return { asin: job.asin, mode: job.mode, marketplace: job.marketplace || 'US' };
       if (data.action === 'attention') {
-        if (job.mode === 'import') {
-          await chrome.tabs.sendMessage(job.owner, { channel, requestId: job.requestId, attention: data.reason || 'verification' }).catch(() => {});
+        if (job.mode === 'import' || job.mode === 'source') {
+          await chrome.tabs.sendMessage(job.owner, { channel, requestId: job.requestId, attention: data.reason || 'verification' }).catch(/* 标签页操作失败时继续释放任务资源。 */ () => {});
           // Only an invalid/missing ZIP may automatically reveal an import tab.
-          if (data.reason !== 'location') return { accepted: true };
+          if (job.mode === 'import' && data.reason !== 'location') return { accepted: true };
         }
         if (!job.revealed) {
           await chrome.storage.session.set({ [key]: { ...job, revealed: true } });
-          await chrome.tabs.update(job.amazon, { active: true }).catch(() => {});
+          await chrome.tabs.update(job.amazon, { active: true }).catch(/* 标签页状态已变化时容许清理继续。 */ () => {});
         }
         return { accepted: true };
       }
@@ -64,16 +69,16 @@ chrome.runtime.onMessage.addListener((data, sender, reply) => {
       if (!new RegExp(`/(?:[^/]+/)?dp/${job.asin}/?$`).test(url.pathname)) break;
       await finish(key, job, { html: data.html, source_url: sender.url, asin: job.asin });
       if (job.revealed || !['source', 'import'].includes(job.mode))
-        await chrome.tabs.update(job.owner, { active: true }).catch(() => {});
+        await chrome.tabs.update(job.owner, { active: true }).catch(/* 忽略已不存在的标签页。 */ () => {});
       if (['source', 'import'].includes(job.mode) && !job.revealed)
-        await chrome.tabs.remove(job.amazon).catch(() => {});
+        await chrome.tabs.remove(job.amazon).catch(/* 尽力完成页面清理。 */ () => {});
       return { accepted: true };
     }
     return {};
-  })().then(reply, (e) => reply({ error: e.message }));
+  })().then(reply, /* 以错误回执结束当前扩展请求。 */ (e) => reply({ error: e.message }));
   return true;
 });
-chrome.tabs.onRemoved.addListener(async (id) => {
+chrome.tabs.onRemoved.addListener(/* 页面关闭后按绑定标签查找受影响的会话任务。 */ async (id) => {
   const jobs = await chrome.storage.session.get(null);
   for (const [key, job] of Object.entries(jobs)) {
     if (!key.startsWith('capture:')) continue;
@@ -82,7 +87,7 @@ chrome.tabs.onRemoved.addListener(async (id) => {
   }
 });
 chrome.alarms.create('capture-expiry', { periodInMinutes: 1 });
-chrome.alarms.onAlarm.addListener(async ({ name }) => {
+chrome.alarms.onAlarm.addListener(/* 按过期时钟清理超过期限的待处理会话。 */ async ({ name }) => {
   if (name !== 'capture-expiry') return;
   for (const [key, job] of Object.entries(await chrome.storage.session.get(null))) {
     if (key.startsWith('capture:') && job.expires < Date.now())

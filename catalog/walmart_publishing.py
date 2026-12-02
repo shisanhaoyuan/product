@@ -805,7 +805,7 @@ def publishing_routes(catalog):
             write_lock(db); current=batch(db,bid)
             existing=public_document(db,bid)
             if existing:
-                if not db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('queued','running')",(bid,)).fetchone():
+                if not db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')",(bid,)).fetchone():
                     from .listing_prerequisites import allocate_document_identifiers
                     normalize_document_titles(db,document(db,bid))
                     allocate_document_identifiers(db,document(db,bid),getattr(request.state,'user',{}).get('id'))
@@ -829,7 +829,7 @@ def publishing_routes(catalog):
     def allocate_identifiers(bid:str,data:Revision,request:Request):
         with catalog.connect() as db:
             write_lock(db);batch(db,bid);doc=document(db,bid);revision_check(doc,data.revision)
-            if db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('queued','running')",(bid,)).fetchone():
+            if db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')",(bid,)).fetchone():
                 raise HTTPException(409,'资料正在生成，请结束后再分配编码')
             from .listing_prerequisites import allocate_document_identifiers
             result=allocate_document_identifiers(db,doc,getattr(request.state,'user',{}).get('id'))

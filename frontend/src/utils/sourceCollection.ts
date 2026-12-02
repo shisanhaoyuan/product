@@ -6,6 +6,12 @@ import { errorMessage } from './display';
 import { captureInBrowser } from './browserCapture';
 import { claimAutomaticCollection } from './automaticCollection';
 
+type SourceContext = Awaited<ReturnType<typeof catalogApi.sourceContext>>;
+type BrowserOptions = {
+  context?: SourceContext;
+  onAttention?: (message: string) => void;
+};
+
 const browserPreferenceKey = 'jiwu-source-browser-v2';
 /** 读取员工对本机采集的偏好，以供选择采集执行方式。 */
 export function prefersLocalSourceBrowser() {
@@ -31,15 +37,21 @@ export async function collectSourceInBrowser(
   signal: AbortSignal,
   foreground = false,
   job?: GenerationCapture,
+  options: BrowserOptions = {},
 ) {
-  const context = await catalogApi.sourceContext(listingId, signal);
+  const context = options.context ?? await catalogApi.sourceContext(listingId, signal);
   signal.throwIfAborted();
   const page = await captureInBrowser(
     asin,
     signal,
     'source',
     foreground,
-    undefined,
+    options.onAttention && (reason => {
+      // 告知正在等待的员工对应页面的实际状态，避免把人工验证误报为邮编问题。
+      options.onAttention?.(reason === 'location'
+        ? `请在 Amazon 采集页确认配送邮编 ${context.postal_code}，完成后自动继续`
+        : 'Amazon 采集页正在等待人工验证，完成后自动继续');
+    }),
     context.marketplace,
   );
   signal.throwIfAborted();
@@ -76,10 +88,11 @@ export async function collectSource(
   onVerification: /* 等待人工处理时向上层界面发出状态通知。 */ () => void = /* 调用方未提供时忽略进度通知。 */ () => {},
   asin?: string,
   job?: GenerationCapture,
+  options: BrowserOptions = {},
 ) {
   signal.throwIfAborted();
   if (asin && prefersLocalSourceBrowser()) {
-    return collectSourceInBrowser(listingId, sku, asin, signal, false, job);
+    return collectSourceInBrowser(listingId, sku, asin, signal, false, job, options);
   }
   const result = await catalogApi.captureSource(listingId, sku, signal, job);
   signal.throwIfAborted();
@@ -90,7 +103,7 @@ export async function collectSource(
       result.issues?.some(/* 识别报告中配送地区不符的提示。 */ (issue) => issue.includes('配送地区')))
   ) {
     onVerification();
-    return collectSourceInBrowser(listingId, sku, result.asin, signal, false, job);
+    return collectSourceInBrowser(listingId, sku, result.asin, signal, false, job, options);
   }
   if (['verification_required', 'browser_required'].includes(result.status)) {
     onVerification();
@@ -245,6 +258,7 @@ export async function collectListingSources(
   jobId?: string,
   onCollected?: /* 通知界面某目标已取得回执，供去重后的采集进度同步。 */ (sku: string) => void,
   completed: Record<string, string> = {},
+  token?: string,
 ) {
   const receipts: Record<string, string> = {};
   const remaining = targets.filter(target => {
@@ -259,7 +273,9 @@ export async function collectListingSources(
     const context = await catalogApi.sourceContext(target.listing_id, signal);
     signal.throwIfAborted();
     progress(`正在补采 ${target.sku || target.asin} · ${index + 1}/${remaining.length}`);
-    const job = jobId ? { jobId, platformSku: target.platform_sku } : undefined;
+    const job = jobId ? { jobId, platformSku: target.platform_sku, ...(token ? { token } : {}) } : undefined;
+    // 同一目标复用刚读取的站点；提示带上子项身份，便于多商品并行时定位。
+    const options: BrowserOptions = { context, onAttention: message => progress(`${target.asin} · ${message}`) };
     const record =
       foregroundFirst && index === 0
         ? await collectSourceInBrowser(
@@ -269,6 +285,7 @@ export async function collectListingSources(
             signal,
             true,
             job,
+            options,
           )
         : await collectSource(
             target.listing_id,
@@ -281,6 +298,7 @@ export async function collectListingSources(
               ),
             target.asin,
             job,
+            options,
           );
     if (record.asin !== target.asin || !record.capture_id)
       throw new Error('未取得本轮商品采集记录，请刷新后重试');

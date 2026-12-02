@@ -728,6 +728,29 @@ def prelisting_routes(catalog):
                                   brand=p['brand'],multiplier=p['multiplier'],total=p['total'],ready_count=p['ready_count'],variant_count=p['variant_count'],review_failed_count=r['review_failed_count'],unsubmitted_count=r['unsubmitted_count']))
             return dict(items=items,total=total,page=page,page_size=page_size)
 
+    # 批次列表一次读取本页每批最新任务，只返回进度计数，避免轮询下载 SKU 资料和模型报告。
+    @router.get('/api/prelisting/generation-progress')
+    def generation_progress(ids: list[str] = Query(min_length=1, max_length=100)):
+        marks = ','.join('?' for _ in ids)
+        with catalog.connect() as db:
+            jobs = db.execute(f"""SELECT j.batch_id,j.state,j.report_json FROM prelisting_batches b
+                JOIN listing_generation_jobs j ON j.id=(SELECT id FROM listing_generation_jobs
+                    WHERE batch_id=b.id ORDER BY started_at DESC,id DESC LIMIT 1)
+                WHERE b.id IN ({marks})""", tuple(ids)).fetchall()
+        progress = {}
+        for job in jobs:
+            report = json.loads(job['report_json'])
+            rows = report.get('rows', {})
+            sources = set(report.get('collected_sources', {})) | set(report.get('source_capture_ids', {}))
+            sources.update(sku for sku, row in rows.items()
+                           if 'source_collection' in row or 'collection' in row or row.get('state') == 'skipped')
+            filled = sum(row.get('state') in ('complete', 'review', 'failed', 'skipped') for row in rows.values())
+            unknown = (job['state'] in ('failed', 'interrupted') and report.get('source_targets') and
+                       'collected_sources' not in report and 'source_capture_ids' not in report and not sources)
+            progress[job['batch_id']] = dict(state=job['state'], total=report.get('total'),
+                sources=None if unknown else len(sources), filled=filled)
+        return progress
+
     # 在事务内核对所选全部批次后批量执行删除或恢复，防止部分成功。
     # HTTP 接口 POST /api/prelisting/batches/bulk-action。
     # 请求体按 BatchBulkAction 校验，字段包括 ids、action。

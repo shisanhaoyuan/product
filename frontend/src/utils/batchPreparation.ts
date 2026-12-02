@@ -2,7 +2,7 @@
 // 回执须送回原批次，避免并行批次串用结果。
 import { publishingApi } from '../api/publishing';
 import type { GenerationJob, ListingDocument } from '../api/publishing';
-import { collectListingSources } from './sourceCollection';
+import { collectAndResume } from './listingSourceSession';
 import { errorMessage } from './display';
 
 /** 一个批次在生成或核验中的进度、错误和任务关联。 */
@@ -152,18 +152,9 @@ export async function runBatchPreparation(
       continue;
     }
     try {
-      const receipts = await collectListingSources(
-        job.report.source_targets || [],
-        signal,
-        // 采集进度只更新当前批次及其对应生成任务。
-        (message) => update({ id, jobId: job.id, state: 'awaiting_sources', message }),
-        false,
-        job.id,
-        undefined,
-        job.report.collected_sources,
-      );
-      signal.throwIfAborted();
-      update(generationResult(id, await publishingApi.resumeSources(id, job.id, receipts)));
+      const resumed = await collectAndResume(id, job, signal,
+        message => update({ id, jobId: job.id, state: 'awaiting_sources', message }));
+      update(generationResult(id, resumed));
     } catch (error) {
       sourcesStopped ||= stopAfter(error) || signal.aborted;
       update({

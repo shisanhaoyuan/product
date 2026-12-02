@@ -1,3 +1,4 @@
+# 从商品页提取可追溯的报价、卖家及配送信息，按 ASIN 保存采集记录。
 """ASIN-bound source observations, stored separately from ERP prices and evidence."""
 from .amazon_markets import market_config, source_market, location_matches, product_url
 import json
@@ -15,10 +16,12 @@ from .images import (BrowserCaptureInput, CaptureInput, HumanVerificationRequire
                      ProductHTML, fetch_amazon_page, needs_verification)
 
 
+# 按目标子项和请求选项读取商品来源页面的数据。
 class SourceCaptureInput(CaptureInput):
     background: bool = False
 
 
+# 初始化按商品、ASIN 与观察时间保存来源采集记录的表。
 def initialize(db):
     db.execute('''CREATE TABLE IF NOT EXISTS source_captures(
         id TEXT PRIMARY KEY, listing_id TEXT NOT NULL REFERENCES listings(id),
@@ -30,16 +33,19 @@ def initialize(db):
 
 
 class Node:
+    # 建立含标签、属性、父节点及子内容的轻量页面节点。
     def __init__(self, tag='', attrs=(), parent=None):
         self.tag, self.attrs, self.parent = tag, dict(attrs), parent
         self.parts = []
 
+    # 根据节点与其上下文判断内容是否隐藏。
     def hidden(self):
         style = self.attrs.get('style', '').replace(' ', '').lower()
         return ('hidden' in self.attrs
                 or 'display:none' in style or 'visibility:hidden' in style
                 or 'aok-hidden' in self.attrs.get('class', '').split())
 
+    # 遍历当前节点及其后代，供限定范围的搜索使用。
     def nodes(self):
         if self.hidden():
             return
@@ -48,33 +54,39 @@ class Node:
             if isinstance(part, Node):
                 yield from part.nodes()
 
+    # 递归合并当前节点的可用文字，供报价解析器识别金额与标签。
     def text(self):
         if self.hidden() or self.tag in {'script', 'style'}:
             return ''
         return ' '.join(' '.join(p.text() if isinstance(p, Node) else p
                                  for p in self.parts).split())
 
+    # 在当前树内按指定 ID 收集节点，保留页面中的重复候选。
     def ids(self, *ids):
         return [n for n in self.nodes() if n.attrs.get('id') in ids]
 
 
 class Document(HTMLParser):
+    # 把商品页 HTML 转换为供限定范围查询的树结构。
     def __init__(self, html):
         super().__init__(convert_charrefs=True)
         self.root = self.current = Node()
         self.feed(html)
 
+    # 建立新节点并维护父子关系，以便按报价区域过滤金额。
     def handle_starttag(self, tag, attrs):
         node = Node(tag, attrs, self.current)
         self.current.parts.append(node)
         if tag not in {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'}:
             self.current = node
 
+    # 处理自闭合标签，保持后续节点位于正确层级。
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
         if self.current.tag == tag:
             self.current = self.current.parent
 
+    # 遇到结束标签时回到对应父节点，兼容页面中不整齐的嵌套。
     def handle_endtag(self, tag):
         node = self.current
         while node.parent:
@@ -83,14 +95,17 @@ class Document(HTMLParser):
                 return
             node = node.parent
 
+    # 将文本附到当前节点，保留价格数字与标签之间的上下文。
     def handle_data(self, data):
         self.current.parts.append(data)
 
 
+# 按原顺序去除重复观察值。
 def unique(values):
     return list(dict.fromkeys(v for v in values if v))
 
 
+# 从文本中读取目标市场的报价数值，保留比较价格所需的币种约束。
 def amounts(text, marketplace="US"):
     # Dollar symbols bind the amount; never interpret dates, quantities, or percentages.
     if marketplace == 'CA':
@@ -99,6 +114,7 @@ def amounts(text, marketplace="US"):
                   re.findall(r'(?<![A-Z])(?:US\s*)?\$\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{2})?)(?![\d.])', text))
 
 
+# 判断某个价格节点是否属于单位价，避免误当商品成交价。
 def unit_price(node, root):
     """Per-count/weight amounts are neither the item price nor its reference price."""
     while node is not None:
@@ -111,6 +127,7 @@ def unit_price(node, root):
     return False
 
 
+# 检查价格节点及祖先是否标明划线价或参考价。
 def crossed(node, root, explicit=False):
     while node is not root:
         if (node.tag in {'s', 'del', 'strike'}
@@ -123,9 +140,12 @@ def crossed(node, root, explicit=False):
     return False
 
 
+# 在同一报价区域内区分划线价、现价和单位价；混用不同区域的金额会造成错误定价。
+# 只在给定报价区域解析现价、划线价及其归属，保留歧义原因。
 def parse_offer(root, scope, marketplace="US"):
     prices, originals, struck_originals = [], [], []
 
+    # 在当前报价范围内登记金额候选，并区分单位价或参考价。
     def record(node, values):
         if unit_price(node, root):
             return
@@ -138,8 +158,14 @@ def parse_offer(root, scope, marketplace="US"):
 
     for node in list(root.nodes()):
         classes = node.attrs.get('class', '').split()
-        if 'a-accordion-row' in classes and 'a-accordion-active' not in classes:
-            node.attrs['hidden'] = ''
+        if 'a-accordion-row' in classes:
+            # 新版购买框把展开状态写在标题的 aria-expanded，旧版写在该行或外层盒子的 class。
+            expanded = node.attrs.get('aria-expanded')
+            parent = node
+            while parent and 'a-accordion-active' not in parent.attrs.get('class', '').split():
+                parent = parent.parent
+            if expanded == 'false' or (expanded != 'true' and parent is None):
+                node.attrs['hidden'] = ''
     price_roots = root.ids('corePriceDisplay_desktop_feature_div', 'corePrice_feature_div',
                            'apex_desktop', 'apex_mobile', 'corePrice_desktop', 'corePrice_mobile_feature_div', 'aod-offer-price') or [root]
     for price_root in price_roots:
@@ -233,6 +259,7 @@ def parse_offer(root, scope, marketplace="US"):
                 offer_scope=scope, price_text=' | '.join(prices), shipping_text=delivery)
 
 
+# 针对特定 ASIN 从页面提取卖家、报价、配送位置及其他来源事实。
 def amazon_source(html, asin, marketplace="US"):
     if needs_verification(html):
         raise HumanVerificationRequired('Amazon 要求人机验证')
@@ -248,6 +275,7 @@ def amazon_source(html, asin, marketplace="US"):
         'aod' in n.attrs.get('href', '') or n.attrs.get('data-action') == 'show-all-offers-display'
         or re.search('Other sellers on Amazon|See All Buying Options', n.text(), re.I))]
     issues = []
+    # 从主报价区域挑选可信的商品价格，避免混入推荐商品或其他卖家。
     def main_offer():
         roots = Document(html).root.ids('catalog-main-offer', 'ppd', 'desktop_buybox', 'buybox', 'buybox_feature_div', 'mobile_buybox')
         # The complete buybox keeps seller, price, delivery in one offer container.
@@ -273,12 +301,12 @@ def amazon_source(html, asin, marketplace="US"):
     # must not erase it just because their drawer has multiple/incomplete rows.
     location = ' '.join(unique(n.text() for n in doc.ids('glow-ingress-line2', 'contextualIngressPtLabel_deliveryShortLine')))
     main_usable = bool(primary.get('original_price') or primary.get('price'))
-    if incomplete and not main_usable:
-        return dict(status='partial', asin=asin, price=None, original_price=None, basis_price=None,
-                    delivery_location=location,
-                    issues=['卖家报价列表尚未加载完整，主报价也未取得价格'])
     result = primary if main_usable else None
-    if panels and not main_usable:
+    if incomplete and not main_usable:
+        # 抽屉缺行时仅保留主报价中已核实的字段，如卖家；避免从不完整的候选中选价。
+        issues.append('卖家报价列表尚未加载完整，主报价也未取得价格')
+        result = dict(price=None, original_price=None, basis_price=None) | primary
+    elif panels and not main_usable:
         offers = []
         for panel in panels:
             for i, node in enumerate(panel.ids('aod-offer')):
@@ -316,13 +344,17 @@ def amazon_source(html, asin, marketplace="US"):
         issues.append(f'配送地区未核验为 {market_config(marketplace)["postal_code"]}；价格及配送信息仅作为当前网页记录')
     diagnostics = [dict(state=n.attrs.get('data-collector-offer-state'), nodes=n.attrs.get('data-collector-offer-nodes'))
                    for n in doc.ids('catalog-main-offer') if n.attrs.get('data-collector-offer-state')]
-    if diagnostics and diagnostics[0]['state']=='price_missing_after_wait' and not result.get('price') and not result.get('original_price'):
-        issues.append('报价区域等待加载后仍未取得价格；商品资料保留入库，可稍后补采')
+    if diagnostics and not result.get('price') and not result.get('original_price'):
+        if diagnostics[0]['state'] == 'cart_disclosure':
+            issues.append('普通报价区域提示加入购物车后查看详情，未展示可核验金额；已保留其他资料')
+        elif diagnostics[0]['state'] == 'price_missing_after_wait':
+            issues.append('报价区域等待加载后仍未取得价格；商品资料保留入库，可稍后补采')
     return dict(status='partial' if issues else 'captured', asin=asin, **result,
                 delivery_location=location or None, issues=issues, offer_diagnostics=diagnostics)
 
 
 
+# 取得目标商品报价页并保留必要的补充观察，返回已核实结果或失败原因。
 def collect_quote_page(asin, fetch, marketplace="US"):
     """One HTTP attempt, then at most one configured background browser attempt."""
     from .amazon_browser import configured, fetch_page
@@ -347,6 +379,8 @@ def collect_quote_page(asin, fetch, marketplace="US"):
     return html,quote,'wraith_background'
 
 
+# 采集回执保留商品和时间，生成任务可据此确认使用的是哪次观察。
+# 在事务中保存本次采集及商品身份，可把确认的缺项同步到本地编辑层。
 def save_capture(catalog, db, lid, sku, asin, result, actor_id, url, method, *, observed_at=None, sync_to_catalog=True):
     """Persist with the caller's transaction so generation can atomically rebase its snapshot."""
     capture_id = uuid.uuid4().hex
@@ -368,9 +402,11 @@ def save_capture(catalog, db, lid, sku, asin, result, actor_id, url, method, *, 
     return result
 
 
+# 为商品档案注册采集上下文、重新读取与浏览器页面接收接口。
 def source_routes(catalog):
     router = APIRouter(prefix='/api/products')
 
+    # 依据档案 ID 与子 SKU 定位唯一采集目标。
     def target(lid, sku):
         p = catalog.get(lid)
         if not p:
@@ -382,22 +418,50 @@ def source_routes(catalog):
             raise HTTPException(422, '当前商品没有明确的 Amazon ASIN')
         return dict(v, _marketplace=source_market(p['source']))
 
+    # 请求发往供应商之前、回执落库之前分别校验执行权，避免失效请求占用浏览器或改写报价。
+    def verify_job(db, request, lid, sku, asin):
+        jid = request.headers.get('X-Generation-Job')
+        if not jid:
+            return
+        from .listing_shared_collection import check_source_lease
+        from urllib.parse import unquote
+        job = db.execute('SELECT actor_id,state,report_json FROM listing_generation_jobs WHERE id=?', (jid,)).fetchone()
+        actor_id = getattr(request.state, 'user', {}).get('id')
+        if not job or job['actor_id'] != actor_id or job['state'] != 'awaiting_sources':
+            raise HTTPException(409, '本轮采集已结束或属于其他操作者')
+        report = json.loads(job['report_json'])
+        check_source_lease(report, request.headers.get('X-Generation-Session'))
+        platform_sku = unquote(request.headers.get('X-Generation-SKU', ''))
+        if not any((t['platform_sku'], t['listing_id'], t['sku'], t['asin']) ==
+                   (platform_sku, lid, sku or '', asin) for t in report.get('source_targets', [])):
+            raise HTTPException(409, '本次回执与生成任务的目标 SKU 不匹配')
+        return platform_sku
+
+    # 独立商品库采集不涉及刊登任务；关联任务才需要在处理网页前读取任务状态。
+    def verify_before_fetch(request, lid, sku, asin):
+        if request.headers.get('X-Generation-Job'):
+            with catalog.connect() as db:
+                verify_job(db, request, lid, sku, asin)
+
+    # 保存该请求取得的来源观察，关联操作者及目标商品并返回结果。
     def save(lid, sku, asin, result, request, url, method):
         if result['status'] == 'browser_required' and not (result.get('image_collection') or {}).get('images'):
             return result | {'asin': asin, 'source_url': url, 'method': method}
         with catalog.connect() as db:
             write_lock(db)
-            user = getattr(request.state, 'user', None)
-            actor_id=user['id'] if user else None
+            actor_id = getattr(request.state, 'user', {}).get('id')
+            jid = request.headers.get('X-Generation-Job')
+            platform_sku = verify_job(db, request, lid, sku, asin)
             saved=save_capture(catalog, db, lid, sku, asin, result, actor_id, url, method)
-            jid=request.headers.get('X-Generation-Job')
             if jid and saved['status'] in ('captured','partial'):
-                from urllib.parse import unquote
                 from .listing_shared_collection import record_source_progress
-                record_source_progress(db,jid,unquote(request.headers.get('X-Generation-SKU','')),
+                record_source_progress(db,jid,platform_sku,
                                        actor_id,lid,sku or '',asin,saved)
             return saved
 
+    # 返回当前商品及子项的采集上下文，供选择站点和范围。
+    # HTTP 接口 GET /api/products/{lid}/source-capture/context。
+    # 显式错误：404 亚马逊商品不存在。
     @router.get('/{lid}/source-capture/context')
     def context(lid: str):
         product=catalog.get(lid)
@@ -405,6 +469,8 @@ def source_routes(catalog):
             raise HTTPException(404,'亚马逊商品不存在')
         return market_config(source_market(product['source']))
 
+    # 按商品或子项读取其已保存的来源观察。
+    # HTTP 接口 GET /api/products/{lid}/source-capture。
     @router.get('/{lid}/source-capture')
     def current(lid: str, variant_sku: str = ''):
         v = target(lid, variant_sku)
@@ -414,12 +480,16 @@ def source_routes(catalog):
                 (lid, variant_sku, v['asin'])).fetchone()
         return json.loads(row[0]) if row else None
 
+    # 取得当前目标的来源报价，成功时保存到该商品的观察记录。
+    # HTTP 接口 POST /api/products/{lid}/source-capture。
+    # 请求体按 SourceCaptureInput 校验，字段包括 background。
     @router.post('/{lid}/source-capture')
     def capture(lid: str, data: SourceCaptureInput, request: Request):
         v = target(lid, data.variant_sku)
         asin = v['asin']
         marketplace=v['_marketplace']
         url = product_url(asin,marketplace)
+        verify_before_fetch(request, lid, data.variant_sku, asin)
         try:
             html, result, method = collect_quote_page(asin, fetch_amazon_page) if marketplace=="US" else collect_quote_page(asin, fetch_amazon_page, marketplace)
             from .listing_source_evidence import amazon_details
@@ -437,6 +507,9 @@ def source_routes(catalog):
             result['status'] = 'browser_required'
         return save(lid, data.variant_sku, asin, result, request, url, method)
 
+    # 把已核实的历史观察重新应用到当前档案的可补字段。
+    # HTTP 接口 POST /api/products/{lid}/source-capture/sync。
+    # 显式错误：409 商品身份已变化，请刷新后重新采集；404 没有可补齐的采集记录，请先采集来源信息。
     @router.post('/{lid}/source-capture/sync')
     def sync_existing(lid: str, data: CaptureInput, request: Request):
         v = target(lid, data.variant_sku)
@@ -460,9 +533,12 @@ def source_routes(catalog):
                                           user['id'] if user else None)
         return result
 
+    # 接收员工浏览器取得的页面，核对目标身份后解析并保存来源资料。
+    # HTTP 接口 POST /api/products/{lid}/source-capture/browser。
     @router.post('/{lid}/source-capture/browser')
     def browser(lid: str, data: BrowserCaptureInput, request: Request):
         v = target(lid, data.variant_sku)
+        verify_before_fetch(request, lid, data.variant_sku, v['asin'])
         try:
             url = urlparse(data.source_url)
             if (url.scheme != 'https' or url.netloc not in {market_config(v['_marketplace'])['host'], market_config(v['_marketplace'])['host']+':443'}

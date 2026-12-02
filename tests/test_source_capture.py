@@ -1,3 +1,4 @@
+# 在同一商品页并列放置现价、划线价和单位价，核对价格类型、卖家绑定及美加页面差异。
 import json
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from test_auth import team, login, ORIGIN
 from test_prelisting import product
 
 
+# 单位价须与划线原价分开解析。
 @pytest.mark.parametrize('marketplace', ['US', 'CA'])
 @pytest.mark.parametrize('unit_price', ['80.99', '40.50'])
 def test_unit_price_does_not_conflict_with_struck_original(marketplace, unit_price):
@@ -27,6 +29,7 @@ def test_unit_price_does_not_conflict_with_struck_original(marketplace, unit_pri
     assert result['original_price_state'] == 'verified'
 
 
+# 单位价不可当作售价或参考价。
 @pytest.mark.parametrize('unit_markup', [
     '<span class="pricePerUnit"><span class="a-price"><span class="a-offscreen">$40.50</span></span> / count</span>',
     '<span class="contains-ppu"><span class="a-price"><span class="a-price-symbol">$</span><span class="a-price-whole">40</span><span class="a-price-fraction">50</span></span></span>',
@@ -39,17 +42,20 @@ def test_unit_price_is_neither_current_nor_reference(unit_markup):
     assert result['original_price_state'] == 'not_displayed'
 
 
+# 按提供的价库信息生成主报价区域 HTML。
 def offer(seller='Garden Store', delivery='FREE delivery Friday, November 6', price='37.99', original='43.99'):
     return f'''<div id="corePrice_feature_div"><span class="a-price"><span class="a-offscreen">${price}</span></span>
         <span class="a-price a-text-price"><span class="a-offscreen">${original}</span></span></div>
         <a id="sellerProfileTriggerId">{seller}</a><div id="deliveryBlockMessage">{delivery}</div>'''
 
 
+# 以目标 ASIN 和配送位置构造商品页面。
 def page(asin='B000000000', content=None):
     return f'''<input id="ASIN" value="{asin}"><span id="glow-ingress-line2">New York 10001</span>
         <div id="desktop_buybox">{offer() if content is None else content}</div>'''
 
 
+# 解析同一报价中的原价、售价与配送信息。
 def test_source_offer_original_price_and_shipping():
     result = amazon_source(page(), 'B000000000')
     assert result['status'] == 'captured'
@@ -60,6 +66,7 @@ def test_source_offer_original_price_and_shipping():
     assert result['delivery'] == 'FREE delivery Friday, November 6'
 
 
+# 无明确运费时保留未知。
 @pytest.mark.parametrize('delivery, expected', [
     ('FREE returns', None), ('FREE delivery on orders over $35', None),
     ('FREE delivery on $35 of items shipped by Amazon', None),
@@ -73,6 +80,7 @@ def test_shipping_is_never_guessed(delivery, expected):
     assert result['shipping'] == expected
 
 
+# 报价面板不得误取置顶或任意其他报价。
 def test_offer_panel_never_uses_pinned_or_arbitrary_offer():
     base = page(content='') + '<a id="aod-ingress-link">Other sellers on Amazon</a>'
     assert amazon_source(base, 'B000000000')['status'] == 'browser_required'
@@ -93,6 +101,7 @@ def test_offer_panel_never_uses_pinned_or_arbitrary_offer():
     assert not amazon_source(base + '<div id="aod-offer-list">' + excluded + '</div>', 'B000000000').get('price')
 
 
+# 支持无链接卖家名及嵌套配送信息。
 def test_seller_without_link_and_nested_delivery():
     content = offer().replace('<a id="sellerProfileTriggerId">Garden Store</a>',
         '<div tabular-attribute-name="Sold by"><span>Sold by</span><span>Amazon.com</span></div>')
@@ -106,6 +115,7 @@ def test_seller_without_link_and_nested_delivery():
     assert amazon_source(page(content=content), 'B000000000')['seller'] == 'Amazon.com'
 
 
+# 金额各部分须齐全，排除列表内部置顶报价。
 def test_price_requires_complete_parts_and_ignores_pinned_inside_list():
     parts = '<span class="a-price"><span aria-hidden="true"><span class="a-price-symbol">$</span><span class="a-price-whole">35<span>.</span></span><span class="a-price-fraction">99</span></span></span>'
     content = offer().replace('<span class="a-price"><span class="a-offscreen">$37.99</span></span>', parts)
@@ -117,6 +127,7 @@ def test_price_requires_complete_parts_and_ignores_pinned_inside_list():
     assert amazon_source(page(content='') + panel, 'B000000000')['price'] == '18.00'
 
 
+# 筛除推荐内容并按商品身份和币种匹配。
 def test_identity_currency_and_recommendation_exclusion():
     with pytest.raises(ValueError, match='ASIN'):
         amazon_source(page('B999999999'), 'B000000000')
@@ -130,10 +141,12 @@ def test_identity_currency_and_recommendation_exclusion():
     assert result['status'] == 'partial'
 
 
+# 保存后重开可读，父子项采集互相隔离。
 def test_save_reopen_and_parent_child_isolation(local, monkeypatch):
     client, catalog = local
     before = detail(client)
     path = f"/api/products/{before['id']}/source-capture"
+    # 提供与请求 ASIN 相同的正常商品页。
     monkeypatch.setattr('catalog.source_capture.fetch_amazon_page', lambda asin: page(asin))
     result = client.post(path, json={})
     assert result.status_code == 200 and result.json()['price'] == '37.99'
@@ -159,13 +172,16 @@ def test_save_reopen_and_parent_child_isolation(local, monkeypatch):
         assert db.execute('SELECT COUNT(*) FROM source_captures').fetchone()[0] == 2
 
 
+# 页面需要人工确认时不写入，身份变化阻止旧请求保存。
 def test_challenge_does_not_write_and_identity_change_blocks_save(local, monkeypatch):
     client, catalog = local
     before = detail(client)
     path = f"/api/products/{before['id']}/source-capture"
+    # 提供需要人工接管的页面文本。
     monkeypatch.setattr('catalog.source_capture.fetch_amazon_page', lambda asin: 'Robot Check')
     assert client.post(path, json={}).json()['status'] == 'verification_required'
     assert client.get(path).json() is None
+    # 在抓取与保存之间替换来源身份。
     def change_identity(asin):
         with catalog.connect() as db:
             row = db.execute('SELECT data_json FROM listings WHERE id=?', (before['id'],)).fetchone()
@@ -178,6 +194,7 @@ def test_challenge_does_not_write_and_identity_change_blocks_save(local, monkeyp
         assert db.execute('SELECT COUNT(*) FROM source_captures').fetchone()[0] == 0
 
 
+# 按账号角色限制来源采集。
 @pytest.mark.parametrize('role', ['admin', 'editor', 'viewer'])
 def test_source_capture_permissions(team, role):
     team.state.catalog.ingest(ImportBundle(namespace='test', label='test', listings=[product()]))
@@ -194,10 +211,12 @@ def test_source_capture_permissions(team, role):
     assert client.post(sync_path, json={}).status_code == 403
 
 
+# 后台采集各子项时独立保存已有部分报价。
 def test_background_child_capture_persists_partial_quotes_separately(local,monkeypatch):
     client,catalog=local
     p=detail(client);children=p['variants']
     calls=[]
+    # 按请求的子项返回可区分的部分报价。
     def fetch(asin):
         calls.append(asin)
         return page(asin, offer(price='10.00' if asin==children[0]['asin'] else '20.00',original='30.00').replace('<a id="sellerProfileTriggerId">Garden Store</a>',''))
@@ -213,16 +232,19 @@ def test_background_child_capture_persists_partial_quotes_separately(local,monke
     assert client.get(path).json() is None
 
 
+# 失败的浏览器处理可查诊断且保留原商品数据。
 def test_wraith_failed_experiment_is_readable_without_overwriting_product(local, monkeypatch):
     client, catalog = local
     before = detail(client)
     path = f"/api/products/{before['id']}/source-capture"
+    # 提供带人工接管诊断的采集错误。
     def blocked(*args):
         error = HumanVerificationRequired('Wraith 测试：3/3 轮；仍未通过验证')
         error.wraith_test = dict(attempts=3, message=str(error), challenge_seen=True, challenge_cleared=False)
         raise error
     from catalog.images import HumanVerificationRequired
     monkeypatch.setattr('catalog.source_capture.collect_quote_page', blocked)
+    # 模拟可用的辅助采集能力。
     monkeypatch.setattr('catalog.amazon_browser.configured', lambda:True)
     child = before['variants'][0]['sku']
     response = client.post(path, json={'variant_sku':child}).json()
@@ -232,6 +254,7 @@ def test_wraith_failed_experiment_is_readable_without_overwriting_product(local,
     assert detail(client)==before
 
 
+# 现价冲突时保留原币种并说明候选原因。
 def test_conflicting_current_prices_keep_original_currency_and_explain_candidates():
     content = offer(price='85.49', original='89.99') + '<div id="corePrice_feature_div"><span class="a-offscreen">$76.49</span></div>'
     result = amazon_source(page(content=content), 'B000000000')
@@ -241,6 +264,7 @@ def test_conflicting_current_prices_keep_original_currency_and_explain_candidate
     assert any('85.49' in issue and '76.49' in issue for issue in result['issues'])
 
 
+# 区分没有参考价和多个参考价互相冲突。
 @pytest.mark.parametrize('references,state', [('', 'not_displayed'),
     ('<span class="a-text-price"><span class="a-offscreen">$149.99</span></span>', 'verified'),
     ('<span class="a-text-price"><span class="a-offscreen">$149.99 $159.99</span></span>', 'ambiguous')])
@@ -251,17 +275,21 @@ def test_absent_reference_is_distinct_from_conflicting_reference(references,stat
     assert result['price']=='143.99'
 
 
+# 已确认普通报价时可省去浏览器重试。
 def test_verified_ordinary_offer_does_not_require_browser_retry(monkeypatch):
     from catalog.source_capture import collect_quote_page
     monkeypatch.setenv('CATALOG_AMAZON_BROWSER_PYTHON','configured')
+    # 已取到可用普通报价时不允许再次访问来源。
     def unexpected(asin): raise AssertionError('Verified quote should not need another browser fetch')
     monkeypatch.setattr('catalog.amazon_browser.fetch_page',unexpected)
     content=offer(price='143.99').replace('<span class="a-price a-text-price"><span class="a-offscreen">$43.99</span></span>','')
+    # 给指定 ASIN 返回定制的主报价区域。
     _,quote,method=collect_quote_page('B000000000',lambda asin:page(asin,content))
     assert method=='server' and quote['price']=='143.99'
     assert quote['original_price'] is None
 
 
+# 区分旧版价格、未展开区域和未加载报价。
 def test_legacy_prices_inactive_accordion_and_unloaded_offers():
     body='<span id="price_inside_buybox">$35.00</span><div class="a-accordion-row"><span class="a-offscreen">$1.00</span></div><a id="sellerProfileTriggerId">Store</a><div id="deliveryBlockMessage">FREE delivery tomorrow</div>'
     assert amazon_source(page(content=body),'B000000000')['price']=='35.00'
@@ -270,10 +298,14 @@ def test_legacy_prices_inactive_accordion_and_unloaded_offers():
     assert result['price'] == '35.00'
     result=amazon_source(incomplete.replace('$35.00',''), 'B000000000')
     assert result['price'] is None and '完整' in result['issues'][0]
+    assert result['seller'] == 'Store' and result['shipping'] == '0.00'
     with pytest.raises(ValueError,match='ASIN'):
         amazon_source(page(content=body+'<input name="items[0.base][asin]" value="B999999999">'),'B000000000')
 
 
+# 卖家抽屉与主报价区可同时存在。
+# 展开后还要能保留已经定位到的主报价。
+# 打开其他卖家列表后仍应保留主报价。
 @pytest.mark.parametrize('market', ['US', 'CA'])
 @pytest.mark.parametrize('drawer', ['entrance', 'multiple', 'incomplete'])
 def test_main_quote_survives_other_seller_drawer(market, drawer):
@@ -293,6 +325,7 @@ def test_main_quote_survives_other_seller_drawer(market, drawer):
     assert result['status'] == 'captured'
 
 
+# 读取新价格区域的无障碍文本及卖家入口。
 def test_new_apex_accessibility_prices_and_seller_buttons_are_read():
     content='''<div id="apex_desktop"><span id="apex-pricetopay-accessibility-label" class="aok-offscreen">$85.49 with savings</span><span class="apex-basisprice-offscreen-label">Was: $95.99</span></div>
     <div tabular-attribute-name="Sold by"><button>Store A</button></div>
@@ -302,6 +335,7 @@ def test_new_apex_accessibility_prices_and_seller_buttons_are_read():
     assert result['seller']=='Store A' and result['shipping']=='0.00'
 
 
+# 报价仅部分可用时保留等待诊断。
 def test_partial_quote_keeps_wait_diagnostic():
     markup=page(content='<section id="catalog-main-offer" data-collector-offer-state="price_missing_after_wait" data-collector-offer-nodes="0"></section>')
     result=amazon_source(markup,'B000000000')
