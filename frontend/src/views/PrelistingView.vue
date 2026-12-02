@@ -7,6 +7,7 @@ import type { BatchPage, PrelistingBatch, ListingStore } from '../api/types';
 import { useAuth } from '../composables/useAuth';
 import { errorMessage } from '../utils/display';
 import PrelistingPreview from '../components/PrelistingPreview.vue';
+import BatchReviewIssues from '../components/BatchReviewIssues.vue';
 import WalmartListingEditor from '../components/WalmartListingEditor.vue';
 import FilterSelect from '../components/FilterSelect.vue';
 import BatchGenerationProgressCell from '../components/BatchGenerationProgressCell.vue';
@@ -546,13 +547,6 @@ onBeforeUnmount(() => {
           停止后续操作
         </button>
       </div>
-      <p class="muted">
-        {{
-          preparationMode === 'generate'
-            ? '已入队任务在后台继续执行；亚马逊商品沿用本机浏览器采集。'
-            : '按沃尔玛类目规则校验当前已保存资料，未通过的项目会逐批列出。'
-        }}
-      </p>
       <article v-for="result in preparationResults" :key="result.id" class="batch-preparation-row">
         <div>
           <RouterLink :to="'/prelisting/' + result.id"
@@ -563,15 +557,24 @@ onBeforeUnmount(() => {
         <span class="batch-preparation-state" :class="result.state">{{
           preparationLabels[result.state]
         }}</span>
-        <p>{{ result.message }}</p>
+        <div class="review-progress" v-if="result.review">
+          <progress :max="result.review.total || 1" :value="result.review.passed" aria-label="SKU 审核通过比例"></progress>
+          <p>{{ result.message }}</p>
+        </div>
+        <p v-else>{{ result.message }}</p>
         <form v-if="canEdit && result.stockFill" class="stock-fill" @submit.prevent="fillMissingStock(result)">
+          <div class="stock-context"><AppIcon name="Package" /><span><strong>批量补填库存</strong><small>{{ result.stockFill.count }} 个 SKU 缺少上架库存</small></span></div>
           <label>每个 SKU 的上架库存
             <input v-model="stockQuantities[result.id]" type="number" min="0" max="999999999" step="1" required
               :disabled="bulkRunning || busy" placeholder="输入数量" />
           </label>
           <button type="submit" class="btn small" :disabled="bulkRunning || busy">一键补填库存（{{ result.stockFill.count }} 个 SKU）</button>
         </form>
-        <details v-if="result.errors?.length">
+        <BatchReviewIssues v-if="result.problems?.length" :bid="result.id" :problems="result.problems"
+          :disabled="busy || bulkRunning" :can-edit="canEdit"
+          @reviewed="doc => updatePreparation(validationResult(result.id, doc))"
+          @changed="updatePreparation({id:result.id, state:'review', message:'草稿已更新，请重新审核本批次。'})" />
+        <details v-else-if="result.errors?.length">
           <summary>查看 {{ result.errors.length }} 项具体原因</summary>
           <ul>
             <li v-for="issue in result.errors" :key="issue">{{ issue }}</li>
@@ -675,8 +678,15 @@ onBeforeUnmount(() => {
   </dialog>
 </template>
 <style scoped>
-.stock-fill { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; grid-column: 1 / -1; }
-.stock-fill input { width: 7em; margin-left: 4px; }
+.review-progress { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; color: #486071; font-size: 14px; }
+.review-progress progress { width: 96px; height: 6px; accent-color: #26836b; }
+.stock-fill { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; grid-column: 1 / -1; padding: 14px; background: #f0f6f6; border: 1px solid #d4e5e3; border-radius: 9px; }
+.stock-context { display:flex; align-items:center; gap:10px; flex:1 1 180px; color:#285952; }
+.stock-context svg { width:22px; height:22px; }
+.stock-context strong {font-size:14px;}
+.stock-fill label { font-size:12px; color:#415863; }
+.stock-fill input { display:block; width:9em; margin-top:4px; padding:7px 9px; border:1px solid #b5c9ca; border-radius:6px; background:white; }
+.stock-fill .btn { background:#246757; color:white; border:0; padding:9px 13px; }
 
 .sku-check-status { display: block; }
 @media (max-width: 800px) {

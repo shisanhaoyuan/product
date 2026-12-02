@@ -222,3 +222,12 @@ export function reviewIssues(product: ProductDetail): ReviewIssue[] {
     };
   });
 }
+
+/** 将平台回报的实际 Feed 路径映射到编辑器字段，保留语言、单位等子字段。 */
+export function listingIssuePath(path: string, market?: string) {
+  const normalized = path.replace(/^MPItem\.\d+\.Visible\.[^.]+\./i, 'visible.')
+    .replace(/^MPItem\.\d+\.Orderable\./i, 'orderable.');
+  if (market === 'CA') return normalized.replace(
+    /^orderable\.(productName|brand|shortDescription|longDescription|keyFeatures|mainImageUrl|productSecondaryImageURL)(?=\.|$)/, 'visible.$1');
+  return normalized;
+}

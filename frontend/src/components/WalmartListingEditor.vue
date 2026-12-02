@@ -29,6 +29,7 @@ import { shouldPrepareOnEntry } from '../utils/listingPreparation';
 import { completeGroupCandidates, toggleVariantSelection, reviewVariantValue, reviewedVariantAttributes } from '../utils/listingVariants';
 import { collectMissingPrices, preferLocalSourceBrowser } from '../utils/sourceCollection';
 import { applyListingDefaults, setFamilyProductType } from '../utils/listingDefaults';
+import { listingIssuePath } from '../utils/reviewIssues';
 import ListingSchemaField from './ListingSchemaField.vue';
 import ListingVariantGroup from './ListingVariantGroup.vue';
 import ListingPriceRecovery from './ListingPriceRecovery.vue';
@@ -53,10 +54,28 @@ const detailRow = ref<ListingRow>();
 import AppIcon from './AppIcon.vue';
 import ListingPreparationSettings from './ListingPreparationSettings.vue';
 import { preparationApi } from '../api/preparation';
-const props = defineProps<{ bid: string }>();
+const props = defineProps<{ bid: string; reviewTarget?: {sku: string; path: string; message: string} }>();
 /** 将刊登行的金额格式化为界面可读值。 */
 function money(value: string | number | null | undefined) {
   return formatMoney(value, doc.value?.currency || 'USD');
+}
+const emit = defineEmits<{ reviewed: [doc: ListingDocument]; dismiss: [changed: boolean] }>();
+let openedRevision: number | undefined;
+/** 取消本次未保存的输入，已单独保存的类目等操作要求列表重新核验。 */
+function dismissReview() {
+  if (!busy.value && !saving.value) emit('dismiss', openedRevision !== undefined && openedRevision !== doc.value?.revision);
+}
+defineExpose({ dismissReview });
+
+/** 保存当前编辑，并以完整批次复核结果更新外层统计与同组变体问题。 */
+async function saveReview() {
+  await run(async () => {
+    if (!doc.value || locked.value) return;
+    await save();
+    const checked = await publishingApi.validate(props.bid, doc.value.revision);
+    install(checked);
+    emit('reviewed', checked);
+  });
 }
 const canadaSpecFile = ref<HTMLInputElement>();
 /** 上传加拿大规格并重新加载该店铺的可选类型与字段。 */
@@ -452,6 +471,15 @@ const source = computed(() =>
 );
 // 定位本 SKU 所在的变体组。
 const variantGroup = computed(() => doc.value?.variant_groups?.find(/* 按父商品定位本行所属变体组。 */ (g) => g.listing_id === current.value?.listing_id));
+// 问题侧栏与完整表单共用组级编辑和逐行版本保存逻辑。
+const groupEditorProps = computed(() => ({
+  rows: doc.value!.rows, activeSku: activeSku.value, specs: specs.value, asins: asins.value,
+  labels: doc.value!.labels, disabled: busy.value || generating.value || allocatingCodes.value || !canEdit.value,
+  editableSkus: eligible.value.map(row => row.platform_sku),
+}));
+const groupEvents = { refresh: refreshVariantFields, select: (sku: string) => { activeSku.value = sku; },
+  axes: setVariantAxes, primary: setPrimaryVariant, value: setVariantValue };
+
 /** 更新变体组的实际维度集合，按组维护相关行。 */
 function setVariantAxes(axes: string[]) {
   if (!doc.value || !variantGroup.value || locked.value || variantGroup.value.locked) return;
@@ -504,7 +532,7 @@ watch(
     const seq = ++sourceImageSequence;
     latestSourceImages.value = [];
     const row = current.value;
-    if (!row) {
+    if (!row || (props.reviewTarget && !/image/i.test(props.reviewTarget.path))) {
       sourceImagesLoading.value = false;
       return;
     }
@@ -793,7 +821,7 @@ async function loadMetadata() {
   if (
     canEdit.value &&
     doc.value &&
-    applyListingDefaults(
+    !props.reviewTarget && applyListingDefaults(
       doc.value,
       types.status === 'fulfilled' ? types.value.items : [],
       warehouses.status === 'fulfilled' ? warehouses.value.items : [],
@@ -840,7 +868,7 @@ async function save() {
 /** 延迟合并连续编辑的保存工作，减少重复请求。 */
 function queueSave() {
   clearTimeout(saveTimer);
-  if (dirty.value && !busy.value && canEdit.value)
+  if (!props.reviewTarget && dirty.value && !busy.value && canEdit.value)
     saveTimer = setTimeout(/* 合并连续编辑后再自动保存。 */ () => {
       save().catch(/* 把自动保存失败反馈给当前页面。 */ (e) => {
         error.value = errorMessage(e);
@@ -881,6 +909,18 @@ function fallbackSchema(key: string): JsonSchema {
     }
   );
 }
+/** 按当前规格复用正式字段输入。类目、图片、价格和变体等保留专用编辑流程。 */
+const reviewField = computed(() => {
+  if (!props.reviewTarget || !currentSpec.value) return;
+  const [section, key] = listingIssuePath(props.reviewTarget.path).split('.');
+  if ((section !== 'visible' && section !== 'orderable') || !key) return;
+  const schema = currentSpec.value.sections[section]?.properties?.[key];
+  if (!schema || [...groupFields, ...hiddenOrderable, 'mainImageUrl', 'productSecondaryImageURL', 'price', 'msrp', 'brand'].includes(key)) return;
+  return {section, key, schema, required: (section === 'visible' ? required.value : requiredOrderable.value).includes(key)} as const;
+});
+const reviewGroup = computed(() => !!variantGroup.value && !!props.reviewTarget &&
+  groupFields.includes(listingIssuePath(props.reviewTarget.path).split('.')[1] || ''));
+
 /** 为当前行选中的商品类型加载正式规格。 */
 async function getSpec() {
   if (!current.value?.product_type) return;
@@ -1054,22 +1094,15 @@ async function jump(issue: Issue) {
     tab.value = 'basic';
   else tab.value = 'basic';
   await nextTick();
-  const normalizedPath = issue.path
-    .toLowerCase()
-    .replace(/^mpitem\.\d+\.visible\.[^.]+\./, 'visible.')
-    .replace(/^mpitem\.\d+\.orderable\./, 'orderable.');
-  const suffix = normalizedPath.split('.').slice(-2).join('.');
-  const last = issue.path.toLowerCase().split('.').at(-1);
-  const match = [...(root.value?.querySelectorAll<HTMLElement>('[data-listing-path]') || [])].find(
-    // 用真实字段路径找到应滚动及聚焦的控件。
-    (el) =>
-      el.dataset.listingPath?.toLowerCase().endsWith(suffix) ||
-      normalizedPath.startsWith(el.dataset.listingPath?.toLowerCase() + '.') ||
-      el.dataset.listingPath === issue.path ||
-      (!!last && el.dataset.listingPath?.toLowerCase().endsWith('.' + last)),
-  );
-  (match || root.value)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  match?.querySelector<HTMLElement>('input,select,textarea,[contenteditable="true"]')?.focus();
+  const normalizedPath = listingIssuePath(issue.path, doc.value?.marketplace).toLowerCase();
+  const controls = [...(root.value?.querySelectorAll<HTMLElement>('[data-listing-path]') || [])]
+    .filter(el => el.getClientRects().length);
+  const pathOf = (el: HTMLElement) => el.dataset.listingPath!.toLowerCase();
+  const match = controls.find(el => pathOf(el) === normalizedPath)
+    || controls.filter(el => normalizedPath.startsWith(pathOf(el) + '.')).sort((a, b) => pathOf(b).length - pathOf(a).length)[0]
+    || controls.find(el => pathOf(el).endsWith('.' + normalizedPath.split('.').at(-1)));
+  (match || root.value)?.scrollIntoView({ behavior: props.reviewTarget ? 'instant' : 'smooth', block: 'center' });
+  match?.querySelector<HTMLElement>('input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[contenteditable="true"]')?.focus({preventScroll:true});
 }
 /** 上传本行使用的图片文件并更新图库候选。 */
 async function upload(e: Event) {
@@ -1093,6 +1126,25 @@ async function upload(e: Event) {
 }
 // 打开编辑器时加载草稿并恢复对应的任务状态。
 onMounted(async () => {
+  const target = props.reviewTarget;
+  if (target) {
+    await run(async () => {
+      const fresh = await publishingApi.read(props.bid);
+      if (!live) return;
+      if (!fresh?.rows.some(row => row.platform_sku === target.sku)) throw new Error('该 SKU 已移出批次，请重新审核。');
+      activeSku.value = target.sku;
+      install(fresh);
+      openedRevision = fresh.revision;
+      await pollGeneration();
+      if (!generating.value && canEdit.value) {
+        if (current.value?.product_type && !specs.value[current.value.product_type]) await getSpec();
+        if (!reviewField.value && !reviewGroup.value) await loadMetadata();
+      }
+    });
+    await nextTick();
+    if (live && doc.value) await jump(target);
+    return;
+  }
   await run(/* 依据路由选中子项，恢复准备数据和必要轮询。 */ async () => {
     await load();
     if (
@@ -1159,8 +1211,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" class="walmart-listing" @focusout="queueSave">
-    <header class="listing-module-header">
+  <div ref="root" class="walmart-listing" :class="{'review-editing': reviewTarget}" @focusout="queueSave">
+    <header v-if="!reviewTarget" class="listing-module-header">
       <div>
         <p class="eyebrow">WALMART {{ doc?.marketplace || 'US' }} · {{ doc?.currency || 'USD' }}</p>
         <h2>商品刊登资料</h2>
@@ -1173,7 +1225,7 @@ onBeforeUnmount(() => {
         saving ? '正在保存…' : dirty ? '有未保存修改' : '资料已保存'
       }}</span>
     </header>
-    <div v-if="doc?.marketplace === 'CA'" class="notice notice-space">
+    <div v-if="!reviewTarget && doc?.marketplace === 'CA'" class="notice notice-space">
       <strong>加拿大站刊登 · CAD</strong>
       <p>
         系统自动加载加拿大 MP_ITEM_INTL 官方规格，按加拿大类目自动填充并校验。目前支持英文资料与默认库存。
@@ -1201,7 +1253,8 @@ onBeforeUnmount(() => {
       {{ error }} <button v-if="dirty" class="btn small" @click="run(save)">重试保存</button>
     </p>
     <p v-if="message" class="notice notice-space" role="status">{{ message }}</p>
-    <div v-if="!doc" class="listing-start">
+    <p v-if="reviewTarget && !doc" role="status">{{ busy ? '读取商品资料…' : '商品资料暂不可用' }}</p>
+    <div v-else-if="!doc" class="listing-start">
       <h3>补齐沃尔玛要求的信息，再正式上架</h3>
       <p>自动带入本批次商品、价格和库存；类目、商品编码及必填属性可在这里继续填写。</p>
       <button v-if="canEdit" class="btn primary" :disabled="busy" @click="prepare">
@@ -1209,7 +1262,7 @@ onBeforeUnmount(() => {
       </button>
     </div>
     <template v-else>
-      <div class="listing-context-bar">
+      <div v-if="!reviewTarget" class="listing-context-bar">
         <div>
           <span>目标店铺</span><strong>{{ doc.store.name }}</strong>
         </div>
@@ -1237,7 +1290,7 @@ onBeforeUnmount(() => {
           刷新来源价格库存
         </button>
       </div>
-      <section class="listing-generation notice-space" aria-label="自动生成状态" aria-live="polite">
+      <section v-if="!reviewTarget" class="listing-generation notice-space" aria-label="自动生成状态" aria-live="polite">
         <div class="listing-subheading">
           <div>
             <strong>{{
@@ -1450,8 +1503,21 @@ onBeforeUnmount(() => {
           </dl>
         </details>
       </section>
-      <div class="listing-workspace">
-        <aside class="listing-sku-sidebar">
+      <section v-if="reviewField && current" class="focused-field" aria-label="修改审核字段">
+        <CanadaTaxCodeField v-if="doc.marketplace === 'CA' && reviewField.key === 'productTaxCode'"
+          :bid="bid" :model-value="current.orderable.productTaxCode" :required="reviewField.required"
+          :disabled="locked || busy" @update:model-value="update('orderable', 'productTaxCode', $event)" />
+        <ListingSchemaField v-else :name="reviewField.key" :schema="reviewField.schema" :labels="doc.labels"
+          :model-value="current[reviewField.section][reviewField.key]" :required="reviewField.required"
+          :disabled="locked || busy || fixedOrigin(reviewField.key, reviewField.schema)"
+          :path="reviewField.section + '.' + reviewField.key"
+          @update:model-value="update(reviewField.section, reviewField.key, $event)" />
+      </section>
+      <section v-else-if="reviewGroup && variantGroup" class="focused-field" aria-label="修改变体分组">
+        <ListingVariantGroup v-bind="groupEditorProps" :group="variantGroup" :selectable="false" v-on="groupEvents" />
+      </section>
+      <div v-else class="listing-workspace">
+        <aside v-if="!reviewTarget" class="listing-sku-sidebar">
           <div class="listing-sku-heading">
             <strong>商品分组</strong><span>{{ productCount }} 件 · {{ doc.rows.length }} 个 SKU</span>
           </div>
@@ -1576,7 +1642,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <p v-if="doc.validation.refresh_error" class="error-box" role="alert">缺项检查暂未更新，已保留原提示：{{ doc.validation.refresh_error }}</p>
-          <div v-if="issues.length" class="listing-issue-list">
+          <div v-if="!reviewTarget && issues.length" class="listing-issue-list">
             <strong>此 SKU 有 {{ issues.length }} 项需要处理</strong>
             <p class="muted" role="status">{{ dirty || saving ? '正在保存并更新缺项，其他提示继续保留…' : '缺项随填写自动更新；提交前仍需最终校验。' }}</p>
             <div v-for="(issue, index) in issues.slice(0, 3)" :key="index" class="listing-issue-row">
@@ -1612,7 +1678,7 @@ onBeforeUnmount(() => {
               v-for="[key, label] in [
                 ['basic', '商品刊登资料'],
                 ['optional', '选择属性'],
-                ['results', '处理结果'],
+                ...(!reviewTarget ? [['results', '处理结果']] : []),
               ]"
               :key="key"
               :class="{ active: tab === key }"
@@ -1698,22 +1764,7 @@ onBeforeUnmount(() => {
                 >
               </div>
             </div>
-            <ListingVariantGroup
-              v-if="variantGroup"
-              :group="variantGroup"
-              :rows="doc.rows"
-              :active-sku="activeSku"
-              :specs="specs"
-              :asins="asins"
-              :labels="doc.labels"
-              :disabled="busy || generating || allocatingCodes || !canEdit"
-              :editable-skus="eligible.map(/* 仅允许编辑有资格修改的 SKU。 */ (row) => row.platform_sku)"
-              @refresh="refreshVariantFields"
-              @select="activeSku = $event"
-              @axes="setVariantAxes"
-              @primary="setPrimaryVariant"
-              @value="setVariantValue"
-            />
+            <ListingVariantGroup v-if="variantGroup" v-bind="groupEditorProps" :group="variantGroup" v-on="groupEvents" />
             <div class="listing-field" data-listing-path="fulfillment_center_id">
               <label class="listing-field-label"
                 ><span><i class="listing-required">*</i>沃尔玛发货仓</span
@@ -2290,7 +2341,12 @@ onBeforeUnmount(() => {
           </details>
         </main>
       </div>
-      <footer class="listing-action-bar">
+      <footer v-if="reviewTarget" class="review-actions">
+        <span role="status">{{ error || (busy ? '处理中…' : dirty ? '有未保存的修改' : '') }}</span>
+        <button class="btn" :disabled="busy || saving" @click="dismissReview">{{ dirty ? '放弃未保存修改' : '返回结果' }}</button>
+        <button class="btn primary" :disabled="busy || saving || locked" @click="saveReview">保存并复核</button>
+      </footer>
+      <footer v-else class="listing-action-bar">
         <div v-if="validationStage || error || message" class="listing-action-feedback" role="status">
           <span v-if="validationStage">{{ validationStage }}</span>
           <template v-else>
@@ -2447,6 +2503,11 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.focused-field { padding: 18px; }
+.review-editing .listing-workspace { display: block; border: 0; border-radius: 0; }
+.review-actions { position: sticky; bottom: 0; z-index: 3; background: white; padding: 12px 16px; border-top: 1px solid var(--line); display: flex; gap: 10px; align-items: center; justify-content: flex-end; }
+.review-actions span { margin-right: auto; color: var(--muted); font-size: 13px; }
+
 .identifier-pool-tools {
   display: grid;
   gap: 8px;

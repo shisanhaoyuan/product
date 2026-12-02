@@ -1,7 +1,7 @@
 // 多批次在本地采集前入队，分别返回采集回执；检查并发限制、已有任务复用及批次归属。
 import { beforeEach, expect, it, vi } from 'vitest';
 import type { GenerationJob, ListingDocument } from '../api/publishing';
-import { generationResult, runBatchPreparation } from './batchPreparation';
+import { generationResult, runBatchPreparation, validationResult } from './batchPreparation';
 import type { BatchPreparationResult } from './batchPreparation';
 
 const mock = vi.hoisted(/* 预先创建各批次接口与采集函数替身。 */ () => ({
@@ -138,6 +138,29 @@ it('keeps validation failures attached to their SKU and explains missing fields 
   expect(mock.validate).toHaveBeenCalledWith('a', 7);
   expect(mock.generate).not.toHaveBeenCalled();
   expect(mock.submit).not.toHaveBeenCalled();
+});
+
+// 加拿大官方字段有时出现在 Orderable 中。两个来源的同一字段错误共用一个编辑入口。
+it('groups Canadian description errors and links to the exact child on its source marketplace', () => {
+  const draft = doc();
+  draft.marketplace = 'CA';
+  draft.labels.shortDescription = '商品描述';
+  draft.rows[1]!.listing_id = 'family';
+  draft.basis = { items: [{ listing_id: 'family', source: 'Amazon_CA', variants: [
+    { platform_sku: 'sku-a', asin: 'B000000001' }, { platform_sku: 'sku-b', asin: 'B000000002' },
+  ] }] } as ListingDocument['basis'];
+  draft.validation.rows!['sku-b'] = {valid:false, errors:[
+    {path:'MPItem.0.Orderable.shortDescription', message:'商品描述不能为空'},
+    {path:'visible.shortDescription', message:'商品描述不能为空'},
+    {path:'visible.shortDescription', message:'请填写英文内容'},
+  ]};
+  const problem = validationResult('batch', draft).problems![0]!;
+  expect(problem.sourceUrl).toBe('https://www.amazon.ca/dp/B000000002');
+  expect(problem.catalogPath).toBe('/amazon-canada-product/family');
+  expect(problem.fields).toEqual([{path:'visible.shortDescription', label:'商品描述',
+    messages:['商品描述不能为空', '请填写英文内容']}]);
+  draft.basis.items[0]!.variants.push({...draft.basis.items[0]!.variants[1]!, asin:'B000000003'});
+  expect(validationResult('batch', draft).problems![0]!.sourceUrl).toBe('');
 });
 
 // 生成中跳过校验，未准备的批次各自报错。

@@ -3,7 +3,9 @@
 import { publishingApi } from '../api/publishing';
 import type { GenerationJob, ListingDocument } from '../api/publishing';
 import { collectAndResume } from './listingSourceSession';
-import { errorMessage } from './display';
+import { listingIssuePath } from './reviewIssues';
+import { sourceInfo } from './productSources';
+import { errorMessage, plain, safeUrl } from './display';
 
 /** 一个批次在生成或核验中的进度、错误和任务关联。 */
 export interface BatchPreparationResult {
@@ -20,8 +22,18 @@ export interface BatchPreparationResult {
     | 'skipped';
   message: string;
   jobId?: string;
+  problems?: BatchSkuProblem[];
+  review?: { passed: number; total: number };
   stockFill?: { count: number; revision: number; validationId: string };
   errors?: string[];
+}
+/** 同一 SKU 的修正入口保留正式字段路径，以及本变体对应的来源链接。 */
+export interface BatchSkuProblem {
+  sku: string;
+  title: string;
+  catalogPath: string;
+  sourceUrl: string;
+  fields: { path: string; label: string; messages: string[] }[];
 }
 type Update = /* 回传单个批次更新的回调约定。 */ (result: BatchPreparationResult) => void;
 /** 判定批次是否仍在采集、排队或生成阶段。 */
@@ -48,16 +60,37 @@ function stopAfter(error: unknown) {
 export function validationResult(id: string, doc: ListingDocument): BatchPreparationResult {
   const entries = Object.entries(doc.validation.rows || {});
   const valid = entries.filter(/* 仅统计通过校验的结果。 */ ([, result]) => result.valid).length;
-  const errors = entries.flatMap(/* 展开每行的校验错误供批次摘要显示。 */ ([sku, result]) =>
-    result.errors.flatMap(/* 有字段级诊断时优先展开其明细。 */ (issue) => {
-      const details = issue.details?.length ? issue.details : [issue];
-      return details.map(/* 从平台字段路径提取可读字段名并配上原因。 */ (detail) => {
-        const field =
-          detail.path.replace(/^(visible|orderable|extra)\./, '').split(/[.\[]/)[0] || '';
-        return `${sku} · ${doc.labels[detail.path] || doc.labels[field] || detail.path || '资料'}：${detail.message}`;
-      });
-    }),
-  );
+  const problems: BatchSkuProblem[] = [];
+  const errors: string[] = [];
+  for (const [sku, result] of entries) {
+    if (!result.errors.length) continue;
+    const row = doc.rows.find(r => r.platform_sku === sku);
+    const item = doc.basis?.items.find(i => i.listing_id === row?.listing_id);
+    const matches = item?.variants.filter(v => v.platform_sku === sku) || [];
+    const variant = matches.length === 1 ? matches[0] : undefined;
+    const asin = variant?.asin?.trim().toUpperCase();
+    const supplierUrl = safeUrl(variant?.content?.source_url);
+    const amazon = item?.source === 'Amazon_CA' || item?.source === 'Amazon';
+    const sourceUrl = amazon
+      ? (asin && /^[A-Z0-9]{10}$/.test(asin)
+          ? `https://www.amazon.${item.source === 'Amazon_CA' ? 'ca' : 'com'}/dp/${asin}` : '')
+      : (supplierUrl.startsWith('http') ? supplierUrl : '');
+    const fields: BatchSkuProblem['fields'] = [];
+    for (const issue of result.errors) {
+      for (const detail of issue.details?.length ? issue.details : [issue]) {
+        const raw = detail.path || issue.path;
+        const path = listingIssuePath(raw, doc.marketplace);
+        const key = path.replace(/^(visible|orderable|extra)\./i, '').split(/[.\[]/)[0] || '';
+        const label = doc.labels[raw] || doc.labels[path] || doc.labels[key] || (key === 'target_stock' ? '目标库存' : key) || '资料';
+        let field = fields.find(f => f.path === path);
+        if (!field) { field = {path, label, messages: []}; fields.push(field); }
+        if (!field.messages.includes(detail.message)) field.messages.push(detail.message);
+        errors.push(`${sku} · ${label}：${detail.message}`);
+      }
+    }
+    problems.push({sku, fields, sourceUrl, title:plain(typeof row?.visible?.productName === 'string' ? row.visible.productName : item?.title || ''),
+      catalogPath: row?.listing_id ? sourceInfo(item?.source).detail + encodeURIComponent(row.listing_id) : ''});
+  }
   const complete =
     doc.rows.length > 0 &&
     entries.length === doc.rows.length &&
@@ -65,6 +98,7 @@ export function validationResult(id: string, doc: ListingDocument): BatchPrepara
     doc.validation.current !== false;
   return {
     id,
+    problems, review: {passed:valid, total:doc.rows.length},
     state: complete ? 'complete' : 'review',
     message: `审核${complete ? '通过' : '未通过'}：${valid} / ${doc.rows.length} 个 SKU 通过`,
     ...(doc.validation.current && doc.validation.id && doc.validation.missing_stock_count

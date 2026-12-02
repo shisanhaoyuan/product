@@ -22,19 +22,58 @@ def main():
     generated, validated, deleted, cancel_requests = [], [], [], []
     jobs = {}
     stock_writes = []
+    edits = []
     source_count = 0
     errors = []
     queries = []
 
     # 组装指定批次的模拟草稿，供读取与校验动作复用。
-    def document(bid, validation=False):
-        valid = bid == 'batch-1'
-        needs_stock = validation and not valid and not stock_writes
-        return dict(revision=5 if stock_writes and not valid else 4, rows=[dict(platform_sku='SKU-' + bid)], labels={'color': '颜色'},
-                    validation=dict(current=True, id='v'*32, missing_stock_count=int(needs_stock), rows={
-                        'SKU-' + bid: dict(valid=valid if validation else True,
-                                          errors=[] if valid or not validation else [
-                                              dict(path='visible.color', message='请选择商品颜色')] + ([dict(path='target_stock', message='库存缺失')] if needs_stock else []))}))
+    def document(bid):
+        sku = 'SKU-' + bid
+        listing_id = 'listing-' + bid
+        valid = bid == 'batch-1' or bool(edits)
+        needs_stock = not valid and not stock_writes
+        rev = 4 + (int(bool(stock_writes)) + len(edits) if bid == 'batch-2' else 0)
+        color = edits[-1]['rows'][0]['visible'].get('color') if edits else None
+        issues = [] if valid else [dict(path='MPItem.0.Visible.Furniture.color', message='请选择商品颜色')]
+        if needs_stock:
+            issues.append(dict(path='target_stock', message='库存缺失'))
+        draft = dict(revision=rev, version='5.0.test', marketplace='CA', brand='TestBrand',
+                    store=dict(id=1, name='测试店铺'), results={}, attempts=[],
+                    rows=[dict(platform_sku=sku, listing_id=listing_id, source_sku='B0CDKN9FH1',
+                               product_type='Furniture', identification=dict(mode='identifier', type='EAN', value='123'),
+                               fulfillment_center_id='01', visible=dict(productName='电视柜', color=color),
+                               target_stock=23 if stock_writes else None, orderable={}, extra={})],
+                    basis=dict(items=[dict(listing_id=listing_id, title='电视柜', source='Amazon_CA',
+                                           variants=[dict(platform_sku=sku, asin='B0CDKN9FH1', sku='B0CDKN9FH1')])]),
+                    specs=dict(Furniture=dict(sections=dict(visible=dict(properties=dict(color=dict(type='string')),
+                                                                         required=['color']),
+                                                            orderable=dict(properties={})), digest='spec', labels={})),
+                    labels={'color': '颜色'},
+                    validation=dict(current=True, revision=rev, id='v'*32, missing_stock_count=int(needs_stock),
+                                    rows={sku: dict(valid=valid, errors=issues)}))
+
+        if bid == 'batch-2':
+            # 同一父商品的两个规格均受分组问题影响，但只有第一行缺少库存和颜色。
+            sibling = sku + '-sibling'
+            if edits:
+                draft['rows'] = edits[-1]['rows']
+            else:
+                draft['rows'].append(dict(draft['rows'][0], platform_sku=sibling, target_stock=9,
+                                          source_sku='B0F8R1V2BB', visible=dict(productName='电视柜', color='White')))
+            draft['basis']['items'][0]['variants'].append(dict(platform_sku=sibling, asin='B0F8R1V2BB', sku='B0F8R1V2BB'))
+            axes = draft['rows'][0]['visible'].get('variantAttributeNames', [])
+            group_errors = [] if axes == ['color'] else [dict(path='visible.variantAttributeNames', message='请选择能区分子 SKU 的属性')]
+            rows = draft['validation']['rows']
+            rows[sku]['errors'].extend(group_errors)
+            rows[sku]['valid'] = not rows[sku]['errors']
+            rows[sibling] = dict(valid=not group_errors, errors=group_errors)
+            draft['variant_groups'] = [dict(listing_id=listing_id, group_id='group', axes=axes, allowed_axes=['color'],
+                                            primary_sku=sku, errors=group_errors, skus=[sku, sibling], locked=False,
+                                            members=[dict(platform_sku=r['platform_sku'], in_batch=True, values=r['visible'])
+                                                     for r in draft['rows']])]
+            draft['labels']['variantAttributeNames'] = '变体属性名称'
+        return draft
 
     # 按请求路径模拟批次接口响应并记录界面发出的实际操作。
     def handler(route):
@@ -80,8 +119,17 @@ def main():
                 return route.fulfill(json=dict(updated=1, revision=5))
             if path.endswith('/validate'):
                 validated.append((bid, route.request.post_data_json))
-                return route.fulfill(json=document(bid, validation=True))
+                return route.fulfill(json=document(bid))
             if path.endswith('/walmart'):
+                if route.request.method == 'PATCH':
+                    payload = route.request.post_data_json
+                    assert bid == 'batch-2' and payload['revision'] == 5 + len(edits)
+                    assert payload['rows'][0]['platform_sku'] == 'SKU-batch-2'
+                    assert payload['rows'][0]['visible']['color'] == 'Black'
+                    assert payload['rows'][1]['visible']['color'] == 'White' and payload['rows'][1]['target_stock'] == 9
+                    if edits:
+                        assert all(r['visible']['variantAttributeNames'] == ['color'] for r in payload['rows'])
+                    edits.append(payload)
                 return route.fulfill(json=document(bid))
             raise AssertionError('Unexpected platform operation: ' + path)
         return route.continue_()
@@ -152,15 +200,53 @@ def main():
         expect(page.locator('.batch-preparation-state.review')).to_have_count(1)
         assert sorted(bid for bid, _ in validated) == ['batch-1', 'batch-2']
         assert all(payload == {'revision': 4} for _, payload in validated)
+        page.locator('summary').filter(has_text='待修正商品').click()
+        page.locator('.stock-fill').screenshot(path=str(OUTPUT / 'inventory.png'))
         page.get_by_label('每个 SKU 的上架库存').fill('23')
         page.get_by_role('button', name='一键补填库存（1 个 SKU）').click()
         expect(page.get_by_text('已为 1 个 SKU 填写库存 23。', exact=False)).to_be_visible()
         assert stock_writes == [dict(revision=4, validation_id='v'*32, quantity=23)]
         assert validated[-1] == ('batch-2', {'revision':5})
-        page.get_by_text('查看 1 项具体原因', exact=True).click()
-        expect(page.get_by_text('SKU-batch-2 · 颜色：请选择商品颜色', exact=True)).to_be_visible()
-        expect(page.get_by_role('button', name='取消批次', exact=True)).to_have_count(0)
+        summary = page.locator('summary').filter(has_text='待修正商品')
+        issue = page.get_by_role('button', name='修改 SKU-batch-2 的颜色')
+        if not issue.is_visible():
+            summary.click()
+        expect(page.locator('.problem').first).to_contain_text('请选择商品颜色')
+        expect(page.locator('.problem').first.get_by_role('link', name='来源商品')).to_have_attribute(
+            'href', 'https://www.amazon.ca/dp/B0CDKN9FH1')
+        expect(page.locator('.problem').first.get_by_role('link', name='商品档案')).to_have_attribute(
+            'href', '#/amazon-canada-product/listing-batch-2')
         page.screenshot(path=str(OUTPUT / 'desktop.png'), full_page=True)
+        issue.click()
+        drawer = page.get_by_role('dialog', name='修正商品资料')
+        control = drawer.locator('[data-listing-path="visible.color"] input')
+        expect(control).to_be_focused()
+        control.fill('Blue')
+        drawer.get_by_role('button', name='放弃未保存修改').click()
+        expect(drawer).not_to_be_visible()
+        assert not edits
+        issue.click()
+        expect(control).to_have_value('')
+        page.screenshot(path=str(OUTPUT / 'drawer.png'))
+        control.fill('Black')
+        drawer.get_by_role('button', name='保存并复核').click()
+        expect(drawer).not_to_be_visible()
+        expect(issue).to_have_count(0)
+        expect(page.locator('.problem')).to_have_count(2)
+        assert len(edits) == 1 and validated[-1] == ('batch-2', {'revision': 6})
+        page.set_viewport_size({'width': 390, 'height': 844})
+        page.get_by_role('button', name='修改 SKU-batch-2 的变体属性名称', exact=True).click()
+        axis = drawer.locator('.axis-options input')
+        expect(axis).to_be_enabled()
+        axis.check()
+        expect(drawer).to_contain_text('ASIN B0F8R1V2BB')
+        assert drawer.evaluate('el => el.scrollWidth <= el.clientWidth')
+        drawer.get_by_role('button', name='保存并复核').click()
+        expect(page.locator('.batch-preparation-state.complete')).to_have_count(2)
+        expect(page.locator('.problem')).to_have_count(0)
+        assert len(edits) == 2 and validated[-1] == ('batch-2', {'revision': 7})
+        assert sorted(generated) == ['batch-1', 'batch-2']
+        expect(page.get_by_role('button', name='取消批次', exact=True)).to_have_count(0)
         for width in [390, 801, 1440]:
             page.set_viewport_size({'width': width, 'height': 1000})
             heading = page.get_by_role('heading', name='预上架批次', exact=True).bounding_box()

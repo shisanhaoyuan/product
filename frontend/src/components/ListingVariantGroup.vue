@@ -12,6 +12,7 @@ const props = defineProps<{
   asins: Record<string, string>;
   labels: Record<string, string>;
   disabled: boolean;
+  selectable?: boolean;
   editableSkus: string[];
 }>();
 const emit = defineEmits<{
@@ -162,12 +163,12 @@ function display(value: unknown) {
           >
             <td>
               <button
-                v-if="member.in_batch"
+                v-if="member.in_batch && selectable !== false"
                 type="button"
                 @click="emit('select', member.platform_sku)"
               >
                 {{ listingIdentityLabel(member.platform_sku, asins) }}</button
-              ><span v-else>{{ listingIdentityLabel(member.platform_sku, asins) }}（历史成员）</span
+              ><span v-else>{{ listingIdentityLabel(member.platform_sku, asins) }}{{ member.in_batch ? '' : '（历史成员）' }}</span
               ><small v-if="asins[member.platform_sku]">{{ member.platform_sku }}</small>
             </td>
             <td
