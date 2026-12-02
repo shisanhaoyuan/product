@@ -803,6 +803,33 @@ def test_selected_validation_accumulates_only_current_revision_results(publishin
     assert three['validation']['valid_count']==1 and not three['validation']['rows'][first]['valid']
 
 
+def test_batch_progress_uses_current_draft_and_checked_skus(publishing):
+    """同一批次列表随正式校验、局部复核和店铺变更更新，不计入编辑提示。"""
+    client, catalog, _, _, batch, base, _ = publishing
+    bid = batch['id']
+
+    def progress():
+        response = client.get('/api/prelisting/generation-progress', params={'ids':bid, 'include_checks':'true'})
+        assert response.status_code == 200, response.text
+        return response.json()[bid]
+
+    doc = ready(publishing)
+    initial = progress()
+    assert initial == dict(products=len({r['listing_id'] for r in doc['rows']}), skus=2,
+                           checked=2, passed=2, validation='current', generation=None)
+    doc['rows'][0]['orderable'].pop('ShippingWeight')
+    doc = client.patch(base, json={k:doc[k] for k in ('revision','version','rows')}).json()
+    assert progress() == initial | dict(checked=0, passed=0, validation='pending')
+    for index, passed in ((1,1),(0,1)):
+        response = client.post(base+'/validate', json={'revision':doc['revision'], 'skus':[doc['rows'][index]['platform_sku']]})
+        assert response.status_code == 200
+        assert progress() == initial | dict(checked=2-index, passed=passed)
+    with catalog.connect() as db:
+        db.execute('UPDATE walmart_accounts SET revision=revision+1 WHERE store_id=?', (batch['preview']['store']['id'],))
+    assert progress() == initial | dict(checked=0, passed=0, validation='stale')
+
+
+# 校验选择须拒绝空集、非本批或重复 SKU。
 @pytest.mark.parametrize('selection',[[],['NOT-IN-BATCH'],'duplicate'])
 def test_selected_validation_rejects_empty_foreign_or_duplicate_skus(publishing,selection):
     c,_,_,_,_,base,remote=publishing
@@ -819,3 +846,33 @@ def test_selected_validation_rejects_processing_sku(publishing):
     c,_,_,_,_,base,_=publishing
     response=c.post(base+'/validate',json={'revision':doc['revision'],'skus':[doc['rows'][0]['platform_sku']]})
     assert response.status_code==409
+
+
+def test_batch_list_reads_saved_json_with_nul_in_product_copy(publishing):
+    """正文含空字符的旧批次仍可列出、搜索和读取 SKU 进度；读取不改写已保存的文案。"""
+    c, catalog, _, _, batch, base, _ = publishing
+    bid = batch['id']
+    message = 'addition to your living space.' + chr(0) * 2 + r'literal \u0000'
+    with catalog.connect() as db:
+        rows = json.loads(db.execute('SELECT rows_json FROM walmart_listing_documents WHERE batch_id=?', (bid,)).fetchone()[0])
+        rows[0]['visible']['shortDescription'] = message
+        db.execute('UPDATE walmart_listing_documents SET rows_json=? WHERE batch_id=?', (encoded(rows), bid))
+        preview = json.loads(db.execute('SELECT preview_json FROM prelisting_batches WHERE id=?', (bid,)).fetchone()[0])
+        preview['items'][0]['title'] = message
+        db.execute('UPDATE prelisting_batches SET preview_json=? WHERE id=?', (encoded(preview), bid))
+    for filters in ({}, {'store_id':preview['store']['id']}, {'q':rows[0]['platform_sku']}, {'q':'living space'}):
+        result = c.get('/api/prelisting/batches', params=filters)
+        assert result.status_code == 200, result.text
+        item = next(item for item in result.json()['items'] if item['id'] == bid)
+        assert item['unsubmitted_count'] == len(rows)
+    summary = c.get('/api/prelisting/generation-progress', params={'ids':bid,'include_checks':'true'})
+    assert summary.status_code == 200 and summary.json()[bid]['skus'] == len(rows)
+    assert c.get(base).json()['rows'][0]['visible']['shortDescription'] == message
+    if catalog.postgres:
+        from catalog.database import stored_jsonb
+        # 正文的 NUL、连续 NUL 与普通文字反斜杠按 JSON 转义边界区分。
+        texts = [message, chr(92) + chr(0), r'\u0000', r'\\u0000', '']
+        with catalog.connect() as db:
+            result = db.execute(f"SELECT ({stored_jsonb('body')})->>'text' FROM (SELECT ?::text AS body) s",
+                                (encoded({'text': '|'.join(texts)}),)).fetchone()
+            assert result[0] == '|'.join(texts).replace(chr(0), '�')

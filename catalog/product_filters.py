@@ -2,6 +2,7 @@
 import json
 import re
 
+from .database import stored_jsonb
 
 def normalize_multi(value):
     if not value:
@@ -43,8 +44,8 @@ def store_clause(postgres):
     outcome, claim and partner identities aligned, including multi-product feeds.
     """
     if postgres:
-        rows = 'jsonb_array_elements(a.rows_json::jsonb) AS submitted(value)'
-        outcomes = 'jsonb_each(a.results_json::jsonb) AS outcome(key,value)'
+        rows = f"jsonb_array_elements({stored_jsonb('a.rows_json')}) AS submitted(value)"
+        outcomes = f"jsonb_each({stored_jsonb('a.results_json')}) AS outcome(key,value)"
     else:
         rows = 'json_each(a.rows_json) AS submitted'
         outcomes = 'json_each(a.results_json) AS outcome'

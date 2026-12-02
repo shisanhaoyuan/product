@@ -1,6 +1,7 @@
 """Shared product identity search for lists, exports and selections."""
 import re
 
+from .database import stored_jsonb
 
 def parse_identifiers(value):
     if len(value) > 6000:
@@ -62,7 +63,8 @@ def batch_keyword_sql(postgres):
         return json_text(column, *path, postgres=postgres)
     def array(column, path, alias):
         if postgres:
-            value = f"({column}::jsonb->'{path}')" if path else f'{column}::jsonb'
+            root = column if column.endswith(".value") else stored_jsonb(column)
+            value = f"({root}->'{path}')" if path else root
             return f'jsonb_array_elements({value}) AS {alias}(value)'
         return f"json_each({column},'$.{path}') AS {alias}" if path else f'json_each({column}) AS {alias}'
     def matches(fields):

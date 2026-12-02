@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, BackgroundTasks
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .blacklist import active_entries, matches, seller_key
-from .database import INTEGRITY_ERRORS, write_lock, read_snapshot, insert_id, is_postgres
+from .database import INTEGRITY_ERRORS, write_lock, read_snapshot, insert_id, is_postgres, stored_jsonb
 from . import platform_sku
 from .product_search import normalize_identifiers
 from .product_ranges import ProductRanges
@@ -511,6 +511,47 @@ def upgrade_draft_skus(db, current):
     return True
 
 
+def batch_sku_checks(db, ids, postgres):
+    """统计当前草稿的父商品、SKU 和正式校验结果；未建草稿时仅显示计划数量。"""
+    from .listing_prerequisites import validation_current
+    marks = ','.join('?' for _ in ids)
+    if postgres:
+        preview = stored_jsonb('b.preview_json')
+        identities = f"""SELECT jsonb_object_agg(v->>'platform_sku',v->>'listing_id')::text
+                        FROM jsonb_array_elements({stored_jsonb('d.rows_json')}) v"""
+        validation = stored_jsonb('d.validation_json')
+    else:
+        preview = 'b.preview_json'
+        identities = """SELECT json_group_object(json_extract(value,'$.platform_sku'),json_extract(value,'$.listing_id'))
+                        FROM json_each(d.rows_json)"""
+        validation = 'd.validation_json'
+    summaries = {}
+    records = db.execute(f"""SELECT b.id, {preview}->>'total' AS products, {preview}->>'variant_count' AS skus,
+        {preview}->'store'->>'id' AS store_id, d.revision, ({identities}) AS identities,
+        {validation}->>'id' AS validation_id
+        FROM prelisting_batches b LEFT JOIN walmart_listing_documents d ON d.batch_id=b.id
+        WHERE b.id IN ({marks})""", tuple(ids)).fetchall()
+    for row in records:
+        bid = row['id']
+        products, skus = int(row['products']), int(row['skus'])
+        state, checked, passed = 'pending', 0, 0
+        if row['revision'] is not None:
+            identities_by_sku = json.loads(row['identities'] or '{}')
+            products, skus = len(set(identities_by_sku.values())), len(identities_by_sku)
+            if row['validation_id']:
+                doc = db.execute('SELECT batch_id,revision,version,basis_json,validation_json FROM walmart_listing_documents WHERE batch_id=?', (bid,)).fetchone()
+                account = db.execute('SELECT * FROM walmart_accounts WHERE store_id=?', (int(row['store_id']),)).fetchone()
+                report = json.loads(doc['validation_json'])
+                if validation_current(db, doc, account, report):
+                    results = [r for sku, r in report.get('rows', {}).items()
+                               if sku in identities_by_sku and not r.get('diagnostic_only')]
+                    state, checked, passed = 'current', len(results), sum(r.get('valid') is True for r in results)
+                else:
+                    state = 'stale'
+        summaries[bid] = dict(products=products, skus=skus, validation=state, checked=checked, passed=passed)
+    return summaries
+
+
 # 注册店铺维护、选择预览及批次创建、查询与管理端点。
 def prelisting_routes(catalog):
     router = APIRouter()
@@ -699,15 +740,15 @@ def prelisting_routes(catalog):
             raise HTTPException(422,'开始时间不能晚于结束时间')
         with catalog.connect() as db:
             read_snapshot(db)
-            store_expr="CAST(b.preview_json AS jsonb)->'store'->>'id'" if catalog.postgres else "CAST(json_extract(b.preview_json,'$.store.id') AS TEXT)"
-            brand_expr="CAST(b.preview_json AS jsonb)->>'brand'" if catalog.postgres else "json_extract(b.preview_json,'$.brand')"
-            name_expr="CAST(b.preview_json AS jsonb)->'store'->>'name'" if catalog.postgres else "json_extract(b.preview_json,'$.store.name')"
+            store_expr=f"{stored_jsonb('b.preview_json')}->'store'->>'id'" if catalog.postgres else "CAST(json_extract(b.preview_json,'$.store.id') AS TEXT)"
+            brand_expr=f"{stored_jsonb('b.preview_json')}->>'brand'" if catalog.postgres else "json_extract(b.preview_json,'$.brand')"
+            name_expr=f"{stored_jsonb('b.preview_json')}->'store'->>'name'" if catalog.postgres else "json_extract(b.preview_json,'$.store.name')"
             where=['t.batch_id IS NOT NULL' if trash else 't.batch_id IS NULL'];args=[]
             from .walmart_review import queue_sql
             prefix=queue_sql(catalog.postgres)
             failed="(SELECT count(*) FROM ranked r WHERE r.batch_id=b.id AND r.position=1 AND r.status IN ('failed','rejected','unpublished'))"
             if catalog.postgres:
-                doc_rows="jsonb_array_elements(CAST(d.rows_json AS jsonb)) AS v(value)"
+                doc_rows=f"jsonb_array_elements({stored_jsonb('d.rows_json')}) AS v(value)"
                 sku="v.value->>'platform_sku'"
             else:
                 doc_rows='json_each(d.rows_json) AS v'
@@ -744,9 +785,11 @@ def prelisting_routes(catalog):
 
     # 批次列表一次读取本页每批最新任务，只返回进度计数，避免轮询下载 SKU 资料和模型报告。
     @router.get('/api/prelisting/generation-progress')
-    def generation_progress(ids: list[str] = Query(min_length=1, max_length=100)):
+    def generation_progress(ids: list[str] = Query(min_length=1, max_length=100), include_checks: bool = False):
         marks = ','.join('?' for _ in ids)
         with catalog.connect() as db:
+            read_snapshot(db)
+            checks = batch_sku_checks(db, ids, catalog.postgres) if include_checks else {}
             jobs = db.execute(f"""SELECT j.batch_id,j.state,j.report_json FROM prelisting_batches b
                 JOIN listing_generation_jobs j ON j.id=(SELECT id FROM listing_generation_jobs
                     WHERE batch_id=b.id ORDER BY started_at DESC,id DESC LIMIT 1)
@@ -763,6 +806,8 @@ def prelisting_routes(catalog):
                        'collected_sources' not in report and 'source_capture_ids' not in report and not sources)
             progress[job['batch_id']] = dict(state=job['state'], total=report.get('total'),
                 sources=None if unknown else len(sources), filled=filled)
+        if include_checks:
+            return {bid: dict(**counts, generation=progress.get(bid)) for bid, counts in checks.items()}
         return progress
 
     # 在事务内核对所选全部批次后批量执行删除或恢复，防止部分成功。

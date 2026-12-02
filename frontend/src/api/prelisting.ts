@@ -24,10 +24,19 @@ export interface BatchGenerationProgress {
   filled: number;
 }
 
+export interface BatchSkuProgress {
+  products: number;
+  skus: number;
+  checked: number;
+  passed: number;
+  validation: 'pending' | 'stale' | 'current';
+  generation: BatchGenerationProgress | null;
+}
+
 export const prelistingApi = {
   /** 一次读取当前页批次的采集与填充进度，不触发任务调度。 */
   generationProgress: (ids: string[], signal: AbortSignal) =>
-    request<Record<string, BatchGenerationProgress>>('/api/prelisting/generation-progress?' +
+    request<Record<string, BatchSkuProgress>>('/api/prelisting/generation-progress?include_checks=true&' +
       new URLSearchParams(ids.map(id => ['ids', id])).toString(), { signal }),
   /** 读取运营可选择的本地刊登店铺列表。GET 请求，返回 ListingStore[]。 */
   stores: () => request<ListingStore[]>('/api/listing-stores'),

@@ -8,7 +8,7 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from .database import read_snapshot
+from .database import read_snapshot, stored_jsonb
 from .walmart_publishing import admin, refresh_attempt
 from .walmart_publication import normalize_saved_result
 
@@ -26,15 +26,16 @@ def queue_sql(postgres):
     # Expand only submitted rows, not unsubmitted documents. JSON keys are data,
     # including SKUs with punctuation: never concatenate them into JSON paths.
     if postgres:
-        expanded = "CROSS JOIN LATERAL jsonb_array_elements(CAST(a.rows_json AS jsonb)) AS entry(value)"
+        expanded = f"CROSS JOIN LATERAL jsonb_array_elements({stored_jsonb('a.rows_json')}) AS entry(value)"
+        # 按 PostgreSQL JSON 文本运算符取审核字段。
         field = lambda name: f"entry.value->>'{name}'"
         title = "entry.value->'visible'->>'productName'"
         image = "entry.value->'visible'->>'mainImageUrl'"
-        brand = "CAST(b.preview_json AS jsonb)->>'brand'"
-        result = "CAST(a.results_json AS jsonb)->(entry.value->>'platform_sku')"
+        brand = f"{stored_jsonb('b.preview_json')}->>'brand'"
+        result = f"{stored_jsonb('a.results_json')}->(entry.value->>'platform_sku')"
         state = "result_json->>'status'"
         published = "result_json->>'published_status'"
-        market = "CASE WHEN CAST(a.payload_json AS jsonb)->'MPItemFeedHeader'->>'mart'='WALMART_CA' THEN 'CA' ELSE 'US' END"
+        market = f"CASE WHEN {stored_jsonb('a.payload_json')}->'MPItemFeedHeader'->>'mart'='WALMART_CA' THEN 'CA' ELSE 'US' END"
     else:
         expanded = 'JOIN json_each(a.rows_json) AS entry'
         field = lambda name: f"json_extract(entry.value,'$.{name}')"

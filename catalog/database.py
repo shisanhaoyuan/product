@@ -31,6 +31,15 @@ def bound_sql(query):
                   lambda m: '%s' if m[0] == '?' else m[0], query.replace('%', '%%'))
 
 
+def stored_jsonb(column):
+    """查询历史 TEXT JSON 时兼容 U+0000；列名由调用方固定，原记录和字面反斜杠保持原样。"""
+    # JSON 的反斜杠成对表示字面反斜杠，只替换剩下的单个反斜杠引入的空字符转义。
+    # 常规记录只需一次子串扫描，避免逐份对商品快照执行正则替换。
+    return (rf"(CASE WHEN strpos({column}, '\u0000') > 0 THEN "
+            rf"regexp_replace({column}, '(?<!\\)((?:\\\\)*)\\u0000', '\1�', 'g') "
+            f"ELSE {column} END)::jsonb")
+
+
 class PostgresConnection:
     dialect = 'postgresql'
 

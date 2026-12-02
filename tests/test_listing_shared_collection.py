@@ -403,6 +403,10 @@ def test_live_variant_replaces_or_merges_and_resumes(amazon, existing):
     assert job['report']['total'] == (1 if existing else 2)
     rows = c.get(base).json()['rows']
     assert old['platform_sku'] not in {r['platform_sku'] for r in rows}
+    counts = c.get('/api/prelisting/generation-progress', params={'ids':b['id'], 'include_checks':'true'}).json()[b['id']]
+    assert counts['products'] == len({r['listing_id'] for r in rows})
+    assert counts['skus'] == counts['generation']['total'] == len(rows)
+    assert counts['checked'] == counts['passed'] == 0
     new_sku = response.json()['platform_sku']
     captures = job['report']['collected_sources']
     assert new_sku in captures

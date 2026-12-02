@@ -38,7 +38,12 @@ def main():
     def handler(route):
         path = urlsplit(route.request.url).path
         if path == '/api/prelisting/generation-progress':
-            return route.fulfill(json={'batch-1': dict(state='running', total=1, sources=source_count, filled=0)})
+            assert parse_qs(urlsplit(route.request.url).query)['include_checks'] == ['true']
+            return route.fulfill(json={
+                'batch-1': dict(products=7, skus=87-source_count, checked=source_count, passed=source_count,
+                                validation='current' if source_count else 'pending', generation=dict(
+                                    state='running', total=87-source_count, sources=source_count, filled=0)),
+                'batch-2': dict(products=1, skus=1, checked=0, passed=0, validation='pending', generation=None)})
         if path == '/api/prelisting/batches':
             query = parse_qs(urlsplit(route.request.url).query)
             queries.append(query)
@@ -90,10 +95,15 @@ def main():
         observer.goto(BASE + '/#/prelisting')
         for view in (page, observer):
             expect(view.locator('.batch-progress progress').first).to_have_attribute('value', '0')
+            expect(view.get_by_text('7 件商品 · 87 个 SKU')).to_be_visible()
+            expect(view.get_by_text('待校验 · 87 个 SKU')).to_be_visible()
         source_count = 1
         for view in (page, observer):
             expect(view.locator('.batch-progress progress').first).to_have_attribute('value', '1', timeout=10000)
             expect(view.locator('.batch-progress progress').nth(1)).to_have_attribute('value', '0')
+            expect(view.get_by_text('7 件商品 · 86 个 SKU')).to_be_visible()
+            expect(view.get_by_text('通过 1 / 86 个 SKU')).to_be_visible()
+            expect(view.get_by_text('已校验 1 个 · 待校验 85 个')).to_be_visible()
         observer.close()
         assert not generated and not validated and not cancel_requests
         time_filter = page.locator('summary[aria-label^="创建时间"]')

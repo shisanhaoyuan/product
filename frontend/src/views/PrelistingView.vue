@@ -2,7 +2,7 @@
 // 按条件查询批次并维护勾选集合，批量生成、校验等操作须从当前选择取得目标。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
-import { prelistingApi, type BatchGenerationProgress } from '../api/prelisting';
+import { prelistingApi, type BatchSkuProgress } from '../api/prelisting';
 import type { BatchPage, PrelistingBatch, ListingStore } from '../api/types';
 import { useAuth } from '../composables/useAuth';
 import { errorMessage } from '../utils/display';
@@ -213,7 +213,7 @@ const needsMixedSku = computed(
   () => batch.value?.status === 'draft' && batch.value.preview.sku_rule === 'my_store_random6_v1',
 );
 let controller: AbortController | undefined;
-const pageProgress = ref<Record<string, BatchGenerationProgress>>();
+const pageProgress = ref<Record<string, BatchSkuProgress>>();
 const progressUnavailable = ref(false);
 let progressTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -228,7 +228,7 @@ async function pollPageProgress(ids: string[], signal: AbortSignal) {
   } catch {
     if (!signal.aborted) progressUnavailable.value = true;
   } finally {
-    if (!signal.aborted) {
+    if (!signal.aborted && !trash.value) {
       // 分散多台设备同时打开列表的查询；网络暂时不可用时放慢重试。
       const delay = (progressUnavailable.value ? 9000 : 4500) + Math.random() * 1000;
       progressTimer = setTimeout(() => void pollPageProgress(ids, signal), delay);
@@ -268,7 +268,7 @@ async function load() {
       }
       if (!current.signal.aborted) {
         data.value = result;
-        if (!trash.value) void pollPageProgress(result.items.map(item => item.id), current.signal);
+        void pollPageProgress(result.items.map(item => item.id), current.signal);
       }
     }
   } catch (e) {
@@ -550,8 +550,8 @@ onBeforeUnmount(() => {
             <th>创建时间</th>
             <th>目标店铺 / 品牌</th>
             <th>倍率</th>
-            <th>商品 / SKU 行</th>
-            <th>预检查通过</th>
+            <th>批次商品数量</th>
+            <th>SKU 本地校验</th>
             <th>本地准备状态</th>
             <th v-if="!trash">生成进度</th>
             <th></th>
@@ -571,8 +571,18 @@ onBeforeUnmount(() => {
             <td>{{ new Date(row.created_at).toLocaleString('zh-CN') }}</td>
             <td>{{ row.store }}<br />{{ row.brand }}</td>
             <td>× {{ row.multiplier }}</td>
-            <td>{{ row.total }} / {{ row.variant_count }}</td>
-            <td>{{ row.ready_count }} / {{ row.total }}</td>
+            <td>{{ pageProgress?.[row.id]?.products ?? row.total }} 件商品 · {{ pageProgress?.[row.id]?.skus ?? row.variant_count }} 个 SKU</td>
+            <td>
+              <template v-if="pageProgress?.[row.id]">
+                <template v-if="pageProgress[row.id].validation === 'current'">
+                  通过 {{ pageProgress[row.id].passed }} / {{ pageProgress[row.id].skus }} 个 SKU
+                  <small class="sku-check-status">已校验 {{ pageProgress[row.id].checked }} 个 · 待校验 {{ pageProgress[row.id].skus - pageProgress[row.id].checked }} 个</small>
+                </template>
+                <template v-else>{{ pageProgress[row.id].validation === 'stale' ? '需重新校验' : '待校验' }} · {{ pageProgress[row.id].skus }} 个 SKU</template>
+              </template>
+              <span v-else-if="!progressUnavailable">读取中…</span>
+              <small v-if="progressUnavailable" class="sku-check-status">校验进度暂未更新</small>
+            </td>
             <td>
               <strong v-if="row.review_failed_count" style="color: #b84a49"
                 >审核失败 · {{ row.review_failed_count }} 个 SKU</strong
@@ -580,7 +590,7 @@ onBeforeUnmount(() => {
               ><small v-if="row.unsubmitted_count"> · {{ row.unsubmitted_count }} 个尚未提交</small>
             </td>
             <td v-if="!trash" class="batch-progress">
-              <BatchGenerationProgressCell :progress="pageProgress?.[row.id]" :count="row.variant_count"
+              <BatchGenerationProgressCell :progress="pageProgress?.[row.id]?.generation ?? undefined" :count="row.variant_count"
                 :loaded="!!pageProgress" :unavailable="progressUnavailable" />
             </td>
             <td>
@@ -628,6 +638,7 @@ onBeforeUnmount(() => {
   </dialog>
 </template>
 <style scoped>
+.sku-check-status { display: block; }
 @media (max-width: 800px) {
   .page-heading {
     flex-direction: column;
