@@ -213,6 +213,7 @@ export interface GenerationJob {
   message: string;
   report: {
     source_busy?: boolean;
+    source_replacements?: { old_sku: string; old_asin: string; asin: string; platform_sku: string; merged: boolean }[];
     collected_sources?: Record<string, string>;
     source_capture_ids?: Record<string, string>;
     sku_parallel?: number;
@@ -290,13 +291,13 @@ export const publishingApi = {
   generate: (bid: string) => request<GenerationJob>(path(bid) + '/generation', body('POST')),
   /** 领取、续期或释放本页的补采执行权；首次领取返回已保存的回执。 */
   sourceSession: (bid: string, jid: string, action: 'claim' | 'renew' | 'release', token: string) =>
-    request<{ completed?: Record<string, string> }>(`${path(bid)}/generation/${encodeURIComponent(jid)}/source-session/${action}`,
+    request<{ completed?: Record<string, string>; targets?: GenerationJob['report']['source_targets'] }>(`${path(bid)}/generation/${encodeURIComponent(jid)}/source-session/${action}`,
       { method: 'POST', headers: { 'X-Generation-Session': token }, signal: AbortSignal.timeout(15000) }),
   /** 只允许当前采集会话交回全套回执，随后服务端继续生成。 */
-  resumeSources: (bid: string, jid: string, captures: Record<string, string>, token: string) =>
+  resumeSources: (bid: string, jid: string, captures: Record<string, string>, token: string, deferred: Record<string, string> = {}) =>
     request<GenerationJob>(
       `${path(bid)}/generation/${encodeURIComponent(jid)}/sources`,
-      { ...body('POST', { captures }), headers: { 'Content-Type': 'application/json', 'X-Generation-Session': token } },
+      { ...body('POST', { captures, deferred }), headers: { 'Content-Type': 'application/json', 'X-Generation-Session': token } },
     ),
   /** 停止指定任务等待采集的阶段。POST 请求，返回 GenerationJob。 */
   cancelSources: (bid: string, jid: string, token = '') =>

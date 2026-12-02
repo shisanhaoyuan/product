@@ -381,3 +381,46 @@ def test_five_operators_collect_independently_and_recover_one_session(publishing
         for client in clients:
             client.close()
         team.state.catalog.close()
+
+
+# 一个来源页变化时，替换或合并对应草稿，再从原任务的回执继续生成。
+@pytest.mark.parametrize('existing', [True, False])
+def test_live_variant_replaces_or_merges_and_resumes(amazon, existing):
+    c,catalog,_,_,b,base,_ = amazon
+    job = begin(amazon)
+    old, other = job['report']['source_targets']
+    asin = other['asin'] if existing else 'B0ABCD0001'
+    token = 'a' * 32
+    from urllib.parse import quote
+    headers = {'X-Generation-Job':job['id'], 'X-Generation-SKU':quote(old['platform_sku']), 'X-Generation-Session':token}
+    assert c.post(f"{base}/generation/{job['id']}/source-session/claim", headers=headers).status_code == 200
+    url = f"/api/products/{old['listing_id']}/source-capture/replacement/{asin}"
+    html = page(asin, offer(price='85.49', original='89.99')) + '<h1 id="productTitle">Current chair</h1>'
+    response = c.post(url,headers=headers,json=dict(variant_sku=old['sku'],source_url=f'https://www.amazon.com/dp/{asin}',html=html))
+    assert response.status_code == 200, response.text
+    assert response.json()['merged'] is existing
+    job = c.get(base+'/generation').json()['job']
+    assert job['report']['total'] == (1 if existing else 2)
+    rows = c.get(base).json()['rows']
+    assert old['platform_sku'] not in {r['platform_sku'] for r in rows}
+    new_sku = response.json()['platform_sku']
+    captures = job['report']['collected_sources']
+    assert new_sku in captures
+    deferred = {} if existing else {other['platform_sku']:'页面暂时不可用'}
+    resume_sources(catalog,c.app.state.walmart_publisher,b['id'],job['id'],captures,ai=AI(),token=token,deferred=deferred,schedule=False)
+    run_job(catalog,c.app.state.walmart_publisher,job['id'],AI())
+    done = c.get(base+'/generation').json()['job']
+    assert done['state']=='complete', done
+    assert done['report']['rows'][new_sku]['source_collection']['asin']==asin
+    if not existing:
+        assert done['report']['rows'][other['platform_sku']]['preparation_state']=='needs_review'
+
+
+def test_previous_parent_selection_keeps_only_its_original_identity():
+    """原来选中的 Amazon 单品新增子项后，旧批次仍只选择原 SKU 与 ASIN 的组合。"""
+    from catalog.prelisting import selected_variant_keys
+    parent = dict(source='Amazon_CA', sku='old-sku', asin='B0H4GLVB5T')
+    new_child = dict(sku='new-sku', asin='B0CDKN9FH1')
+    original = dict(sku=parent['sku'], asin=parent['asin'])
+    assert selected_variant_keys(parent | {'variants':[original, new_child]}, ['__parent__']) == {'old-sku'}
+    assert selected_variant_keys(parent | {'variants':[new_child]}, ['__parent__']) == {'__parent__'}

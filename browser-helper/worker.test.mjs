@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 
 async function setup() {
   const store = {}, sent = [], opened = [], focused = [], closed = [];
+  const urls = new Map();
   let receive, removed;
   const manifest = JSON.parse(await readFile(new URL('./manifest.json', import.meta.url), 'utf8'));
   const chrome = {
@@ -15,7 +16,11 @@ async function setup() {
       set: async value => Object.assign(store, value), remove: async key => { delete store[key]; },
     } },
     tabs: {
-      create: async options => { opened.push(options); return { id: 22 }; }, update: async (id,options) => { focused.push({id,...options}); },
+      // 读取绑定标签页最终地址，用于核对站内变体重定向。
+      get: async id => ({url: urls.get(id)}),
+      // 记录新建标签页的参数并返回可关联的标签 ID。
+      create: async options => { opened.push(options); return { id: 22 }; }, /* 记录切前台或修改的标签页及选项。 */ update: async (id,options) => { focused.push({id,...options}); },
+      // 记录关闭的标签 ID。
       remove: async tab => { closed.push(tab); },
       sendMessage: async (tab, data) => sent.push({ tab, data }),
       onRemoved: { addListener: fn => removed = fn },
@@ -26,7 +31,7 @@ async function setup() {
   const send = (data, tab = 11, url = 'https://catalog.test/') => new Promise(resolve => receive({
     channel: 'catalog-capture-v1', ...data,
   }, { tab: { id: tab }, url, frameId: 0 }, resolve));
-  return { store, sent, send, removed, opened, focused, closed };
+  return { store, sent, send, removed, opened, focused, closed, urls };
 }
 
 test('only the bound Amazon tab and ASIN may complete a pending job', async () => {
@@ -126,4 +131,14 @@ test('import verification stays background; only ZIP or explicit reveal focuses'
   assert.equal(b.opened[1].active, false);
   await b.send({ action: 'reveal', requestId: 'import2' });
   assert.equal(b.focused.at(-1).id, 22);
+});
+
+// 商品库请求中携带的旧 ASIN 必须原样进入新标签，只有页面、地址都确认新 ASIN 才发出替换结果。
+test('opens the requested CA child and confirms any replacement against the live tab URL', async () => {
+  const b = await setup(), old = 'B0H4GLVB5T', actual = 'B0CDKN9FH1';
+  await b.send({action:'start', asin:old, marketplace:'CA', mode:'source', followVariant:true, requestId:'one'});
+  assert.equal(b.opened[0].url, 'https://www.amazon.ca/dp/' + old + '?th=1&psc=1');
+  b.urls.set(22, 'https://www.amazon.ca/dp/' + actual + '?th=1');
+  await b.send({action:'failed',reason:'identity',observed:actual,replacementAsin:actual},22,b.opened[0].url);
+  assert.equal(b.sent[0].data.replacementAsin, actual);
 });

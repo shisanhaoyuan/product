@@ -8,6 +8,12 @@ async function finish(key, job, result) {
   await chrome.storage.session.remove(key);
   await chrome.tabs.sendMessage(job.owner, { channel, requestId: job.requestId, ...result }).catch(/* 标签清理失败时仍继续结束任务。 */ () => {});
 }
+// 到期后清理未展示的后台标签页，已交给员工操作的页面由员工自行关闭。
+async function expire(key, job) {
+  await finish(key, job, { expired: true });
+  if (!job.revealed && ['source', 'import'].includes(job.mode))
+    await chrome.tabs.remove(job.amazon).catch(() => {});
+}
 chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集消息并保留异步回执端口。 */ (data, sender, reply) => {
   (/* 核对发送方、页面和任务归属后处理对应操作。 */ async () => {
     if (data?.channel !== channel || !sender.tab || sender.frameId !== 0) return {};
@@ -41,17 +47,38 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
       const host = marketplace === 'CA' ? 'www.amazon.ca' : 'www.amazon.com';
       const tab = await chrome.tabs.create({ url: `https://${host}/dp/${data.asin}?th=1&psc=1`, active: !['source', 'import'].includes(data.mode) || data.foreground === true });
       await chrome.storage.session.set({ [key]: { owner: sender.tab.id, amazon: tab.id,
-        asin: data.asin, marketplace, revealed: data.foreground === true, mode: ['source', 'import'].includes(data.mode) ? data.mode : 'images',
+        asin: data.asin, marketplace, followVariant: data.mode === 'source' && data.followVariant === true, revealed: data.foreground === true, mode: ['source', 'import'].includes(data.mode) ? data.mode : 'images',
         requestId: data.requestId, expires: Date.now() + 600000 } });
       return { started: true };
     }
-    if (!['page', 'task', 'attention'].includes(data.action)) return {};
+    if (!['page', 'task', 'attention', 'stage', 'failed'].includes(data.action)) return {};
     const jobs = await chrome.storage.session.get(null);
     for (const [key, job] of Object.entries(jobs)) {
       if (!key.startsWith('capture:') || job.amazon !== sender.tab.id) continue;
       if (origin !== (job.marketplace === 'CA' ? 'https://www.amazon.ca' : 'https://www.amazon.com')) return {};
-      if (job.expires < Date.now()) { await finish(key, job, { error: '验证等待已超时，请重新抓取。' }); break; }
-      if (data.action === 'task') return { asin: job.asin, mode: job.mode, marketplace: job.marketplace || 'US' };
+      if (job.expires < Date.now()) { await expire(key, job); break; }
+      if (data.action === 'task') return { asin: job.asin, mode: job.mode, foreground: job.revealed, followVariant: job.followVariant, marketplace: job.marketplace || 'US' };
+      const observed = typeof data.observed === 'string' && /^[A-Z0-9]{10}$/.test(data.observed) ? data.observed : '';
+      if (data.action === 'failed') {
+        const messages = { identity: 'Amazon 页面地址或子商品 ASIN 与任务不一致', missing_product: 'Amazon 页面加载后仍找不到商品 ASIN',
+          size: '商品资料超过插件允许的单次回传大小（6 MB）', reader: '插件读取商品页面时发生异常' };
+        let replacementAsin = '';
+        if (job.followVariant && data.reason === 'identity' && observed && observed !== job.asin && data.replacementAsin === observed) {
+          // replaceState 可能仅更新标签页地址。以绑定标签页的最新地址复核内容脚本读出的新 ASIN。
+          const tab = await chrome.tabs.get(job.amazon);
+          const current = new URL(tab.url || sender.url);
+          if (current.origin === origin && new RegExp(`^/(?:(?:[^/]+/)?dp|gp/product)/${observed}(?:/ref=[^/]*)?/?$`).test(current.pathname))
+            replacementAsin = observed;
+        }
+        await finish(key, job, { replacementAsin, itemFailure: ['identity','missing_product','size'].includes(data.reason), error: job.asin + '：' + (messages[data.reason] || '商品页采集失败') + (observed ? '，页面显示 ' + observed : '') });
+        if (!job.revealed && ['source', 'import'].includes(job.mode)) await chrome.tabs.remove(job.amazon).catch(() => {});
+        return { accepted: true };
+      }
+      if (data.action === 'stage') {
+        if (job.mode === 'source') await chrome.tabs.sendMessage(job.owner,
+          { channel, requestId: job.requestId, stage: data.reason, observed }).catch(() => {});
+        return { accepted: true };
+      }
       if (data.action === 'attention') {
         if (job.mode === 'import' || job.mode === 'source') {
           await chrome.tabs.sendMessage(job.owner, { channel, requestId: job.requestId, attention: data.reason || 'verification' }).catch(/* 标签页操作失败时继续释放任务资源。 */ () => {});
@@ -66,7 +93,7 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
       }
       if (data.asin !== job.asin || typeof data.html !== 'string' || data.html.length > 6 * 1024 * 1024) break;
       const url = new URL(sender.url);
-      if (!new RegExp(`/(?:[^/]+/)?dp/${job.asin}/?$`).test(url.pathname)) break;
+      if (!new RegExp(`^/(?:(?:[^/]+/)?dp|gp/product)/${job.asin}(?:/ref=[^/]*)?/?$`).test(url.pathname)) return { rejected: 'identity' };
       await finish(key, job, { html: data.html, source_url: sender.url, asin: job.asin });
       if (job.revealed || !['source', 'import'].includes(job.mode))
         await chrome.tabs.update(job.owner, { active: true }).catch(/* 忽略已不存在的标签页。 */ () => {});
@@ -91,6 +118,6 @@ chrome.alarms.onAlarm.addListener(/* 按过期时钟清理超过期限的待处�
   if (name !== 'capture-expiry') return;
   for (const [key, job] of Object.entries(await chrome.storage.session.get(null))) {
     if (key.startsWith('capture:') && job.expires < Date.now())
-      await finish(key, job, { error: '验证等待已超时，请重新抓取。' });
+      await expire(key, job);
   }
 });

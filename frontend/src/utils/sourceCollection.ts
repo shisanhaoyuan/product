@@ -46,13 +46,14 @@ export async function collectSourceInBrowser(
     signal,
     'source',
     foreground,
-    options.onAttention && (reason => {
+    options.onAttention && ((reason, _reveal, stageText) => {
       // 告知正在等待的员工对应页面的实际状态，避免把人工验证误报为邮编问题。
-      options.onAttention?.(reason === 'location'
+      options.onAttention?.(stageText || (reason === 'location'
         ? `请在 Amazon 采集页确认配送邮编 ${context.postal_code}，完成后自动继续`
-        : 'Amazon 采集页正在等待人工验证，完成后自动继续');
+        : 'Amazon 采集页正在等待人工验证，完成后自动继续'));
     }),
     context.marketplace,
+    ...(job ? [true] as const : []),
   );
   signal.throwIfAborted();
   const result = await catalogApi.browserCaptureSource(listingId, sku, page, signal, job);
@@ -96,6 +97,8 @@ export async function collectSource(
   }
   const result = await catalogApi.captureSource(listingId, sku, signal, job);
   signal.throwIfAborted();
+  if (asin && result.asin && result.asin !== asin)
+    throw Object.assign(new Error(`补采目标 ${asin} 与来源返回的 ${result.asin} 不一致`), {name: 'SourceItemError'});
   if (
     result.asin &&
     (result.wraith_test?.status === 'location_unverified' ||
@@ -259,6 +262,7 @@ export async function collectListingSources(
   onCollected?: /* 通知界面某目标已取得回执，供去重后的采集进度同步。 */ (sku: string) => void,
   completed: Record<string, string> = {},
   token?: string,
+  onDeferred?: (sku: string, reason: string) => void,
 ) {
   const receipts: Record<string, string> = {};
   const remaining = targets.filter(target => {
@@ -276,40 +280,63 @@ export async function collectListingSources(
     const job = jobId ? { jobId, platformSku: target.platform_sku, ...(token ? { token } : {}) } : undefined;
     // 同一目标复用刚读取的站点；提示带上子项身份，便于多商品并行时定位。
     const options: BrowserOptions = { context, onAttention: message => progress(`${target.asin} · ${message}`) };
-    const record =
-      foregroundFirst && index === 0
-        ? await collectSourceInBrowser(
-            target.listing_id,
-            target.sku || undefined,
-            target.asin,
-            signal,
-            true,
-            job,
-            options,
-          )
-        : await collectSource(
-            target.listing_id,
-            target.sku || undefined,
-            signal,
-            // 向生成流程反馈暂停等待本地邮编设置。
-            () =>
-              progress(
-                '等待浏览器设置：请在打开的 Amazon 网页设置当前站点配送邮编，完成后自动继续',
-              ),
-            target.asin,
-            job,
-            options,
-          );
-    if (record.asin !== target.asin || !record.capture_id)
-      throw new Error('未取得本轮商品采集记录，请刷新后重试');
-    if (
-      !(context.marketplace === 'CA' ? /\bM5V\s*3L9\b/i : /\b10001\b/).test(
-        record.delivery_location || '',
+    try {
+      const record =
+        foregroundFirst && index === 0
+          ? await collectSourceInBrowser(
+              target.listing_id,
+              target.sku || undefined,
+              target.asin,
+              signal,
+              true,
+              job,
+              options,
+            )
+          : await collectSource(
+              target.listing_id,
+              target.sku || undefined,
+              signal,
+              // 向生成流程反馈暂停等待本地邮编设置。
+              () =>
+                progress(
+                  '等待浏览器设置：请在打开的 Amazon 网页设置当前站点配送邮编，完成后自动继续',
+                ),
+              target.asin,
+              job,
+              options,
+            );
+      if (record.asin !== target.asin || !record.capture_id)
+        throw new Error('未取得本轮商品采集记录，请刷新后重试');
+      if (
+        !(context.marketplace === 'CA' ? /\bM5V\s*3L9\b/i : /\b10001\b/).test(
+          record.delivery_location || '',
+        )
       )
-    )
-      throw new Error(`配送地区尚未核验为 ${context.postal_code}，请打开网页设置当前站点配送邮编后继续`);
-    receipts[target.platform_sku] = record.capture_id;
-    if (['partial', 'captured'].includes(record.status)) onCollected?.(target.platform_sku);
+        throw new Error(`配送地区尚未核验为 ${context.postal_code}，请打开网页设置当前站点配送邮编后继续`);
+      receipts[target.platform_sku] = record.capture_id;
+      if (['partial', 'captured'].includes(record.status)) onCollected?.(target.platform_sku);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!onDeferred || !(error instanceof Error) || error.name !== 'SourceItemError') throw error;
+      if (job && 'replacementAsin' in error && typeof error.replacementAsin === 'string') {
+        const replacement = error.replacementAsin;
+        progress(`${target.asin} 已变为 ${replacement}，正在核对新变体并合并重复行`);
+        try {
+          const page = await captureInBrowser(replacement, signal, 'source', false, undefined, context.marketplace);
+          await catalogApi.replaceSourceVariant(target.listing_id, target.sku || undefined, replacement, page, signal, job);
+        } catch (retryError) {
+          signal.throwIfAborted();
+          if (!(retryError instanceof Error) || (retryError.name !== 'SourceItemError' &&
+              !('status' in retryError && retryError.status === 422))) throw retryError;
+          onDeferred(target.platform_sku, retryError.message.slice(0, 500));
+          continue;
+        }
+        // 服务端已原子替换草稿及目标清单，继续前须重新领取最新回执，不能沿用旧列表。
+        throw Object.assign(new Error('来源变体已更新'), {name: 'SourcePlanChanged'});
+      }
+      onDeferred(target.platform_sku, error.message.slice(0, 500));
+      progress(`${target.asin} 来源待核实，继续处理其余商品`);
+    }
   }
   return receipts;
 }

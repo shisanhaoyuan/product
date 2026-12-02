@@ -10,14 +10,11 @@ from .listing_ai_client import ListingAIError
 from .prelisting import fingerprint
 
 
-# 识别会随市场变化的动态字段，防止补资料时改写已冻结的价格库存。
-def volatile_attribute(path):
-    if not path.startswith('.content.attributes.'):
-        return False
-    key = re.sub(r'[^a-z0-9]', '', path.removeprefix('.content.attributes.').casefold())
-    return key in {'bestsellersrank', 'bestsellerrank', 'amazonsbestsellersrank',
-                   'customerreviews', 'customerrating', 'customerratings',
-                   'ratings', 'numberofratings', 'numberofreviews', 'reviewcount', 'ratingcount'}
+def live_attributes(saved, observed):
+    """同 ASIN 实测的属性优先；Colour、color_name 等同义键仅保留本页最终选中值。"""
+    from .listing_variant_rules import name
+    latest = {name(k): (k, v) for k, v in observed.items() if not empty(v)}
+    return {k: v for k, v in saved.items() if name(k) not in latest} | dict(latest.values())
 
 
 # 从亚马逊来源页面结果提取当前商品的描述性事实。
@@ -64,7 +61,7 @@ def amazon_details(html,asin):
 
 
 # 按同一 SKU 汇总可核对的补充事实及冲突，保留已有交易字段。
-def supplement_facts(catalog,source,item,variant,ai,amazon_details_data=None):
+def supplement_facts(catalog,source,item,variant,ai,amazon_details_data=None, *, live=True):
     facts=source_facts(source,item,variant)
     if not getattr(ai.settings,'supplement',False) and amazon_details_data is None:
         return facts,dict(state='disabled')
@@ -120,17 +117,24 @@ def supplement_facts(catalog,source,item,variant,ai,amazon_details_data=None):
             if empty(old):
                 return new
             if not empty(new) and old!=new:
-                if source['source'].casefold() in ('amazon','amazon_ca') and volatile_attribute(path):
+                if source['source'].casefold() in ('amazon','amazon_ca') and path.startswith('.content.attributes.') and (
+                    live or re.sub(r'[^a-z0-9]', '', path.split('.')[-1].casefold()) in {
+                        'bestsellersrank','bestsellerrank','amazonsbestsellersrank','customerreviews','customerrating',
+                        'customerratings','ratings','numberofratings','numberofreviews','reviewcount','ratingcount'}):
                     dynamic_changes.append(dict(path=path, before=old, after=new))
                     return copy.deepcopy(new)
                 elif source['source'].casefold() in ('amazon','amazon_ca') and path.startswith('.content.copy.'):
                     # ERP copy is deliberately rewritten for the target brand/store.
                     # Keep it and expose live copy separately; it is not an identity conflict.
                     copy_differences.append(path)
+                    if live:
+                        return copy.deepcopy(new)
                 else:
                     conflicts.append(path)
             return old
         result=merge(facts,collected,'')
+        if live and source['source'].casefold() in ('amazon','amazon_ca'):
+            result['content.attributes'] = live_attributes(facts.get('content.attributes') or {}, collected.get('content.attributes') or {})
         if copy_differences:
             result['amazon_live_copy'] = copy.deepcopy(collected.get('content.copy', {}))
         # Record supplemental facts independently; do not silently rebase prices,
@@ -140,7 +144,7 @@ def supplement_facts(catalog,source,item,variant,ai,amazon_details_data=None):
             dynamic_changes=dynamic_changes[:40],
             digest=fingerprint(collected),facts=collected,
             message=('补采规格与已有来源不同：' + '、'.join(p.removeprefix('.content.attributes.') for p in conflicts[:10]) + '；请核对这些字段后刷新来源'
-                     if conflicts else '同 ASIN 文案存在改写差异，已保留商品库文案并附上来源原文；不影响图片核验和生成'
+                     if conflicts else '同 ASIN 文案已核对，来源与目标店铺文案分别保存'
                      if copy_differences else '同 SKU 补采完成；价格库存仍按冻结快照校验'))
     except HumanVerificationRequired:
         return facts,dict(state='verification_required',message='来源需要人工验证，请在商品档案完成来源采集后重新生成',

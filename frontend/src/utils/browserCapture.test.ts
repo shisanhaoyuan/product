@@ -206,3 +206,16 @@ it('reports an unresponsive import connection after the bounded retry', async ()
   ]);
   expect(vi.getTimerCount()).toBe(0);
 });
+
+// 超时保留目标与实际子商品，插件清理任务与前端定时器到期给出一致的提示。
+it.each(['extension', 'timer'])('reports the last observed variant on %s expiry', async source => {
+  const b = browser();
+  const result = expect(captureInBrowser('B0H4GLVB5T', new AbortController().signal, 'source'))
+    .rejects.toThrow(/B0H4GLVB5T.*超时.*B0CDKN9FH1/);
+  b.deliver({ action: 'reply', ready: true });
+  b.deliver({ action: 'result', stage: 'variant', observed: 'B0CDKN9FH1' });
+  if (source === 'extension') b.deliver({ action: 'result', expired: true });
+  else await vi.advanceTimersByTimeAsync(600000);
+  await result;
+  expect(b.listeners.size).toBe(0);
+});

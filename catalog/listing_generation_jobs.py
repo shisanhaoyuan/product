@@ -459,6 +459,8 @@ def run_job(catalog, publisher, jid, ai):
                     entry.update(state='skipped',issues=[dict(path='',message='已有提交结果，保留并跳过')])
                     row_progress('skipped','已有提交结果，保留并跳过')
                     return
+                if entry.get('source_collection', {}).get('state') == 'deferred':
+                    return
                 row_progress('collecting',f'正在补全 {sku} 的同 SKU 来源')
                 # 每个工作线程独占本行和来源的副本。
                 # 模型调用期间其他 SKU 可以独立修改自己的字段。
@@ -477,7 +479,7 @@ def run_job(catalog, publisher, jid, ai):
                     if item.get('source') in ('Amazon','Amazon_CA') and 'source_collection' in entry:
                         collection=entry['source_collection']
                         if collection.get('facts'):
-                            facts,detail_collection=supplement_facts(catalog,sources[item['listing_id']],item,variant,ai,collection['facts'])
+                            facts,detail_collection=supplement_facts(catalog,sources[item['listing_id']],item,variant,ai,collection['facts'],live=collection.get('method') != 'catalog')
                             if detail_collection.get('state')=='conflict':
                                 collection=detail_collection
                             elif detail_collection.get('copy_differences'):
@@ -567,6 +569,19 @@ def run_job(catalog, publisher, jid, ai):
                             facts['visual_evidence']=[v for v in visual if v.get('attribute')!='listingImageRole']
                     except ListingAIError as exc:
                         entry['vision']=dict(state='failed',message=str(exc),images=[])
+                    if entry.get('source_collection', {}).get('method') == 'browser' and not updated.get('variant_manual'):
+                        from .listing_variants import SHARED_ATTRIBUTES, allowed_axes, source_value
+                        from .listing_source_evidence import live_attributes
+                        axes, props = allowed_axes(schema, updated['product_type'])
+                        live_attrs = live_attributes({}, entry['source_collection'].get('facts', {}).get('content.attributes') or {})
+                        for key in dict.fromkeys((*SHARED_ATTRIBUTES, *axes)):
+                            if key not in props or key in (updated.get('variant_reviewed_fields') or []):
+                                continue
+                            value = source_value({'attributes': live_attrs}, key, props[key])
+                            if value is not None and value != updated['visible'].get(key):
+                                updated['visible'][key] = value
+                                provenance['visible.' + key] = dict(kind='source', value=value, refs=['content.attributes'],
+                                                                    reason='按本轮同 ASIN 商品页更新变体属性')
                     updated,issues=fill_row(updated,schema,facts,ai,provenance)
                 except (ListingAIError,ValueError) as exc:
                     if not facts:
@@ -661,7 +676,7 @@ def run_job(catalog, publisher, jid, ai):
                 write_lock(db);checked_context(db,job)
                 db.execute('UPDATE listing_generation_jobs SET revision=? WHERE id=?',(job['revision'],jid))
             for sku,entry in report['rows'].items():
-                if entry['state']=='skipped':
+                if entry['state']=='skipped' or entry.get('source_collection', {}).get('state') == 'deferred':
                     continue
                 errors=validation['rows'][sku]['errors']
                 paths={i['path'] for i in summarize_generation_issues(errors)}
@@ -735,7 +750,7 @@ def generation_routes(catalog, publisher):
     @router.post('/{jid}/sources')
     def resume(bid: str, jid: str, data: SourceReceipts, request: Request):
         return resume_sources(catalog,request.app.state.walmart_publisher,bid,jid,data.captures,
-                              getattr(request.state,'user',{}).get('id'),token=request.headers.get('X-Generation-Session', ''))
+                              getattr(request.state,'user',{}).get('id'),token=request.headers.get('X-Generation-Session', ''),deferred=data.deferred)
 
     # 终止尚在等待来源采集的任务并更新状态，已经写好的资料仍可查看。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/generation/{jid}/cancel-sources。

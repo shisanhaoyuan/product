@@ -110,6 +110,10 @@ export const catalogApi = {
       body: JSON.stringify({ variant_sku: sku, background: true }),
       signal,
     }),
+  /** 用核验过的新 ASIN 页面替换当前生成目标，合并同批重复行。 */
+  replaceSourceVariant: (id: string, sku: string | undefined, asin: string, page: { source_url: string; html: string }, signal: AbortSignal, job: GenerationCapture) =>
+    request<{platform_sku: string; merged: boolean}>(`/api/products/${encodeURIComponent(id)}/source-capture/replacement/${encodeURIComponent(asin)}`,
+      { method: 'POST', headers: captureHeaders(job), body: JSON.stringify({variant_sku: sku, source_url: page.source_url, html: page.html}), signal }),
   /** 把员工浏览器采集的页面交回服务器，按目标商品解析报价。POST 请求，返回 SourceCapture。 */
   browserCaptureSource: (
     id: string,

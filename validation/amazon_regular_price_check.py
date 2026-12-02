@@ -109,4 +109,37 @@ with sync_playwright() as p:
             assert any('购物车' in issue for issue in parsed['issues'])
         print('CA dynamic non-deal row:', parsed['status'], parsed['price'])
         ca.close()
+    # 员工看到同系列 3FT、任务要求 2FT：后台报告错项；手工模式切换回指定 ASIN 后只提交一次。
+    target, other = 'B0H4GLVB5T', 'B0CDKN9FH1'
+    for foreground, follow in ((False, False), (True, False), (False, True), (True, True)):
+        ca = context.new_page()
+        ca.clock.install()
+        ca.route('https://www.amazon.ca/**', lambda route: route.fulfill(
+            content_type='text/html', body=markup().replace(ASIN, other).replace('10001', 'M5V 3L9')))
+        ca.goto(f'https://www.amazon.ca/dp/{other}')
+        ca.evaluate('''([asin, foreground, followVariant]) => {
+          window.events = [];
+          window.chrome = {runtime: {sendMessage: async d => {
+            if (d.action === 'task') return {mode:'source', marketplace:'CA', asin, foreground, followVariant};
+            events.push(d); return {accepted:true};
+          }}};
+        }''', [target, foreground, follow])
+        for name in ('offers.js', 'product.js', 'gallery.js', 'location-state.js', 'amazon.js'):
+            ca.add_script_tag(path=str(ROOT / 'browser-helper' / name))
+        ca.clock.run_for(12000 if follow else 40000)
+        assert not ca.evaluate("events.some(e => e.action === 'page')")
+        if follow:
+            assert ca.evaluate("events.filter(e => e.action === 'failed').map(e => e.replacementAsin)") == [other]
+        elif foreground:
+            assert other in ca.locator('#jiwu-variant-help').inner_text()
+            ca.evaluate('''asin => {
+              history.replaceState(null, '', '/dp/' + asin + '/ref=twister');
+              document.getElementById('ASIN').value = asin;
+            }''', target)
+            ca.clock.run_for(45000)
+            assert ca.evaluate("events.filter(e => e.action === 'page').map(e => e.asin)") == [target]
+        else:
+            assert ca.evaluate("events.filter(e => e.action === 'failed').map(e => e.observed)") == [other]
+        ca.close()
+    print('CA 3FT/2FT: background reports mismatch; manual switch returns the requested ASIN; generation follows the verified replacement')
     browser.close()

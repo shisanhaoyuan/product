@@ -6,11 +6,26 @@
   const locationState = globalThis.jiwuLocationState();
   /** 判断候选元素在本页是否可见，为采集状态的判断提供依据。 */
   const visible = node => node && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
-  let sourceSnippet;
+  let sourceSnippet, identityWaitSince, observedIdentity;
+  let lastStage = '';
+  /** 阶段变化才通知商品库；普通采集进度保持在后台，人工处理沿用原有入口。 */
+  async function report(task, stage, manual = false, observed = '') {
+    const signature = stage + observed;
+    if (lastStage === signature) return;
+    lastStage = signature;
+    if (manual || task.mode === 'source')
+      await chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', action: manual ? 'attention' : 'stage', reason: stage, observed });
+  }
+  /** 让已绑定的商品库页面收到具体失败原因，然后结束这次监听。 */
+  async function fail(reason, observed = '', replacementAsin = '') {
+    try { await chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', action: 'failed', reason, observed, replacementAsin }); }
+    finally { stop(); }
+  }
   /** 结束本轮页面监听及定时工作，避免任务完成后继续报告旧状态。 */
   function stop() {
     clearInterval(timer);
     document.getElementById('jiwu-location-help')?.remove();
+    document.getElementById('jiwu-variant-help')?.remove();
   }
   const timer = setInterval(/* 前一轮观察结束后再读取任务，避免定时回调重叠。 */ async () => {
     if (running) return;
@@ -20,13 +35,41 @@
       if (!task?.asin) { if (++misses >= 4) stop(); return; }
       if (document.querySelector('form[action*="validateCaptcha"], input#captchacharacters') ||
           /sorry, we just need to make sure|click the button below to continue shopping|verify you are human|robot check|press and hold/i.test(document.body?.innerText || '')) {
-        await chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', action: 'attention', reason: 'verification' });
+        identityWaitSince = undefined;
+        await report(task, 'verification', true);
         return;
       }
       const asins = [...document.querySelectorAll('input#ASIN')].map(/* 从商品输入节点读取身份候选。 */ el => el.value);
       const asin = asins[0];
-      if (asin !== task.asin || asins.some(/* 身份候选不一致时停止将本页作为目标商品。 */ value => value !== asin) ||
-          !new RegExp(`/(?:[^/]+/)?dp/${asin}/?$`).test(location.pathname)) return;
+      const pathAsin = /^\/(?:(?:[^/]+\/)?dp|gp\/product)\/([A-Z0-9]{10})(?:\/ref=[^/]*)?\/?$/.exec(location.pathname)?.[1];
+      if (asin !== task.asin || asins.some(value => value !== asin) || pathAsin !== task.asin) {
+        const observed = [pathAsin, ...asins].find(value => value !== task.asin && /^[A-Z0-9]{10}$/.test(value)) || '';
+        // 页面切换时 URL 与隐藏 ASIN 可先后更新，候选变化后重新计时。
+        const confirmed = observed && pathAsin === observed && asins.length > 0 && asins.every(value => value === observed);
+        const signature = confirmed ? observed : 'pending:' + observed;
+        if (signature !== observedIdentity) { observedIdentity = signature; identityWaitSince = undefined; }
+        await report(task, observed ? 'variant' : 'identity', false, observed);
+        if (task.foreground && observed && !task.followVariant) {
+          // 员工主动打开的采集页可以直接切换子变体，后续仍由同一个任务核对并回传。
+          let notice = document.getElementById('jiwu-variant-help');
+          if (!notice) {
+            notice = document.createElement('div');
+            notice.id = 'jiwu-variant-help';
+            notice.style.cssText = 'position:fixed;bottom:18px;left:18px;right:18px;z-index:2147483647;padding:14px;background:#fff5de;color:#482f08;border:1px solid #ba913e;font:16px/1.5 sans-serif';
+            document.body.append(notice);
+          }
+          notice.textContent = `集物等待子变体 ${task.asin}，当前页面显示 ${observed}。请在此标签页选中目标变体，匹配后自动继续。`;
+        }
+        if (document.readyState === 'complete') {
+          identityWaitSince ??= Date.now();
+          if (Date.now() - identityWaitSince >= (task.followVariant && confirmed ? 6000 : 30000) &&
+              (task.followVariant || !task.foreground || !observed))
+            await fail(asins.length || observed ? 'identity' : 'missing_product', observed, confirmed ? observed : '');
+        }
+        return;
+      }
+      document.getElementById('jiwu-variant-help')?.remove();
+      identityWaitSince = undefined;
       if (document.querySelector('form[action*="validateCaptcha"], input#captchacharacters')) return;
       const asinInput = document.createElement('input');
       asinInput.id = 'ASIN'; asinInput.setAttribute('value', asin);
@@ -34,9 +77,9 @@
         const delivery = [...document.querySelectorAll('#glow-ingress-line2, #contextualIngressPtLabel_deliveryShortLine')]
           .filter(visible).map(/* 读取配送摘要的文本。 */ node => node.textContent).join(' ');
         const locationStatus = locationState(delivery, document.readyState === 'complete', Date.now(), task.marketplace);
-        if (locationStatus === 'pending') return;
+        if (locationStatus === 'pending') { await report(task, 'postal'); return; }
         if (locationStatus === 'invalid') {
-          await chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', action: 'attention', reason: 'location' });
+          await report(task, 'location', true);
           sourceSnippet = undefined;
           if (!document.getElementById('jiwu-location-help')) {
             const banner = document.createElement('div');
@@ -51,7 +94,8 @@
         // 邮编核对后才启动报价等待。读取器自行等待异步报价，促销倒计时变化不应阻止回传。
         sourceSnippet ??= globalThis.jiwuOfferReader();
         const snippet = sourceSnippet();
-        if (!snippet) return;
+        if (!snippet) { await report(task, 'offer'); return; }
+        await report(task, 'gallery');
         const gallery = globalThis.jiwuImageGallery();
         if (gallery.signature === lastGallery) imageStable++;
         else imageStable = 0;
@@ -59,9 +103,10 @@
         imageWait++;
         if (imageStable < 2 && imageWait < 8) return;
         const html = asinInput.outerHTML + snippet + globalThis.jiwuProductDetails() + gallery.html;
-        if (html.length > 6 * 1024 * 1024) return;
+        if (html.length > 6 * 1024 * 1024) { await fail('size'); return; }
         const result = await chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', action: 'page', asin, html });
         if (result?.accepted) stop();
+        else if (result?.rejected) await fail(result.rejected);
         return;
       }
       const gallery = globalThis.jiwuImageGallery();
@@ -71,10 +116,11 @@
       imageWait++;
       if (imageStable < 2 && imageWait < 8) return;
       const html = asinInput.outerHTML + gallery.html;
-      if (html.length > 6 * 1024 * 1024) return;
+      if (html.length > 6 * 1024 * 1024) { await fail('size'); return; }
       const result = await chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', action: 'page', asin, html });
       if (result?.accepted) stop();
-    } catch { stop(); }
+      else if (result?.rejected) await fail(result.rejected);
+    } catch { await fail('reader').catch(() => {}); }
     finally { running = false; }
   }, 1500);
   setTimeout(/* 超时后停止本页观察。 */ () => stop(), 600000);

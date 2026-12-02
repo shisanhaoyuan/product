@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from typing import Literal
-from .amazon_markets import market_config, product_url, location_matches
+from .amazon_markets import product_path_matches, market_config, product_url, location_matches
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -172,8 +172,7 @@ def target(db,jid,uid,root,asin,token):
 
 def verified_page(catalog,root,asin,html,url,method,marketplace="US"):
     config=market_config(marketplace)
-    if urlsplit(url).scheme!='https' or urlsplit(url).netloc!=config['host'] or not re.fullmatch(
-            r'/(?:[^/]+/)?dp/'+asin+r'/?',urlsplit(url).path):
+    if urlsplit(url).scheme!='https' or urlsplit(url).netloc!=config['host'] or not product_path_matches(urlsplit(url).path, asin):
         raise HTTPException(422,'返回页面与任务 ASIN 不一致')
     try:
         facts=amazon_details(html,asin)

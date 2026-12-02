@@ -1,5 +1,5 @@
 """Local image assets and explicitly requested, ASIN-bound Amazon image discovery."""
-from .amazon_markets import source_market, market_config, product_url
+from .amazon_markets import product_path_matches, source_market, market_config, product_url
 import ast
 import hashlib
 import io
@@ -399,7 +399,7 @@ def image_routes(catalog, storage):
         if (p['source'].casefold() not in ('amazon','amazon_ca') or not re.fullmatch('[A-Z0-9]{10}', v['asin'])
                 or url.scheme != 'https' or url.hostname != market_config(source_market(p['source']))['host']
                 or url.netloc not in {market_config(source_market(p['source']))['host'], market_config(source_market(p['source']))['host']+':443'}
-                or not re.fullmatch(r'/(?:[^/]+/)?dp/' + re.escape(v['asin']) + r'/?', url.path)):
+                or not product_path_matches(url.path, v['asin'])):
             raise HTTPException(422, '浏览器页面与当前商品 ASIN 不匹配')
         try:
             images = amazon_images(data.html, v['asin'])

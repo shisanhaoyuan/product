@@ -27,3 +27,8 @@ def location_matches(text, marketplace='US'):
     market_config(marketplace)
     pattern = r'\bM5V\s*3L9\b' if marketplace == 'CA' else r'\b10001\b'
     return bool(re.search(pattern, text or '', re.I))
+
+
+def product_path_matches(path, asin):
+    """核对 Amazon 商品路径中的完整 ASIN，允许站内跳转附带的 ref 路径。"""
+    return bool(re.fullmatch(r'/(?:(?:[^/]+/)?dp|gp/product)/' + re.escape(asin) + r'(?:/ref=[^/]*)?/?', path))

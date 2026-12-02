@@ -2,21 +2,34 @@ import { compatibleCollectorPlugin, collectorPluginUpgrade } from './collectorPl
 
 export type BrowserPage = { asin: string; source_url: string; html: string };
 const channel = 'catalog-capture-v1';
+/** Amazon 页实际报告的阶段，既用于等待期间的进度，也用于超时后定位最后一步。 */
+const sourceStages: Record<string, string> = {
+  variant: '当前页面与目标子变体不一致',
+  identity: '正在核对商品页面与目标 ASIN',
+  postal: '正在读取配送地区',
+  offer: '正在读取普通报价',
+  gallery: '正在整理商品详情与图片',
+};
 
 export function captureInBrowser(
   asin: string,
   signal: AbortSignal,
   mode: 'images' | 'source' | 'import' = 'images',
   foreground = false,
-  onAttention?: (reason: string, reveal: () => void) => void,
+  onAttention?: /* 需要人工处理时通知界面原因并交付展示页面动作。 */ (reason: string, reveal: /* 将员工正在等待的采集页切到可见位置。 */ () => void, stageText?: string) => void,
   marketplace: 'US' | 'CA' = 'US',
+  followVariant = false,
 ): Promise<BrowserPage> {
   return new Promise((resolve, reject) => {
     const requestId = crypto.randomUUID();
     let started = false;
+    let lastStage = '尚未收到 Amazon 采集页的阶段回报';
+    /** 前端计时器和插件过期通知共用这一原因，显示最后一次实际收到的状态。 */
+    const expired = () => finish(Object.assign(new Error(`${asin} 采集超时（10 分钟）。${lastStage}。`), {name: 'SourceItemError'}));
+    /** 向同源扩展桥发送带本轮 requestId 的动作。 */
     const send = (action: string) =>
       window.postMessage(
-        { channel, action, requestId, asin, mode, foreground, marketplace },
+        { channel, action, requestId, asin, mode, foreground, marketplace, followVariant },
         location.origin,
       );
     // A background tab or a waking extension can miss the first handshake.
@@ -28,7 +41,8 @@ export function captureInBrowser(
       mode === 'import' ? 10000 : 1800,
     );
     const expiry = window.setTimeout(
-      () => finish(new Error('验证等待已超时，请重新抓取。')),
+      // 达到人工处理期限后结束本次等待。
+      expired,
       600000,
     );
     function finish(error?: Error, page?: BrowserPage) {
@@ -54,12 +68,26 @@ export function captureInBrowser(
         !['reply', 'result'].includes(data.action)
       )
         return;
+      if (data.expired === true) { expired(); return; }
+      if (mode === 'source' && Object.hasOwn(sourceStages, data.stage)) {
+        lastStage = sourceStages[data.stage]!;
+        if (data.stage === 'variant' && /^[A-Z0-9]{10}$/.test(data.observed)) lastStage += `（页面 ${data.observed}）`;
+        onAttention?.(data.stage, () => send('reveal'), lastStage);
+        return;
+      }
       if (data.attention) {
-        onAttention?.(String(data.attention), () => send('reveal'));
+        lastStage = data.attention === 'location' ? '等待员工确认配送邮编' : '等待员工完成人机验证';
+        onAttention?.(String(data.attention), /* 用户要求查看时通知插件显示关联页面。 */ () => send('reveal'));
         return;
       }
       if (data.error) {
-        finish(new Error(String(data.error)));
+        const error = new Error(String(data.error));
+        if (data.itemFailure === true) {
+          error.name = 'SourceItemError';
+          if (followVariant && typeof data.replacementAsin === 'string' && /^[A-Z0-9]{10}$/.test(data.replacementAsin))
+            Object.assign(error, { replacementAsin: data.replacementAsin });
+        }
+        finish(error);
         return;
       }
       if (data.ready && !started) {

@@ -11,7 +11,7 @@ export function localSourceSession(jobId: string) {
 
 /** 从服务端恢复回执，在等待商品页或人工设置邮编时续期，完成后交给原任务生成。 */
 export async function collectAndResume(bid: string, job: GenerationJob, signal: AbortSignal,
-  progress: (message: string) => void, foreground = false, onCollected?: (sku: string) => void) {
+  progress: (message: string) => void, foreground = false, onCollected?: (sku: string) => void, readyOnly = false) {
   signal.throwIfAborted();
   if (sessions.has(job.id)) throw new Error('本页已在执行该采集任务');
   const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
@@ -43,10 +43,31 @@ export async function collectAndResume(bid: string, job: GenerationJob, signal: 
     lastRenewal = Date.now();
     controller.signal.throwIfAborted();
     timer = setTimeout(renew, 30000);
-    const receipts = await collectListingSources(job.report.source_targets || [], controller.signal, progress,
-      foreground, job.id, onCollected, claim.completed || {}, token);
+    let targets = claim.targets ?? job.report.source_targets ?? [];
+    const deferred: Record<string, string> = {};
+    let receipts = claim.completed || {};
+    if (readyOnly) {
+      // 明确只生成已就绪的行，复用服务端回执，未取得回执的目标逐项保留原因。
+      for (const target of targets) if (!receipts[target.platform_sku])
+        deferred[target.platform_sku] = '已选择先生成资料就绪的商品，本次暂缓补采';
+    } else {
+      while (true) {
+        try {
+          receipts = await collectListingSources(targets.filter(target => !deferred[target.platform_sku]), controller.signal, progress,
+            foreground, job.id, onCollected, receipts, token, (sku, reason) => { deferred[sku] = reason; });
+          break;
+        } catch (e) {
+          if (!(e instanceof Error) || e.name !== 'SourcePlanChanged') throw e;
+          const latest = (await publishingApi.generation(bid)).job;
+          if (latest?.id !== job.id || latest.state !== 'awaiting_sources') throw new Error('批次任务已变化，请刷新进度');
+          targets = latest.report.source_targets || [];
+          receipts = latest.report.collected_sources || {};
+          for (const sku of Object.keys(deferred)) if (receipts[sku] || !targets.some(t => t.platform_sku === sku)) delete deferred[sku];
+        }
+      }
+    }
     controller.signal.throwIfAborted();
-    const result = await publishingApi.resumeSources(bid, job.id, receipts, token);
+    const result = await publishingApi.resumeSources(bid, job.id, receipts, token, deferred);
     resumed = true;
     return result;
   } finally {

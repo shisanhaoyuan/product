@@ -289,6 +289,19 @@ def planned_price(row, check, multiplier, variant):
         return dict(base=None, landed=None, original=None, price=None, error=str(exc))
 
 
+def selected_variant_keys(product, keys):
+    """旧 Amazon 单品补采后可能新增子项；旧批次的父项选择仅匹配原 SKU 与 ASIN。"""
+    selected = set(keys)
+    if ('__parent__' in selected and product.get('source') in ('Amazon', 'Amazon_CA')
+            and product.get('variants') and product.get('asin') and product.get('sku')):
+        original = [v['sku'] for v in product['variants']
+                    if v['asin'] == product['asin'] and v['sku'] == product['sku']]
+        if len(original) == 1:
+            selected.remove('__parent__')
+            selected.add(original[0])
+    return selected
+
+
 # 显式勾选时逐个检查 ID。
 # 跨页全选则按原筛选条件重新取商品，才能纳入当前页以外的匹配项。
 # 按显式商品 ID 或筛选条件取得本批范围，核对每个要求的商品仍然存在。
@@ -306,8 +319,9 @@ def selected_rows(catalog, db, data):
     if data.variant_skus is not None:
         selected_rows=[]
         for row in rows:
-            children=json.loads(row['data_json'])['variants']
-            chosen=set(data.variant_skus[row['id']])
+            product=json.loads(row['data_json'])
+            children=product['variants']
+            chosen=selected_variant_keys(product, data.variant_skus[row['id']])
             allowed={v['sku'] for v in children} if children else {'__parent__'}
             if not chosen.issubset(allowed):
                 raise HTTPException(409, '所选子 SKU 不属于该商品或已不存在，请刷新商品库')
@@ -372,7 +386,7 @@ def build_preview(catalog, db, data, exclude_batch=None):
             errors.append('商品填写尚未核验完整')
         children = d['variants']
         if data.variant_skus is not None:
-            selected = set(data.variant_skus[row['id']])
+            selected = selected_variant_keys(d, data.variant_skus[row['id']])
             if children:
                 if not selected.issubset({v['sku'] for v in children}):
                     raise HTTPException(409, '所选子 SKU 不属于该商品或已不存在，请刷新后重新选择')

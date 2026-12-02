@@ -82,7 +82,7 @@ it('queues all batches before local capture, reuses an active job, and hands rec
   expect(results.get('b')?.state).toBe('running');
   expect(results.get('c')?.state).toBe('queued');
   expect(mock.collect.mock.calls[0]![0]).toEqual(job('a').report.source_targets);
-  expect(mock.resumeSources).toHaveBeenCalledWith('a', 'job-a', { 'sku-a': 'capture-a' }, expect.any(String));
+  expect(mock.resumeSources).toHaveBeenCalledWith('a', 'job-a', { 'sku-a': 'capture-a' }, expect.any(String), {});
   expect(mock.submit).not.toHaveBeenCalled();
 });
 
@@ -192,7 +192,7 @@ it('continues collection for accepted jobs when the remaining queue is full', as
   await runBatchPreparation(['a', 'b', 'c'], 'generate', new AbortController().signal, update);
   expect(results.get('c')?.state).toBe('skipped');
   expect(mock.collect).toHaveBeenCalledTimes(1);
-  expect(mock.resumeSources).toHaveBeenCalledWith('a', 'job-a', { 'sku-a': 'capture-a' }, expect.any(String));
+  expect(mock.resumeSources).toHaveBeenCalledWith('a', 'job-a', { 'sku-a': 'capture-a' }, expect.any(String), {});
   expect(results.get('a')?.state).toBe('queued');
 });
 

@@ -1,6 +1,6 @@
 # 从商品页提取可追溯的报价、卖家及配送信息，按 ASIN 保存采集记录。
 """ASIN-bound source observations, stored separately from ERP prices and evidence."""
-from .amazon_markets import market_config, source_market, location_matches, product_url
+from .amazon_markets import product_path_matches, market_config, source_market, location_matches, product_url
 import json
 import re
 import uuid
@@ -542,7 +542,7 @@ def source_routes(catalog):
         try:
             url = urlparse(data.source_url)
             if (url.scheme != 'https' or url.netloc not in {market_config(v['_marketplace'])['host'], market_config(v['_marketplace'])['host']+':443'}
-                    or not re.fullmatch(r'/(?:[^/]+/)?dp/' + re.escape(v['asin']) + r'/?', url.path)):
+                    or not product_path_matches(url.path, v['asin'])):
                 raise ValueError('浏览器页面与当前商品 ASIN 不匹配')
             if not Document(data.html).root.ids('catalog-main-offer', 'ppd', 'desktop_buybox', 'buybox', 'aod-offer-list'):
                 raise ValueError('浏览器未返回报价区域；请更新集物采集插件后重新采集')
@@ -554,5 +554,22 @@ def source_routes(catalog):
         from .source_images import collect_amazon_images
         result['image_collection'] = collect_amazon_images(catalog, lid, data.variant_sku, v['asin'], data.html)
         return save(lid, data.variant_sku, v['asin'], result, request, data.source_url, 'browser')
+
+    @router.post('/{lid}/source-capture/replacement/{asin}')
+    def replacement(lid: str, asin: str, data: BrowserCaptureInput, request: Request):
+        """只为持有批次租约的页面核验新 ASIN；下载发生在锁外，改批次前再次核对执行权。"""
+        jid = request.headers.get('X-Generation-Job')
+        if not jid or not re.fullmatch('[A-Z0-9]{10}', asin):
+            raise HTTPException(422, '更换变体需要有效的生成任务和 ASIN')
+        old = target(lid, data.variant_sku)
+        verify_before_fetch(request, lid, data.variant_sku, old['asin'])
+        from .amazon_import import verified_page
+        page = verified_page(catalog, old['asin'], asin, data.html, data.source_url, 'browser', old['_marketplace'])
+        from .listing_amazon_replacement import replace_variant
+        with catalog.connect() as db:
+            write_lock(db)
+            sku = verify_job(db, request, lid, data.variant_sku, old['asin'])
+            job = dict(db.execute('SELECT * FROM listing_generation_jobs WHERE id=?', (jid,)).fetchone())
+            return replace_variant(catalog, db, job, json.loads(job['report_json']), sku, page)
 
     return router

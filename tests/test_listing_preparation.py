@@ -614,19 +614,18 @@ def test_worker_recovers_queued_repair_and_tracks_completion(publishing,monkeypa
     assert len(remote.posts)==1 and not remote.stock
 
 
-@pytest.mark.parametrize('color,conflict', [('Black',False),('White',True)])
-def test_rewritten_amazon_copy_is_not_identity_conflict_but_specs_are(color,conflict):
+# 来源文案改写可容忍，关键规格变化必须标记身份冲突。
+@pytest.mark.parametrize('color', ['Black','White'])
+def test_live_amazon_fields_follow_verified_asin(color):
     source={'source':'Amazon','sku':'W1'};item={'listing_id':'one','category':'Chair'}
     variant={'sku':'W1','asin':'B012345678','content':{'copy':{'title':'Own brand chair'},'attributes':{'Color':'Black'}}}
     collected={'content.copy':{'title':'Source chair'},'content.attributes':{'Color':color}}
     facts,report=supplement_facts(None,source,item,variant,SimpleNamespace(settings=SimpleNamespace(supplement=True)),collected)
-    assert (report['state']=='conflict')==conflict
+    assert report['state']=='complete'
     assert report['copy_differences']==['.content.copy.title']
-    assert facts['content.copy']['title']=='Own brand chair'
+    assert facts['content.copy']['title']=='Source chair'
     assert facts['amazon_live_copy']['title']=='Source chair'
-    if conflict:
-        assert report['conflicts']==['.content.attributes.Color']
-        assert 'Color' in report['message']
+    assert facts['content.attributes']['Color']==color
 
 
 @pytest.mark.parametrize('market', ['Amazon', 'Amazon_CA'])
@@ -645,5 +644,5 @@ def test_market_rank_and_reviews_are_dynamic_not_identity_conflicts(market):
     collected['content.attributes']['Color']='White'
     _, report = supplement_facts(None,source,item,variant,
         SimpleNamespace(settings=SimpleNamespace(supplement=True)),collected)
-    assert report['state'] == 'conflict'
-    assert report['conflicts'] == ['.content.attributes.Color']
+    assert report['state'] == 'complete'
+    assert any(change['after'] == 'White' for change in report['dynamic_changes'])

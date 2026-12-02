@@ -282,6 +282,7 @@ async function closeCodePool() {
     });
 }
 const collectingSources = ref(false);
+const finishWithReadySources = ref(false);
 const collectionMessage = ref('');
 // 判断生成任务是否正在等待来源采集。
 const otherSourceSession = computed(() => generation.value?.report.source_busy && !collectingSources.value && !localSourceSession(generation.value.id));
@@ -386,7 +387,7 @@ async function pollGeneration() {
   }
 }
 /** 启动或恢复当前批次的来源采集与 AI 填充，更新行级报告。 */
-async function generate(foregroundFirst = false) {
+async function generate(foregroundFirst = false, readyOnly = false) {
   await run(/* 保存草稿后启动生成，等待来源时沿用当前任务。 */ async () => {
     if (!awaitingSources.value) {
       await save();
@@ -404,12 +405,26 @@ async function generate(foregroundFirst = false) {
       void pollGeneration().catch(e => { if (live) error.value = errorMessage(e); });
       try {
         generation.value = await collectAndResume(props.bid, generation.value, sourceCollection.signal,
-          text => { collectionMessage.value = text; }, foregroundFirst, sku => localSources.value.add(sku));
+          text => { collectionMessage.value = text; }, foregroundFirst, sku => localSources.value.add(sku), readyOnly);
+      } catch (e) {
+        if (!finishWithReadySources.value || !live || !sourceCollection.signal.aborted) throw e;
+        sourceCollection = new AbortController();
+        generation.value = await collectAndResume(props.bid, generation.value!, sourceCollection.signal,
+          text => { collectionMessage.value = text; }, false, undefined, true);
+      } finally {
+        finishWithReadySources.value = false;
         collectionMessage.value = '';
-      } finally { collectingSources.value = false; }
+        collectingSources.value = false;
+      }
     }
     await pollGeneration();
   });
+}
+/** 员工选择用已有回执立即生成时，先退出当前采集，再以新租约核对已入库的结果。 */
+function generateReadySources() {
+  if (!collectingSources.value) return void generate(false, true);
+  finishWithReadySources.value = true;
+  sourceCollection?.abort();
 }
 /** 取消当前来源采集等待并同步服务端任务状态。 */
 async function cancelSourceCollection() {
@@ -1226,7 +1241,9 @@ onBeforeUnmount(() => {
         <div class="listing-subheading">
           <div>
             <strong>{{
-              generating
+              awaitingSources && !otherSourceSession && !collectingSources
+                ? '等待继续补采'
+                : generating
                 ? '正在准备刊登资料'
                 : generation
                   ? '刊登资料生成结果'
@@ -1234,7 +1251,8 @@ onBeforeUnmount(() => {
             }}</strong>
             <p>
               {{
-                collectionMessage || generation?.message ||
+                collectionMessage || (awaitingSources && !otherSourceSession && !collectingSources
+                  ? '可继续当前批次，已处理的来源资料会保留。' : generation?.message) ||
                 (aiReady
                   ? '首次进入时使用商品库资料生成，之后可手动重新生成'
                   : 'AI 未配置，来源资料仍可正常查看和编辑')
@@ -1257,6 +1275,9 @@ onBeforeUnmount(() => {
             {{ awaitingSources ? '继续补采并生成' : generation ? '重新生成' : '生成刊登资料' }}
           </button>
         </div>
+        <p v-for="change in generation?.report.source_replacements" :key="change.old_sku">
+          {{ change.old_asin }} → {{ change.asin }} · {{ change.merged ? '已合并到批次已有行' : '已按新变体替换' }} · {{ change.platform_sku }}
+        </p>
         <ListingGenerationProgress
           :job="generation"
           :row-count="doc.rows.length"
@@ -1266,6 +1287,7 @@ onBeforeUnmount(() => {
           <p v-if="otherSourceSession">另一页面正在采集，本页会自动更新进度。</p>
           <p v-else>正在沿用商品库的采集方式。若邮编失效，可打开同一浏览器设置；浏览器会保留 Cookie，后续子商品继续使用。</p>
           <button class="btn" :disabled="busy || collectingSources || otherSourceSession" @click="setSourceLocation">打开网页设置当前站点配送邮编 并继续</button>
+          <button v-if="canEdit" class="btn" :disabled="(busy && !collectingSources) || finishWithReadySources || otherSourceSession" @click="generateReadySources">先生成已就绪商品</button>
           <button class="btn" :disabled="otherSourceSession" @click="cancelSourceCollection">停止本轮采集</button>
           <CollectorPluginLinks />
         </div>

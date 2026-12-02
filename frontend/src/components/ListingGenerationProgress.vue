@@ -15,8 +15,9 @@ const bars = computed(() => {
   const total = report?.total ?? props.rowCount;
   const rows = Object.entries(report?.rows ?? {});
   // 浏览器和服务器可能同时报告同一 SKU，先取并集再计数，刷新页面也能恢复已记录的进度。
+  const targets = report?.source_targets && new Set(report.source_targets.map(target => target.platform_sku));
   const sources = new Set([
-    ...props.localSources,
+    ...[...props.localSources].filter(sku => !targets || targets.has(sku)),
     ...Object.keys(report?.collected_sources ?? {}),
     ...Object.keys(report?.source_capture_ids ?? {}),
   ]);

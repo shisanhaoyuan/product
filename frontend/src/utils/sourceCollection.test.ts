@@ -5,12 +5,14 @@ const mock = vi.hoisted(/* 预先准备按商品读取上下文、采集及保�
   context: vi.fn(/* 默认测试上下文使用美国站配送信息。 */ async () => ({ marketplace: 'US', postal_code: '10001' })),
   capture: vi.fn(),
   browser: vi.fn(),
+  replace: vi.fn(),
   page: vi.fn(),
   read: vi.fn(),
 }));
 vi.mock('../api/client', /* 将商品库来源接口替换为可观测的测试方法。 */ () => ({
   catalogApi: {
     sourceContext: mock.context,
+    replaceSourceVariant: mock.replace,
     sourceCapture: mock.read,
     captureSource: mock.capture,
     browserCaptureSource: mock.browser,
@@ -100,7 +102,7 @@ it('shows the server diagnosis for a blocked background attempt', async () => {
 it('reports failures without looping and continues to other targets', async () => {
   const data = preview();
   data.items[0]!.variants[2]!.capture_required = true;
-  mock.capture.mockRejectedValueOnce(new Error('无法读取来源'));
+  mock.capture.mockRejectedValueOnce(new Error('无法读取来源')).mockResolvedValueOnce({asin:'B000000002', status:'captured'});
   const result = await collectMissingPrices(data, new AbortController().signal, vi.fn());
   expect(mock.capture).toHaveBeenCalledTimes(2);
   expect(result.errors).toEqual(['child：无法读取来源']);
@@ -538,4 +540,20 @@ it('resumes with saved receipts and only collects the remaining SKU', async () =
   expect(receipts).toEqual({ one: 'saved', two: 'new' });
   expect(mock.capture).toHaveBeenCalledExactlyOnceWith('b', 'blue', signal, { jobId: 'job', platformSku: 'two' });
   expect(mock.context).not.toHaveBeenCalledWith('a', signal);
+});
+
+// 商品页实际改到其他子项时，先独立核对新页，再通知调用方按服务端的去重清单继续。
+it('verifies the replacement page and reloads the batch plan after Amazon switches ASIN', async () => {
+  const { collectListingSources } = await import('./sourceCollection');
+  vi.stubGlobal('localStorage', {getItem: () => null});
+  const old = 'B0H4GLVB5T', actual = 'B0CDKN9FH1';
+  const page = {asin:actual, source_url:'https://www.amazon.ca/dp/' + actual, html:'new variant'};
+  mock.context.mockResolvedValue({marketplace:'CA',postal_code:'M5V 3L9'});
+  mock.page.mockRejectedValueOnce(Object.assign(new Error('changed'), {name:'SourceItemError', replacementAsin:actual})).mockResolvedValueOnce(page);
+  const signal = new AbortController().signal;
+  await expect(collectListingSources([{platform_sku:'MYOLD',listing_id:'one',sku:old,asin:old}],
+    signal, vi.fn(), false, 'job', undefined, {}, 'token', vi.fn())).rejects.toMatchObject({name:'SourcePlanChanged'});
+  expect(mock.page.mock.calls.map(([asin]) => asin)).toEqual([old, actual]);
+  expect(mock.replace).toHaveBeenCalledWith('one',old,actual,page,signal,{jobId:'job',platformSku:'MYOLD',token:'token'});
+  expect(mock.browser).not.toHaveBeenCalled();
 });
