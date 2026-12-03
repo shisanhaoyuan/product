@@ -5,6 +5,8 @@ import json
 import re
 import uuid
 from contextlib import contextmanager
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import httpx
@@ -20,6 +22,23 @@ class ItemLookupNotFound(WalmartError):
     """The item read returned 404 after feed ingestion succeeded."""
 
 
+def rate_limit_message(header):
+    """把平台 Retry-After 转成回执文字，缺少有效期限时不猜测等待时间。"""
+    prefix = '沃尔玛请求频率受限（HTTP 429）'
+    value = (header or '').strip()
+    if re.fullmatch(r'[0-9]{1,10}', value):
+        return f'{prefix}，平台建议在本次请求 {int(value)} 秒后重试'
+    if value and len(value) <= 128:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is not None:
+                return f'{prefix}，平台建议在 {date.astimezone(timezone.utc):%Y-%m-%d %H:%M:%S} UTC 后重试'
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return f'{prefix}，请稍后重试'
+
+
+# 从商品查询的 HTTP 响应提取可识别的查无商品异常，供发布核对分支使用。
 def item_not_found(response):
     message = '商品详情查询返回 HTTP 404'
     # Retain structured API codes, never a raw error body or request credentials.
@@ -94,7 +113,7 @@ class WalmartPublishingClient:
                     if code in (401, 403):
                         raise WalmartError('沃尔玛授权失效或权限不足，请检查该店铺的绑定')
                     if code == 429:
-                        raise WalmartError('沃尔玛请求频率受限，请稍后重试')
+                        raise WalmartError(rate_limit_message(response.headers.get('Retry-After')))
                     raise WalmartError(f'沃尔玛请求被拒绝（HTTP {code}），请检查资料及授权后重试')
                 raw = bytearray()
                 for chunk in response.iter_bytes():

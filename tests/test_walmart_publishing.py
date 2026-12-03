@@ -89,6 +89,7 @@ class PublisherRemote:
             if self.hook:
                 hook,self.hook=self.hook,None;hook()
             if self.fail=='400': return httpx.Response(400,text=SECRET)
+            if self.fail=='429': return httpx.Response(429,headers={'Retry-After':'60'},text=SECRET)
             msg=BytesParser(policy=default).parsebytes(b'Content-Type: '+request.headers['content-type'].encode()+b'\r\n\r\n'+request.content)
             part=next(msg.iter_parts());payload=json.loads(part.get_payload(decode=True))
             fid='feed-'+str(len(self.feeds)+1)
@@ -389,6 +390,21 @@ def test_submission_rejection_is_retryable_and_never_exposes_secrets(publishing)
     assert len(remote.posts)==2
 
 
+def test_feed_rate_limit_returns_rejection_receipt_with_wait_time(publishing):
+    """平台 429 时保存拒绝回执与等待时间，审核页可读到同一条记录。"""
+    client, _, _, _, _, _, remote = publishing
+    draft = ready(publishing)
+    sku = draft['rows'][0]['platform_sku']
+    remote.fail = '429'
+    attempt = send(publishing, draft, skus=[sku])
+    row = client.get('/api/walmart-review', params={'q': sku}).json()['items'][0]
+    assert attempt['state'] == row['status'] == 'rejected'
+    assert row['attempt_id'] == attempt['id'] and row['message'] == attempt['message']
+    assert 'HTTP 429' in row['message'] and '60 秒' in row['message']
+    assert not row['feed_id'] and not row['can_refresh'] and len(remote.posts) == 1
+
+
+# 归属或 SKU 不符及结果不完整时都不能写库存。
 def test_wrong_owner_wrong_sku_and_incomplete_results_do_not_write_stock(publishing):
     c,_,_,_,_,base,remote=publishing;doc=ready(publishing);a=send(publishing,doc)
     url=base+f"/attempts/{a['id']}/refresh"

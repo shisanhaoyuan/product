@@ -34,6 +34,8 @@ const retryError = ref('');
 const batchRetrying = ref(false);
 const retryTotal = ref(0);
 type RetryOutcome = { state: 'accepted' | 'failed' | 'unknown'; detail: string };
+const singleReceipt = ref<RetryOutcome>();
+const receiptLabels = { accepted: '沃尔玛已接收', failed: '本次提交被拒绝', unknown: '本次提交结果待确认' };
 const retryResults = ref<(RetryOutcome & { sku: string; store: string })[]>([]);
 const retryCounts = computed(() => ({
   accepted: retryResults.value.filter(item => item.state === 'accepted').length,
@@ -136,6 +138,7 @@ async function open(row: ReviewRow) {
 async function openRetry(row: ReviewRow) {
   retryTarget.value = row;
   retryError.value = '';
+  singleReceipt.value = undefined;
   await nextTick();
   retryDialog.value?.showModal();
 }
@@ -163,7 +166,8 @@ async function retryRow(target: ReviewRow): Promise<RetryOutcome> {
     const attempt = await publishingApi.submit(bid, checked, [sku], crypto.randomUUID(), aid);
     const state = attempt.state === 'rejected' ? 'failed' : attempt.feed_id ? 'accepted' : 'unknown';
     const detail = (attempt.message || labels[attempt.state] || '请查看最新审核记录')
-      + (attempt.feed_id ? ' · Feed ID：' + attempt.feed_id : '');
+      + (attempt.feed_id ? ' · Feed ID：' + attempt.feed_id
+        : state === 'failed' ? '。本次未取得 Feed ID，无法查询平台进度。' : '');
     return { state, detail };
   } catch (e) {
     if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408) throw e;
@@ -174,13 +178,11 @@ async function retryRow(target: ReviewRow): Promise<RetryOutcome> {
 /** 使用单行操作面板重试，并在原位置保留校验错误。 */
 async function retrySubmission() {
   const target = retryTarget.value;
-  if (!target || !canPoll.value || !retryAvailable.value || retryStage.value || batchRetrying.value) return;
+  if (!target || singleReceipt.value || !canPoll.value || !retryAvailable.value || retryStage.value || batchRetrying.value) return;
   retryError.value = '';
   message.value = '';
   try {
-    const result = await retryRow(target);
-    message.value = target.platform_sku + '：' + result.detail;
-    retryDialog.value?.close();
+    singleReceipt.value = await retryRow(target);
   } catch (e) {
     retryError.value = errorMessage(e);
   } finally {
@@ -495,12 +497,17 @@ onBeforeUnmount(() => {
       <strong>{{ retryTarget.title || retryTarget.source_sku }}</strong>
       <p>{{ retryTarget.store_name }} · <code>{{ retryTarget.platform_sku }}</code></p>
       <p v-if="retryError" class="error-box review-error" role="alert">{{ retryError }}</p>
-      <p v-if="!retryAvailable" class="notice" role="status">此记录已更新，请关闭后查看最新审核进度。</p>
-      <p v-if="retryStage" role="status">{{ retryStage }}</p>
+      <div v-if="singleReceipt" :class="singleReceipt.state === 'failed' ? 'error-box review-error' : 'notice'" role="status">
+        <strong>{{ receiptLabels[singleReceipt.state] }}</strong>
+        <p>{{ singleReceipt.detail }}</p>
+      </div>
+      <p v-else-if="retryStage" role="status">{{ retryStage }}</p>
+      <p v-else-if="!retryAvailable" class="notice" role="status">此记录已更新，请关闭后查看最新审核进度。</p>
       <div class="review-dialog-footer">
-        <RouterLink v-if="!retryStage && retryAvailable" class="btn small"
+        <button v-if="singleReceipt" class="btn small primary" @click="retryDialog?.close()">返回审核列表</button>
+        <RouterLink v-if="!singleReceipt && !retryStage && retryAvailable" class="btn small"
           :to="{ path: `/prelisting/${retryTarget.batch_id}`, query: { sku: retryTarget.platform_sku } }">编辑商品资料</RouterLink>
-        <button v-if="canPoll" class="btn small primary" :disabled="!!retryStage || !retryAvailable" @click="retrySubmission">重新提交沃尔玛</button>
+        <button v-if="canPoll && !singleReceipt" class="btn small primary" :disabled="!!retryStage || !retryAvailable" @click="retrySubmission">重新提交沃尔玛</button>
       </div>
     </template>
   </dialog>
