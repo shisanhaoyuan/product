@@ -10,11 +10,10 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from .database import read_snapshot, stored_jsonb
 from .walmart_publishing import admin, refresh_attempt
-from .walmart_publication import normalize_saved_result
+from .walmart_publication import RETRYABLE_STATUSES as RETRYABLE, normalize_saved_result
 
 Status = Literal['', 'processing', 'published', 'failed', 'ingested', 'unpublished',
                  'stock_pending', 'unknown', 'rejected']
-RETRYABLE = {'failed', 'rejected', 'unpublished'}
 LABELS = {
     'processing': '平台处理中', 'published': '已发布', 'failed': '审核失败',
     'ingested': '资料已接收，待发布', 'unpublished': '未发布',

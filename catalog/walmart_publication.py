@@ -1,9 +1,15 @@
+# 分开记录 feed 处理与商品发布结果。
+# 成功接收 feed 后仍需按商品查询发布状态和未发布原因。
 """Publication state is independent of feed ingestion and inventory success."""
 from .walmart_listing_schema import upstream_reason
 from .walmart_publishing_client import ItemLookupNotFound
 from .walmart_client import WalmartError
 
+# 只有这些明确的逐件结果允许审核页重试，变体组也使用同一套判定。
+RETRYABLE_STATUSES = frozenset({'failed', 'rejected', 'unpublished'})
 
+
+# 从平台未发布原因中取出代码及说明，供审核页定位问题。
 def publication_errors(value):
     """Accept string, singleton object and list reason envelopes without losing codes."""
     if isinstance(value, list):

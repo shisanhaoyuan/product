@@ -360,6 +360,37 @@ def test_api_submit_groups_actual_payload_and_retries_failed_child(tmp_path, vau
     assert repeated[0]['Visible'][PT]['variantGroupId'] == wire[0]['Visible'][PT]['variantGroupId']
 
 
+@pytest.mark.parametrize('saved', [
+    {'status': 'rejected'},
+    {'status': 'ingested', 'published_status': 'SYSTEM_PROBLEM'},
+])
+def test_review_retry_terminal_variant_while_siblings_are_processing(variant_publishing, saved):
+    """审核页的单行重试可识别拒绝及旧版未发布回执，且只发送目标子件。"""
+    client, catalog, _, _, _, base, remote = variant_publishing
+    original = send(variant_publishing, ready(variant_publishing))
+    item = next(item for item in remote.feeds[original['feed_id']]['MPItem']
+                if item['Visible'][PT]['isPrimaryVariant'] == 'No')
+    sku = item['Orderable']['sku']
+    with catalog.connect() as db:
+        results = dict(original['results'])
+        results[sku] = dict(saved, message='测试回执', errors=[])
+        db.execute('UPDATE walmart_listing_attempts SET results_json=? WHERE id=?',
+                   (json.dumps(results), original['id']))
+
+    review = client.get('/api/walmart-review', params={'q': sku}).json()['items'][0]
+    assert review['can_retry'] and review['attempt_id'] == original['id']
+    draft = client.get(base).json()
+    group = draft['variant_groups'][0]
+    assert group['submission_mode'] == 'pending' and group['retry_skus'] == [sku]
+    response = client.post(base + '/validate', json={'revision': draft['revision'], 'skus': [sku]})
+    assert response.status_code == 200, response.text
+    retry = send(variant_publishing, response.json(), skus=[sku], retry_attempt_id=original['id'])
+    items = remote.feeds[retry['feed_id']]['MPItem']
+    assert [r['Orderable']['sku'] for r in items] == [sku]
+    assert items[0]['Visible'][PT]['variantGroupId'] == item['Visible'][PT]['variantGroupId']
+
+
+# 规则升级使旧校验失效，同时保持独立商品行为。
 def test_old_validation_policy_is_invalidated_and_single_products_unchanged(publishing):
     c, catalog, _, _, b, base, remote = publishing
     doc = ready(publishing)

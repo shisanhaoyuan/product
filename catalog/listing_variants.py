@@ -11,6 +11,7 @@ from referencing import Registry
 from referencing.exceptions import NoSuchResource
 
 from .walmart_listing_schema import LABELS, sections, precise_validator
+from .walmart_publication import RETRYABLE_STATUSES, normalize_saved_result
 
 POLICY = 'source_parent_variants_product_dimensions_v5'
 SYSTEM_FIELDS = ('variantGroupId', 'variantAttributeNames', 'isPrimaryVariant')
@@ -352,8 +353,8 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         # stays fixed even when Walmart has yet to finish its siblings.
         retry_skus = [sku for sku in current_skus if sku in old
                       and old[sku]['row']['visible'].get('variantGroupId') == gid
-                      and old[sku]['status'] in {'failed', 'unpublished'}
-                      and latest.get(sku, old[sku]).get('status') in {'failed', 'unpublished'}]
+                      and old[sku]['status'] in RETRYABLE_STATUSES
+                      and latest.get(sku, old[sku]).get('status') in RETRYABLE_STATUSES]
         groups.append(dict(submission_mode=submission_mode, retry_skus=sorted(retry_skus), listing_id=lid, group_id=gid, axes=axes, allowed_axes=allowed, primary_sku=primary,
                            skus=[r['platform_sku'] for r in current],
                            members=[dict(platform_sku=r['platform_sku'], source_sku=r['source_sku'],
@@ -382,7 +383,8 @@ def context(db, rows, basis, version):
             results = json.loads(record['results_json'])
             for row in json.loads(record['rows_json']):
                 if row['listing_id'] == lid:
-                    history[row['platform_sku']] = dict(row=row, status=results.get(row['platform_sku'], {}).get('status', 'unknown'))
+                    result = normalize_saved_result(results.get(row['platform_sku'], {}))
+                    history[row['platform_sku']] = dict(row=row, status=result.get('status', 'unknown'))
     if bound:
         for pt in {h['row']['product_type'] for h in history.values()} - set(schemas):
             if pt:
@@ -406,7 +408,13 @@ def submission_errors(groups, selected, latest, history):
         if (set(group['skus']) & set(selected)) <= set(group['retry_skus']):
             continue
         if group['submission_mode'] == 'pending':
-            errors.append('同组仍有处理中的商品或结果未知，请查询原批次结果后再重试')
+            pending = []
+            for member in group['members']:
+                sku = member['platform_sku']
+                status = latest.get(sku, history.get(sku, {})).get('status')
+                if status in {'processing', 'unknown'}:
+                    pending.append(f"{sku}（{'处理中' if status == 'processing' else '结果未知'}）")
+            errors.append('请查询原批次中以下 SKU 的平台进度后再重试：' + '、'.join(pending))
         if group['submission_mode'] != 'together':
             continue
         for member in group['members']:
