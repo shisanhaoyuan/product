@@ -770,13 +770,25 @@ def attempt(db, bid, aid):
     return dict(r)
 
 
-# 发现同一店铺还有正在发送的尝试时阻止并发重复发送。
-def assert_not_sending(db, store_id):
+def assert_not_sending(db, store_id, *, skus=None):
+    """店铺绑定与所有同步互斥；刊登只与涉及本次 SKU 的同步互斥。调用方持有写锁。"""
     if db.execute("SELECT 1 FROM walmart_listing_attempts WHERE store_id=? AND state='sending'",(store_id,)).fetchone():
         raise HTTPException(409,'该店铺有正在提交或中断的请求，请先查询／核对原提交记录')
-    if db.execute('''SELECT 1 FROM walmart_listing_polls AS p JOIN walmart_listing_attempts AS a ON a.id=p.attempt_id
-        WHERE a.store_id=? AND p.started_at>?''',(store_id,int(time.time())-180)).fetchone():
-        raise HTTPException(409,'该店铺正在同步上架结果及库存，请稍后再修改绑定或提交')
+    active_polls = '''FROM walmart_listing_polls AS p
+        JOIN walmart_listing_attempts AS a ON a.id=p.attempt_id
+        WHERE a.store_id=? AND p.started_at>?'''
+    params = (store_id, int(time.time()) - 180)
+    if skus is None:
+        if db.execute('SELECT 1 ' + active_polls + ' LIMIT 1', params).fetchone():
+            raise HTTPException(409, '该店铺正在同步上架结果及库存，请稍后再修改绑定')
+        return
+    # 一个 Feed 可以包含多件商品。使用提交时冻结的 SKU 核对整个 Feed，
+    # 即使历史回执缺少单独的 SKU 归属记录，也能保护正在同步的商品。
+    selected = set(skus)
+    for poll in db.execute('SELECT a.rows_json ' + active_polls, params):
+        overlap = selected.intersection(row['platform_sku'] for row in json.loads(poll[0]))
+        if overlap:
+            raise HTTPException(409, '以下 SKU 正在同步上架结果及库存，请待同步完成后重试：' + '、'.join(sorted(overlap)))
 
 
 # 注册草稿读取、保存、校验、平台提交及后续状态核对端点。
@@ -1217,7 +1229,7 @@ def publishing_routes(catalog):
                         from .walmart_review import require_retryable_row
                         require_retryable_row(db, catalog.postgres, bid, bound['store_id'], bound['partner_id'],
                                               data.skus[0], data.retry_attempt_id)
-                    assert_not_sending(db,bound['store_id'])
+                    assert_not_sending(db,bound['store_id'],skus=data.skus)
                     latest=latest_results(db,bid);all_rows={r['platform_sku']:r for r in json.loads(doc['rows_json'])}
                     from .listing_variants import context as variant_context, plan as variant_plan, submission_errors
                     variant_state=variant_context(db,list(all_rows.values()),basis,doc['version'])

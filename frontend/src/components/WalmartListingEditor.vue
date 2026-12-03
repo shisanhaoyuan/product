@@ -18,7 +18,7 @@ import {
   type Attempt,
   type GenerationJob,
 } from '../api/publishing';
-import { catalogApi as api } from '../api/client';
+import { ApiError, catalogApi as api } from '../api/client';
 import { useAuth } from '../composables/useAuth';
 import { errorMessage, plain, money as formatMoney } from '../utils/display';
 import { listingSourceImages } from '../utils/listingSourceImages';
@@ -250,6 +250,15 @@ const unsupported = computed(() =>
 const submitKey = ref(''),
   reconcileIds = ref<Record<string, string>>({});
 const root = ref<HTMLElement>();
+const draftConflict = ref('');
+/** 暂停使用冲突草稿的后台请求，保留本页输入供员工核对。 */
+function pauseOnConflict(cause: unknown) {
+  if (!live || !(cause instanceof ApiError) || cause.status !== 409) return;
+  draftConflict.value = cause.message;
+  clearTimeout(saveTimer);
+  clearTimeout(generationTimer);
+  clearTimeout(resultTimer);
+}
 let saveTimer: ReturnType<typeof setTimeout> | undefined, saveFlight: Promise<void> | undefined;
 let live = true;
 let sourceCollection: AbortController | undefined;
@@ -359,16 +368,16 @@ let resultTimer: ReturnType<typeof setTimeout> | undefined;
 /** 定时查询平台处理尝试并更新结果页。 */
 async function pollResults() {
   clearTimeout(resultTimer);
-  if (!live) return;
+  if (!live || draftConflict.value) return;
   try {
     if (!dirty.value && !generating.value && !busy.value && !saving.value) {
-      await load();
+      await load(true);
       if (doc.value?.attempts.some(/* 检查提交结果是否正等待修复。 */ (a) => a.polling?.state === 'repair_pending'))
         await pollGeneration();
     }
   } finally {
     if (
-      live &&
+      live && !draftConflict.value &&
       doc.value?.attempts.some(
         // 判断是否仍有待执行、处理中或待修复的查询。
         (a) => a.polling && ['pending', 'running', 'repair_pending'].includes(a.polling.state),
@@ -387,6 +396,7 @@ let generationRequest = 0;
 /** 仅最新一次读取能更新本页状态。暂时断网时保留上次进度并继续轮询。 */
 async function pollGeneration() {
   clearTimeout(generationTimer);
+  if (!live || draftConflict.value) return;
   const sequence = ++generationRequest;
   try {
     const status = await publishingApi.generation(props.bid);
@@ -396,10 +406,13 @@ async function pollGeneration() {
     aiReady.value = status.ai.configured;
     // 五位运营可同时查看同一批。只在草稿版本变化或任务结束时重新下载整份商品资料。
     if (!dirty.value && (generating.value || wasRunning) &&
-        (status.job?.revision !== doc.value?.revision || (wasRunning && !generating.value))) await load();
-    if (wasRunning && !generating.value && canEdit.value) await loadMetadata();
+        (status.job?.revision !== doc.value?.revision || (wasRunning && !generating.value))) await load(true);
+    if (wasRunning && !generating.value && canEdit.value && !draftConflict.value && !dirty.value) await loadMetadata();
+  } catch (cause) {
+    pauseOnConflict(cause);
+    throw cause;
   } finally {
-    if (live && sequence === generationRequest)
+    if (live && !draftConflict.value && sequence === generationRequest)
       generationTimer = setTimeout(() => {
         pollGeneration().catch(e => { if (live) error.value = errorMessage(e); });
       }, generating.value ? 2500 : 12000);
@@ -794,9 +807,36 @@ async function run(work: /* 由 run 托管的异步操作签名。 */ () => Prom
   }
 }
 /** 读取本批草稿、规格和生成状态，恢复当前编辑视图。 */
-async function load() {
-  const value = await publishingApi.read(props.bid);
-  if (live && value) install(value);
+async function load(background = false) {
+  const original = doc.value;
+  try {
+    const value = await publishingApi.read(props.bid);
+    if (background && (draftConflict.value || dirty.value || saving.value || original !== doc.value)) return;
+    if (live && value) install(value);
+  } catch (cause) {
+    pauseOnConflict(cause);
+    throw cause;
+  }
+}
+/** 用户明确放弃旧输入后才读取服务端版本；请求失败时仍保留本地内容。 */
+async function recoverDraft() {
+  if (busy.value || saving.value || !draftConflict.value) return;
+  if (dirty.value && !window.confirm('读取服务器版本会放弃本页未保存的修改。确认继续？')) return;
+  await run(async () => {
+    const fresh = await publishingApi.read(props.bid);
+    if (!live) return;
+    if (!fresh) throw new Error('服务器上没有可读取的刊登草稿');
+    if (props.reviewTarget && !fresh.rows.some(r => r.platform_sku === props.reviewTarget!.sku)) {
+      emit('dismiss', true);
+      return;
+    }
+    install(fresh);
+    draftConflict.value = '';
+    await pollGeneration();
+    if (fresh.attempts.some(a => a.polling && ['pending', 'running', 'repair_pending'].includes(a.polling.state)))
+      void pollResults().catch(e => { if (live) error.value = errorMessage(e); });
+    message.value = '已读取服务器版本，请核对后继续编辑';
+  });
 }
 /** 请求按冻结来源准备当前刊登稿，并载入结果。 */
 async function prepare() {
@@ -840,7 +880,11 @@ async function save() {
   if (root.value?.querySelector('[data-invalid-json="true"]'))
     throw new Error('有属性结构格式错误，请先修正标红字段');
   clearTimeout(saveTimer);
-  if (saveFlight) await saveFlight;
+  if (draftConflict.value) throw new Error(draftConflict.value);
+  if (saveFlight) {
+    await saveFlight;
+    return save();
+  }
   if (!dirty.value || !doc.value || !canEdit.value || generating.value) return;
   saving.value = true;
   const input = structuredClone(
@@ -860,6 +904,9 @@ async function save() {
         doc.value.version = localVersion;
       }
       message.value = '资料已保存';
+    } catch (cause) {
+      pauseOnConflict(cause);
+      throw cause;
     } finally {
       saving.value = false;
       saveFlight = undefined;
@@ -871,7 +918,7 @@ async function save() {
 /** 延迟合并连续编辑的保存工作，减少重复请求。 */
 function queueSave() {
   clearTimeout(saveTimer);
-  if (!props.reviewTarget && dirty.value && !busy.value && canEdit.value)
+  if (!draftConflict.value && !props.reviewTarget && dirty.value && !busy.value && canEdit.value)
     saveTimer = setTimeout(/* 合并连续编辑后再自动保存。 */ () => {
       save().catch(/* 把自动保存失败反馈给当前页面。 */ (e) => {
         error.value = errorMessage(e);
@@ -1252,7 +1299,14 @@ onBeforeUnmount(() => {
         </button>
       </template>
     </div>
-    <p v-if="error" class="error-box" role="alert">
+    <div v-if="draftConflict" class="error-box" role="alert">
+      <strong>刊登草稿有冲突</strong>
+      <p>{{ draftConflict }}</p>
+      <p>{{ dirty ? '本页修改尚未保存，已暂停自动保存。请先保留需要的内容，再读取服务器版本。' : '已暂停自动刷新，请读取服务器版本。' }}</p>
+      <p v-if="error && error !== draftConflict">{{ error }}</p>
+      <button class="btn small" :disabled="busy || saving" @click="recoverDraft">读取服务器版本</button>
+    </div>
+    <p v-else-if="error" class="error-box" role="alert">
       {{ error }} <button v-if="dirty" class="btn small" @click="run(save)">重试保存</button>
     </p>
     <p v-if="message" class="notice notice-space" role="status">{{ message }}</p>

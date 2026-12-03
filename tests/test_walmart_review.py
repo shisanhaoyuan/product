@@ -1,6 +1,7 @@
 # 以单个 SKU 的失败、重试与部分提交推进审核队列，检验尚未提交的行与结果未知的行仍可区分。
 """Queue is a read projection; polling cannot submit feeds or change inventory."""
 import json
+import time
 import pytest
 from fastapi.testclient import TestClient
 from catalog.app import create_app
@@ -281,6 +282,45 @@ def test_retry_only_selected_failed_sku_and_reject_stale_action(publishing):
     stale = submission(checked, skus=[sku], retry_attempt_id=original['id'])
     assert c.post(base + '/submit', json=stale).status_code == 409
     assert len(remote.posts) == 2
+
+
+def test_retry_only_conflicts_with_active_poll_for_selected_sku(publishing):
+    """同店另一条回执同步时允许重试，覆盖目标 SKU 的同步仍保护刊登和店铺绑定。"""
+    client, catalog, _, _, _, base, remote = publishing
+    original = send(publishing, ready(publishing))
+    first, second = original['skus']
+    outcome(catalog, original['id'], 'failed')
+
+    def retry_payload(sku):
+        revision = client.get(base).json()['revision']
+        response = client.post(base + '/validate', json={'revision': revision, 'skus': [sku]})
+        assert response.status_code == 200, response.text
+        return submission(response.json(), skus=[sku], retry_attempt_id=original['id'])
+
+    first_retry = client.post(base + '/submit', json=retry_payload(first))
+    assert first_retry.status_code == 200, first_retry.text
+    payload = retry_payload(second)
+    now = int(time.time())
+    with catalog.connect() as db:
+        for aid in (original['id'], first_retry.json()['id']):
+            db.execute('INSERT INTO walmart_listing_polls VALUES(?,?,?)', (aid, 'test-poll', now))
+
+    blocked = client.post(base + '/submit', json=payload)
+    assert blocked.status_code == 409 and second in blocked.json()['detail']
+    assert len(remote.posts) == 2
+    store_id = original['store_id']
+    unbind = client.post(f'/api/walmart/accounts/{store_id}/unbind', json={'revision': 1})
+    assert unbind.status_code == 409 and '同步' in unbind.json()['detail']
+
+    # 原始的多 SKU 回执已超时，第一件商品的新回执仍在同步。
+    with catalog.connect() as db:
+        db.execute('UPDATE walmart_listing_polls SET started_at=? WHERE attempt_id=?',
+                   (now - 181, original['id']))
+    submitted = client.post(base + '/submit', json=payload)
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()['skus'] == [second] and len(remote.posts) == 3
+    assert client.post(base + '/submit', json=payload).json()['id'] == submitted.json()['id']
+    assert len(remote.posts) == 3
 
 
 # 同一回执同时含可重试的系统故障与可修正的资料错误时，后者继续逐字段阻止提交。
