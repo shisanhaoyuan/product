@@ -1,15 +1,17 @@
 <script setup lang="ts">
+// 按平台提交尝试展示审核队列，轮询进度与商品最终发布状态分别显示，便于跟进失败原因。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { reviewApi, type ReviewPage, type ReviewRow } from '../api/review';
 import { publishingApi } from '../api/publishing';
-import { useAuth } from '../composables/useAuth';
 import { ApiError } from '../api/client';
+import { useAuth } from '../composables/useAuth';
 import { errorMessage } from '../utils/display';
 import FilterSelect from '../components/FilterSelect.vue';
 import AppIcon from '../components/AppIcon.vue';
 import ProductImage from '../components/ProductImage.vue';
 import WalmartResultReasons from '../components/WalmartResultReasons.vue';
 const { auth } = useAuth();
+// 仅允许具备权限的用户刷新远端状态。
 const canPoll = computed(() => !auth.enabled || auth.user?.role === 'admin');
 const canEdit = computed(() => canPoll.value || auth.user?.role === 'editor');
 const data = ref<ReviewPage>();
@@ -29,8 +31,6 @@ const retryDialog = ref<HTMLDialogElement>();
 const retryTarget = ref<ReviewRow>();
 const retryStage = ref('');
 const retryError = ref('');
-// 后台轮询可能使弹窗里的旧记录失效，以当前列表中的同一条提交为准。
-const retryAvailable = computed(() => data.value?.items.some(
 const batchRetrying = ref(false);
 const retryTotal = ref(0);
 type RetryOutcome = { state: 'accepted' | 'failed' | 'unknown'; detail: string };
@@ -48,6 +48,8 @@ const loadedParams = ref('');
 // 搜索防抖及翻页期间仍可能显示上一页数据，只有筛选条件一致时才允许批量操作。
 const retryRows = computed(() => loadedParams.value === listParams.value && !error.value
   ? data.value?.items.filter(row => row.is_latest && row.can_retry) || [] : []);
+// 后台轮询可能使弹窗里的旧记录失效，以当前列表中的同一条提交为准。
+const retryAvailable = computed(() => data.value?.items.some(
   row => row.attempt_id === retryTarget.value?.attempt_id &&
     row.platform_sku === retryTarget.value?.platform_sku && row.can_retry,
 ));
@@ -68,10 +70,13 @@ const pollingLabels: Record<string, string> = {
   complete: '后台任务已结束',
   repair_pending: '正在准备修复草稿',
 };
+// 汇总各审核状态的记录数。
 const totalCount = computed(() =>
-  Object.values(data.value?.counts || {}).reduce((a, b) => a + b, 0),
+  Object.values(data.value?.counts || {}).reduce(/* 累计各状态下的审核条数。 */ (a, b) => a + b, 0),
 );
+/** 格式化提交或查询时间，供审核列表显示。 */
 const date = (v: string) => (v ? new Date(v).toLocaleString('zh-CN') : '—');
+/** 按平台处理状态选用对应的提示样式。 */
 const tone = (v: string) =>
   v === 'published'
     ? 'success'
@@ -84,6 +89,7 @@ let controller: AbortController | undefined,
   timer: ReturnType<typeof setInterval> | undefined,
   searchTimer: ReturnType<typeof setTimeout> | undefined;
 let live = true;
+/** 按筛选条件取得审核队列，静默刷新时保留当前上下文。 */
 async function load(quiet = false) {
   controller?.abort();
   const pending = new AbortController();
@@ -101,23 +107,26 @@ async function load(quiet = false) {
       return;
     }
     data.value = result;
+    loadedParams.value = params;
     const updated = result.items.find(
+      // 按提交尝试和平台 SKU 恢复选中的审核行。
       (r) =>
         r.attempt_id === selected.value?.attempt_id &&
         r.platform_sku === selected.value?.platform_sku,
     );
     if (updated) selected.value = updated;
-    loadedParams.value = params;
   } catch (e) {
     if (live && !pending.signal.aborted) error.value = errorMessage(e);
   } finally {
     if (live && !pending.signal.aborted) loading.value = false;
   }
 }
+/** 切换审核列表页码并重新加载。 */
 function changePage(offset: number) {
   page.value += offset;
   void load();
 }
+/** 按行的店铺、批次和 SKU 打开对应资料或结果。 */
 async function open(row: ReviewRow) {
   selected.value = row;
   await nextTick();
@@ -155,15 +164,6 @@ async function retryRow(target: ReviewRow): Promise<RetryOutcome> {
     const state = attempt.state === 'rejected' ? 'failed' : attempt.feed_id ? 'accepted' : 'unknown';
     const detail = (attempt.message || labels[attempt.state] || '请查看最新审核记录')
       + (attempt.feed_id ? ' · Feed ID：' + attempt.feed_id : '');
-    retryDialog.value?.close();
-  } catch (e) {
-    retryError.value = errorMessage(e);
-  } finally {
-    if (live) await load(true);
-    retryStage.value = '';
-  }
-}
-
     return { state, detail };
   } catch (e) {
     if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408) throw e;
@@ -180,15 +180,15 @@ async function retrySubmission() {
   try {
     const result = await retryRow(target);
     message.value = target.platform_sku + '：' + result.detail;
-async function poll(rows: ReviewRow[]) {
-  if (busy.value || batchRetrying.value) return;
-  const ids = [...new Set(rows.filter(/* 仅允许查询标有可刷新的平台记录。 */ (r) => r.can_refresh).map(/* 从可刷新记录提取提交尝试 ID。 */ (r) => r.attempt_id))];
-  if (!ids.length) return;
-  busy.value = true;
-  pollError.value = '';
-  message.value = '';
-  let done = 0;
-  const failures: string[] = [];
+    retryDialog.value?.close();
+  } catch (e) {
+    retryError.value = errorMessage(e);
+  } finally {
+    if (live) await load(true);
+    retryStage.value = '';
+  }
+}
+
 /** 固定点击时的目标并串行重试，避免同一批草稿的逐件校验互相覆盖。 */
 async function retryPage() {
   if (!canPoll.value || busy.value || loading.value || batchRetrying.value || retryStage.value) return;
@@ -219,6 +219,15 @@ async function retryPage() {
 // 同一 feed 可覆盖多件商品。
 // 刷新前按提交尝试归并，避免每一行都重复请求平台。
 /** 按实际提交尝试归并选中行并查询平台结果，记录每次成功或失败。 */
+async function poll(rows: ReviewRow[]) {
+  if (busy.value || batchRetrying.value) return;
+  const ids = [...new Set(rows.filter(/* 仅允许查询标有可刷新的平台记录。 */ (r) => r.can_refresh).map(/* 从可刷新记录提取提交尝试 ID。 */ (r) => r.attempt_id))];
+  if (!ids.length) return;
+  busy.value = true;
+  pollError.value = '';
+  message.value = '';
+  let done = 0;
+  const failures: string[] = [];
   for (const id of ids) {
     if (!live) break;
     try {
@@ -238,7 +247,7 @@ async function retryPage() {
           };
       }
     } catch (e) {
-      const row = rows.find((r) => r.attempt_id === id)!;
+      const row = rows.find(/* 按尝试 ID 查找本次实际查询目标。 */ (r) => r.attempt_id === id)!;
       failures.push(`${row.store_name} / ${row.feed_id}：${errorMessage(e)}`);
     }
   }
@@ -249,23 +258,25 @@ async function retryPage() {
     busy.value = false;
   }
 }
-watch([storeId, status, history], () => {
+watch([storeId, status, history], /* 店铺或状态变化后回到首页。 */ () => {
   page.value = 1;
   void load();
 });
-watch(query, () => {
+watch(query, /* 搜索连续输入期间仅保留最后一次请求。 */ () => {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => {
+  searchTimer = setTimeout(/* 搜索稳定后从首页加载。 */ () => {
     page.value = 1;
     void load();
   }, 300);
 });
+// 首次加载审核列表后启动周期刷新。
 onMounted(() => {
   void load();
   timer = setInterval(/* 仅页面可见且无其他操作时静默刷新。 */ () => {
     if (!document.hidden && !busy.value && !batchRetrying.value && !retryStage.value && !loading.value) void load(true);
   }, 15000);
 });
+// 关闭时取消在途请求并清理刷新和搜索定时器。
 onBeforeUnmount(() => {
   live = false;
   controller?.abort();
@@ -305,7 +316,7 @@ onBeforeUnmount(() => {
         label="审核店铺"
         :options="[
           { value: '', label: '全部店铺' },
-          ...(data?.stores || []).map((s) => ({ value: String(s.id), label: s.name })),
+          ...(data?.stores || []).map(/* 仅提供审核队列实际包含的店铺。 */ (s) => ({ value: String(s.id), label: s.name })),
         ]"
       />
       <FilterSelect
@@ -313,7 +324,7 @@ onBeforeUnmount(() => {
         label="审核状态"
         :options="[
           { value: '', label: '全部状态' },
-          ...Object.entries(labels).map(([value, label]) => ({ value, label })),
+          ...Object.entries(labels).map(/* 将平台状态映射为可选择的筛选项。 */ ([value, label]) => ({ value, label })),
         ]"
       />
       <input
@@ -341,6 +352,9 @@ onBeforeUnmount(() => {
         >
           {{ busy ? '正在查询平台…' : '查询本页平台进度' }}
         </button>
+        <button v-if="canPoll" class="btn small" :disabled="busy || loading || batchRetrying || !!retryStage || !retryRows.length"
+          @click="retryPage"><AppIcon name="RotateCcw" />
+          {{ batchRetrying ? '正在重试' : '一键重试本页' }}（{{ batchRetrying ? retryTotal : retryRows.length }}）</button>
       </div>
     </div>
     <p class="review-note">
@@ -348,20 +362,6 @@ onBeforeUnmount(() => {
       仅表示平台接收，只有“已发布”代表发布成功。
     </p>
     <p v-if="message" class="notice" role="status">{{ message }}</p>
-    <p v-if="error || pollError" class="error-box review-error" role="alert">
-      {{ [error, pollError].filter(Boolean).join('\n') }}
-    </p>
-    <div v-if="loading && !data" class="loading">正在加载提交记录…</div>
-        <button v-if="canPoll" class="btn small" :disabled="busy || loading || batchRetrying || !!retryStage || !retryRows.length"
-          @click="retryPage"><AppIcon name="RotateCcw" />
-          {{ batchRetrying ? '正在重试' : '一键重试本页' }}（{{ batchRetrying ? retryTotal : retryRows.length }}）</button>
-    <div class="review-table-wrap" :aria-busy="loading">
-      <table class="review-table">
-        <thead>
-          <tr>
-            <th>商品 / SKU</th>
-            <th>目标店铺</th>
-            <th>审核进度</th>
     <p v-if="batchRetrying" class="notice" role="status">
       已处理 {{ retryResults.length }} / {{ retryTotal }} 件 · {{ retryStage || '正在刷新审核记录' }}
     </p>
@@ -372,6 +372,17 @@ onBeforeUnmount(() => {
         {{ { accepted: '已接收', failed: '失败', unknown: '待确认' }[item.state] }} · {{ item.detail }}
       </li></ul>
     </details>
+    <p v-if="error || pollError" class="error-box review-error" role="alert">
+      {{ [error, pollError].filter(Boolean).join('\n') }}
+    </p>
+    <div v-if="loading && !data" class="loading">正在加载提交记录…</div>
+    <div class="review-table-wrap" :aria-busy="loading">
+      <table class="review-table">
+        <thead>
+          <tr>
+            <th>商品 / SKU</th>
+            <th>目标店铺</th>
+            <th>审核进度</th>
             <th>提交与更新时间</th>
             <th>操作</th>
           </tr>
@@ -677,6 +688,10 @@ onBeforeUnmount(() => {
   background: #f6f8fb;
   border-block: 1px solid #e5eaf0;
 }
+.retry-report { padding: 12px 20px; font-size: 14px; }
+.retry-report summary { cursor: pointer; }
+.retry-report li { margin-top: 6px; white-space: pre-line; overflow-wrap: anywhere; }
+.review-actions .actions { flex-wrap: wrap; }
 .review-table-wrap {
   overflow: auto;
 }
@@ -688,10 +703,6 @@ onBeforeUnmount(() => {
 .review-table th {
   background: #fafbfd;
   font-size: 13px;
-.retry-report { padding: 12px 20px; font-size: 14px; }
-.retry-report summary { cursor: pointer; }
-.retry-report li { margin-top: 6px; white-space: pre-line; overflow-wrap: anywhere; }
-.review-actions .actions { flex-wrap: wrap; }
   color: #6a7c91;
   padding: 14px 18px;
   white-space: nowrap;
