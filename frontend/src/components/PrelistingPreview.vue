@@ -7,6 +7,12 @@ import ProductImage from './ProductImage.vue';
 import ListingProductDetails from './ListingProductDetails.vue';
 import { ref } from 'vue';
 const detailId = ref('');
+const openItems = ref(new Set<string>());
+/** 展开单个商品时才创建其变体、文案和图片节点。 */
+function toggleItem(id: string, event: Event) {
+  if ((event.currentTarget as HTMLDetailsElement).open) openItems.value.add(id);
+  else openItems.value.delete(id);
+}
 import AttributeValue from './AttributeValue.vue';
 const props = defineProps<{ preview: PrelistingPreview }>();
 function money(value: string | number | null | undefined) {
@@ -40,7 +46,7 @@ function money(value: string | number | null | undefined) {
   <p v-if="!preview.can_create" class="error-box">
     存在重复商品编号（ASIN / 供应商 SKU），或该店铺已有未取消批次，请调整选择。
   </p>
-  <details v-for="item in preview.items" :key="item.listing_id" class="plan-item">
+  <details v-for="item in preview.items" :key="item.listing_id" class="plan-item" @toggle="toggleItem(item.listing_id, $event)">
     <summary>
       <StatusBadge :type="item.status === 'ready' ? 'good' : 'warn'">{{
         item.status === 'ready' ? '预检查通过' : '待复核'
@@ -53,7 +59,7 @@ function money(value: string | number | null | undefined) {
         }}{{ item.title }}</span
       >
     </summary>
-    <div class="plan-item-body">
+    <div v-if="openItems.has(item.listing_id)" class="plan-item-body">
       <p class="subtitle">
         来源店铺 {{ item.source_store }} · 模板 {{ item.template }} · 历史记录 {{ item.observed_at
         }}<template v-if="!item.reuse_template"> · 建议 MSRP {{ money(item.msrp) }}</template>

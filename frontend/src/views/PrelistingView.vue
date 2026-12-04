@@ -244,6 +244,7 @@ const needsMixedSku = computed(
   () => batch.value?.status === 'draft' && batch.value.preview.sku_rule === 'my_store_random6_v1',
 );
 let controller: AbortController | undefined;
+const previewOpen = ref(false);
 const pageProgress = ref<Record<string, BatchSkuProgress>>();
 const progressUnavailable = ref(false);
 let progressTimer: ReturnType<typeof setTimeout> | undefined;
@@ -276,6 +277,7 @@ async function load() {
   controller = current;
   loading.value = true;
   error.value = '';
+  previewOpen.value = false;
   batch.value = undefined;
   message.value = '';
   selected.value = [];
@@ -473,9 +475,9 @@ onBeforeUnmount(() => {
         :key="batch.id"
         :bid="batch.id"
       />
-      <details class="listing-original-preview">
+      <details class="listing-original-preview" @toggle="previewOpen = ($event.currentTarget as HTMLDetailsElement).open">
         <summary>查看创建批次时的来源预览</summary>
-        <PrelistingPreview :preview="batch.preview" />
+        <PrelistingPreview v-if="previewOpen" :preview="batch.preview" />
       </details>
       <div v-if="canEdit && !batch.deleted_at" class="plan-footer">
         <button class="btn" :disabled="busy || bulkRunning" @click="confirmBulk([batch.id])">

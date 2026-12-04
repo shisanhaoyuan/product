@@ -247,9 +247,10 @@ def revision_check(doc, revision):
 # 汇总本批各平台 SKU 最近一次提交结果。
 def latest_results(db, bid):
     result = {}
-    for attempt in db.execute('SELECT * FROM walmart_listing_attempts WHERE batch_id=? ORDER BY created_at,id', (bid,)):
+    for attempt in db.execute('SELECT id,rows_json,results_json FROM walmart_listing_attempts WHERE batch_id=? ORDER BY created_at,id', (bid,)):
+        outcomes=json.loads(attempt['results_json'])
         for row in json.loads(attempt['rows_json']):
-            result[row['platform_sku']] = normalize_saved_result(json.loads(attempt['results_json']).get(row['platform_sku'],
+            result[row['platform_sku']] = normalize_saved_result(outcomes.get(row['platform_sku'],
                 dict(status='unknown', message='提交结果未确认，请查询原批次', errors=[]))) | {'attempt_id': attempt['id']}
     return result
 
@@ -298,16 +299,18 @@ def public_document(db, bid):
     from .listing_prerequisites import validation_current
     validation['current']=validation_current(db,dict(row),account,validation)
     validation={k:v for k,v in validation.items() if k not in ('payloads','schema_digests','feed_headers')}
+    rows=json.loads(row['rows_json'])
     if account:
-        for pt in {r['product_type'] for r in json.loads(row['rows_json']) if r['product_type']}:
+        from .listing_generation import required_keys
+        for pt in {r['product_type'] for r in rows if r['product_type']}:
             schema=cache_value(db,account,'spec',row['version'],pt)
             if schema:
                 cached_specs[pt]=dict(sections=sections(schema,pt),digest=fingerprint(schema),labels=LABELS)
-                from .listing_generation import required_keys
-                for entry in json.loads(row['rows_json']):
-                    if entry['product_type']==pt:
-                        requirements[entry['platform_sku']]={section:sorted(required_keys(shape,entry.get(section,{})))
-                            for section,shape in sections(schema,pt).items() if section in ('visible','orderable')}
+        for entry in rows:
+            cached=cached_specs.get(entry['product_type'])
+            if cached:
+                requirements[entry['platform_sku']]={section:sorted(required_keys(shape,entry.get(section,{})))
+                    for section,shape in cached['sections'].items() if section in ('visible','orderable')}
     basis = json.loads(row['basis_json'])
     # Older documents lack this hint. Resolve only their own source listing;
     # the browser still checks against the current store's actual taxonomy.
@@ -320,16 +323,23 @@ def public_document(db, bid):
             item.setdefault('category', category(data))
             item['category_hints'] = source_category_hints(data)
     attempts=[]
-    for a in db.execute('SELECT * FROM walmart_listing_attempts WHERE batch_id=? ORDER BY created_at DESC,id DESC',(bid,)):
+    latest={}
+    for a in db.execute("""SELECT a.id,a.store_id,a.partner_id,a.binding_revision,a.document_revision,
+        a.state,a.feed_id,a.message,a.created_at,a.updated_at,a.rows_json,a.results_json,
+        t.state AS polling_state,t.next_at,t.tries,t.last_error
+        FROM walmart_listing_attempts a LEFT JOIN listing_result_tasks t ON t.attempt_id=a.id
+        WHERE a.batch_id=? ORDER BY a.created_at DESC,a.id DESC""",(bid,)):
         public=public_attempt(a)
-        task=db.execute('SELECT state,next_at,tries,last_error FROM listing_result_tasks WHERE attempt_id=?',(a['id'],)).fetchone()
-        public['polling']=dict(task) if task else None
+        public['polling']=(dict(state=a['polling_state'],next_at=a['next_at'],tries=a['tries'],last_error=a['last_error'])
+                           if a['polling_state'] else None)
         attempts.append(public)
+        for sku in public['skus']:
+            if sku not in latest:
+                outcome=public['results'].get(sku,dict(status='unknown',message='提交结果未确认，请查询原批次',errors=[]))
+                latest[sku]=outcome | {'attempt_id':a['id']}
     pool=dict(db.execute("SELECT count(*) AS total,COALESCE(sum(CASE WHEN source_sku='' AND (brand='' OR brand=?) THEN 1 ELSE 0 END),0) AS available FROM listing_real_identifiers",(p['brand'],)).fetchone())
     from .listing_price_review import reviews
     from .listing_variants import synchronize
-    rows = json.loads(row['rows_json'])
-    latest = latest_results(db, bid)
     groups=synchronize(db,rows,basis,row['version'],latest)
     if validation['current']:
         validation['missing_stock_count'] = len(missing_stock_rows(rows, validation, latest))

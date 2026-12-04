@@ -263,10 +263,10 @@ let saveTimer: ReturnType<typeof setTimeout> | undefined, saveFlight: Promise<vo
 let live = true;
 let sourceCollection: AbortController | undefined;
 /** 序列化编辑状态用于比较是否有待保存变更。 */
-const serialized = () =>
-  doc.value ? JSON.stringify({ version: doc.value.version, rows: doc.value.rows }) : '';
+const serialized = computed(() =>
+  doc.value ? JSON.stringify({ version: doc.value.version, rows: doc.value.rows }) : '');
 // 判断草稿是否有未保存编辑。
-const dirty = computed(() => !!doc.value && serialized() !== saved.value);
+const dirty = computed(() => !!doc.value && serialized.value !== saved.value);
 // 用平台 SKU 选取当前草稿行。
 const current = computed(() => doc.value?.rows.find(/* 按活动平台 SKU 取得编辑行。 */ (r) => r.platform_sku === activeSku.value));
 // 建立来源商品及变体身份的 ASIN 对照。
@@ -715,13 +715,15 @@ const eligible = computed(
       return !s || ['failed', 'rejected', 'unpublished'].includes(s);
     }) || [],
 );
+const eligibleSkus = computed(() => new Set(eligible.value.map(row => row.platform_sku)));
 // 从勾选中保留仍有资格复核的 SKU。
-const reviewSkus = computed(() => reviewSelection.value.filter(/* 从勾选中剔除当前不再可审核的 SKU。 */ sku => eligible.value.some(/* 核对该 SKU 仍属于可审核集合。 */ r => r.platform_sku === sku)));
+const reviewSkus = computed(() => reviewSelection.value.filter(/* 从勾选中剔除当前不再可审核的 SKU。 */ sku => eligibleSkus.value.has(sku)));
+const reviewSkuSet = computed(() => new Set(reviewSkus.value));
 // 取当前可见且可复核的 SKU。
-const visibleReviewSkus = computed(() => rowsToShow.value.filter(/* 仅保留当前可见且可审核的草稿行。 */ r => eligible.value.some(/* 按精确平台 SKU 对照审核资格。 */ e => e.platform_sku === r.platform_sku)).map(/* 提取当前页可审核的平台 SKU。 */ r => r.platform_sku));
+const visibleReviewSkus = computed(() => rowsToShow.value.filter(/* 仅保留当前可见且可审核的草稿行。 */ r => eligibleSkus.value.has(r.platform_sku)).map(/* 提取当前页可审核的平台 SKU。 */ r => r.platform_sku));
 /** 更新本次准备校验的 SKU 选择。 */
 function selectReview(skus: string[], event: Event) {
-  const allowed = skus.filter(/* 只联动具备审核资格的成员。 */ sku => eligible.value.some(/* 用平台 SKU 对应到可审核行。 */ r => r.platform_sku === sku));
+  const allowed = skus.filter(/* 只联动具备审核资格的成员。 */ sku => eligibleSkus.value.has(sku));
   reviewSelection.value = (event.target as HTMLInputElement).checked
     ? [...new Set([...reviewSkus.value, ...allowed])]
     : reviewSkus.value.filter(/* 取消勾选时仅移除本次操作涉及的行。 */ sku => !allowed.includes(sku));
@@ -758,6 +760,36 @@ const rowsToShow = computed(() =>
 );
 // 把可见行归回各自来源父商品。
 const productGroups = computed(() => listingProductGroups(doc.value?.rows || [], rowsToShow.value));
+// 每页仅挂载当前的卡片和结果行；筛选、整组勾选仍使用完整集合。
+const pageSize = 50;
+const skuPage = ref(1);
+const resultPage = ref(1);
+const skuPages = computed(() => Math.max(1, Math.ceil(rowsToShow.value.length / pageSize)));
+const resultPages = computed(() => Math.max(1, Math.ceil((doc.value?.rows.length || 0) / pageSize)));
+const visibleGroups = computed(() => {
+  const start = (skuPage.value - 1) * pageSize;
+  let offset = 0;
+  return productGroups.value.flatMap(group => {
+    const from = offset;
+    offset += group.rows.length;
+    if (offset <= start || from >= start + pageSize) return [];
+    return [{ ...group, pageRows: group.rows.slice(Math.max(0, start - from), start + pageSize - from) }];
+  });
+});
+const resultRows = computed(() => doc.value?.rows.slice((resultPage.value - 1) * pageSize, resultPage.value * pageSize) || []);
+watch(statusFilter, () => { skuPage.value = 1; });
+watch(skuPages, pages => { skuPage.value = Math.min(skuPage.value, pages); });
+watch(resultPages, pages => { resultPage.value = Math.min(resultPage.value, pages); });
+watch(activeSku, sku => {
+  let offset = 0;
+  for (const group of productGroups.value) {
+    const index = group.rows.findIndex(row => row.platform_sku === sku);
+    if (index >= 0) { skuPage.value = Math.floor((offset + index) / pageSize) + 1; break; }
+    offset += group.rows.length;
+  }
+  const resultIndex = doc.value?.rows.findIndex(row => row.platform_sku === sku) ?? -1;
+  if (resultIndex >= 0) resultPage.value = Math.floor(resultIndex / pageSize) + 1;
+});
 // 按来源商品 ID 去重计数。
 const productCount = computed(() => new Set(doc.value?.rows.map(/* 按来源父商品 ID 进行去重。 */ (row) => row.listing_id)).size);
 const collapsedProducts = ref<string[]>([]);
@@ -895,7 +927,7 @@ async function save() {
     try {
       const value = await publishingApi.save(props.bid, input);
       if (!live || !doc.value) return;
-      if (serialized() === before) install(value);
+      if (serialized.value === before) install(value);
       else {
         const localRows = doc.value.rows,
           localVersion = doc.value.version;
@@ -925,7 +957,7 @@ function queueSave() {
       });
     }, 1000);
 }
-watch(/* 监听可持久化草稿内容发生的实际变化。 */ () => serialized(), queueSave);
+watch(/* 监听可持久化草稿内容发生的实际变化。 */ () => serialized.value, queueSave);
 /** 按当前行与字段路径筛出对应校验错误。 */
 function fieldIssues(key: string, section = 'Visible') {
   return issues.value
@@ -1202,7 +1234,10 @@ onMounted(async () => {
       doc.value?.rows.some(/* 核实路由指定的 SKU 确实属于当前草稿。 */ (r) => r.platform_sku === route.query.sku)
     ) {
       activeSku.value = route.query.sku;
-      if (route.query.view === 'results') tab.value = 'results';
+      if (route.query.view === 'results') {
+        await nextTick();
+        tab.value = 'results';
+      }
     }
     await pollGeneration();
     if (doc.value && canEdit.value) {
@@ -1585,17 +1620,22 @@ onBeforeUnmount(() => {
             <option value="failed">处理异常</option>
           </select>
           <label class="listing-review-selection"><input type="checkbox" aria-label="全选当前筛选商品进行校验"
-            :checked="visibleReviewSkus.length > 0 && visibleReviewSkus.every(/* 可见范围非空且全部可复核项已选中时显示全选。 */ s => reviewSkus.includes(s))"
-            :indeterminate="visibleReviewSkus.some(/* 可见范围内既有已选又有未选项时显示半选。 */ s => reviewSkus.includes(s)) && !visibleReviewSkus.every(s => reviewSkus.includes(s))"
+            :checked="visibleReviewSkus.length > 0 && visibleReviewSkus.every(/* 可见范围非空且全部可复核项已选中时显示全选。 */ s => reviewSkuSet.has(s))"
+            :indeterminate="visibleReviewSkus.some(/* 可见范围内既有已选又有未选项时显示半选。 */ s => reviewSkuSet.has(s)) && !visibleReviewSkus.every(s => reviewSkuSet.has(s))"
             :disabled="busy || generating || !canEdit || !visibleReviewSkus.length" @change="selectReview(visibleReviewSkus, $event)" />
             全选当前筛选 · 待校验已选 {{ reviewSkus.length }} 个
           </label>
           <p class="listing-group-hint">同一框内为同一商品的子变体；不同商品独立分组提交。</p>
-          <section v-for="group in productGroups" :key="group.listingId" class="listing-product-group">
+          <nav v-if="skuPages > 1" class="actions" aria-label="商品分组分页">
+              <button type="button" class="btn small" :disabled="skuPage <= 1" @click="skuPage--">上一页</button>
+              <span>{{ skuPage }} / {{ skuPages }}</span>
+              <button type="button" class="btn small" :disabled="skuPage >= skuPages" @click="skuPage++">下一页</button>
+            </nav>
+          <section v-for="group in visibleGroups" :key="group.listingId" class="listing-product-group">
             <label class="listing-review-selection"><input type="checkbox" :aria-label="'选择商品 ' + group.index + ' 进行校验'"
-              :checked="group.rows.some(/* 只要求本家族中具备复核资格的成员全部勾选。 */ r => reviewSkus.includes(r.platform_sku)) && group.rows.filter(r => eligible.some(e => e.platform_sku === r.platform_sku)).every(r => reviewSkus.includes(r.platform_sku))"
-              :indeterminate="group.rows.some(/* 当前组仍有可复核而未勾选的成员时显示半选。 */ r => reviewSkus.includes(r.platform_sku)) && group.rows.some(r => eligible.some(e => e.platform_sku === r.platform_sku) && !reviewSkus.includes(r.platform_sku))"
-              :disabled="busy || generating || !canEdit || !group.rows.some(/* 组内没有可审核的 SKU 时禁用组勾选。 */ r => eligible.some(e => e.platform_sku === r.platform_sku))"
+              :checked="group.rows.some(/* 只要求本家族中具备复核资格的成员全部勾选。 */ r => reviewSkuSet.has(r.platform_sku)) && group.rows.filter(r => eligibleSkus.has(r.platform_sku)).every(r => reviewSkuSet.has(r.platform_sku))"
+              :indeterminate="group.rows.some(/* 当前组仍有可复核而未勾选的成员时显示半选。 */ r => reviewSkuSet.has(r.platform_sku)) && group.rows.some(r => eligibleSkus.has(r.platform_sku) && !reviewSkuSet.has(r.platform_sku))"
+              :disabled="busy || generating || !canEdit || !group.rows.some(/* 组内没有可审核的 SKU 时禁用组勾选。 */ r => eligibleSkus.has(r.platform_sku))"
               @change="selectReview(group.rows.map(/* 按组内平台 SKU 应用本次选择。 */ r => r.platform_sku), $event)" />选择本组校验</label>
             <button
               type="button"
@@ -1607,9 +1647,9 @@ onBeforeUnmount(() => {
               <span>{{ group.total > 1 ? `${group.total} 个子变体` : '单规格商品' }} · {{ collapsedProducts.includes(group.listingId) ? '展开' : '收起' }}</span>
             </button>
             <p v-if="group.rows.length !== group.total" class="listing-group-hint">当前筛选显示 {{ group.rows.length }} / {{ group.total }} 个 SKU</p>
-            <div v-show="!collapsedProducts.includes(group.listingId)">
+            <div v-if="!collapsedProducts.includes(group.listingId)">
           <div
-            v-for="row in group.rows"
+            v-for="row in group.pageRows"
             :key="row.platform_sku"
             class="listing-sku-card"
             :class="{ active: row.platform_sku === activeSku }"
@@ -1617,10 +1657,10 @@ onBeforeUnmount(() => {
           >
             <label class="listing-review-selection" @click.stop><input type="checkbox"
               :aria-label="'选择校验 ' + identityLabel(row)"
-              :checked="reviewSkus.includes(row.platform_sku)"
-              :disabled="busy || generating || !canEdit || !eligible.some(/* 处理中或无权限参与复核的行禁选。 */ r => r.platform_sku === row.platform_sku)"
+              :checked="reviewSkuSet.has(row.platform_sku)"
+              :disabled="busy || generating || !canEdit || !eligibleSkus.has(row.platform_sku)"
               @change="selectReview([row.platform_sku], $event)" />
-              {{ eligible.some(/* 按当前行是否可复核展示提示文字。 */ r => r.platform_sku === row.platform_sku) ? '选择校验' : '处理中或已提交' }}
+              {{ eligibleSkus.has(row.platform_sku) ? '选择校验' : '处理中或已提交' }}
             </label>
             <button
               type="button"
@@ -1650,7 +1690,7 @@ onBeforeUnmount(() => {
                   >{{
                     doc.results[row.platform_sku]
                       ? (statusLabels[doc.results[row.platform_sku].status] || '待确认') +
-                        (filledPendingSkus.has(row.platform_sku) ? ' · 填写完整待校验' : eligible.some(/* 只显示当前版本中属于该 SKU 的实际校验结果。 */ r => r.platform_sku === row.platform_sku) && validationCurrent && doc.validation.rows?.[row.platform_sku] && !doc.validation.rows[row.platform_sku].diagnostic_only
+                        (filledPendingSkus.has(row.platform_sku) ? ' · 填写完整待校验' : eligibleSkus.has(row.platform_sku) && validationCurrent && doc.validation.rows?.[row.platform_sku] && !doc.validation.rows[row.platform_sku].diagnostic_only
                           ? (doc.validation.rows[row.platform_sku].valid ? ' · 本次校验通过' : ' · 本次校验未通过') : '')
                       : filledPendingSkus.has(row.platform_sku) ? '填写完整待校验'
                       : doc.validation.rows?.[row.platform_sku]?.valid === false
@@ -2295,7 +2335,7 @@ onBeforeUnmount(() => {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="row in doc.rows" :key="row.platform_sku">
+                <tr v-for="row in resultRows" :key="row.platform_sku">
                   <td>
                     <template v-if="asins[row.platform_sku]">ASIN {{ asins[row.platform_sku] }}<br /></template><strong>{{ row.platform_sku }}</strong>
                   </td>
@@ -2336,6 +2376,11 @@ onBeforeUnmount(() => {
                 </tr>
               </tbody>
             </table>
+            <nav v-if="resultPages > 1" class="actions" aria-label="处理结果分页">
+              <button type="button" class="btn small" :disabled="resultPage <= 1" @click="resultPage--">上一页</button>
+              <span>{{ resultPage }} / {{ resultPages }}</span>
+              <button type="button" class="btn small" :disabled="resultPage >= resultPages" @click="resultPage++">下一页</button>
+            </nav>
             <article v-for="a in doc.attempts" :key="a.id" class="listing-attempt">
               <div>
                 <strong>{{ a.feed_id ? '沃尔玛批次 ' + a.feed_id : '待确认提交 ' + a.id }}</strong>

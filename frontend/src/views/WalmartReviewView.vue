@@ -120,7 +120,10 @@ async function load(quiet = false) {
   } catch (e) {
     if (live && !pending.signal.aborted) error.value = errorMessage(e);
   } finally {
-    if (live && !pending.signal.aborted) loading.value = false;
+    if (controller === pending) {
+      controller = undefined;
+      if (live) loading.value = false;
+    }
   }
 }
 /** 切换审核列表页码并重新加载。 */
@@ -275,7 +278,7 @@ watch(query, /* 搜索连续输入期间仅保留最后一次请求。 */ () => 
 onMounted(() => {
   void load();
   timer = setInterval(/* 仅页面可见且无其他操作时静默刷新。 */ () => {
-    if (!document.hidden && !busy.value && !batchRetrying.value && !retryStage.value && !loading.value) void load(true);
+    if (!document.hidden && !busy.value && !batchRetrying.value && !retryStage.value && !controller) void load(true);
   }, 15000);
 });
 // 关闭时取消在途请求并清理刷新和搜索定时器。
