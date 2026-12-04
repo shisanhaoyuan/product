@@ -1,0 +1,23 @@
+[Unit]
+Description=Jiwu staging catalog
+After=network.target
+
+[Service]
+User=jiwu_stage
+Group=jiwu_stage
+WorkingDirectory=/opt/jiwu-stage/current
+EnvironmentFile=/etc/jiwu-stage.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/jiwu-stage/current/.venv/bin/python -m catalog serve --host 127.0.0.1 --port 8766
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/www/server/jiwu-stage-data
+InaccessiblePaths=-/www/server/jiwu-data -/etc/jiwu.env -/www/server/jiwu-backups
+
+[Install]
+WantedBy=multi-user.target

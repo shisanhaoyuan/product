@@ -7,6 +7,7 @@ import { productSources, sourceFromPath } from './utils/productSources';
 import { useCatalog } from './composables/useCatalog';
 import { useAuth } from './composables/useAuth';
 import { request } from './api/client';
+const staging = import.meta.env.MODE === 'staging';
 const { auth } = useAuth();
 async function logout() {
   try {
@@ -118,7 +119,7 @@ onErrorCaptured((error) => {
           <button class="btn small" @click="logout">退出</button>
         </template>
         <template v-else
-          ><span class="local-pill"><i></i> {{ auth.enabled ? '团队商品库' : '本机数据库' }}</span
+          ><span class="local-pill"><i></i> {{ staging ? '测试服' : auth.enabled ? '团队商品库' : '本机数据库' }}</span
           ><span class="avatar">集</span></template
         >
       </div>

@@ -1,5 +1,6 @@
 """Server-side sessions and role checks for an explicitly enabled team deployment."""
 import hashlib
+import os
 import re
 import secrets
 import time
@@ -9,7 +10,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from .database import INTEGRITY_ERRORS, write_lock, insert_id
 
-COOKIE = 'catalog_session'
+COOKIE = 'jiwu_stage_session' if os.getenv('CATALOG_ENVIRONMENT') == 'staging' else 'catalog_session'
 ROLES = {'admin', 'editor', 'viewer'}
 SESSION_SECONDS = 12 * 60 * 60
 ITERATIONS = 600_000
