@@ -80,7 +80,7 @@ done
 stage_cli() { runuser -u jiwu_stage -- .venv/bin/python -m catalog --env-file "$settings" "$@"; }
 stage_cli storage-check
 if [[ ! -e $data/.amazon-seeded ]]; then
-    export_script=$(mktemp /run/jiwu-stage-export.XXXXXXXX.py)
+    export_script=$(mktemp /run/jiwu-stage-export.XXXXXXXX)
     trap 'rm -f "$export_script"' EXIT
     install -o root -g jiwu -m 0640 deploy/staging/seed.py "$export_script"
     (cd "$repo" && runuser -u jiwu -- env PYTHONPATH="$repo" .venv/bin/python "$export_script" export /etc/jiwu.env) |
