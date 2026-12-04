@@ -1124,20 +1124,7 @@ async function submit() {
     message.value = '已记录提交请求，请查看沃尔玛逐项处理结果';
   });
 }
-// 一个本地批次可以分多次提交，重试同一 SKU 后以最新提交的回执为准。
-const stockTargets = computed(() => {
-  const currentDoc = doc.value;
-  if (!currentDoc) return [];
-  return currentDoc.attempts.filter(attempt => attempt.feed_id).map(attempt => ({
-    attempt,
-    skus: attempt.skus.filter(sku => {
-      const result = currentDoc.results[sku];
-      return result?.attempt_id === attempt.id && !result.stock_verified &&
-        !['failed', 'rejected'].includes(result.status);
-    }),
-  })).filter(target => target.skus.length);
-});
-const stockSync = ref<{ total: number; done: number; verified: number; pending: number;
+const stockSync = ref<{ total: number; done: number; verified: number; unchanged: number; skipped: number; pending: number; failed: number;
   issues: { label: string; reason: string }[] }>();
 
 /** 将本次平台回执并入当前页面，仅更新该次提交拥有的 SKU，保留编辑中的草稿。 */
@@ -1151,27 +1138,25 @@ function applyReceipt(receipt: Attempt) {
   }
 }
 
-/** 连续处理本批全部待同步 Feed，单个请求失败后继续其余 Feed。 */
+/** 每个本批平台 SKU 都查实时商品和库存；逐项展示结果并允许部分失败。 */
 async function syncBatchStock() {
   await run(async () => {
-    const targets = stockTargets.value;
-    if (!targets.length) return;
-    stockSync.value = { total: targets.length, done: 0, verified: 0, pending: 0, issues: [] };
+    if (dirty.value) await save();
+    const snapshot = doc.value;
+    if (!snapshot?.stock_binding || dirty.value) throw new Error('请先保存库存目标并确认店铺绑定');
+    const skus = [...new Set(snapshot.rows.map(row => row.platform_sku))];
+    stockSync.value = { total: skus.length, done: 0, verified: 0, unchanged: 0, skipped: 0, pending: 0, failed: 0, issues: [] };
     const report = stockSync.value;
-    for (const { attempt, skus } of targets) {
+    for (const sku of skus) {
       if (!live) return;
       try {
-        const receipt = await publishingApi.refresh(props.bid, attempt.id);
-        applyReceipt(receipt);
-        for (const sku of skus) {
-          const row = receipt.results[sku];
-          if (row?.stock_verified) report.verified++;
-          else if (row && ['processing', 'ingested', 'unknown'].includes(row.status) && !row.stock_message)
-            report.pending++;
-          else report.issues.push({ label: sku, reason: row?.stock_message || row?.message || '未返回该 SKU 的库存回执' });
-        }
+        const result = await publishingApi.syncStock(props.bid, snapshot, sku);
+        report[result.status]++;
+        if (result.status === 'pending' || result.status === 'skipped')
+          report.issues.push({ label: sku, reason: result.message });
       } catch (cause) {
-        report.issues.push({ label: 'Feed ' + attempt.feed_id + '（' + skus.length + ' 个 SKU）', reason: errorMessage(cause) });
+        report.failed++;
+        report.issues.push({ label: sku, reason: errorMessage(cause) });
       }
       report.done++;
     }
@@ -1361,8 +1346,8 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <button v-if="doc && canSubmit" type="button" class="btn primary"
-        :disabled="busy || !stockTargets.length" @click="syncBatchStock"
-        :title="stockTargets.length ? '按刊登目标同步本批尚未核验的沃尔玛库存' : '本批暂无可同步的库存'">
+        :disabled="busy || saving || generating || !doc.stock_binding || !doc.rows.length" @click="syncBatchStock"
+        title="逐个核对本批全部 SKU，将沃尔玛实际库存调整到已保存的目标数量">
         一键同步本批次库存
       </button>
       <span v-if="doc" class="listing-save-state">{{
@@ -1371,7 +1356,8 @@ onBeforeUnmount(() => {
     </header>
     <section v-if="!reviewTarget && stockSync" class="notice notice-space" aria-label="批次库存同步结果">
       <p role="status">{{ stockSync.done === stockSync.total ? '本轮库存同步结束' : '正在同步库存' }} · 已处理
-        {{ stockSync.done }} / {{ stockSync.total }} 个 Feed · 已核验 {{ stockSync.verified }} 个 SKU · 等待平台处理 {{ stockSync.pending }} 个 SKU</p>
+        {{ stockSync.done }} / {{ stockSync.total }} 个 SKU · 调整已核验 {{ stockSync.verified }} · 库存已一致 {{ stockSync.unchanged }}
+        · 已跳过 {{ stockSync.skipped }} · 待确认 {{ stockSync.pending }} · 失败 {{ stockSync.failed }}</p>
       <progress aria-label="库存同步进度" style="accent-color: #18834f" :value="stockSync.done" :max="stockSync.total" />
       <details v-if="stockSync.issues.length">
         <summary>查看 {{ stockSync.issues.length }} 条待处理记录</summary>

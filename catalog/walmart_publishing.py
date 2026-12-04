@@ -347,6 +347,7 @@ def public_document(db, bid):
     ca_info=({'version':ca_bundle['version'],'product_types':len(ca_bundle['specs']),
               'source':ca_bundle.get('source',{'kind':'store_import'})} if ca_bundle else None)
     return dict(revision=row['revision'], version=row['version'], rows=rows,
+                stock_binding=dict(partner=account['partner_id'],revision=account['revision']) if account else None,
                 marketplace=market_of(account), currency='CAD' if market_of(account)=='CA' else 'USD',
                 canada_specs_ready=bool(ca_bundle) if market_of(account)=='CA' else True,
                 canada_specification=ca_info,

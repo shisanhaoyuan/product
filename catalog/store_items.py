@@ -18,7 +18,16 @@ from .database import write_lock
 from .giga_presentation import number
 from .walmart_accounts import now
 from .walmart_client import WalmartError
-from .walmart_publishing import binding, normalize_nodes
+from .walmart_publishing import admin, assert_not_sending, binding, inventory_target, normalize_nodes
+
+
+class BatchStockRow(BaseModel):
+    """按已保存批次、绑定版本和平台 SKU 核对库存；目标数量由服务端读取。"""
+    sku: str = Field(min_length=1, max_length=200)
+    revision: int = Field(ge=1)
+    partner: str = Field(min_length=1, max_length=300)
+    binding_revision: int = Field(ge=1)
+    request_id: UUID
 
 
 class Change(BaseModel):
@@ -318,69 +327,140 @@ def store_item_routes(catalog):
 
     @router.post('/{sid}/changes')
     def change(sid: int, data: Change, request: Request):
+        with session(request, sid) as (remote, bound):
+            return execute_change(sid, data, request, remote, bound)
+
+    def execute_change(sid, data, request, remote, bound, *, before_write=None, lookup=exact_item):
+        """共用单 SKU 写入、并发保护、未知回执处理及库存回读。"""
         key, payload = str(data.request_id), data.model_dump_json()
         actor = getattr(request.state, 'user', {}).get('id', 0)
-        with session(request, sid) as (remote, bound):
-            if data.partner != bound['partner_id'] or data.revision != bound['revision']:
-                raise HTTPException(409, '店铺绑定有变化，请重新加载商品')
+        if data.partner != bound['partner_id'] or data.revision != bound['revision']:
+            raise HTTPException(409, '店铺绑定有变化，请重新加载商品')
+        with catalog.connect() as db:
+            write_lock(db)
+            prior = db.execute('SELECT * FROM walmart_offer_changes WHERE id=?', (key,)).fetchone()
+            if prior:
+                if prior['store_id'] != sid or prior['payload'] != payload:
+                    raise HTTPException(409, '操作编号已用于其他请求')
+                return dict(status=prior['status'], message=prior['message'])
+            automatic = db.execute("SELECT 1 FROM giga_patrol_actions WHERE store_id=? AND platform_sku=? "
+                                   "AND status IN ('pending','sending','queued')", (sid, data.sku)).fetchone()
+            if automatic:
+                raise HTTPException(409, '巡查更新正在执行或待确认，请先核对巡查明细')
+            # Record intent before sending so a disconnected browser cannot replay the write.
+            pending = db.execute("""SELECT 1 FROM walmart_offer_changes WHERE store_id=? AND partner=?
+                AND sku=? AND status='pending' AND (kind='retire' OR ?='retire' OR (kind=? AND node=?))""",
+                (sid, data.partner, data.sku, data.kind, data.kind, data.node)).fetchone()
+            if pending:
+                raise HTTPException(409, '已有待确认的修改，请先在操作记录中核对')
+            db.execute('INSERT INTO walmart_offer_changes VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                       (key, sid, data.partner, data.sku, data.kind, data.node, actor, now(), payload,
+                        'pending', data.target, '等待沃尔玛结果，请回读核对'))
+        sent = False
+        try:
+            remote.require_scope({'price':'price','stock':'inventory','retire':'item'}[data.kind])
+            if data.kind == 'stock':
+                check_node(remote, data.node)
             with catalog.connect() as db:
                 write_lock(db)
-                prior = db.execute('SELECT * FROM walmart_offer_changes WHERE id=?', (key,)).fetchone()
-                if prior:
-                    if prior['store_id'] != sid or prior['payload'] != payload:
-                        raise HTTPException(409, '操作编号已用于其他请求')
-                    return dict(status=prior['status'], message=prior['message'])
-                automatic = db.execute("SELECT 1 FROM giga_patrol_actions WHERE store_id=? AND platform_sku=? "
-                                       "AND status IN ('pending','sending','queued')", (sid, data.sku)).fetchone()
-                if automatic:
-                    raise HTTPException(409, '巡查更新正在执行或待确认，请先核对巡查明细')
-                # Record intent before sending so a disconnected browser cannot replay the write.
-                pending = db.execute("""SELECT 1 FROM walmart_offer_changes WHERE store_id=? AND partner=?
-                    AND sku=? AND status='pending' AND (kind='retire' OR ?='retire' OR (kind=? AND node=?))""",
-                    (sid, data.partner, data.sku, data.kind, data.kind, data.node)).fetchone()
-                if pending:
-                    raise HTTPException(409, '已有待确认的修改，请先在操作记录中核对')
-                db.execute('INSERT INTO walmart_offer_changes VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-                           (key, sid, data.partner, data.sku, data.kind, data.node, actor, now(), payload,
-                            'pending', data.target, '等待沃尔玛结果，请回读核对'))
-            sent = False
-            try:
-                remote.require_scope({'price':'price','stock':'inventory','retire':'item'}[data.kind])
-                if data.kind == 'stock':
-                    check_node(remote, data.node)
-                with catalog.connect() as db:
-                    write_lock(db)
-                    _, current = binding(db, sid, data.partner)
-                    if current['revision'] != data.revision:
-                        raise HTTPException(409, '绑定发生变化，请刷新页面')
-                    item = exact_item(remote, data.sku)
-                    current_value = observed(remote, item, data.kind, data.node)
-                    if equivalent(data.kind, current_value, data.target):
-                        return finish(db, key, 'verified', '沃尔玛当前值已达到目标')
-                    if item['lifecycle'] == 'RETIRED' or not equivalent(data.kind, current_value, data.expected):
-                        raise HTTPException(409, '商品状态或原值已变化，请刷新后重新确认')
-                    sent = True
-                    if data.kind == 'price':
-                        remote.set_price(data.sku, Decimal(data.target))
-                    elif data.kind == 'stock':
-                        remote.set_inventory(data.sku, int(data.target), data.node)
-                    else:
-                        ack = remote.retire(data.sku)
-                        if ack.get('sku') != data.sku:
-                            raise WalmartError('下架回执 SKU 不匹配')
-                value = observed(remote, exact_item(remote, data.sku), data.kind, data.node)
-                with catalog.connect() as db:
-                    if equivalent(data.kind, value, data.target):
-                        return finish(db, key, 'verified', '沃尔玛回读已确认')
-                    return finish(db, key, 'pending', '已提交，沃尔玛尚未显示目标值')
-            except Exception as exc:
-                message = (str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
-                           if isinstance(exc, WalmartError) else '操作异常，请刷新并核对沃尔玛结果')
-                with catalog.connect() as db:
-                    if sent:
-                        return finish(db, key, 'pending', '请求已发送，结果待核对。' + message)
-                    finish(db, key, 'failed', message)
-                if isinstance(exc, (HTTPException, WalmartError)):
-                    raise
-                raise HTTPException(502, message) from None
+                _, current = binding(db, sid, data.partner)
+                if current['revision'] != data.revision:
+                    raise HTTPException(409, '绑定发生变化，请刷新页面')
+                if before_write:
+                    before_write(db)
+                item = lookup(remote, data.sku)
+                current_value = observed(remote, item, data.kind, data.node)
+                if equivalent(data.kind, current_value, data.target):
+                    return finish(db, key, 'verified', '沃尔玛当前值已达到目标')
+                if item['lifecycle'] == 'RETIRED' or not equivalent(data.kind, current_value, data.expected):
+                    raise HTTPException(409, '商品状态或原值已变化，请刷新后重新确认')
+                sent = True
+                if data.kind == 'price':
+                    remote.set_price(data.sku, Decimal(data.target))
+                elif data.kind == 'stock':
+                    remote.set_inventory(data.sku, int(data.target), data.node)
+                else:
+                    ack = remote.retire(data.sku)
+                    if ack.get('sku') != data.sku:
+                        raise WalmartError('下架回执 SKU 不匹配')
+            value = observed(remote, lookup(remote, data.sku), data.kind, data.node)
+            with catalog.connect() as db:
+                if equivalent(data.kind, value, data.target):
+                    return finish(db, key, 'verified', '沃尔玛回读已确认')
+                return finish(db, key, 'pending', '已提交，沃尔玛尚未显示目标值')
+        except Exception as exc:
+            message = (str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+                       if isinstance(exc, WalmartError) else '操作异常，请刷新并核对沃尔玛结果')
+            with catalog.connect() as db:
+                if sent:
+                    return finish(db, key, 'pending', '请求已发送，结果待核对。' + message)
+                finish(db, key, 'failed', message)
+            if isinstance(exc, (HTTPException, WalmartError)):
+                raise
+            raise HTTPException(502, message) from None
+    @router.post('/{sid}/batch-stock/{bid}')
+    def sync_batch_sku(sid: int, bid: str, data: BatchStockRow, request: Request):
+        """显式整批调库存：逐行匹配沃尔玛当前店铺商品，历史 Feed 和核验状态不参与筛选。"""
+        admin(request)
+
+        def membership(db):
+            record=db.execute("""SELECT b.status,b.settings_json,d.revision,d.rows_json FROM prelisting_batches b
+                JOIN walmart_listing_documents d ON d.batch_id=b.id WHERE b.id=?""",(bid,)).fetchone()
+            if not record or record['status']=='cancelled' or record['revision']!=data.revision:
+                raise HTTPException(409,'批次已取消、资料已变化或不存在，请刷新批次')
+            if json.loads(record['settings_json'])['store_id']!=sid:
+                raise HTTPException(409,'批次与目标店铺不一致')
+            rows=[row for row in json.loads(record['rows_json']) if row['platform_sku']==data.sku]
+            if len(rows)!=1:
+                raise HTTPException(409,'批次中没有唯一匹配的平台 SKU')
+            claim=db.execute("""SELECT c.batch_id,a.partner_id FROM walmart_listing_claims c
+                JOIN walmart_listing_attempts a ON a.id=c.attempt_id
+                WHERE c.store_id=? AND c.platform_sku=?""",(sid,data.sku)).fetchone()
+            if claim and (claim['batch_id']!=bid or claim['partner_id']!=data.partner):
+                raise HTTPException(409,'SKU 已归属其他批次或店铺绑定')
+            return rows[0]
+
+        def live_offer(remote, sku):
+            raw=remote.items('*',sku)
+            rows=raw.get('ItemResponse')
+            if not isinstance(rows,list):
+                raise WalmartError('沃尔玛商品列表响应异常')
+            matches=[item_info(row) for row in rows if isinstance(row,dict) and row.get('sku')==sku]
+            if len(matches)>1:
+                raise WalmartError('沃尔玛返回重复 SKU')
+            return matches[0] if matches else None
+
+        def writable_offer(remote, sku):
+            item=live_offer(remote,sku)
+            if not item or item['lifecycle'].upper()=='RETIRED':
+                raise WalmartError('沃尔玛商品已移除或下架')
+            return item
+
+        with session(request,sid) as (remote,bound):
+            if bound['partner_id']!=data.partner or bound['revision']!=data.binding_revision:
+                raise HTTPException(409,'店铺绑定已变化，请刷新批次')
+            with catalog.connect() as db:
+                row=membership(db)
+            item=live_offer(remote,data.sku)
+            if not item or item['lifecycle'].upper()=='RETIRED':
+                return dict(status='skipped',message='沃尔玛当前店铺未返回该 SKU' if not item else '沃尔玛商品已下架')
+            target=inventory_target(catalog,row)
+            node=row['fulfillment_center_id']
+            if not node:
+                raise HTTPException(409,'该 SKU 未设置库存节点')
+            expected=stock_value(remote,data.sku,node)
+            if str(target)==expected:
+                return dict(status='unchanged',message=f'平台库存与目标一致：{target}')
+            change=Change(request_id=data.request_id,partner=data.partner,revision=data.binding_revision,sku=data.sku,
+                          kind='stock',node=node,target=str(target),expected=expected)
+
+            def guard(db):
+                """写入前复核归属与并行任务，避免使用已失效的目标库存。"""
+                latest=membership(db)
+                assert_not_sending(db,sid,skus=[data.sku])
+                if inventory_target(catalog,latest)!=target:
+                    raise HTTPException(409,'该 SKU 目标库存已变化，请重新同步')
+
+            return execute_change(sid,change,request,remote,bound,before_write=guard,lookup=writable_offer)
+
     return router

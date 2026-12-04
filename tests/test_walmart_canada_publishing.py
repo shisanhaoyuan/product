@@ -632,3 +632,44 @@ def test_ca_first_inventory_after_feed_without_quantity(ca_publishing, monkeypat
     assert c.post(review_url).status_code == 200
     assert remote.stock[second] == 8
     assert len([r for r in remote.calls if r.method == 'PUT' and r.url.path == '/v3/inventory']) == 2
+
+
+def test_explicit_batch_stock_uses_live_offers_even_without_feed(ca_publishing):
+    """整批人工同步按实时商品精确匹配，覆盖已核验 SKU 及缺少本地回执的 SKU。"""
+    from uuid import uuid4
+    c, catalog, batch, base, remote = ca_publishing
+    doc = ready_ca(ca_publishing)
+    first, second = [row['platform_sku'] for row in doc['rows']]
+    for row in doc['rows']:
+        row['target_stock'] = 10
+    saved = c.patch(base, json={k: doc[k] for k in ('rows','revision','version')}).json()
+    doc = c.post(base+'/validate', json={'revision': saved['revision']}).json()
+    submitted = c.post(base+'/submit', json=submission(doc, skus=[first])).json()
+    verified = c.post(base+f"/attempts/{submitted['id']}/refresh").json()
+    assert verified['results'][first]['stock_verified']
+    remote.stock[first] = 0
+    live = {first, second}
+    def handler(req):
+        if req.url.path == '/v3/items':
+            sku = req.url.params['sku']
+            rows = [{'sku':'other-store-item'}]
+            if sku in live:
+                rows.append({'sku':sku, 'lifecycleStatus':'ACTIVE'})
+            return httpx.Response(200, json={'ItemResponse':rows})
+        return remote.handler(req)
+    c.app.state.walmart_publisher = WalmartPublishingClient(httpx.MockTransport(handler))
+    doc = c.get(base).json()
+    def sync(sku, **changes):
+        return c.post(f"/api/store-items/{doc['store']['id']}/batch-stock/{batch['id']}", json=dict(
+            sku=sku, revision=doc['revision'], partner=doc['stock_binding']['partner'],
+            binding_revision=doc['stock_binding']['revision'], request_id=str(uuid4())) | changes)
+    for sku in (first, second):
+        resp = sync(sku)
+        assert resp.status_code == 200, resp.text
+        assert resp.json()['status'] == 'verified' and remote.stock[sku] == 10
+        assert sync(sku).json()['status'] == 'unchanged'
+    live.remove(second)
+    assert sync(second).json()['status'] == 'skipped'
+    assert sync('other-store-item').status_code == 409
+    assert sync(first, binding_revision=999).status_code == 409
+    assert sync(first, revision=999).status_code == 409

@@ -142,6 +142,7 @@ export interface ListingVariantGroup {
 }
 /** 单个批次的完整草稿与版本，汇集来源、逐行校验及提交历史。 */
 export interface ListingDocument {
+  stock_binding?: { partner: string; revision: number } | null;
   marketplace?: 'US' | 'CA';
   currency?: 'USD' | 'CAD';
   canada_specs_ready?: boolean;
@@ -351,6 +352,12 @@ export const publishingApi = {
         confirm_partner_id: doc.validation.partner_id,
       }),
     ),
+  /** 按本批当前保存的目标数量核对平台实际商品并回读库存。 */
+  syncStock: (bid: string, doc: ListingDocument, sku: string) =>
+    request<{ status: 'verified' | 'unchanged' | 'pending' | 'skipped'; message: string }>(
+      `/api/store-items/${doc.store.id}/batch-stock/${encodeURIComponent(bid)}`,
+      body('POST', { sku, revision: doc.revision, partner: doc.stock_binding?.partner,
+        binding_revision: doc.stock_binding?.revision, request_id: crypto.randomUUID() })),
   /** 刷新单个提交尝试对应的 feed 与商品结果。POST 请求，返回 Attempt。 */
   refresh: (bid: string, aid: string) =>
     request<Attempt>(`${path(bid)}/attempts/${encodeURIComponent(aid)}/refresh`, body('POST')),
