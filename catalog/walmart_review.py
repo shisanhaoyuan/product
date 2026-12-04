@@ -144,6 +144,6 @@ def review_routes(catalog):
             row = db.execute('SELECT batch_id FROM walmart_listing_attempts WHERE id=?', (aid,)).fetchone()
             if not row:
                 raise HTTPException(404, '提交记录不存在')
-        return refresh_attempt(catalog, row['batch_id'], aid, request, sync_inventory=False)
+        return refresh_attempt(catalog, row['batch_id'], aid, request, inventory_mode='read')
 
     return router

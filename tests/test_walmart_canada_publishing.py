@@ -553,3 +553,82 @@ def test_ca_retry_saved_system_error_with_trailing_tab(ca_publishing):
     assert len(remote.posts) == 2
     # 新收到的同类回执在解析时清理边缘空白，保留沃尔玛原始说明。
     assert publication_errors({'code': code + '\t', 'description': description}) == [saved_error | {'code': code}]
+
+
+@pytest.mark.parametrize('scenario', ['published', 'temporary_404', 'put_rate_limited', 'lost_put_response', 'historical'])
+def test_ca_first_inventory_after_feed_without_quantity(ca_publishing, monkeypatch, scenario):
+    """复现已发布仍为零、库存暂不可查和写入回执丢失，验证售出后不自动补货。"""
+    from catalog.listing_result_worker import tick
+    c, catalog, _, base, remote = ca_publishing
+    original_spec = canadian_spec
+
+    def spec_without_inventory():
+        schema = original_spec()
+        del schema['properties']['MPItem']['items']['properties']['Orderable']['properties']['inventory']
+        return schema
+
+    monkeypatch.setitem(globals(), 'canadian_spec', spec_without_inventory)
+    doc = ready_ca(ca_publishing)
+    for row in doc['rows']:
+        row['target_stock'] = 10
+    saved = c.patch(base, json={k: doc[k] for k in ('rows', 'revision', 'version')})
+    doc = c.post(base + '/validate', json={'revision': saved.json()['revision']}).json()
+    attempt = c.post(base + '/submit', json=submission(doc)).json()
+    aid = attempt['id']
+    first, second = attempt['skus']
+    assert all('inventory' not in i['Orderable'] for i in remote.feeds[attempt['feed_id']]['MPItem'])
+
+    if scenario == 'historical':
+        with catalog.connect() as db:
+            rows = json.loads(db.execute('SELECT rows_json FROM walmart_listing_attempts WHERE id=?', (aid,)).fetchone()[0])
+            for row in rows:
+                del row['initialize_inventory']
+            db.execute('UPDATE walmart_listing_attempts SET rows_json=? WHERE id=?', (json.dumps(rows), aid))
+
+    def poll():
+        with catalog.connect() as db:
+            db.execute('UPDATE listing_result_tasks SET next_at=0 WHERE attempt_id=?', (aid,))
+        assert tick(c.app)
+        with catalog.connect() as db:
+            return json.loads(db.execute('SELECT results_json FROM walmart_listing_attempts WHERE id=?', (aid,)).fetchone()[0])
+
+    review_url = f'/api/walmart-review/attempts/{aid}/refresh'
+    results = c.post(review_url).json()['results']
+    assert results[first]['status'] == 'published' and not results[first]['stock_verified']
+    assert not any(r.method == 'PUT' for r in remote.calls)
+
+    faults = []
+    def handler(request):
+        """模拟一个 SKU 的短暂读取错误，或平台收货后丢失 PUT 回执。"""
+        if request.url.path == '/v3/inventory' and request.url.params['sku'] == first and not faults:
+            if scenario == 'temporary_404' and request.method == 'GET':
+                faults.append('404')
+                return httpx.Response(404)
+            if scenario == 'put_rate_limited' and request.method == 'PUT':
+                faults.append('429')
+                return httpx.Response(429)
+            if scenario == 'lost_put_response' and request.method == 'PUT':
+                remote.handler(request)
+                faults.append('timeout')
+                raise httpx.ReadTimeout('timeout')
+        return remote.handler(request)
+
+    c.app.state.walmart_publisher = WalmartPublishingClient(httpx.MockTransport(handler))
+    results = poll()
+    if scenario == 'historical':
+        assert not remote.stock
+        return
+    assert results[second]['stock_verified'] and remote.stock[second] == 10
+    if faults:
+        assert results[first]['stock_sync_pending'] and not results[first]['stock_verified']
+        if scenario == 'lost_put_response':
+            remote.stock[first] = 9
+        results = poll()
+    if scenario == 'lost_put_response':
+        assert not results[first]['stock_verified'] and '待确认' in results[first]['stock_message']
+    else:
+        assert results[first]['stock_verified'] and remote.stock[first] == 10
+    remote.stock[second] = 8
+    assert c.post(review_url).status_code == 200
+    assert remote.stock[second] == 8
+    assert len([r for r in remote.calls if r.method == 'PUT' and r.url.path == '/v3/inventory']) == 2

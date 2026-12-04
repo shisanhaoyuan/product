@@ -18,6 +18,10 @@ class SubmissionUnknown(WalmartError):
     """Walmart may have accepted the feed; a second POST is unsafe."""
 
 
+class InventoryWriteRateLimited(WalmartError):
+    """库存 PUT 被平台明确限流，可以按后台退避策略重试。"""
+
+
 class ItemLookupNotFound(WalmartError):
     """The item read returned 404 after feed ingestion succeeded."""
 
@@ -113,7 +117,10 @@ class WalmartPublishingClient:
                     if code in (401, 403):
                         raise WalmartError('沃尔玛授权失效或权限不足，请检查该店铺的绑定')
                     if code == 429:
-                        raise WalmartError(rate_limit_message(response.headers.get('Retry-After')))
+                        message = rate_limit_message(response.headers.get('Retry-After'))
+                        if method == 'PUT' and path == '/v3/inventory':
+                            raise InventoryWriteRateLimited(message)
+                        raise WalmartError(message)
                     raise WalmartError(f'沃尔玛请求被拒绝（HTTP {code}），请检查资料及授权后重试')
                 raw = bytearray()
                 for chunk in response.iter_bytes():

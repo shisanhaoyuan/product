@@ -1,4 +1,4 @@
-"""Recoverable read-only feed polling. Never resubmit feeds or write inventory."""
+"""Recoverable feed polling and first inventory initialization for new Canadian listings."""
 import asyncio
 import json
 import time
@@ -64,14 +64,16 @@ def tick(app):
                     # restart may safely dispatch the same durable job again.
                     from .listing_ai_client import ListingAIClient
                     schedule_job(catalog,app.state.walmart_publisher,job['id'],ListingAIClient())
-        elif task['attempt_state'] in ('complete','rejected'):
+        elif task['attempt_state'] in ('complete','rejected') and not any(
+            row.get('stock_sync_pending') for row in json.loads(task['results_json']).values()):
             state='complete'
             repair=any(v.get('status')=='failed' and v.get('ingestion_status')=='DATA_ERROR' for v in json.loads(task['results_json']).values())
         else:
             from .walmart_publishing import refresh_attempt
             request=SimpleNamespace(app=app,state=SimpleNamespace(user=user))
-            result=refresh_attempt(catalog,task['batch_id'],task['attempt_id'],request,sync_inventory=False)
-            if result['state']=='complete':
+            # 普通轮询只读；新加拿大刊登逐 SKU 处理已登记的首次库存。
+            result=refresh_attempt(catalog,task['batch_id'],task['attempt_id'],request,inventory_mode='initial')
+            if result['state']=='complete' and not any(row.get('stock_sync_pending') for row in result['results'].values()):
                 state='complete'
                 repair=any(v.get('status')=='failed' and v.get('ingestion_status')=='DATA_ERROR' for v in result['results'].values())
     except HTTPException as exc:

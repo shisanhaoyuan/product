@@ -422,11 +422,11 @@ onBeforeUnmount(() => {
               <p>{{ row.message }}</p>
               <small v-if="row.published_status">平台原始状态：{{ row.published_status }}</small>
               <div
-                v-if="row.stock_message && row.stock_message !== '资料已接收，库存尚未核验；请点击查询并同步库存'"
+                v-if="row.stock_message"
                 class="review-stock-note"
                 :class="{ pending: !row.stock_verified }"
               >
-                <strong>{{ row.stock_verified ? '库存已核验' : '库存状态' }}</strong>
+                <strong>{{ row.stock_verified ? '库存已核验' : /待同步|请点击查询并同步库存/.test(row.stock_message) ? '库存待同步' : '库存待处理' }}</strong>
                 <span>{{ row.stock_message }}</span>
               </div>
               <WalmartResultReasons :errors="row.errors" />

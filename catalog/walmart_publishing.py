@@ -35,7 +35,7 @@ from .projection import category
 from .walmart_accounts import account, now, store
 from .walmart_client import WalmartError
 from .walmart_publication import lookup_publication, normalize_saved_result, publication_errors
-from .walmart_publishing_client import SubmissionUnknown
+from .walmart_publishing_client import SubmissionUnknown, InventoryWriteRateLimited
 from .walmart_markets import market_of, require_sources, spec_version, session as market_session, header as market_header
 from .walmart_listing_schema import (LABELS, feed_item, identifier_errors,
     IMAGE_SUFFIXES, image_signature, listing_media_origin, normalize_spec, schema_errors, sections, taxonomy_options, upstream_reason)
@@ -72,6 +72,11 @@ def initialize(db):
             batch_id TEXT NOT NULL REFERENCES prelisting_batches(id),
             attempt_id TEXT NOT NULL REFERENCES walmart_listing_attempts(id),
             PRIMARY KEY(store_id,platform_sku))''',
+        '''CREATE TABLE IF NOT EXISTS walmart_initial_inventory(
+            store_id INTEGER NOT NULL REFERENCES listing_stores(id),partner_id TEXT NOT NULL,
+            platform_sku TEXT NOT NULL,attempt_id TEXT NOT NULL REFERENCES walmart_listing_attempts(id),
+            target INTEGER NOT NULL,state TEXT NOT NULL,
+            PRIMARY KEY(store_id,partner_id,platform_sku))''',
         '''CREATE TABLE IF NOT EXISTS walmart_listing_events(
             id TEXT PRIMARY KEY,batch_id TEXT NOT NULL REFERENCES prelisting_batches(id),
             actor_id INTEGER,action TEXT NOT NULL,at TEXT NOT NULL,details_json TEXT NOT NULL)''',
@@ -1271,6 +1276,16 @@ def publishing_routes(catalog):
                         if claim and claim['batch_id']!=bid:
                             raise HTTPException(409,'该店铺 SKU 已由其他批次提交，禁止重复')
                         frozen_row = row | {'stock':row['target_stock'] if row.get('target_stock') is not None else int(basis_variant['stock'])}
+                        if market_of(bound)=='CA' and 'inventory' not in report['payloads'][sku]['Orderable']:
+                            # 首次提交才登记。资料失败重提可以继承本批次的初始化任务；
+                            # 升级前已上架的 SKU 没有此标记，发布新版不会补写历史库存。
+                            if not claim:
+                                frozen_row['initialize_inventory']=True
+                            else:
+                                previous=attempt(db,bid,claim['attempt_id'])
+                                frozen_row['initialize_inventory']=any(
+                                    old['platform_sku']==sku and old.get('initialize_inventory')
+                                    for old in json.loads(previous['rows_json']))
                         if basis_item['source'] in ('GigaB2B', 'GigaB2B_CA', 'Saleyee'):
                             frozen_row['patrol_basis'] = dict(multiplier=basis['multiplier'], landed=basis_variant['base'])
                             if basis_item['source'] == 'Saleyee':
@@ -1408,7 +1423,7 @@ def read_feed(remote, feed_id):
 
 
 # 为本次尝试取得查询锁后刷新远端结果，结束时释放查询权。
-def refresh_attempt(catalog,bid,aid,request,*,sync_inventory=True):
+def refresh_attempt(catalog,bid,aid,request,*,inventory_mode: Literal["manual","initial","read"]="manual"):
     token=uuid.uuid4().hex
     with catalog.connect() as db:
         write_lock(db);attempt(db,bid,aid)
@@ -1418,7 +1433,7 @@ def refresh_attempt(catalog,bid,aid,request,*,sync_inventory=True):
         db.execute('''INSERT INTO walmart_listing_polls VALUES(?,?,?) ON CONFLICT(attempt_id)
             DO UPDATE SET token=excluded.token,started_at=excluded.started_at''',(aid,token,int(time.time())))
     try:
-        return _refresh_attempt(catalog,bid,aid,request,token,sync_inventory=sync_inventory)
+        return _refresh_attempt(catalog,bid,aid,request,token,inventory_mode=inventory_mode)
     finally:
         with catalog.connect() as db:
             write_lock(db)
@@ -1460,18 +1475,105 @@ def inventory_target(catalog,row):
     return int(stock)
 
 
+def initial_inventory_result(catalog, remote, a, row, poll_token, mode):
+    """同步加拿大新商品的首次库存。写前持久化发送意图，进程中断后只回读，避免重复补货。"""
+    sku=row['platform_sku']
+    key=(a['store_id'],a['partner_id'],sku)
+    node=row['fulfillment_center_id']
+    target=row['stock']
+
+    def checked_record(db):
+        """在写锁内核对本次查询租约、最新 SKU 归属和店铺绑定，再读取首次库存记录。"""
+        nonlocal retry
+        lease=db.execute('SELECT token FROM walmart_listing_polls WHERE attempt_id=?',(a['id'],)).fetchone()
+        claim=db.execute('SELECT attempt_id FROM walmart_listing_claims WHERE store_id=? AND platform_sku=?',
+                         (a['store_id'],sku)).fetchone()
+        if not lease or lease['token']!=poll_token:
+            raise HTTPException(409,'库存查询租约已变化，请稍后刷新')
+        if not claim or claim['attempt_id']!=a['id']:
+            retry=False
+            raise WalmartError('库存同步已停止：查询或 SKU 归属已变化')
+        _,bound=binding(db,a['store_id'],a['partner_id'])
+        if market_of(bound)!='CA' or bound['revision']!=a['binding_revision']:
+            retry=False
+            raise WalmartError('库存同步已停止：店铺绑定版本已变化')
+        return db.execute('SELECT state,target FROM walmart_initial_inventory WHERE store_id=? AND partner_id=? AND platform_sku=?',key).fetchone()
+
+    def read_amount():
+        """核对平台回读的 SKU 和实际数量，防止异常响应触发补货。"""
+        try:
+            item=remote.inventory(sku,node)
+        except WalmartError as exc:
+            raise WalmartError(f'读取沃尔玛库存失败：{exc}') from exc
+        quantity=item.get('quantity')
+        amount=quantity.get('amount') if isinstance(quantity,dict) else None
+        if item.get('sku')!=sku or type(amount) is not int or amount<0:
+            raise WalmartError('库存回读 SKU 或数量无效')
+        return amount
+
+    retry=True
+    try:
+        with catalog.connect() as db:
+            write_lock(db)
+            record=checked_record(db)
+        if record and record['state']=='verified':
+            return dict(stock_verified=True,stock_message=f"首次库存已核验：{record['target']}")
+        if record:
+            target=record['target']
+        if read_amount()!=target:
+            if mode=='read' and not record:
+                return dict(stock_verified=False,stock_sync_pending=True,stock_message='首次库存待同步，后台将按刊登数量处理')
+            if record and mode!='manual':
+                retry=False
+                raise WalmartError('首次库存写入结果待确认，请核对当前可售量后在批次中手动同步')
+            if inventory_target(catalog,row)!=target:
+                retry=False
+                raise WalmartError('当前来源库存与刊登目标不一致，请核对库存后手动处理')
+            with catalog.connect() as db:
+                write_lock(db)
+                checked_record(db)
+                db.execute('UPDATE walmart_listing_polls SET started_at=? WHERE attempt_id=? AND token=?',
+                           (int(time.time()),a['id'],poll_token))
+                db.execute("""INSERT INTO walmart_initial_inventory VALUES(?,?,?,?,?,'sent')
+                    ON CONFLICT(store_id,partner_id,platform_sku) DO UPDATE SET
+                    attempt_id=excluded.attempt_id,target=excluded.target,state='sent'""",(*key,a['id'],target))
+            try:
+                remote.set_inventory(sku,target,node)
+            except InventoryWriteRateLimited:
+                # 只有明确拒绝才撤销本次发送意图；此前已有不确定写入时保留原保护。
+                if not record:
+                    with catalog.connect() as db:
+                        write_lock(db)
+                        checked_record(db)
+                        db.execute("DELETE FROM walmart_initial_inventory WHERE store_id=? AND partner_id=? AND platform_sku=? AND attempt_id=? AND state='sent'",(*key,a['id']))
+                raise
+            except WalmartError as exc:
+                raise WalmartError(f'首次库存写入未确认：{exc}') from exc
+            if read_amount()!=target:
+                raise WalmartError('首次库存已发送，等待平台回读确认')
+        with catalog.connect() as db:
+            write_lock(db)
+            checked_record(db)
+            db.execute("""INSERT INTO walmart_initial_inventory VALUES(?,?,?,?,?,'verified')
+                ON CONFLICT(store_id,partner_id,platform_sku) DO UPDATE SET state='verified'""",(*key,a['id'],target))
+        return dict(stock_verified=True,stock_message=f'首次库存已核验：{target}')
+    except WalmartError as exc:
+        return dict(stock_verified=False,stock_sync_pending=retry,stock_message=str(exc))
+
+
 # 持有查询权时合并逐 SKU 的接收、发布和必要库存结果并保存。
-def _refresh_attempt(catalog,bid,aid,request,poll_token,*,sync_inventory=True):
+def _refresh_attempt(catalog,bid,aid,request,poll_token,*,inventory_mode: Literal["manual","initial","read"]="manual"):
     with catalog.connect() as db:
         a=attempt(db,bid,aid)
         if not a['feed_id']:
             raise HTTPException(409,'没有沃尔玛批次编号，结果未知；请在卖家中心核对并关联原批次，不能直接重提')
         _,bound=binding(db,a['store_id'],a['partner_id'])
+    submitted={r['platform_sku']:r for r in json.loads(a['rows_json'])}
+    initial_skus={sku for sku,row in submitted.items() if market_of(bound)=='CA' and row.get('initialize_inventory')}
     try:
-        with market_session(request.app.state.walmart_publisher,bound,writing=sync_inventory) as remote:
+        with market_session(request.app.state.walmart_publisher,bound,writing=inventory_mode=='manual' or (inventory_mode=='initial' and bool(initial_skus))) as remote:
             verify_feed_owner(remote,a['feed_id'],a['partner_id'])
             summary,details=read_feed(remote,a['feed_id'])
-            submitted={r['platform_sku']:r for r in json.loads(a['rows_json'])}
             indexed={r['sku']:r for r in details}
             if set(indexed)-set(submitted) or summary['itemsReceived']>len(submitted):
                 raise WalmartError('沃尔玛批次 SKU 与本地记录不一致，已阻止串位')
@@ -1513,6 +1615,9 @@ def _refresh_attempt(catalog,bid,aid,request,poll_token,*,sync_inventory=True):
                                           errors=errors or previous.get('errors',[]),stock_verified=stock_done,
                                           stock_message=previous.get('stock_message',''))
                     continue
+                if sku in initial_skus:
+                    results[sku].update(initial_inventory_result(catalog,remote,a,row,poll_token,inventory_mode))
+                    continue
                 try:
                     if not stock_done:
                         with catalog.connect() as db:
@@ -1537,7 +1642,7 @@ def _refresh_attempt(catalog,bid,aid,request,poll_token,*,sync_inventory=True):
                             db.execute('UPDATE walmart_listing_polls SET started_at=? WHERE attempt_id=?',(int(time.time()),aid))
                         target=inventory_target(catalog,row)
                         if inventory.get('quantity',{}).get('amount')!=target:
-                            if not sync_inventory:
+                            if inventory_mode!='manual':
                                 raise WalmartError('资料已接收，库存尚未核验；请点击查询并同步库存')
                             remote.set_inventory(sku,target,node)
                             inventory=remote.inventory(sku,node)
