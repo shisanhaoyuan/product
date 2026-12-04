@@ -19,6 +19,7 @@ import {
   type GenerationJob,
 } from '../api/publishing';
 import { ApiError, catalogApi as api } from '../api/client';
+import { reviewApi } from '../api/review';
 import { useAuth } from '../composables/useAuth';
 import { errorMessage, plain, money as formatMoney } from '../utils/display';
 import { listingSourceImages } from '../utils/listingSourceImages';
@@ -1123,22 +1124,75 @@ async function submit() {
     message.value = '已记录提交请求，请查看沃尔玛逐项处理结果';
   });
 }
-// 回执按提交尝试刷新。
-// 同一草稿多次重试会产生多条尝试记录，应按各自的 feed 查询。
-/** 逐个刷新指定或全部已有 feed 的提交尝试并汇总失败原因。 */
+// 一个本地批次可以分多次提交，重试同一 SKU 后以最新提交的回执为准。
+const stockTargets = computed(() => {
+  const currentDoc = doc.value;
+  if (!currentDoc) return [];
+  return currentDoc.attempts.filter(attempt => attempt.feed_id).map(attempt => ({
+    attempt,
+    skus: attempt.skus.filter(sku => {
+      const result = currentDoc.results[sku];
+      return result?.attempt_id === attempt.id && !result.stock_verified &&
+        !['failed', 'rejected'].includes(result.status);
+    }),
+  })).filter(target => target.skus.length);
+});
+const stockSync = ref<{ total: number; done: number; verified: number; pending: number;
+  issues: { label: string; reason: string }[] }>();
+
+/** 将本次平台回执并入当前页面，仅更新该次提交拥有的 SKU，保留编辑中的草稿。 */
+function applyReceipt(receipt: Attempt) {
+  if (!live || !doc.value) return;
+  const attempt = doc.value.attempts.find(item => item.id === receipt.id);
+  if (attempt) Object.assign(attempt, receipt);
+  for (const [sku, result] of Object.entries(receipt.results)) {
+    if (doc.value.results[sku]?.attempt_id === receipt.id)
+      doc.value.results[sku] = { ...result, attempt_id: receipt.id };
+  }
+}
+
+/** 连续处理本批全部待同步 Feed，单个请求失败后继续其余 Feed。 */
+async function syncBatchStock() {
+  await run(async () => {
+    const targets = stockTargets.value;
+    if (!targets.length) return;
+    stockSync.value = { total: targets.length, done: 0, verified: 0, pending: 0, issues: [] };
+    const report = stockSync.value;
+    for (const { attempt, skus } of targets) {
+      if (!live) return;
+      try {
+        const receipt = await publishingApi.refresh(props.bid, attempt.id);
+        applyReceipt(receipt);
+        for (const sku of skus) {
+          const row = receipt.results[sku];
+          if (row?.stock_verified) report.verified++;
+          else if (row && ['processing', 'ingested', 'unknown'].includes(row.status) && !row.stock_message)
+            report.pending++;
+          else report.issues.push({ label: sku, reason: row?.stock_message || row?.message || '未返回该 SKU 的库存回执' });
+        }
+      } catch (cause) {
+        report.issues.push({ label: 'Feed ' + attempt.feed_id + '（' + skus.length + ' 个 SKU）', reason: errorMessage(cause) });
+      }
+      report.done++;
+    }
+  });
+}
+
+/** 整批查看结果使用只读接口，单个 Feed 的“查询并同步库存”保留显式写入。 */
 async function refreshResults(a?: Attempt) {
-  await run(/* 按指定尝试或已有 feed 的尝试刷新平台结果。 */ async () => {
+  await run(async () => {
     if (!doc.value) return;
-    const targets = a ? [a] : doc.value.attempts.filter(/* 只查询已经取得 feed ID 的尝试。 */ (x) => x.feed_id);
+    const targets = a ? [a] : doc.value.attempts.filter(item => item.feed_id);
     const errors: string[] = [];
     for (const attempt of targets) {
+      if (!live) return;
       try {
-        await publishingApi.refresh(props.bid, attempt.id);
-      } catch (e) {
-        errors.push(errorMessage(e));
+        applyReceipt(a ? await publishingApi.refresh(props.bid, attempt.id) : await reviewApi.refresh(attempt.id));
+      } catch (cause) {
+        errors.push(errorMessage(cause));
       }
     }
-    await load();
+    await load(true);
     tab.value = 'results';
     if (errors.length) throw new Error(errors.join('；'));
     void pollResults();
@@ -1306,10 +1360,24 @@ onBeforeUnmount(() => {
           已复用历史模板并替换目标品牌；本批次资料独立保存，修改不会影响原店铺。请核对本店发货仓与编码后重新校验。
         </p>
       </div>
+      <button v-if="doc && canSubmit" type="button" class="btn primary"
+        :disabled="busy || !stockTargets.length" @click="syncBatchStock"
+        :title="stockTargets.length ? '按刊登目标同步本批尚未核验的沃尔玛库存' : '本批暂无可同步的库存'">
+        一键同步本批次库存
+      </button>
       <span v-if="doc" class="listing-save-state">{{
         saving ? '正在保存…' : dirty ? '有未保存修改' : '资料已保存'
       }}</span>
     </header>
+    <section v-if="!reviewTarget && stockSync" class="notice notice-space" aria-label="批次库存同步结果">
+      <p role="status">{{ stockSync.done === stockSync.total ? '本轮库存同步结束' : '正在同步库存' }} · 已处理
+        {{ stockSync.done }} / {{ stockSync.total }} 个 Feed · 已核验 {{ stockSync.verified }} 个 SKU · 等待平台处理 {{ stockSync.pending }} 个 SKU</p>
+      <progress aria-label="库存同步进度" style="accent-color: #18834f" :value="stockSync.done" :max="stockSync.total" />
+      <details v-if="stockSync.issues.length">
+        <summary>查看 {{ stockSync.issues.length }} 条待处理记录</summary>
+        <ul><li v-for="issue in stockSync.issues" :key="issue.label">{{ issue.label }} · {{ issue.reason }}</li></ul>
+      </details>
+    </section>
     <div v-if="!reviewTarget && doc?.marketplace === 'CA'" class="notice notice-space">
       <strong>加拿大站刊登 · CAD</strong>
       <p>
