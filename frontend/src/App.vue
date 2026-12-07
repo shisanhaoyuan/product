@@ -28,7 +28,6 @@ const navigation = [
   { path: '/store-items', name: '店铺商品管理', icon: 'Package' },
   { path: '/listing-stores', name: '店铺管理', icon: 'Store' },
   { path: '/blacklist', name: '卖家黑名单', icon: 'ShieldCheck' },
-  { path: '/review', name: '待复核', icon: 'CircleDashed' },
   { path: '/integrations', name: '数据接入', icon: 'Cable' },
   { path: '/imports', name: '导入记录', icon: 'History' },
 ];
@@ -59,12 +58,7 @@ function active(path: string) {
   if (path === '/giga-canada-products') return route.path.startsWith('/giga-canada-');
   if (path === '/giga-products')
     return route.path.startsWith('/giga-') && !route.path.startsWith('/giga-canada-');
-  if (path === '/review')
-    return (
-      route.path === '/review' || (route.path === '/products' && route.query.status === 'review')
-    );
-  if (path === '/products')
-    return route.path.startsWith('/product') && route.query.status !== 'review';
+  if (path === '/products') return route.path.startsWith('/product') || route.path === '/review';
   return route.path === path;
 }
 onErrorCaptured((error) => {
@@ -100,11 +94,9 @@ onErrorCaptured((error) => {
           :to="item.path"
           :class="{ active: active(item.path) }"
           :title="item.name"
-          ><span class="nav-icon"><AppIcon :name="item.icon" /></span><span>{{ item.name }}</span
-          ><span v-if="item.path === '/review'" class="nav-count">{{
-            stats?.review ?? '—'
-          }}</span></RouterLink
         >
+          <span class="nav-icon"><AppIcon :name="item.icon" /></span><span>{{ item.name }}</span>
+        </RouterLink>
       </nav>
       <div class="header-status">
         <template v-if="auth.enabled && auth.user">

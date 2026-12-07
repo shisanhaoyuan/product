@@ -31,18 +31,21 @@ def allocated_sku_sql(predicate, postgres):
         kind = "json_extract(ps.identity_key,'$[0]')"
         value = "json_extract(ps.identity_key,'$[1]')"
 
-    def identity(asin, sku):
-        return f"""(({kind}='asin' AND {value}=upper(trim({asin}))) OR
-            ({kind}='sku' AND coalesce(trim({asin}),'')='' AND {value}=trim({sku})))"""
-
-    return f"""EXISTS (SELECT 1 FROM platform_skus ps
-        JOIN products search_product ON search_product.id=listings.product_id
-            AND ps.source_key=lower(trim(search_product.source))
-        WHERE {predicate} AND (
-            {identity('search_product.asin', 'listings.sku')}
-            OR EXISTS (SELECT 1 FROM variants search_child
-                WHERE search_child.listing_id=listings.id
-                AND {identity('search_child.asin', 'search_child.sku')})))"""
+    # 先按搜索词选出预留号，再一次性关联主商品和子 SKU。外层列表只对命中 ID 作集合匹配。
+    return f"""listings.id IN (
+        WITH reservations AS MATERIALIZED (
+            SELECT ps.source_key, {kind} AS kind, {value} AS identity_value
+            FROM platform_skus ps WHERE {predicate}
+        ), identities AS (
+            SELECT l.id, p.source, p.asin, l.sku FROM listings l JOIN products p ON p.id=l.product_id
+            UNION ALL
+            SELECT v.listing_id, p.source, v.asin, v.sku FROM variants v
+            JOIN listings l ON l.id=v.listing_id JOIN products p ON p.id=l.product_id
+        )
+        SELECT i.id FROM reservations r JOIN identities i ON r.source_key=lower(trim(i.source))
+            AND r.kind=CASE WHEN coalesce(trim(i.asin),'')='' THEN 'sku' ELSE 'asin' END
+            AND r.identity_value=CASE WHEN coalesce(trim(i.asin),'')='' THEN trim(i.sku)
+                                      ELSE upper(trim(i.asin)) END)"""
 
 
 def keyword_sql(value, postgres):

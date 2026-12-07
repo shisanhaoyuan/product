@@ -80,7 +80,8 @@ def test_count_filters_use_global_templates_before_pagination(tmp_path):
     second = catalog.find(deduplicate=True, listing_count_min=2, page_size=1, page=2)
     assert first['total'] == second['total'] == 2
     assert {first['items'][0]['listing_count'], second['items'][0]['listing_count']} == {2, 3}
-    assert catalog.find(deduplicate=True, listing_count_min=2, page=3, page_size=1)['items'] == []
+    beyond_last = catalog.find(deduplicate=True, listing_count_min=2, page=3, page_size=1)
+    assert beyond_last['items'] == [] and beyond_last['total'] == 2
     assert catalog.find(deduplicate=True, listing_count_min=2, listing_count_max=2)['items'][0]['asin'] == 'B000000002'
     assert catalog.find(deduplicate=True, listing_count_min=2, listing_count_max=3)['total'] == 2
     assert catalog.find(deduplicate=True, listing_count_max=1)['total'] == 3

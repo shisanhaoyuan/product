@@ -49,6 +49,7 @@ const detailPath = (id: string) => currentSource.value.detail + id;
 const data = ref<ProductPage>();
 const listingStores = ref<ListingStore[]>([]);
 const storeFilterError = ref('');
+const statsError = ref('');
 onMounted(async () => {
   try {
     listingStores.value = await prelistingApi.stores();
@@ -429,6 +430,18 @@ function changePageSize(event: Event) {
   query.page_size = String(value);
   void router.push({ path: libraryPath.value, query });
 }
+// 全库统计只随来源刷新；关键词、筛选和翻页独立请求列表。
+watch(source, async (_, __, onCleanup) => {
+  let current = true;
+  onCleanup(() => { current = false; });
+  statsError.value = '';
+  try {
+    await refreshStats();
+  } catch (reason) {
+    if (current) statsError.value = errorMessage(reason);
+  }
+}, { immediate: true });
+/** 按当前路由加载商品页，并取消旧请求以免其覆盖新结果。 */
 async function load() {
   controller?.abort();
   const request = new AbortController();
@@ -446,8 +459,6 @@ async function load() {
   data.value = undefined;
   error.value = '';
   try {
-    await refreshStats();
-    if (request.signal.aborted) return;
     const params = new URLSearchParams(filters.value);
     params.set('deduplicate', 'true');
     const result = await catalogApi.products(params.toString(), request.signal);
@@ -701,6 +712,7 @@ onBeforeUnmount(() => {
             : '价格按当前售价筛选；库存和价格须由同一子变体满足。'
       }}未知值不按 0 计算。
     </p>
+    <p v-if="statsError" class="error-box">商品统计加载失败：{{ statsError }}</p>
     <p v-if="storeFilterError" class="error-box">上架店铺列表加载失败：{{ storeFilterError }}</p>
     <p
       v-if="filterValue('listed_store') || filterValue('price_change') || filters.get('multi')"

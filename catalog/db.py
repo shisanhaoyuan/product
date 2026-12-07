@@ -369,27 +369,30 @@ class Catalog:
                 where += ' AND 0=1'
         return where, args
 
-    def selection_sql(self, *, deduplicate=False, **filters):
+    # 列表与按筛选条件选商品复用这里的选择逻辑，去重应发生在分页之前。
+    # 根据筛选范围生成商品选择查询，在分页之前按需去重。
+    def selection_sql(self, *, deduplicate=False, keys_only=False, **filters):
         where, args = self.filter_sql(**filters)
-        query = f"SELECT listings.* FROM current_listings AS listings WHERE {where}"
+        columns = "listings.id,listings.uploaded_at" if keys_only else "listings.*"
+        query = f"SELECT {columns} FROM current_listings AS listings WHERE {where}"
         if deduplicate:
             # Select a matching template before pagination, retaining every source record.
             query = f"""SELECT * FROM (
-                SELECT listings.*, ROW_NUMBER() OVER (
+                SELECT {columns}, ROW_NUMBER() OVER (
                     PARTITION BY products.source,COALESCE(NULLIF(products.asin,''),listings.id)
                     ORDER BY listings.uploaded_at DESC,listings.id) AS asin_position
                 FROM current_listings AS listings JOIN products ON products.id=listings.product_id
                 WHERE {where}) AS grouped_listings WHERE asin_position=1"""
         return query, args
 
+    # 在同一筛选条件下取总数与当前页摘要，并补上展示所需的商品关联。
     def find(self, q="", store="", brand="", status="", date="", page=1, page_size=24, category="", seller_status="", deduplicate=False,
              listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, sort=""):
-        query, args = self.selection_sql(q=q,store=store,brand=brand,status=status,date=date,
+        query, args = self.selection_sql(keys_only=True,q=q,store=store,brand=brand,status=status,date=date,
                                          category=category,seller_status=seller_status,deduplicate=deduplicate,
                                          listing_count_min=listing_count_min,listing_count_max=listing_count_max,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,stock_min=stock_min,stock_max=stock_max,price_min=price_min,price_max=price_max)
         with self.connect() as db:
             read_snapshot(db)
-            total = db.execute(f"SELECT COUNT(*) FROM ({query}) AS listings",args).fetchone()[0]
             order = 'listings.uploaded_at DESC, listings.id'
             prefix, joins, count_column = '', '', ''
             if sort in ('template_stores_desc', 'published_stores_desc'):
@@ -411,10 +414,18 @@ class Catalog:
                 joins = ' JOIN product_keys k ON k.id=listings.id LEFT JOIN coverage c ON c.group_key=k.group_key'
                 count_column = ', COALESCE(c.n,0) AS ranked_store_count'
                 order = 'ranked_store_count DESC, ' + order
-            rows = db.execute(f"{prefix}SELECT listings.id,data_json,{self.category_sql} AS category{count_column} "
-                              f"FROM ({query}) AS listings{joins} ORDER BY {order} LIMIT ? OFFSET ?",
-                              [*args,page_size,(page-1)*page_size]).fetchall()
-            asins = list({json.loads(row['data_json'])['asin'] for row in rows} - {''})
+            # 对轻量的 ID 分页并同时计数，取到本页后才加载大的档案 JSON。
+            page_query = (f"SELECT listings.id,listings.uploaded_at,COUNT(*) OVER () AS total{count_column} "
+                          f"FROM ({query}) AS listings{joins} ORDER BY {order} LIMIT ? OFFSET ?")
+            page_order = ('page_rows.ranked_store_count DESC, ' if count_column else '') + 'page_rows.uploaded_at DESC,page_rows.id'
+            rows = db.execute(f"{prefix}SELECT page_rows.*,listings.data_json,{self.category_sql} AS category "
+                              f"FROM ({page_query}) AS page_rows JOIN current_listings AS listings ON listings.id=page_rows.id "
+                              f"ORDER BY {page_order}", [*args,page_size,(page-1)*page_size]).fetchall()
+            total = rows[0]['total'] if rows else 0
+            if not rows and page > 1:
+                total = db.execute(f"SELECT COUNT(*) FROM ({query}) AS matches",args).fetchone()[0]
+            documents = [json.loads(row['data_json']) for row in rows]
+            asins = list({doc['asin'] for doc in documents} - {''})
             coverage = {}
             if asins:
                 placeholders = ','.join('?' for _ in asins)
@@ -428,8 +439,7 @@ class Catalog:
             evidence = page_image_evidence(db, [r['id'] for r in rows])
             entries = active_entries(db)
             items=[]
-            for r in rows:
-                d=json.loads(r["data_json"])
+            for r, d in zip(rows, documents):
                 covers = thumbnail_urls(d, evidence[r['id']])
                 prices=[v.get('price') for v in d['variants']] if d['variants'] else [d['price']]
                 prices=[p for p in prices if p not in (None,'')]
