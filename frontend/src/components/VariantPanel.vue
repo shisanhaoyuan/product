@@ -319,7 +319,6 @@ defineExpose({ selectVariant });
         :listing-id="editing.listingId.value"
         :asin="selected.asin"
         :sku="selected.sku"
-        :automatic="false"
         :refresh-key="selected"
       />
       <details class="details">

@@ -13,20 +13,15 @@ import {
 import { errorMessage, money, safeUrl } from '../utils/display';
 import { useProductEditing } from '../composables/useProductEditing';
 import AppIcon from './AppIcon.vue';
-import { claimAutomaticCollection } from '../utils/automaticCollection';
 
-const props = withDefaults(
-  defineProps<{
-    listingId: string;
-    source?: string;
-    asin: string;
-    sku?: string;
-    variants?: { sku: string; asin: string }[];
-    automatic?: boolean;
-    refreshKey?: object | string;
-  }>(),
-  { automatic: true },
-);
+const props = defineProps<{
+  listingId: string;
+  source?: string;
+  asin: string;
+  sku?: string;
+  variants?: { sku: string; asin: string }[];
+  refreshKey?: object | string;
+}>();
 const editing = useProductEditing();
 const record = ref<SourceCapture | null>(null);
 const localBrowser = ref(prefersLocalSourceBrowser());
@@ -36,6 +31,13 @@ const busy = ref(false),
   error = ref(''),
   progress = ref('');
 let controller: AbortController | undefined;
+/** 切换档案或离开页面时，释放本面板手动采集持有的编辑锁。 */
+function stopCurrentRequest() {
+  controller?.abort();
+  controller = undefined;
+  if (busy.value && editing) editing.busy.value = false;
+  busy.value = false;
+}
 const disabled = computed(
   () => busy.value || loading.value || !!editing?.busy.value || !!editing?.active.value,
 );
@@ -67,11 +69,10 @@ const facts = computed(() => [
 watch(
   () => [props.listingId, props.sku, props.asin, props.refreshKey],
   async () => {
-    controller?.abort();
+    stopCurrentRequest();
     const request = new AbortController();
     controller = request;
     record.value = null;
-    busy.value = false;
     progress.value = '';
     error.value = '';
     loading.value = true;
@@ -83,25 +84,11 @@ watch(
     } finally {
       if (!request.signal.aborted) loading.value = false;
     }
-    if (!request.signal.aborted && !error.value) await autoCapture();
   },
   { immediate: true },
 );
 
-async function autoCapture() {
-  if (!editing?.enabled.value || disabled.value || !props.asin || !props.automatic) return;
-  if (record.value) return;
-  if (!claimAutomaticCollection('product', [props.listingId, props.sku || '', props.asin])) return;
-  await capture(false, true);
-}
-watch(
-  () => [editing?.enabled.value, editing?.busy.value, editing?.active.value],
-  () => {
-    if (!loading.value && !error.value) void autoCapture();
-  },
-);
-
-async function capture(reuse = false, missingOnly = false, manual = false) {
+async function capture(action: 'collect' | 'sync' | 'browser') {
   if (disabled.value) return;
   const request = new AbortController();
   controller = request;
@@ -110,7 +97,7 @@ async function capture(reuse = false, missingOnly = false, manual = false) {
   error.value = '';
   progress.value = '';
   try {
-    if (manual) {
+    if (action === 'browser') {
       progress.value = `请在打开的 Amazon 页面设置配送邮编 ${postal.value}，完成后自动采集报价与图片…`;
       record.value = await collectSourceInBrowser(
         props.listingId,
@@ -120,7 +107,7 @@ async function capture(reuse = false, missingOnly = false, manual = false) {
         true,
       );
       progress.value = '本机浏览器采集完成，地区设置保留在当前浏览器中。';
-    } else if (reuse) {
+    } else if (action === 'sync') {
       const result = await catalogApi.syncSource(props.listingId, props.sku, request.signal);
       if (!request.signal.aborted) record.value = result;
     } else {
@@ -128,7 +115,7 @@ async function capture(reuse = false, missingOnly = false, manual = false) {
         props.listingId,
         [{ sku: props.sku, asin: props.asin }, ...(props.sku ? [] : props.variants || [])],
         request.signal,
-        missingOnly,
+        false,
         (text) => {
           progress.value = text;
         },
@@ -136,6 +123,7 @@ async function capture(reuse = false, missingOnly = false, manual = false) {
           if (sku === props.sku) record.value = result;
         },
       );
+      if (request.signal.aborted) return;
       if (result.errors.length) error.value = result.errors.join('；');
       progress.value = `本次取得 ${result.collected} 条商品／子 SKU 记录，其中 ${result.verifiedPrices} 条已核验计价基数`;
     }
@@ -155,7 +143,7 @@ async function capture(reuse = false, missingOnly = false, manual = false) {
     }
   }
 }
-onBeforeUnmount(() => controller?.abort());
+onBeforeUnmount(stopCurrentRequest);
 </script>
 
 <template>
@@ -166,7 +154,7 @@ onBeforeUnmount(() => controller?.abort());
         v-if="editing?.enabled.value && record"
         class="btn small"
         :disabled="disabled"
-        @click="capture(true)"
+        @click="capture('sync')"
       >
         补齐到商品档案
       </button>
@@ -174,7 +162,7 @@ onBeforeUnmount(() => controller?.abort());
         v-if="editing?.enabled.value"
         class="btn small"
         :disabled="disabled || !asin"
-        @click="capture(false)"
+        @click="capture('collect')"
       >
         <AppIcon name="RotateCcw" />{{
           busy ? '正在采集…' : record ? '重新采集' : '采集报价与图片'
@@ -182,7 +170,7 @@ onBeforeUnmount(() => controller?.abort());
       </button>
     </div>
     <div v-if="editing?.enabled.value" class="source-capture-meta">
-      <button class="btn small" :disabled="disabled || !asin" @click="capture(false, false, true)">
+      <button class="btn small" :disabled="disabled || !asin" @click="capture('browser')">
         打开浏览器设置地区并采集
       </button>
       <label
