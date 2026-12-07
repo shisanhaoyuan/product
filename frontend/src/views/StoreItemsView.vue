@@ -132,6 +132,7 @@ async function load(reset = false, refresh = false) {
       const query = new URLSearchParams({ metric: metric.value, direction: sort.value.split('-')[1]!,
         page: cursor.value === '*' ? '1' : cursor.value, sku: search.value.trim() });
       if (refresh) query.set('refresh', 'true');
+      else if (reset) query.set('retry_failed', 'true');
       type Ranking = (Page & { state: 'ready' }) | { state: 'loading' | 'failed'; message: string };
       while (!signal.aborted) {
         const result = await request<Ranking>(base() + '/ranking?' + query, { signal });
@@ -142,7 +143,9 @@ async function load(reset = false, refresh = false) {
           break;
         }
         rankProgress.value = result.message;
+        // 只有用户发起的查询可以重试旧失败，轮询应展示本轮任务的真实结果。
         query.delete('refresh');
+        query.delete('retry_failed');
         await new Promise(resolve => setTimeout(resolve, 1500));
       }
     }

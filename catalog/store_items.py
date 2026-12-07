@@ -249,10 +249,10 @@ def store_item_routes(catalog):
     def ranking(sid: int, request: Request, background: BackgroundTasks,
                 metric: Literal['sales', 'returns', 'refunds'], direction: Literal['desc', 'asc'] = 'desc',
                 page: int = Query(1, ge=1, le=10_000_000), sku: str = Query('', max_length=200),
-                refresh: bool = False):
+                refresh: bool = False, retry_failed: bool = False):
         """读取指定店铺的近 30 天 SKU 排行；首次查询或手动刷新时后台更新。"""
         return store_performance.ranking(catalog, session, request, background, sid, metric,
-                                         direction, page, sku, refresh)
+                                         direction, page, sku, refresh, retry_failed)
 
     @router.get('/{sid}/nodes')
     def nodes(sid: int, request: Request):

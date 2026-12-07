@@ -139,7 +139,7 @@ def store_catalog(remote, progress):
     expected = None
     cursor = '*'
     while True:
-        raw = remote.items(cursor)
+        raw = remote.items(cursor, limit=200 if remote.marketplace == 'US' else 50)
         reported = raw.get('totalItems')
         if reported is not None:
             total = count_units(reported)
@@ -223,7 +223,7 @@ def build(catalog, session, request, sid, metric, job, bound, end):
                 WHERE store_id=? AND metric=? AND job=?""", (int(time()), f'{message}失败：{reason}', *key))
 
 
-def ranking(catalog, session, request, background, sid, metric, direction, page, sku, refresh):
+def ranking(catalog, session, request, background, sid, metric, direction, page, sku, refresh, retry_failed):
     """同店同指标复用一次完整快照，先全店排序再分页，允许查询零销量商品。"""
     from .walmart_publishing import binding
     from .store_items import attach_images
@@ -239,7 +239,8 @@ def ranking(catalog, session, request, background, sid, metric, direction, page,
         same = row and row['partner'] == bound['partner_id'] and row['revision'] == bound['revision']
         running = same and row['state'] == 'loading' and timestamp - row['updated'] < 300
         expired = same and page == 1 and row['state'] == 'ready' and timestamp - row['updated'] >= 900
-        if not running and (not same or refresh or expired or row['state'] == 'loading'):
+        retry = same and retry_failed and row['state'] == 'failed'
+        if not running and (not same or refresh or retry or expired or row['state'] == 'loading'):
             end = datetime.fromtimestamp(timestamp, timezone.utc)
             job = uuid4().hex
             db.execute("""INSERT INTO walmart_store_rankings VALUES(?,?,?,?,?,'loading',?,?,'准备读取')

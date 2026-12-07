@@ -104,6 +104,7 @@ def test_us_ranking_accepts_same_cursor_across_distinct_pages(offers, reported):
     def transport(request):
         if request.url.path == '/v3/items':
             assert request.headers['WM_MARKET'] == 'us'
+            assert request.url.params['limit'] == '200'
             skus = pages[len(cursors)]
             cursors.append(request.url.params['nextCursor'])
             result = {'ItemResponse': [remote.item() | {'sku': sku} for sku in skus], 'nextCursor': 'scroll'}
@@ -134,4 +135,24 @@ def test_incomplete_catalog_rejected(last_skus, cursor):
     pages = iter([{'ItemResponse': [{'sku': 'A'}], 'nextCursor': 'same', 'totalItems': '3'},
                   {'ItemResponse': [{'sku': s} for s in last_skus], 'nextCursor': cursor}])
     with pytest.raises(WalmartError, match='平台报告 3 个'):
-        store_catalog(SimpleNamespace(items=lambda _: next(pages)), lambda: None)
+        store_catalog(SimpleNamespace(marketplace='US', items=lambda _, limit: next(pages)), lambda: None)
+
+
+@pytest.mark.parametrize('metric', ['sales', 'returns', 'refunds'])
+def test_open_sort_restarts_cached_failure_and_reuses_ready_result(ranking_store, metric):
+    """带上旧版失败记录进入排行时重算一次，成功后切换排序继续使用同一快照。"""
+    client, url, calls, _ = ranking_store
+    params = dict(metric=metric)
+    client.get(url, params=params)
+    with client.app.state.catalog.connect() as db:
+        db.execute("UPDATE walmart_store_rankings SET state='failed', message=?",
+                   ('读取店铺商品失败：沃尔玛返回重复的商品分页游标，请重新查询',))
+    calls.clear()
+    assert client.get(url, params=params).json()['state'] == 'failed'
+    assert not calls
+    assert client.get(url, params={**params, 'retry_failed': True}).json()['state'] == 'loading'
+    assert calls
+    calls.clear()
+    assert client.get(url, params=params).json()['total'] == 51
+    assert client.get(url, params={**params, 'retry_failed': True, 'direction': 'asc'}).json()['state'] == 'ready'
+    assert not calls

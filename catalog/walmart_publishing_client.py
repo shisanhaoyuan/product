@@ -238,8 +238,8 @@ class WalmartSession:
     def feed_owner(self, feed_id):
         return self.call('GET', '/v3/feeds', params={'feedId': feed_id, 'limit': 50})
 
-    def items(self, cursor, sku=''):
-        params = {'sku': sku} if sku else {'nextCursor': cursor, 'limit': 50}
+    def items(self, cursor, sku='', *, limit=50):
+        params = {'sku': sku} if sku else {'nextCursor': cursor, 'limit': limit}
         return self.call('GET', '/v3/items', params=params)
 
     def retire(self, sku):
