@@ -131,14 +131,45 @@ def returns(remote, start, end, progress):
     return totals, refunded, unknown_refunds
 
 
+def store_catalog(remote, progress):
+    """美站可能用同一游标连续返回不同页；按实际 SKU 判断进展并核对总数。"""
+    from .store_items import item_info
+
+    items = {}
+    expected = None
+    cursor = '*'
+    while True:
+        raw = remote.items(cursor)
+        reported = raw.get('totalItems')
+        if reported is not None:
+            total = count_units(reported)
+            expected = total if expected is None else max(expected, total)
+        rows = records(raw.get('ItemResponse'))
+        before = len(items)
+        for row in rows:
+            item = item_info(row)
+            items[item['sku']] = item
+        progress()
+        if expected is not None and len(items) >= expected:
+            return items
+        cursor = raw.get('nextCursor')
+        if not rows or not cursor:
+            if expected is None:
+                return items
+            raise WalmartError(f'商品分页提前结束，已读取 {len(items)} 个 SKU，平台报告 {expected} 个')
+        if not isinstance(cursor, str):
+            raise WalmartError('沃尔玛返回的商品分页游标格式异常')
+        if len(items) == before:
+            total_hint = f'，平台报告 {expected} 个' if expected is not None else ''
+            raise WalmartError(f'商品分页未返回新 SKU，已读取 {before} 个{total_hint}')
+
+
 class Superseded(Exception):
     """其他执行者已经替换此任务。"""
 
 
 def build(catalog, session, request, sid, metric, job, bound, end):
     """后台分页读取完整数据，再原子替换排行。失败时不会发布部分结果。"""
-    from .store_items import item_info
-
     key = (sid, metric, job)
     message = '读取销售订单' if metric == 'sales' else '读取退货单'
     page_count = 0
@@ -166,18 +197,7 @@ def build(catalog, session, request, sid, metric, job, bound, end):
             else:
                 totals, refunded, unknown_refunds = returns(remote, start, finish, progress)
             message, page_count = '读取店铺商品', 0
-            items, cursors = {}, set()
-            cursor = '*'
-            while cursor:
-                if cursor in cursors:
-                    raise WalmartError('沃尔玛返回重复的商品分页游标，请重新查询')
-                cursors.add(cursor)
-                raw = remote.items(cursor)
-                for row in records(raw.get('ItemResponse')):
-                    item = item_info(row)
-                    items[item['sku']] = item
-                progress()
-                cursor = raw.get('nextCursor')
+            items = store_catalog(remote, progress)
             with catalog.connect() as db:
                 write_lock(db, f'store-ranking:{sid}:{metric}')
                 updated = db.execute("""UPDATE walmart_store_rankings SET state='ready',updated=?,message=''

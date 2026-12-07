@@ -3,7 +3,7 @@ import httpx
 import pytest
 
 from catalog.walmart_publishing_client import WalmartPublishingClient
-from test_store_items import ca_offers, vault
+from test_store_items import ca_offers, offers, vault
 
 
 def shipped_line(sku, shipped):
@@ -92,3 +92,46 @@ def test_failure_visible_and_refresh_retries_without_partial_zeroes(ranking_stor
     fault['deny'] = False
     assert client.get(url, params=dict(metric='sales', refresh=True)).json()['state'] == 'loading'
     assert client.get(url, params={'metric':'sales'}).json()['total'] == 51
+
+
+@pytest.mark.parametrize('reported', [4, None])
+def test_us_ranking_accepts_same_cursor_across_distinct_pages(offers, reported):
+    """美站服务端滚动游标可以不变；验证第 3 页商品也参加全店销量排序。"""
+    client, remote, sid, _ = offers
+    cursors = []
+    pages = [['A', 'B'], ['B', 'C'], ['D'], []]
+
+    def transport(request):
+        if request.url.path == '/v3/items':
+            assert request.headers['WM_MARKET'] == 'us'
+            skus = pages[len(cursors)]
+            cursors.append(request.url.params['nextCursor'])
+            result = {'ItemResponse': [remote.item() | {'sku': sku} for sku in skus], 'nextCursor': 'scroll'}
+            if reported is not None:
+                result['totalItems'] = reported
+            return httpx.Response(200, json=result)
+        if request.url.path == '/v3/orders':
+            order = dict(purchaseOrderId='po-d', orderLines={'orderLine': [shipped_line('D', 9)]})
+            return httpx.Response(200, json={'list': {'meta': {}, 'elements': {'order': [order]}}})
+        return remote.handler(request)
+
+    client.app.state.walmart_publisher = WalmartPublishingClient(httpx.MockTransport(transport))
+    url = f'/api/store-items/{sid}/ranking?metric=sales'
+    assert client.get(url).json()['state'] == 'loading'
+    result = client.get(url).json()
+    assert result['state'] == 'ready' and result['total'] == 4
+    assert [(row['sku'], row['units']) for row in result['items']] == [('D', 9), ('A', 0), ('B', 0), ('C', 0)]
+    assert cursors == ['*', 'scroll', 'scroll'] + ([] if reported else ['scroll'])
+
+
+@pytest.mark.parametrize('last_skus, cursor', [(['A'], 'same'), ([], 'same'), (['B'], None)])
+def test_incomplete_catalog_rejected(last_skus, cursor):
+    """原地重复、空页或提前终止时不能把残缺快照发布为完整排行。"""
+    from types import SimpleNamespace
+    from catalog.store_performance import store_catalog
+    from catalog.walmart_client import WalmartError
+
+    pages = iter([{'ItemResponse': [{'sku': 'A'}], 'nextCursor': 'same', 'totalItems': '3'},
+                  {'ItemResponse': [{'sku': s} for s in last_skus], 'nextCursor': cursor}])
+    with pytest.raises(WalmartError, match='平台报告 3 个'):
+        store_catalog(SimpleNamespace(items=lambda _: next(pages)), lambda: None)
