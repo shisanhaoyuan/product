@@ -2,9 +2,10 @@
 import hashlib
 import hmac
 import json
+import logging
 import re
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote
@@ -66,6 +67,47 @@ def item_not_found(response):
     return ItemLookupNotFound(message)
 
 
+# 这些请求只用于建立店铺会话或读取商品；获取令牌是 POST，但连接失败时尚未发送请求。
+STORE_READ_STEPS = {
+    ('POST', '/v3/token'): '获取店铺令牌',
+    ('GET', '/v3/settings/partnerprofile'): '核对美国店铺身份',
+    ('GET', '/v3/token/detail'): '核对店铺权限',
+    ('GET', '/v3/items'): '读取店铺商品列表',
+}
+
+
+@contextmanager
+def marketplace_response(client, method, path, **kwargs):
+    """仅在连接尚未建立时补试一次，读取已发送的游标请求不能重放。"""
+    step = STORE_READ_STEPS.get((method, path))
+    if not step:
+        with client.stream(method, path, **kwargs) as response:
+            yield response
+        return
+    try:
+        with ExitStack() as stack:
+            try:
+                response = stack.enter_context(client.stream(method, path, **kwargs))
+            except (httpx.ConnectTimeout, httpx.ConnectError):
+                response = stack.enter_context(client.stream(method, path, **kwargs))
+            yield response
+    except (httpx.HTTPError, ValueError) as exc:
+        if isinstance(exc, httpx.ConnectTimeout):
+            reason = '连接沃尔玛超时（已尝试两次）'
+        elif isinstance(exc, httpx.ConnectError):
+            reason = '无法建立到沃尔玛的连接（已尝试两次）'
+        elif isinstance(exc, httpx.ReadTimeout):
+            reason = '等待读取沃尔玛响应超时'
+        elif isinstance(exc, (ValueError, httpx.DecodingError)):
+            reason = '沃尔玛响应格式或大小异常'
+        else:
+            reason = '与沃尔玛传输数据时发生异常'
+        logging.getLogger(__name__).warning('Walmart %s %s failed: %s (correlation_id=%s)',
+                                            method, path, type(exc).__name__,
+                                            kwargs['headers']['WM_QOS.CORRELATION_ID'])
+        raise WalmartError(f'{step}失败：{reason}') from None
+
+
 class WalmartPublishingClient:
     def __init__(self, transport=None):
         self.transport = transport
@@ -107,7 +149,7 @@ class WalmartPublishingClient:
         headers = {'Accept': 'application/json', 'WM_SVC.NAME': 'Walmart Marketplace',
                    'WM_QOS.CORRELATION_ID': str(uuid.uuid4()), **kwargs.pop('headers', {})}
         try:
-            with client.stream(method, path, headers=headers, **kwargs) as response:
+            with marketplace_response(client, method, path, headers=headers, **kwargs) as response:
                 code = response.status_code
                 if code not in (200, 201, 202):
                     if feed_post and (code >= 500 or code in (408, 409) or 300 <= code < 400):

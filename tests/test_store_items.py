@@ -419,3 +419,48 @@ def test_generated_sku_is_forwarded_to_bound_store_search(offers, monkeypatch):
     assert [i['sku'] for i in result.json()['items']] == ['MY21Z2D0E6']
     calls = [r for r in remote.calls if r.url.path == '/v3/items']
     assert calls[-1].url.params['sku'] == 'MY21Z2D0E6'
+
+
+@pytest.mark.parametrize('stage', ['/v3/token', '/v3/settings/partnerprofile', '/v3/items'])
+def test_us_catalog_recovers_once_from_connect_timeout(offers, stage):
+    """美国店首页读取任一环节首次建连超时后，都可以使用原绑定继续。"""
+    client, remote, sid, _ = offers
+    attempts = []
+
+    def handler(request):
+        attempts.append(request.url.path)
+        if request.url.path == stage and attempts.count(stage) == 1:
+            raise httpx.ConnectTimeout('private diagnostic', request=request)
+        return remote.handler(request)
+
+    client.app.state.walmart_publisher = WalmartPublishingClient(httpx.MockTransport(handler))
+    response = client.get(f'/api/store-items/{sid}', params={'cursor': '*'})
+    assert response.status_code == 200, response.text
+    assert response.json()['items'][0]['sku'] == 'REMOTE-ONLY'
+    assert attempts.count(stage) == 2
+
+
+@pytest.mark.parametrize('failure,reason,count', [
+    ('connect', '连接沃尔玛超时', 2), ('read', '读取沃尔玛响应超时', 1),
+    ('json', '响应格式或大小异常', 1),
+])
+def test_us_catalog_reports_failure_without_replaying_sent_cursor(offers, failure, reason, count):
+    """已发送的商品游标不重放；错误指出操作和故障类型，原始响应不回显。"""
+    client, remote, sid, _ = offers
+    attempts = []
+
+    def handler(request):
+        if request.url.path == '/v3/items':
+            attempts.append(request.url.params['nextCursor'])
+            if failure == 'json':
+                return httpx.Response(200, content=b'private diagnostic')
+            error = httpx.ConnectTimeout if failure == 'connect' else httpx.ReadTimeout
+            raise error('private diagnostic', request=request)
+        return remote.handler(request)
+
+    client.app.state.walmart_publisher = WalmartPublishingClient(httpx.MockTransport(handler))
+    response = client.get(f'/api/store-items/{sid}', params={'cursor': 'scroll'})
+    assert response.status_code == 502
+    assert '读取店铺商品列表' in response.json()['detail'] and reason in response.text
+    assert 'private diagnostic' not in response.text
+    assert attempts == ['scroll'] * count
