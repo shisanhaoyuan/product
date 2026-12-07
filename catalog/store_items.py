@@ -6,6 +6,7 @@ from threading import Lock
 from time import monotonic
 from urllib.parse import urlsplit
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
@@ -13,7 +14,7 @@ from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import store_performance
+from . import store_orders, store_performance
 from .credential_vault import decrypt, VaultError
 from .database import write_lock
 from .giga_presentation import number
@@ -244,6 +245,19 @@ def store_item_routes(catalog):
             return dict(items=items, cursor=raw.get('nextCursor') or '', total=raw.get('totalItems'),
                         partner=bound['partner_id'], revision=bound['revision'],
                         marketplace=bound['marketplace'], currency='CAD' if bound['marketplace']=='CA' else 'USD')
+
+    @router.get('/{sid}/orders')
+    def orders(sid: int, request: Request, channel: Literal['SellerFulfilled', 'WFSFulfilled', '3PLFulfilled'],
+               days: int = Query(7, ge=1, le=30), sku: str = Query('', max_length=200),
+               as_of: datetime | None = None, cursor: str = Query('', max_length=8192)):
+        """读取当前绑定店铺的订单，不在数据库中保存买家资料；翻页沿用首次查询的截止时间。"""
+        if as_of and as_of.tzinfo is None:
+            raise HTTPException(422, '订单查询时间须包含时区')
+        end = as_of.astimezone(timezone.utc) if as_of else datetime.now(timezone.utc)
+        with session(request, sid) as (remote, bound):
+            if remote.marketplace == 'CA' and channel == '3PLFulfilled':
+                raise HTTPException(422, '加拿大站仅支持自发货和 WFS 订单')
+            return store_orders.order_page(remote, bound, channel, days, end, sku.strip(), cursor)
 
     @router.get('/{sid}/ranking')
     def ranking(sid: int, request: Request, background: BackgroundTasks,
