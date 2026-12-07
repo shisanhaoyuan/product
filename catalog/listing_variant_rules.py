@@ -7,10 +7,12 @@ or network operation runs inside a document save transaction.
 import copy
 import re
 from difflib import SequenceMatcher
+from itertools import chain
 
 CUSTOM = {'color', 'size', 'pattern', 'finish', 'theme', 'shape',
           'snaredrumsize', 'drumshellcolor', 'framecolor'}
 FORBIDDEN = {'multipackquantity'}
+DESCRIPTIVE_FIELDS = CUSTOM | {'weight', 'itemweight', 'style', 'material'}
 COUNT_NAMES = {'numberofitems','numberofpacks','itempackagequantity','packagequantity',
                'multipackquantity','countperpack','packcount','packquantity','数量','包装数量','件数'}
 SIGNALS = {
@@ -127,6 +129,69 @@ def merge(base, extra):
     return '**'.join(parts)
 
 
+def distinguish_combinations(rows, axes, props, content, editable):
+    """Plan suffixes for duplicate whole tuples; reserve original tuples before allocating any labels."""
+    from .listing_variants import value_key
+
+    buckets = {}
+    for row in rows:
+        combination = tuple(value_key(row['visible'][key]) for key in axes)
+        buckets.setdefault(combination, []).append(row)
+    occupied = set(buckets)
+    changes = {}
+    fields = sorted((k for k in axes if custom_field(k, props[k])), key=lambda k: name(k) != 'color')
+    for combination, siblings in sorted(buckets.items()):
+        if len(siblings) == 1:
+            continue
+        # Keep the locked member's label, then the primary's, then the first stable store SKU.
+        def writable(row):
+            return [key for key in fields if editable(row, key)]
+        ordered = sorted(siblings, key=lambda r: (bool(writable(r)), r['visible'].get('isPrimaryVariant') != 'Yes', r['platform_sku']))
+        # Use a distinguishing fact from this child before allocating a neutral variant label.
+        facts = {}
+        observed = {}
+        for row in ordered:
+            sku = row['platform_sku']
+            attrs = content.get(sku, {}).get('attributes') or {}
+            facts[sku] = {name(k): text_value(v) for k, v in attrs.items()
+                          if name(k) in DESCRIPTIVE_FIELDS}
+            for key, value in facts[sku].items():
+                if value:
+                    observed.setdefault(key, set()).add(value_key(value))
+        for index, row in enumerate(ordered[1:], 2):
+            sku = row['platform_sku']
+            extra = [v for k, v in sorted(facts[sku].items()) if v and
+                     len(observed[k]) > 1]
+            for key in writable(row):
+                base = text_value(row['visible'][key])
+                if not base:
+                    continue
+                axis = axes.index(key)
+                # At most one candidate per occupied tuple can collide, including natural labels like V02.
+                labels = (f'V{n:02d}' for n in range(index, index + len(occupied) + 1))
+                existing = {value_key(part) for part in base.split('**')}
+                for suffix in chain(extra, labels):
+                    parts = [part for part in suffix.split('**') if part and value_key(part) not in existing]
+                    if not parts:
+                        continue
+                    candidate = adapt(merge(base, '**'.join(parts)), props[key])
+                    if candidate is None:
+                        # Later neutral labels have equal or greater length.
+                        if suffix not in extra:
+                            break
+                        continue
+                    result = combination[:axis] + (value_key(candidate),) + combination[axis + 1:]
+                    if result not in occupied:
+                        occupied.add(result)
+                        changes[sku] = (key, candidate)
+                        break
+                if sku in changes:
+                    break
+            if sku not in changes:
+                return {}
+    return changes
+
+
 def rank(source, values, candidates, props):
     text = ' '.join([source, *values]).casefold()
     evidence = []
@@ -201,6 +266,10 @@ def mapped_source(rows, content, allowed, props):
             continue
         if column['varying']:
             pending.append(key)
+    if not targets and not pending:
+        # Identical size/weight can still supply a factual base for an allowed
+        # custom label when the category exposes neither source column by name.
+        pending = [key for key in columns if key in DESCRIPTIVE_FIELDS]
     # The user explicitly wants pack differences in Color even if another custom
     # field could hold them. Keep the single pack's observed color unchanged.
     colors, counts = quantity_colors(rows, content, props.get('color', {})) if 'color' in eligible else ({}, {})

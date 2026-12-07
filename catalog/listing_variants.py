@@ -13,7 +13,7 @@ from referencing.exceptions import NoSuchResource
 from .walmart_listing_schema import LABELS, sections, precise_validator
 from .walmart_publication import RETRYABLE_STATUSES, normalize_saved_result
 
-POLICY = 'source_parent_variants_product_dimensions_v5'
+POLICY = 'source_parent_variants_unique_combinations_v6'
 SYSTEM_FIELDS = ('variantGroupId', 'variantAttributeNames', 'isPrimaryVariant')
 EDITABLE = {'unsubmitted', 'failed', 'rejected', 'unpublished'}
 ALIASES = {
@@ -273,7 +273,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                     if len(reduced) <= limit:
                         selected = reduced
             return selected
-        from .listing_variant_rules import mapped_source, name as rule_name, FORBIDDEN
+        from .listing_variant_rules import custom_field, distinguish_combinations, mapped_source, name as rule_name, FORBIDDEN
         # Existing submitted families retain their original routing. New families
         # use the user's latest Skill rule: Multipack Quantity is not a group axis.
         if not historical:
@@ -303,11 +303,54 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                 axes = replacement_axes
         if not manual and not axes and allowed:
             axes = choose_axes(members, allowed)
+        suffix_mappings = []
+        if apply and not errors and not legacy and len(members) > 1 and (not axes or len(set(combinations(axes))) < len(members)):
+            # Existing families keep their axes. For a new group, prefer mapped facts
+            # and add another axis only when it distinguishes more children.
+            candidates = members
+            keys = list(axes)
+            if not keys and not historical and not manual:
+                candidates = proposals
+                available = [k for k in dict.fromkeys([m['target'] for m in mappings] + allowed)
+                             if all(valid_value(r, k) for r in candidates)]
+                free = [k for k in available if custom_field(k, props[k])]
+                limit = props.get('variantAttributeNames', {}).get('maxItems', len(available))
+                if free and limit:
+                    def distinct(keys):
+                        return len({tuple(value_key(r['visible'][k]) for k in keys) for r in candidates})
+                    keys = [max(free, key=lambda k: (distinct([k]), rule_name(k) == 'color'))]
+                    for _ in range(1, min(limit, len(available))):
+                        key = max((k for k in available if k not in keys), key=lambda k: distinct(keys + [k]))
+                        if distinct(keys + [key]) == distinct(keys):
+                            break
+                        keys.append(key)
+            if (keys and valid_attribute(props['variantAttributeNames'], keys) and len(set(keys)) == len(keys)
+                    and all(k in allowed and all(valid_value(r, k) for r in candidates) for k in keys)):
+                def writable(row, key):
+                    sku = row['platform_sku']
+                    return (sku in current_skus and latest.get(sku, old.get(sku, {})).get('status', 'unsubmitted') in EDITABLE
+                            and not row.get('variant_manual') and key not in row.get('variant_reviewed_fields', []))
+                changes = distinguish_combinations(candidates, keys, props, content, writable)
+                if changes and (candidates is members or all(writable(r, k) for r in current for k in keys)):
+                    axes = keys
+                    for target in dict.fromkeys(key for key, _ in changes.values()):
+                        suffix_mappings.append(dict(source='同组变体标签', target=target, method='unique_variant_suffix',
+                            reason='整组属性重复时，优先附加该子项的差异规格，其次使用稳定排序的变体编号',
+                            source_values={r['platform_sku']: r['visible'][target] for r in candidates},
+                            values={sku: value for sku, (key, value) in changes.items() if key == target}))
+                    for row, candidate in zip(current, candidates):
+                        sku = row['platform_sku']
+                        if candidates is proposals:
+                            for key in axes:
+                                row['visible'][key] = candidate['visible'][key]
+                        if sku in changes:
+                            key, value = changes[sku]
+                            row['visible'][key] = value
         # Show only provenance for values actually retained, never a proposal
         # that failed official type/enum/length checks or a later manual edit.
         applied_targets = {k for k in axes if all(r['visible'].get(k) == p['visible'].get(k)
                            for r,p in zip(current,proposals)) and any(m['target']==k for m in mappings)}
-        rule_mappings = [m for m in mappings if m['target'] in applied_targets]
+        rule_mappings = [m for m in mappings if m['target'] in applied_targets] + suffix_mappings
         if not axes:
             issue('无法用当前类目允许的属性区分子 SKU；请补齐真实颜色、尺寸或包装数量等差异，不能直接作为独立商品提交')
         elif any(k not in allowed for k in axes) or len(set(axes)) != len(axes):
