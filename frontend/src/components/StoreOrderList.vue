@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { request } from '../api/client';
-import { errorMessage } from '../utils/display';
+import ProductImage from './ProductImage.vue';
+import { errorMessage, safeUrl } from '../utils/display';
 
 interface OrderLine {
   number: string;
+  image?: string;
+  amazon_url?: string;
   sku: string;
   name: string;
   quantity: number;
@@ -15,8 +18,9 @@ interface OrderPage {
   cursor: string;
   total: number | null;
   as_of: string;
+  cached_at?: number;
 }
-const props = defineProps<{ storeId: number; channel: string; days: number; sku: string }>();
+const props = defineProps<{ storeId: number; channel: string; days: number; sku: string; forceRefresh: boolean }>();
 const channels: Record<string, string> = {
   SellerFulfilled: '卖家自发货',
   WFSFulfilled: '沃尔玛配送（WFS）',
@@ -41,18 +45,26 @@ const controller = new AbortController();
 const cursors = ref(['']);
 const page = ref(0);
 let requested = 0;
+let firstPage: OrderPage | undefined;
 
 /** 保留当前成功页，翻页失败可重试原请求；切店或刷新时组件卸载并中止读取。 */
 async function load(index: number) {
   requested = index;
   busy.value = true;
   error.value = '';
+  if (index === 0 && firstPage) {
+    data.value = firstPage;
+    page.value = 0;
+    busy.value = false;
+    return;
+  }
   const params = new URLSearchParams({
     channel: props.channel,
     days: String(props.days),
     sku: props.sku,
   });
   const cursor = cursors.value[index] ?? data.value?.cursor;
+  if (props.forceRefresh && !data.value) params.set('refresh', 'true');
   if (cursor) params.set('cursor', cursor);
   if (data.value) params.set('as_of', data.value.as_of);
   try {
@@ -61,6 +73,7 @@ async function load(index: number) {
     });
     if (controller.signal.aborted) return;
     cursors.value = [...cursors.value.slice(0, index), cursor || ''];
+    if (index === 0) firstPage = result;
     data.value = result;
     page.value = index;
   } catch (e) {
@@ -82,7 +95,7 @@ onBeforeUnmount(() => controller.abort());
   <section class="section orders" :aria-label="channels[channel]" :aria-busy="busy">
     <div class="section-head">
       <h2>{{ channels[channel] }}</h2>
-      <span v-if="data?.total != null">共 {{ data.total }} 单</span>
+      <span v-if="data"><template v-if="data.cached_at">更新于 {{ orderTime(data.cached_at * 1000) }} · </template><template v-if="data.total != null">共 {{ data.total }} 单</template></span>
     </div>
     <p v-if="busy" class="muted" role="status">正在读取订单…</p>
     <p v-if="error" class="error-box" role="alert">
@@ -95,6 +108,7 @@ onBeforeUnmount(() => controller.abort());
           <thead>
             <tr>
               <th>采购单号 / 下单时间</th>
+              <th>图片</th>
               <th>商品 / SKU</th>
               <th>下单件数</th>
               <th>订单行状态</th>
@@ -106,8 +120,14 @@ onBeforeUnmount(() => controller.abort());
                 <strong>{{ order.id }}</strong
                 ><small>{{ orderTime(order.date) }}</small>
               </td>
+              <td class="photo-cell">
+                <a v-if="safeUrl(line.image)" :href="safeUrl(line.image)" target="_blank" rel="noopener noreferrer" :aria-label="'查看商品图片：' + line.sku">
+                  <ProductImage :src="line.image" :alt="line.name || line.sku" />
+                </a><span v-else class="muted">暂无图片</span>
+              </td>
               <td>
                 {{ line.name }}<small>{{ line.sku }}</small>
+                <a v-if="line.amazon_url" :href="line.amazon_url" target="_blank" rel="noopener noreferrer">亚马逊原商品 ↗</a>
               </td>
               <td>{{ line.quantity }}</td>
               <td>
@@ -141,6 +161,8 @@ onBeforeUnmount(() => controller.abort());
   vertical-align: top;
   overflow-wrap: anywhere;
 }
+.photo-cell { width: 88px; }
+.photo-cell :deep(img) { width: 64px; height: 64px; object-fit: contain; }
 .orders small {
   display: block;
   margin-top: 4px;

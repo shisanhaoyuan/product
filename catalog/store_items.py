@@ -9,12 +9,12 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import store_orders, store_performance
+from . import store_orders, store_page_cache, store_performance
 from .credential_vault import decrypt, VaultError
 from .database import write_lock
 from .giga_presentation import number
@@ -64,6 +64,7 @@ class Change(BaseModel):
 
 def initialize(db):
     store_performance.initialize(db)
+    store_page_cache.initialize(db)
     db.execute("""CREATE TABLE IF NOT EXISTS walmart_offer_changes(
         id TEXT PRIMARY KEY,store_id INTEGER NOT NULL REFERENCES listing_stores(id),
         partner TEXT NOT NULL,sku TEXT NOT NULL,kind TEXT NOT NULL,node TEXT NOT NULL,
@@ -128,24 +129,91 @@ def catalog_image(raw, item):
 
 
 def attach_images(db, items, store_id, partner):
-    """Only decorate API-returned rows; never expand the list with local items."""
-    missing = {i['sku']: i for i in items if not i['image']}
+    """为平台返回的每一行补充商品图片及可核实的亚马逊子变体链接。"""
+    from .amazon_markets import MARKETS, product_url
+    from .blacklist import seller_key
+    by_sku = {}
+    for item in items:
+        by_sku.setdefault(item['sku'], []).append(item)
+    if not by_sku:
+        return
+    markets = {seller_key(config['source']): market for market, config in MARKETS.items()}
+    identities = {}
+    marks = ','.join('?' for _ in by_sku)
+    # 平台 SKU 是店铺永久预留编号，来源站点取自预留记录，绝不用沃尔玛站点猜域名。
+    for record in db.execute(f"""SELECT p.platform_sku,p.source_key,p.identity_key FROM platform_skus p
+            LEFT JOIN walmart_listing_claims c ON c.store_id=p.store_id AND c.platform_sku=p.platform_sku
+            LEFT JOIN walmart_listing_attempts a ON a.id=c.attempt_id
+            WHERE p.store_id=? AND p.platform_sku IN ({marks}) AND (c.attempt_id IS NULL OR a.partner_id=?)""",
+            (store_id, *by_sku, partner)):
+        market = markets.get(record['source_key'])
+        kind, asin = json.loads(record['identity_key'])
+        if market and kind == 'asin' and re.fullmatch('[A-Z0-9]{10}', asin):
+            identities[record['platform_sku']] = (market, asin)
+
+    attach_submitted_details(db, by_sku, store_id, partner, markets, identities)
+    missing = {}
+    for sku, (market, asin) in identities.items():
+        for row in by_sku[sku]:
+            row['amazon_url'] = product_url(asin, market)
+            if not row.get('image'):
+                missing.setdefault((MARKETS[market]['source'], asin), []).append(row)
+    attach_source_images(db, missing)
+
+
+def attach_submitted_details(db, by_sku, store_id, partner, markets, identities):
+    """按该账号的有效提交记录匹配来源子项及商品图，每份批次快照只解析一次。"""
+    from .blacklist import seller_key
+    marks = ','.join('?' for _ in by_sku)
+    claims = {}
+    for row in db.execute(f"""SELECT c.platform_sku,c.attempt_id FROM walmart_listing_claims c
+                JOIN walmart_listing_attempts a ON a.id=c.attempt_id AND a.store_id=c.store_id
+                WHERE c.store_id=? AND a.partner_id=? AND c.platform_sku IN ({marks})""", (store_id, partner, *by_sku)):
+        claims.setdefault(row['attempt_id'], set()).add(row['platform_sku'])
+    if not claims:
+        return
+    attempts = ','.join('?' for _ in claims)
+    records = db.execute(f"""SELECT a.id,a.rows_json,d.basis_json FROM walmart_listing_attempts a
+            LEFT JOIN walmart_listing_documents d ON d.batch_id=a.batch_id WHERE a.id IN ({attempts})""", tuple(claims))
+    for record in records:
+        submitted = {r['platform_sku']: r for r in json.loads(record['rows_json']) if r['platform_sku'] in claims[record['id']]}
+        basis = json.loads(record['basis_json'] or '{}')
+        variants = {(p['listing_id'], v['platform_sku'], v['sku']): (p, v)
+                    for p in basis.get('items', []) for v in p['variants'] if v.get('platform_sku') in submitted}
+        for sku, row in submitted.items():
+            source, variant = variants.get((row['listing_id'], sku, row['source_sku']), ({}, {}))
+            market = markets.get(seller_key(source.get('source')))
+            asin = variant.get('asin') or ''
+            submitted_image = image_url((row.get('visible') or {}).get('mainImageUrl'))
+            images = (variant.get('content') or {}).get('images') or []
+            source_image = next((url for url in map(image_url, images) if url), '')
+            if market and re.fullmatch('[A-Z0-9]{10}', asin):
+                identities[sku] = (market, asin)
+            for item in by_sku[sku]:
+                if not item.get('image') and (submitted_image or source_image):
+                    item.update(image=submitted_image or source_image, image_source='submitted' if submitted_image else 'source')
+
+def attach_source_images(db, missing):
+    """平台与提交快照都缺图时，按同一来源站和子 ASIN 批量读取变体图库。"""
     if not missing:
         return
-    marks = ','.join('?' for _ in missing)
-    records = db.execute(f"""SELECT c.platform_sku,a.rows_json FROM walmart_listing_claims c
-        JOIN walmart_listing_attempts a ON a.id=c.attempt_id AND a.store_id=c.store_id AND a.batch_id=c.batch_id
-        WHERE c.store_id=? AND a.partner_id=? AND c.platform_sku IN ({marks})""",
-        (store_id, partner, *missing))
-    for record in records:
-        row = missing[record['platform_sku']]
-        matches = [r for r in json.loads(record['rows_json']) if r.get('platform_sku') == row['sku']]
-        if len(matches) == 1:
-            url = image_url((matches[0].get('visible') or {}).get('mainImageUrl'))
-            if url:
-                row.update(image=url, image_source='submitted')
+    asins = sorted({asin for _, asin in missing})
+    marks = ','.join('?' for _ in asins)
+    for variant in db.execute(f"""SELECT p.source,v.asin,v.data_json FROM variants v
+            JOIN listings l ON l.id=v.listing_id JOIN products p ON p.id=l.product_id
+            WHERE v.asin IN ({marks}) ORDER BY l.observed_at DESC,l.id""", asins):
+        rows = missing.get((variant['source'], variant['asin']))
+        if rows:
+            urls = json.loads(variant['data_json']).get('images') or []
+            image = next((url for url in map(image_url, urls) if url), '')
+            if image:
+                for row in rows:
+                    if not row.get('image'):
+                        row.update(image=image, image_source='source')
+                del missing[(variant['source'], variant['asin'])]
 
 
+# 将平台单商品记录整理为页面所需的价格、状态和身份。
 def item_info(row):
     if not isinstance(row, dict) or not isinstance(row.get('sku'), str) or not row['sku']:
         raise WalmartError('沃尔玛返回的商品缺少 SKU')
@@ -200,6 +268,8 @@ def check_node(remote, node):
 
 def finish(db, key, status, message):
     db.execute('UPDATE walmart_offer_changes SET status=?,message=? WHERE id=?', (status, message, key))
+    if status in ('verified', 'pending'):
+        db.execute("DELETE FROM walmart_store_pages WHERE kind='items' AND store_id=(SELECT store_id FROM walmart_offer_changes WHERE id=?)", (key,))
     return dict(status=status, message=message)
 
 
@@ -209,9 +279,10 @@ def store_item_routes(catalog):
     image_lock = Lock()
 
     @contextmanager
-    def session(request, sid):
-        with catalog.connect() as db:
-            _, bound = binding(db, sid)
+    def session(request, sid, *, bound=None):
+        if bound is None:
+            with catalog.connect() as db:
+                _, bound = binding(db, sid)
         try:
             with request.app.state.walmart_publisher.session(
                     decrypt(sid, bound['encrypted_credentials'], bound['marketplace']), bound['partner_id'],
@@ -229,8 +300,13 @@ def store_item_routes(catalog):
 
     @router.get('/{sid}')
     def fetch(sid: int, request: Request, cursor: str = Query('*', min_length=1, max_length=8192),
-              sku: str = Query('', max_length=200)):
-        with session(request, sid) as (remote, bound):
+              sku: str = Query('', max_length=200), refresh: bool = False,
+              page_key: str = Query('', max_length=64)):
+        def read(db, bound):
+            with session(request, sid, bound=bound) as (remote, _):
+                return fetch_page(db, bound, remote)
+
+        def fetch_page(db, bound, remote):
             raw = remote.items(cursor, sku)
             rows = raw.get('ItemResponse')
             if not isinstance(rows, list):
@@ -240,24 +316,35 @@ def store_item_routes(catalog):
                 raise WalmartError('沃尔玛分页或 SKU 响应异常')
             if sku:
                 items = [item for item in items if item['sku'] == sku]
-            with catalog.connect() as db:
-                attach_images(db, items, sid, bound['partner_id'])
-            return dict(items=items, cursor=raw.get('nextCursor') or '', total=raw.get('totalItems'),
+            attach_images(db, items, sid, bound['partner_id'])
+            return dict(items=items, next_page_key=uuid4().hex, cursor=raw.get('nextCursor') or '', total=raw.get('totalItems'),
                         partner=bound['partner_id'], revision=bound['revision'],
                         marketplace=bound['marketplace'], currency='CAD' if bound['marketplace']=='CA' else 'USD')
+
+        # 美站滚动游标有时保持相同；每个已读页另发本地键，避免后一页误命中前页。
+        if cursor != '*' and not page_key:
+            with session(request, sid) as (remote, bound), catalog.connect() as db:
+                return fetch_page(db, bound, remote)
+        return store_page_cache.cached_page(catalog, sid, 'items', [sku, cursor, page_key], refresh, read)
 
     @router.get('/{sid}/orders')
     def orders(sid: int, request: Request, channel: Literal['SellerFulfilled', 'WFSFulfilled', '3PLFulfilled'],
                days: int = Query(7, ge=1, le=30), sku: str = Query('', max_length=200),
-               as_of: datetime | None = None, cursor: str = Query('', max_length=8192)):
+               as_of: datetime | None = None, cursor: str = Query('', max_length=8192), refresh: bool = False):
         """读取当前绑定店铺的订单，不在数据库中保存买家资料；翻页沿用首次查询的截止时间。"""
         if as_of and as_of.tzinfo is None:
             raise HTTPException(422, '订单查询时间须包含时区')
         end = as_of.astimezone(timezone.utc) if as_of else datetime.now(timezone.utc)
-        with session(request, sid) as (remote, bound):
-            if remote.marketplace == 'CA' and channel == '3PLFulfilled':
-                raise HTTPException(422, '加拿大站仅支持自发货和 WFS 订单')
-            return store_orders.order_page(remote, bound, channel, days, end, sku.strip(), cursor)
+        def read(db, bound):
+            with session(request, sid, bound=bound) as (remote, _):
+                if remote.marketplace == 'CA' and channel == '3PLFulfilled':
+                    raise HTTPException(422, '加拿大站仅支持自发货和 WFS 订单')
+                page = store_orders.order_page(remote, bound, channel, days, end, sku.strip(), cursor)
+                attach_images(db, [line for order in page['items'] for line in order['lines']], sid, bound['partner_id'])
+                return page
+
+        return store_page_cache.cached_page(catalog, sid, 'orders',
+            [channel, days, sku.strip(), end.isoformat() if as_of else '', cursor], refresh, read)
 
     @router.get('/{sid}/ranking')
     def ranking(sid: int, request: Request, background: BackgroundTasks,

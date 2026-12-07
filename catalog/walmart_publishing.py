@@ -217,7 +217,7 @@ def batch(db, bid):
 
 
 # 取得店铺授权和凭据，必要时对照预期合作方确认绑定未变。
-def binding(db, store_id, expected_partner=None):
+def binding(db, store_id, expected_partner=None, *, include_spec=True):
     target = dict(store(db, store_id))
     row = account(db, store_id)
     if not row or not row['encrypted_credentials'] or row['status'] != 'verified':
@@ -225,7 +225,7 @@ def binding(db, store_id, expected_partner=None):
     if expected_partner and row['partner_id'] != expected_partner:
         raise HTTPException(409, '当前绑定店铺与原提交店铺不同，已阻止查询或写入')
     bound = dict(row)
-    if market_of(bound) == 'CA':
+    if include_spec and market_of(bound) == 'CA':
         bound['_ca_bundle'] = cache_value(db, bound, 'ca_bundle')
     return target, bound
 

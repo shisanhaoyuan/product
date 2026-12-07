@@ -41,6 +41,7 @@ def order_page(remote, binding, channel, days, end, sku, cursor):
             params = {**fields, **params}
         else:
             params['cursor'] = token
+    params['productInfo'] = 'true'
     raw = remote.call('GET', '/v3/orders', headers={'WM_GLOBAL_VERSION': '3.1'}, params=params)
     try:
         page = raw['list']
@@ -58,11 +59,13 @@ def order_page(remote, binding, channel, days, end, sku, cursor):
 
 def order_summary(order):
     """保留同一采购订单下各 SKU 及每种履约状态的件数，包括待发货和取消的部分。"""
+    from .store_items import primary_image
     lines = []
     for line in records(order['orderLines']['orderLine']):
         statuses = [dict(name=s['status'], quantity=count_units(s['statusQuantity']['amount']))
                     for s in records(line['orderLineStatuses']['orderLineStatus'])]
-        lines.append(dict(number=str(line['lineNumber']), sku=line['item']['sku'], name=line['item'].get('productName') or '',
+        image = primary_image(line['item'])
+        lines.append(dict(image=image, image_source='walmart' if image else '', number=str(line['lineNumber']), sku=line['item']['sku'], name=line['item'].get('productName') or '',
                           quantity=count_units(line['orderLineQuantity']['amount']), statuses=statuses))
     if not lines or not order.get('purchaseOrderId'):
         raise WalmartError('沃尔玛返回的订单缺少采购单号或商品明细')

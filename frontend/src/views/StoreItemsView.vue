@@ -14,6 +14,7 @@ interface Store {
   marketplace: 'US' | 'CA';
 }
 interface Item extends StoreItemImage {
+  amazon_url?: string;
   units?: number;
   refunded?: number | null;
   name: string;
@@ -25,6 +26,8 @@ interface Item extends StoreItemImage {
 }
 interface Page {
   as_of?: string;
+  cached_at?: number;
+  next_page_key?: string;
   items: Item[];
   cursor: string;
   total: number | null;
@@ -63,6 +66,7 @@ const histories = ref<History[]>([]),
 const busy = ref(false),
   error = ref(''),
   notice = ref('');
+const pageKey = ref('');
 const cursor = ref('*'),
   pages = ref<string[]>([]);
 const dialog = ref<HTMLDialogElement>();
@@ -120,11 +124,14 @@ async function load(reset = false, refresh = false) {
   selection.value = undefined;
   if (reset) {
     cursor.value = '*';
+    pageKey.value = '';
     pages.value = [];
   }
   try {
     const params = new URLSearchParams({ cursor: cursor.value, sku: search.value.trim() });
     if (sort.value === 'default') {
+      if (refresh) params.set('refresh', 'true');
+      if (pageKey.value) params.set('page_key', pageKey.value);
       data.value = await request<Page>(base() + '?' + params, { signal });
     } else {
       data.value = undefined;
@@ -175,6 +182,7 @@ async function changeStore() {
 async function next() {
   if (!data.value?.cursor) return;
   pages.value.push(cursor.value);
+  pageKey.value = data.value.next_page_key || '';
   cursor.value = data.value.cursor;
   await load();
 }
@@ -258,7 +266,7 @@ async function save() {
     busy.value = false;
   }
   await history().catch(() => {});
-  if (!selection.value) await load(sort.value !== 'default', sort.value !== 'default');
+  if (!selection.value) await load(true, true);
 }
 async function check(h: History) {
   busy.value = true;
@@ -290,11 +298,11 @@ onMounted(async () => {
     <div>
       <p class="eyebrow">WALMART / LIVE CATALOG</p>
       <h1>店铺商品管理</h1>
-      <p class="subtitle">实时查询绑定店铺的沃尔玛商品，人工调整售价、分仓库存及下架状态。</p>
+      <p class="subtitle">查看绑定店铺的沃尔玛商品，人工调整售价、分仓库存及下架状态。</p>
     </div>
     <RouterLink to="/listing-stores" class="btn">店铺管理</RouterLink>
   </header>
-  <form class="live-filters" @submit.prevent="load(true, true)">
+  <form class="live-filters" @submit.prevent="load(true)">
     <label
       >选择店铺<select v-model="sid" :disabled="busy && !rankProgress" @change="changeStore">
         <option value="" disabled>请选择已绑定店铺</option>
@@ -318,12 +326,14 @@ onMounted(async () => {
       >商品 SKU<input v-model="search" placeholder="输入完整店铺 SKU（如 MY 开头）精确查询" :disabled="busy"
     /></label>
     <button class="btn primary" :disabled="busy || !sid">
-      {{ busy ? '正在查询…' : '查询 / 刷新' }}
+      {{ busy ? '正在查询…' : '查询' }}
     </button>
+    <button type="button" class="btn" :disabled="busy || !sid" @click="load(true, true)">刷新平台数据</button>
   </form>
   <p v-if="!stores.length && !busy" class="notice">
     暂无已绑定并验证的店铺，请先到店铺管理完成绑定。
   </p>
+  <p v-if="sort === 'default' && data?.cached_at" class="muted">更新于 {{ new Date(data.cached_at * 1000).toLocaleString('zh-CN') }}</p>
   <p v-if="rankProgress" class="notice" role="status">{{ rankProgress }}…</p>
   <p v-if="sort !== 'default' && data?.as_of" class="muted">
     截至 {{ new Date(data.as_of).toLocaleString('zh-CN') }} 的近 30 天 ·
@@ -382,6 +392,7 @@ onMounted(async () => {
               <strong>{{ item.name || '平台未返回名称' }}</strong
               ><code>{{ item.sku }}</code
               ><small v-if="item.gtin">GTIN {{ item.gtin }}</small>
+              <a v-if="item.amazon_url" :href="item.amazon_url" target="_blank" rel="noopener noreferrer">亚马逊原商品 ↗</a>
             </td>
             <td v-if="sort !== 'default'">{{ item.units }}</td>
             <td v-if="metric === 'returns' || metric === 'refunds'">{{ item.refunded ?? '未提供' }}</td>

@@ -16,6 +16,7 @@ const days = ref(7);
 const input = ref('');
 const sku = ref('');
 const revision = ref(0);
+const forceRefresh = ref(false);
 const loading = ref(true);
 const error = ref('');
 const controller = new AbortController();
@@ -34,7 +35,8 @@ async function loadStores() {
   }
 }
 /** 查询或刷新时重新从首页读取各渠道。 */
-function refresh() {
+function refresh(force = false) {
+  forceRefresh.value = force;
   sku.value = input.value.trim();
   revision.value++;
 }
@@ -49,7 +51,7 @@ onBeforeUnmount(() => controller.abort());
 
 <template>
   <header class="page-heading"><h1>店铺订单</h1></header>
-  <form class="order-filters" @submit.prevent="refresh">
+  <form class="order-filters" @submit.prevent="refresh()">
     <label
       >店铺<select aria-label="店铺" v-model="selected" :disabled="!stores.length" @change="changeStore">
         <option v-for="s in stores" :key="s.id" :value="s.id">
@@ -58,14 +60,15 @@ onBeforeUnmount(() => controller.abort());
       </select></label
     >
     <label
-      >下单时间<select aria-label="下单时间" v-model="days" @change="refresh">
+      >下单时间<select aria-label="下单时间" v-model="days" @change="refresh()">
         <option :value="1">近 24 小时</option>
         <option :value="7">近 7 天</option>
         <option :value="30">近 30 天</option>
       </select></label
     >
     <label>商品 SKU<input v-model="input" maxlength="200" placeholder="输入完整店铺 SKU" /></label>
-    <button class="btn primary" :disabled="!store">查询 / 刷新</button>
+    <button class="btn primary" :disabled="!store">查询</button>
+    <button type="button" class="btn" :disabled="!store" @click="refresh(true)">刷新平台数据</button>
   </form>
   <p v-if="loading" role="status">正在读取店铺…</p>
   <p v-else-if="error" class="error-box" role="alert">
@@ -83,6 +86,7 @@ onBeforeUnmount(() => controller.abort());
       :store-id="store.id"
       :channel="channel"
       :days="days"
+      :force-refresh="forceRefresh"
       :sku="sku"
     />
   </template>

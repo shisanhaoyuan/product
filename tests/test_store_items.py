@@ -204,7 +204,10 @@ def test_api_image_and_unsafe_url_fallback(offers):
     row = c.get(f'/api/store-items/{sid}').json()['items'][0]
     assert row['image'].endswith('example.jpg') and row['image_source'] == 'walmart'
     remote.item = lambda: original() | {'mainImageUrl':'javascript:alert(1)'}
-    row = c.get(f'/api/store-items/{sid}').json()['items'][0]
+    calls = len(remote.calls)
+    assert c.get(f'/api/store-items/{sid}').json()['items'][0] == row
+    assert len(remote.calls) == calls
+    row = c.get(f'/api/store-items/{sid}?refresh=true').json()['items'][0]
     assert row['image'] == '' and row['image_source'] == ''
 
 
