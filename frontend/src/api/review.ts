@@ -36,6 +36,7 @@ export interface ReviewPage {
   total: number;
   page: number;
   page_size: number;
+  spu_count: number;
   counts: Record<string, number>;
   stores: { id: number; name: string }[];
 }

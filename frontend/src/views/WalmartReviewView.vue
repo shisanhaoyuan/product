@@ -303,6 +303,9 @@ onBeforeUnmount(() => {
       <span>{{ history ? '全部提交记录' : '已提交 SKU' }}</span
       ><strong>{{ totalCount }}</strong>
     </button>
+    <div class="review-counter" title="同一店铺账号下，一个主商品及其全部变体合计 1 个 SPU">
+      <span>已提交 SPU</span><strong>{{ data?.spu_count ?? '—' }}</strong>
+    </div>
     <button
       v-for="key in ['processing', 'published', 'failed', 'stock_pending', 'unknown']"
       :key="key"
@@ -619,7 +622,7 @@ onBeforeUnmount(() => {
 
 .review-counters {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 12px;
   margin: 24px 0;
 }
@@ -630,6 +633,8 @@ onBeforeUnmount(() => {
   background: #fff;
   padding: 18px;
   color: #53657a;
+}
+button.review-counter {
   cursor: pointer;
 }
 .review-counter span {

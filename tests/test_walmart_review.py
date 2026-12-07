@@ -336,3 +336,23 @@ def test_retry_keeps_actionable_field_error(publishing):
     result = checked['validation']['rows'][sku]
     assert not result['valid'] and any(issue['path'] == 'visible.productName' for issue in result['errors'])
     assert len(remote.posts) == 1
+
+
+def test_spu_count_groups_variants_across_status_pages_and_retries(publishing):
+    """状态和分页不拆分主商品，搜索结果及历史重试使用相同分组。"""
+    c, catalog, _, _, _, _, _ = publishing
+    assert queue(c)['spu_count'] == 0
+    first = send(publishing, ready(publishing))
+    outcome(catalog, first['id'], 'failed')
+    second = send(publishing, ready(publishing))
+    with catalog.connect() as db:
+        for attempt in (first, second):
+            rows = json.loads(db.execute('SELECT rows_json FROM walmart_listing_attempts WHERE id=?',
+                                         (attempt['id'],)).fetchone()[0])
+            rows[1]['listing_id'] = rows[0]['listing_id']
+            db.execute('UPDATE walmart_listing_attempts SET rows_json=? WHERE id=?',
+                       (encoded(rows), attempt['id']))
+    for params in ({'page_size': 1, 'page': 2}, {'q': rows[1]['platform_sku']}, {'history': True}):
+        assert queue(c, **params)['spu_count'] == 1
+    assert queue(c, history=True)['total'] == 4
+    assert queue(c, q='does_not_exist')['spu_count'] == 0

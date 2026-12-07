@@ -124,8 +124,23 @@ def review_routes(catalog):
                 args.extend(['%' + needle + '%'] * len(columns))
             relation = ' FROM ranked WHERE ' + (' AND '.join(conditions) if conditions else '1=1')
             counts = {key: 0 for key in LABELS}
-            for row in db.execute(prefix + 'SELECT status,count(*) AS n' + relation + ' GROUP BY status', args):
+            # 刊登按来源主商品分组。同店同账号的变体和历史重试只贡献一个 SPU。
+            # 缺少父商品标识的旧行按 SKU 独立计数，避免把无关商品归为一组。
+            summary_sql = prefix + '''
+                , numbered_products AS (
+                    SELECT status, ROW_NUMBER() OVER (
+                        PARTITION BY store_id, partner_id, NULLIF(listing_id, ''),
+                            CASE WHEN NULLIF(listing_id, '') IS NULL THEN platform_sku END
+                        ORDER BY created_at DESC, attempt_id DESC, platform_sku
+                    ) AS product_row
+                ''' + relation + ''')
+                SELECT status, count(*) AS n,
+                       sum(CASE WHEN product_row = 1 THEN 1 ELSE 0 END) AS products
+                FROM numbered_products GROUP BY status'''
+            spu_count = 0
+            for row in db.execute(summary_sql, args):
                 counts[row['status']] = row['n']
+                spu_count += row['products']
             total = counts[status] if status else sum(counts.values())
             if status:
                 relation += ' AND status=?'; args.append(status)
@@ -135,7 +150,7 @@ def review_routes(catalog):
             stores = [dict(row) for row in db.execute('''SELECT DISTINCT s.id,s.name FROM listing_stores s
                 JOIN walmart_listing_attempts a ON a.store_id=s.id ORDER BY s.name''')]
             return dict(items=[public_row(row) for row in rows], total=total, page=page,
-                        page_size=page_size, counts=counts, stores=stores)
+                        page_size=page_size, counts=counts, spu_count=spu_count, stores=stores)
 
     @router.post('/attempts/{aid}/refresh')
     def refresh(aid: str, request: Request):
