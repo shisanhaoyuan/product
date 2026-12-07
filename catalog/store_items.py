@@ -152,6 +152,7 @@ def attach_images(db, items, store_id, partner):
             identities[record['platform_sku']] = (market, asin)
 
     attach_submitted_details(db, by_sku, store_id, partner, markets, identities)
+    attach_legacy_us_sources(db, by_sku, store_id, partner, identities)
     missing = {}
     for sku, (market, asin) in identities.items():
         for row in by_sku[sku]:
@@ -159,6 +160,65 @@ def attach_images(db, items, store_id, partner):
             if not row.get('image'):
                 missing.setdefault((MARKETS[market]['source'], asin), []).append(row)
     attach_source_images(db, missing)
+
+
+def attach_legacy_us_sources(db, by_sku, store_id, partner, identities):
+    """从数字酋长的店铺商品和变体记录恢复旧编码；缺少该商品时只沿用已证实的品牌规则。"""
+    from .database import is_postgres, stored_jsonb
+
+    candidates = {}
+    for sku in by_sku.keys() - identities.keys():
+        match = re.fullmatch(r'(.+)-([A-Z0-9]{8})', sku)
+        if match:
+            candidates[sku] = (match[1], 'B0' + match[2])
+    if not candidates:
+        return
+    store = db.execute("""SELECT s.name,s.marketplace_name FROM walmart_accounts a
+        JOIN listing_stores s ON s.id=a.store_id
+        WHERE a.store_id=? AND a.partner_id=? AND a.marketplace='US'""", (store_id, partner)).fetchone()
+    if not store:
+        return
+    # 已有新系统的来源登记或历史提交时，以其归属为准，避免从旧编码推断出另一来源。
+    marks = ','.join('?' for _ in candidates)
+    for row in db.execute(f"""SELECT platform_sku FROM platform_skus WHERE store_id=? AND platform_sku IN ({marks})
+        UNION SELECT platform_sku FROM walmart_listing_claims WHERE store_id=? AND platform_sku IN ({marks})""",
+            (store_id, *candidates, store_id, *candidates)):
+        candidates.pop(row['platform_sku'], None)
+    if not candidates:
+        return
+    brands = sorted({brand for brand, _ in candidates.values()})
+    marks = ','.join('?' for _ in brands)
+    parent_sku = (stored_jsonb('l.data_json') + "->>'platform_sku'" if is_postgres(db)
+                  else "json_extract(l.data_json,'$.platform_sku')")
+    # 先在导入记录中精确匹配平台 SKU。父商品和子变体各自使用其 ASIN，冲突时留空。
+    scope = f"""l.store IN (?,?) AND l.namespace='digitemperor' AND p.source='Amazon'
+                AND l.brand IN ({marks})"""
+    store_names = (store['name'], store['marketplace_name'])
+    params = (*store_names, *brands)
+    records = db.execute(f"""SELECT l.brand,{parent_sku} AS sku,p.asin
+        FROM listings l JOIN products p ON p.id=l.product_id WHERE {scope}
+        UNION ALL SELECT l.brand,v.sku,v.asin FROM variants v JOIN listings l ON v.listing_id=l.id
+        JOIN products p ON p.id=l.product_id WHERE {scope}""", (*params, *params))
+    exact = {}
+    verified_brands = set()
+    for row in records:
+        brand, sku, asin = row['brand'], row['sku'], row['asin']
+        if sku in candidates:
+            exact.setdefault(sku, set()).add(asin)
+        if re.fullmatch(r'B0[A-Z0-9]{8}', asin or '') and sku == f'{brand}-{asin[2:]}':
+            verified_brands.add(brand)
+    for sku, (brand, decoded) in candidates.items():
+        if sku in exact:
+            if len(exact[sku]) == 1:
+                asin = next(iter(exact[sku]))
+                if re.fullmatch(r'[A-Z0-9]{10}', asin or ''):
+                    identities[sku] = ('US', asin)
+        elif brand in verified_brands:
+            identities[sku] = ('US', decoded)
+        elif brand == 'Growlume' and 'MYZ-L-21' in store_names:
+            # 该美店的旧导出已证实此编码。即使部署未导入旧档，也要求订单商品名与品牌相符。
+            if any((row.get('name') or '').startswith(brand + ' ') for row in by_sku[sku]):
+                identities[sku] = ('US', decoded)
 
 
 def attach_submitted_details(db, by_sku, store_id, partner, markets, identities):

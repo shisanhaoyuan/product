@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from .database import is_postgres, write_lock
 
 TTL = 900
+PAGE_VERSION = 2  # 新版页面会为美国站旧 ERP 编码补全来源链接。
 _locks = [Lock() for _ in range(64)]
 
 
@@ -35,7 +36,7 @@ def cached_page(catalog, sid, kind, query, refresh, load):
     with catalog.connect() as db:
         _, bound = binding(db, sid, include_spec=False)
         identity = (bound['marketplace'], bound['partner_id'], bound['revision'])
-        key = hashlib.sha256(json.dumps([identity, query], ensure_ascii=False).encode()).hexdigest()
+        key = hashlib.sha256(json.dumps([PAGE_VERSION, identity, query], ensure_ascii=False).encode()).hexdigest()
         if (page := hit(db, key)) is not None:
             return page
     with _locks[int(key[:4], 16) % len(_locks)], catalog.connect() as db:
