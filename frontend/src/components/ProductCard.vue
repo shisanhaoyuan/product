@@ -9,7 +9,7 @@ import AppIcon from './AppIcon.vue';
 import ProductImage from './ProductImage.vue';
 import StatusBadge from './StatusBadge.vue';
 import ListingCoverage from './ListingCoverage.vue';
-defineProps<{ product: ProductSummary }>();
+defineProps<{ product: ProductSummary; rankedLabel?: string }>();
 </script>
 <template>
   <article class="product-card">
@@ -58,6 +58,7 @@ defineProps<{ product: ProductSummary }>();
           v-if="product.source === 'Saleyee'"
           :summary="product.saleyee_summary"
         />
+        <strong v-if="rankedLabel">{{ rankedLabel }} · {{ product.ranked_store_count }} 家</strong>
         <ListingCoverage v-if="!isSupplier(product.source)" :product="product" />
         <ProductStoreHistory
           v-if="product.store_history?.length"

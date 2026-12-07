@@ -118,6 +118,7 @@ export interface ProductSummary extends EvidenceStatus {
   store_history?: StoreHistory[];
   giga_summary?: GigaSummary | null;
   listing_count: number;
+  ranked_store_count?: number;
   listing_stores: { store: string; count: number }[];
   seller_blacklist: SellerBlock[];
   category: string;

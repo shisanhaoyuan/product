@@ -161,6 +161,9 @@ def test_store_filter_excludes_drafts_submission_and_requires_matching_api_feedb
     response = c.post(base + f"/attempts/{attempt['id']}/refresh")
     assert response.status_code == 200, response.text
     assert ids(c, listed_store=sid) == {first['source_sku']}
+    ranking = c.get('/api/products', params={'source': 'GigaB2B', 'sort': 'published_stores_desc'}).json()
+    assert [(r['sku'], r['ranked_store_count']) for r in ranking['items']] == [
+        (first['source_sku'], 1), (other['source_sku'], 0)]
     exported = c.get('/api/export.csv', params={'listed_store': sid}).text
     assert first['source_sku'] in exported and other['source_sku'] not in exported
     query = PlanInput.model_validate(plan(c) | {'filters': {'listed_store': sid}})

@@ -126,3 +126,17 @@ def test_invalid_count_filters_rejected_on_every_entry(tmp_path, monkeypatch, fi
         assert client.get(route, params=filters).status_code == 422
     response = client.post('/api/prelisting/preview', json=inputs(client, filters=filters))
     assert response.status_code == 422
+
+
+def test_sort_by_distinct_template_stores_before_pagination(tmp_path):
+    """三个模板属于两家店，按店铺数排序须在分页前完成并保留搜索条件。"""
+    app = create_app(tmp_path / 'ranking.db')
+    seed(app.state.catalog)
+    client = TestClient(app)
+    params = {'deduplicate': 'true', 'sort': 'template_stores_desc', 'page_size': 1,
+              'store': 'MYZ-L-21'}
+    for page, asin, count in [(1, 'B000000000', 2), (2, 'B000000001', 1)]:
+        response = client.get('/api/products', params={**params, 'page': page})
+        assert response.status_code == 200, response.text
+        row = response.json()['items'][0]
+        assert (row['asin'], row['ranked_store_count']) == (asin, count)

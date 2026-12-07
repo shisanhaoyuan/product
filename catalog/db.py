@@ -383,14 +383,36 @@ class Catalog:
         return query, args
 
     def find(self, q="", store="", brand="", status="", date="", page=1, page_size=24, category="", seller_status="", deduplicate=False,
-             listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None):
+             listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, sort=""):
         query, args = self.selection_sql(q=q,store=store,brand=brand,status=status,date=date,
                                          category=category,seller_status=seller_status,deduplicate=deduplicate,
                                          listing_count_min=listing_count_min,listing_count_max=listing_count_max,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,stock_min=stock_min,stock_max=stock_max,price_min=price_min,price_max=price_max)
         with self.connect() as db:
             read_snapshot(db)
             total = db.execute(f"SELECT COUNT(*) FROM ({query}) AS listings",args).fetchone()[0]
-            rows = db.execute(f"SELECT id,data_json,{self.category_sql} AS category FROM ({query}) AS listings ORDER BY uploaded_at DESC,id LIMIT ? OFFSET ?",
+            order = 'listings.uploaded_at DESC, listings.id'
+            prefix, joins, count_column = '', '', ''
+            if sort in ('template_stores_desc', 'published_stores_desc'):
+                # 无 ASIN 的档案独立排序，同一来源主商品的其他模板参与全库计数。
+                prefix = """WITH product_keys AS (
+                    SELECT l.id, CASE WHEN COALESCE(p.asin,'')='' THEN 'listing:' || l.id
+                           ELSE 'product:' || l.product_id END AS group_key
+                    FROM listings l LEFT JOIN products p ON p.id=l.product_id
+                )"""
+                if sort == 'published_stores_desc':
+                    from .product_filters import published_listing_stores
+                    store_rows = published_listing_stores(self.postgres)
+                else:
+                    store_rows = "SELECT id AS listing_id, NULLIF(TRIM(store),'') AS store_id FROM listings"
+                prefix += f""", coverage AS (
+                    SELECT k.group_key, COUNT(DISTINCT s.store_id) AS n FROM ({store_rows}) s
+                    JOIN product_keys k ON k.id=s.listing_id GROUP BY k.group_key
+                ) """
+                joins = ' JOIN product_keys k ON k.id=listings.id LEFT JOIN coverage c ON c.group_key=k.group_key'
+                count_column = ', COALESCE(c.n,0) AS ranked_store_count'
+                order = 'ranked_store_count DESC, ' + order
+            rows = db.execute(f"{prefix}SELECT listings.id,data_json,{self.category_sql} AS category{count_column} "
+                              f"FROM ({query}) AS listings{joins} ORDER BY {order} LIMIT ? OFFSET ?",
                               [*args,page_size,(page-1)*page_size]).fetchall()
             asins = list({json.loads(row['data_json'])['asin'] for row in rows} - {''})
             coverage = {}
@@ -420,6 +442,7 @@ class Catalog:
                     giga_summary=giga_summary(d.get('source_facts')) if d['source'] in ('GigaB2B', 'GigaB2B_CA') else None,
                     variant_count=len(d['variants']),prices=prices,currency=(d.get('source_facts',{}).get('currency') or '') if d['source'] in ('GigaB2B','GigaB2B_CA','Saleyee') else ('CAD' if d['source']=='Amazon_CA' else 'USD'),issue_count=0 if review.get('valid') and review.get('complete') else len(d['issues']),category=r['category'],seller_blacklist=matches(d, entries),
                     listing_count=sum(s['count'] for s in coverage.get((d['source'], d['asin']), [])) or 1,
+                    **({'ranked_store_count': r['ranked_store_count']} if count_column else {}),
                     store_history=store_history[r['id']],listing_stores=coverage.get((d['source'], d['asin']), [dict(store=d['store'],count=1)])))
             return dict(items=items,total=total,page=page,page_size=page_size)
 

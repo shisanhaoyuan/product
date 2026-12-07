@@ -74,6 +74,7 @@ const filters = computed(() => {
   const params = new URLSearchParams();
   for (const key of [
     'q',
+    'sort',
     'identifiers',
     'store',
     'listed_store',
@@ -104,6 +105,12 @@ const filters = computed(() => {
   params.set('page_size', String(pageSize.value));
   return params;
 });
+const sortOptions = computed(() => [
+  { value: '', label: '按上传时间排序' },
+  ...(!isWarehouse.value ? [{ value: 'template_stores_desc', label: '模板覆盖店铺数 ↓' }] : []),
+  { value: 'published_stores_desc', label: '沃尔玛已发布店铺数 ↓' },
+]);
+const rankedLabel = computed(() => sortOptions.value.find(option => option.value === filters.value.get('sort'))?.label.replace(' ↓', '') || '');
 const categoryOptions = computed(() => {
   const currentCategory = filters.value.get('category') || '';
   const categories = stats.value?.categories || [];
@@ -168,6 +175,7 @@ const selectionFilters = computed(() => {
   const values = new URLSearchParams(filters.value);
   values.delete('page');
   values.delete('page_size');
+  values.delete('sort');
   values.set('deduplicate', 'true');
   return Object.fromEntries(values);
 });
@@ -662,6 +670,12 @@ onBeforeUnmount(() => {
         :maximum="filters.get('listing_count_max') || ''"
         @change="changeListingCount"
       />
+      <FilterSelect
+        label="商品排序"
+        :model-value="filters.get('sort') || ''"
+        :options="sortOptions"
+        @update:model-value="changeFilter('sort', $event)"
+      />
       <button
         class="btn ghost small"
         id="reset"
@@ -740,7 +754,7 @@ onBeforeUnmount(() => {
       <span id="result-count"
         ><template v-if="!loading && data"
           >共 <strong>{{ data.total }}</strong> 个商品 <span class="dot-separator">·</span>
-          {{ filters.size > 1 ? '已应用筛选' : '按上传时间排序' }}</template
+          {{ rankedLabel ? rankedLabel + '从多到少' : (filters.size > 1 ? '已应用筛选' : '按上传时间排序') }}</template
         ><template v-else>正在读取商品…</template></span
       ><span class="data-note"
         ><i></i
@@ -769,7 +783,7 @@ onBeforeUnmount(() => {
               @change="toggleProduct(product.id)"
             />选择</label
           >
-          <ProductCard :product="product">
+          <ProductCard :product="product" :ranked-label="rankedLabel">
             <template v-if="product.variant_count" #variants>
               <div class="product-card-variants">
                 <button
@@ -801,6 +815,7 @@ onBeforeUnmount(() => {
             <tr>
               <th v-if="canEdit">选择</th>
               <th>商品</th>
+              <th v-if="rankedLabel" aria-sort="descending">{{ rankedLabel }}</th>
               <th v-if="!isWarehouse">上架次数 / 店铺</th>
               <th>{{ isWarehouse ? '供应商 SKU' : 'ASIN / SKU' }}</th>
               <th>店铺 / 品牌</th>
@@ -849,6 +864,7 @@ onBeforeUnmount(() => {
                     <span>{{ product.variant_count }}</span>
                   </button>
                 </td>
+                <td v-if="rankedLabel">{{ product.ranked_store_count }} 家</td>
                 <td v-if="!isWarehouse" class="listing-coverage-cell">
                   <ListingCoverage :product="product" />
                 </td>
@@ -902,7 +918,7 @@ onBeforeUnmount(() => {
                 v-show="variants.state(product.id).expanded"
                 class="product-variants-row"
               >
-                <td :colspan="7 + Number(canEdit) + Number(!isWarehouse)">
+                <td :colspan="7 + Number(canEdit) + Number(!isWarehouse) + Number(!!rankedLabel)">
                   <ProductVariantsPreview
                     :id="'table-variants-' + product.id"
                     :product="product"
