@@ -10,9 +10,10 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from . import store_performance
 from .credential_vault import decrypt, VaultError
 from .database import write_lock
 from .giga_presentation import number
@@ -61,6 +62,7 @@ class Change(BaseModel):
 
 
 def initialize(db):
+    store_performance.initialize(db)
     db.execute("""CREATE TABLE IF NOT EXISTS walmart_offer_changes(
         id TEXT PRIMARY KEY,store_id INTEGER NOT NULL REFERENCES listing_stores(id),
         partner TEXT NOT NULL,sku TEXT NOT NULL,kind TEXT NOT NULL,node TEXT NOT NULL,
@@ -242,6 +244,15 @@ def store_item_routes(catalog):
             return dict(items=items, cursor=raw.get('nextCursor') or '', total=raw.get('totalItems'),
                         partner=bound['partner_id'], revision=bound['revision'],
                         marketplace=bound['marketplace'], currency='CAD' if bound['marketplace']=='CA' else 'USD')
+
+    @router.get('/{sid}/ranking')
+    def ranking(sid: int, request: Request, background: BackgroundTasks,
+                metric: Literal['sales', 'returns', 'refunds'], direction: Literal['desc', 'asc'] = 'desc',
+                page: int = Query(1, ge=1, le=10_000_000), sku: str = Query('', max_length=200),
+                refresh: bool = False):
+        """读取指定店铺的近 30 天 SKU 排行；首次查询或手动刷新时后台更新。"""
+        return store_performance.ranking(catalog, session, request, background, sid, metric,
+                                         direction, page, sku, refresh)
 
     @router.get('/{sid}/nodes')
     def nodes(sid: int, request: Request):

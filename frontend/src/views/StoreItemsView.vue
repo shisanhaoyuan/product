@@ -14,6 +14,8 @@ interface Store {
   marketplace: 'US' | 'CA';
 }
 interface Item extends StoreItemImage {
+  units?: number;
+  refunded?: number | null;
   name: string;
   gtin: string;
   published: string;
@@ -22,6 +24,7 @@ interface Item extends StoreItemImage {
   currency: string;
 }
 interface Page {
+  as_of?: string;
   items: Item[];
   cursor: string;
   total: number | null;
@@ -92,13 +95,25 @@ const post = (data: unknown) => ({
   body: JSON.stringify(data),
 });
 const base = () => `/api/store-items/${sid.value}`;
+const sort = ref('default');
+const metric = computed(() => sort.value.split('-')[0]!);
+const rankProgress = ref('');
+let listRequest: AbortController | undefined;
 let imageRequest: AbortController | undefined;
-onBeforeUnmount(() => imageRequest?.abort());
+onBeforeUnmount(() => {
+  listRequest?.abort();
+  imageRequest?.abort();
+});
 async function history() {
   histories.value = await request<History[]>(base() + '/history');
 }
-async function load(reset = false) {
-  if (!sid.value || busy.value) return;
+async function load(reset = false, refresh = false) {
+  if (!sid.value) return;
+  listRequest?.abort();
+  const controller = new AbortController();
+  listRequest = controller;
+  const signal = controller.signal;
+  rankProgress.value = '';
   imageRequest?.abort();
   busy.value = true;
   error.value = '';
@@ -109,15 +124,41 @@ async function load(reset = false) {
   }
   try {
     const params = new URLSearchParams({ cursor: cursor.value, sku: search.value.trim() });
-    data.value = await request<Page>(base() + '?' + params);
+    if (sort.value === 'default') {
+      data.value = await request<Page>(base() + '?' + params, { signal });
+    } else {
+      data.value = undefined;
+      rankProgress.value = '正在读取店铺统计…';
+      const query = new URLSearchParams({ metric: metric.value, direction: sort.value.split('-')[1]!,
+        page: cursor.value === '*' ? '1' : cursor.value, sku: search.value.trim() });
+      if (refresh) query.set('refresh', 'true');
+      type Ranking = (Page & { state: 'ready' }) | { state: 'loading' | 'failed'; message: string };
+      while (!signal.aborted) {
+        const result = await request<Ranking>(base() + '/ranking?' + query, { signal });
+        if (signal.aborted) return;
+        if (result.state === 'failed') throw new Error(result.message);
+        if (result.state === 'ready') {
+          data.value = result;
+          break;
+        }
+        rankProgress.value = result.message;
+        query.delete('refresh');
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+    }
+    if (signal.aborted || !data.value) return;
     imageRequest = new AbortController();
     void loadStoreItemImages(sid.value, data.value, imageRequest.signal);
-    await history();
+    histories.value = await request<History[]>(base() + '/history', { signal });
   } catch (e) {
+    if (signal.aborted) return;
     data.value = undefined;
     error.value = errorMessage(e);
   } finally {
-    busy.value = false;
+    if (!signal.aborted) {
+      busy.value = false;
+      rankProgress.value = '';
+    }
   }
 }
 async function changeStore() {
@@ -214,7 +255,7 @@ async function save() {
     busy.value = false;
   }
   await history().catch(() => {});
-  if (!selection.value) await load();
+  if (!selection.value) await load(sort.value !== 'default', sort.value !== 'default');
 }
 async function check(h: History) {
   busy.value = true;
@@ -250,15 +291,26 @@ onMounted(async () => {
     </div>
     <RouterLink to="/listing-stores" class="btn">店铺管理</RouterLink>
   </header>
-  <form class="live-filters" @submit.prevent="load(true)">
+  <form class="live-filters" @submit.prevent="load(true, true)">
     <label
-      >选择店铺<select v-model="sid" :disabled="busy" @change="changeStore">
+      >选择店铺<select v-model="sid" :disabled="busy && !rankProgress" @change="changeStore">
         <option value="" disabled>请选择已绑定店铺</option>
         <option v-for="s in stores" :key="s.id" :value="String(s.id)">
           {{ s.name }} · {{ s.marketplace === 'CA' ? '加拿大 CA · CAD' : '美国 US · USD' }}
         </option>
       </select></label
     >
+    <label>排序方式
+      <select v-model="sort" :disabled="busy && !rankProgress" @change="load(true)">
+        <option value="default">平台默认顺序</option>
+        <option value="sales-desc">近 30 天销量 · 从高到低</option>
+        <option value="sales-asc">近 30 天销量 · 从低到高</option>
+        <option value="returns-desc">近 30 天退货 · 从高到低</option>
+        <option value="returns-asc">近 30 天退货 · 从低到高</option>
+        <option value="refunds-desc">近 30 天已退款件数 · 从高到低</option>
+        <option value="refunds-asc">近 30 天已退款件数 · 从低到高</option>
+      </select>
+    </label>
     <label class="sku-search"
       >商品 SKU<input v-model="search" placeholder="输入完整店铺 SKU（如 MY 开头）精确查询" :disabled="busy"
     /></label>
@@ -268,6 +320,11 @@ onMounted(async () => {
   </form>
   <p v-if="!stores.length && !busy" class="notice">
     暂无已绑定并验证的店铺，请先到店铺管理完成绑定。
+  </p>
+  <p v-if="rankProgress" class="notice" role="status">{{ rankProgress }}…</p>
+  <p v-if="sort !== 'default' && data?.as_of" class="muted">
+    截至 {{ new Date(data.as_of).toLocaleString('zh-CN') }} 的近 30 天 ·
+    {{ metric === 'sales' ? '按下单时间，统计已发货及已送达件数' : '按申请时间，统计退货申请件数，剔除已取消的退货' }}
   </p>
   <p v-if="error" class="error-box" role="alert">{{ error }}</p>
   <p v-if="notice" class="notice" role="status">{{ notice }}</p>
@@ -282,6 +339,8 @@ onMounted(async () => {
           <tr>
             <th class="image-column">图片</th>
             <th>商品 / SKU</th>
+            <th v-if="sort !== 'default'">{{ metric === 'sales' ? '销量（件）' : '申请退货（件）' }}</th>
+            <th v-if="metric === 'returns' || metric === 'refunds'">已退款（件）</th>
             <th>售价</th>
             <th>平台状态</th>
             <th>操作</th>
@@ -321,6 +380,8 @@ onMounted(async () => {
               ><code>{{ item.sku }}</code
               ><small v-if="item.gtin">GTIN {{ item.gtin }}</small>
             </td>
+            <td v-if="sort !== 'default'">{{ item.units }}</td>
+            <td v-if="metric === 'returns' || metric === 'refunds'">{{ item.refunded ?? '未提供' }}</td>
             <td class="live-price">{{ item.currency }} {{ item.price ?? '未知' }}</td>
             <td>
               <span class="live-status" :class="{ retired: item.lifecycle === 'RETIRED' }">{{
