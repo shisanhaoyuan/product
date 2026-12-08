@@ -69,7 +69,7 @@ def supplement_facts(catalog,source,item,variant,ai,amazon_details_data=None, *,
         from .listing_shared_collection import has_listing_content
         if has_listing_content(variant.get('content') or {}):
             return facts, dict(state='catalog', message='使用商品库已保存的供应商详情')
-    from .images import HumanVerificationRequired,fetch_amazon_page
+    from .images import HumanVerificationRequired,fetch_amazon_page_with_verification
     try:
         if source['source'] in ('GigaB2B', 'GigaB2B_CA'):
             from .giga import GigaSettings,GigaCanadaSettings,GigaClient,indexed
@@ -101,7 +101,7 @@ def supplement_facts(catalog,source,item,variant,ai,amazon_details_data=None, *,
             from .amazon_markets import source_market
             market=source_market(source['source'])
             collected=amazon_details_data if amazon_details_data is not None else amazon_details(
-                fetch_amazon_page(asin) if market=='US' else fetch_amazon_page(asin,market),asin)
+                fetch_amazon_page_with_verification(asin,market),asin)
         else:
             return facts,dict(state='unavailable',message='该来源暂未配置定向补采适配器')
         conflicts=[]

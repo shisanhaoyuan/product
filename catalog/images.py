@@ -36,6 +36,7 @@ def needs_verification(html):
     return any(marker in html for marker in (
         'validateCaptcha', 'Type the characters you see',
         'api-services-support@amazon.com', 'captcha/verify', 'Robot Check',
+        '/checkpoint/continue', 'I am human', 'Check the box to continue',
     ))
 
 
@@ -232,7 +233,8 @@ def fetch_amazon_page(asin, marketplace="US"):
                     if len(raw) > 6 * 1024 * 1024:
                         raise ValueError('来源页面超出大小限制')
                 html = raw.decode('utf-8', errors='replace')
-                if needs_verification(html) or 'validateCaptcha' in response.headers.get('location', ''):
+                if needs_verification(html) or any(marker in response.headers.get('location', '')
+                                                  for marker in ('validateCaptcha', '/checkpoint/continue')):
                     raise HumanVerificationRequired('Amazon 要求人机验证')
                 if response.status_code != 200:
                     raise ValueError(f'Amazon 暂未返回商品页面（HTTP {response.status_code}），请稍后重试')
@@ -241,9 +243,21 @@ def fetch_amazon_page(asin, marketplace="US"):
         raise ValueError('无法连接 Amazon，请检查服务器网络后重试') from exc
 
 
+def fetch_amazon_page_with_verification(asin, marketplace="US"):
+    """Direct image/detail callers use the same configured browser fallback once."""
+    try:
+        return fetch_amazon_page(asin) if marketplace == 'US' else fetch_amazon_page(asin, marketplace)
+    except HumanVerificationRequired:
+        from .amazon_browser import configured, fetch_page
+        if not configured():
+            raise
+        return fetch_page(asin) if marketplace == 'US' else fetch_page(asin, marketplace)
+
+
+# 获取并解析该商品图库，返回与输入 ASIN 关联的候选图片。
 def fetch_amazon_images(asin, marketplace="US"):
     return {'asin': asin, 'source_url': product_url(asin,marketplace),
-            'images': amazon_images(fetch_amazon_page(asin) if marketplace=="US" else fetch_amazon_page(asin,marketplace), asin),
+            'images': amazon_images(fetch_amazon_page_with_verification(asin,marketplace), asin),
             'fetched_at': datetime.now(timezone.utc).isoformat()}
 
 
@@ -274,7 +288,7 @@ def image_routes(catalog, storage):
     @router.get('/images/helper.zip')
     def helper_download():
         root = Path(__file__).resolve().parent.parent / 'browser-helper'
-        files = ('manifest.json', 'popup.html', 'popup.js', 'bridge.js', 'worker.js', 'location-state.js', 'product.js', 'offers.js', 'gallery.js', 'amazon.js')
+        files = ('manifest.json', 'popup.html', 'popup.js', 'bridge.js', 'worker.js', 'location-state.js', 'product.js', 'offers.js', 'gallery.js', 'checkpoint.js', 'amazon.js')
         if not all((root / name).is_file() for name in files):
             raise HTTPException(503, '采集插件文件缺失，请检查部署')
         output = io.BytesIO()

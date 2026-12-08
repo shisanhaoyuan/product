@@ -13,7 +13,7 @@ def test_helper_download_contains_current_extension_source(local):
     response = client.get('/api/products/images/helper.zip')
     assert response.status_code == 200
     with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
-        assert set(archive.namelist()) == {'manifest.json', 'popup.html', 'popup.js', 'bridge.js', 'worker.js', 'location-state.js', 'offers.js', 'product.js', 'gallery.js', 'amazon.js'}
+        assert set(archive.namelist()) == {'manifest.json', 'popup.html', 'popup.js', 'bridge.js', 'worker.js', 'location-state.js', 'offers.js', 'product.js', 'gallery.js', 'checkpoint.js', 'amazon.js'}
         manifest = json.loads(archive.read('manifest.json'))
         info = client.get('/api/products/images/helper-info')
         assert info.status_code == 200
@@ -21,6 +21,7 @@ def test_helper_download_contains_current_extension_source(local):
         assert response.headers['cache-control'] == info.headers['cache-control'] == 'no-store'
         scripts = manifest['content_scripts'][0]['js']
         assert scripts.index('gallery.js') < scripts.index('amazon.js')
+        assert scripts.index('checkpoint.js') < scripts.index('amazon.js')
 
 
 def test_challenge_returns_explicit_handoff_without_changing_product(local, monkeypatch):
@@ -78,3 +79,34 @@ def test_verified_browser_gallery_caches_images_without_editing_product(local, m
         assert client.post(path, json={**body, **change}).status_code in (409, 422)
     assert detail(client) == before
     assert downloaded==[url]  # Invalid identities must never trigger image downloads.
+
+
+@pytest.mark.parametrize('marker', ['/checkpoint/continue', 'I am human', 'Check the box to continue'])
+def test_checkbox_checkpoint_html_triggers_verification(marker):
+    from catalog.images import needs_verification
+    assert needs_verification(marker)
+
+
+@pytest.mark.parametrize('market', ['US', 'CA'])
+def test_direct_image_capture_uses_configured_browser_once_on_verification(monkeypatch, market):
+    from catalog import images, amazon_browser
+    asin = 'B012345678'
+    calls = []
+    def blocked(*args): raise HumanVerificationRequired('checkbox')
+    def browser(*args):
+        calls.append(args)
+        return f'<input id="ASIN" value="{asin}"><img id="landingImage" src="https://m.media-amazon.com/images/I/item.jpg">'
+    monkeypatch.setattr(images, 'fetch_amazon_page', blocked)
+    monkeypatch.setattr(amazon_browser, 'configured', lambda: True)
+    monkeypatch.setattr(amazon_browser, 'fetch_page', browser)
+    result = images.fetch_amazon_images(asin, market)
+    assert calls == ([(asin,)] if market == 'US' else [(asin, 'CA')])
+    assert result['images'] == ['https://m.media-amazon.com/images/I/item.jpg']
+
+
+def test_checkpoint_redirect_empty_body_requests_verification(monkeypatch):
+    from catalog.images import fetch_amazon_page
+    original = httpx.Client
+    transport = httpx.MockTransport(lambda request: httpx.Response(302, headers={'location': '/checkpoint/continue'}))
+    monkeypatch.setattr('catalog.images.httpx.Client', lambda **kw: original(transport=transport, **kw))
+    with pytest.raises(HumanVerificationRequired): fetch_amazon_page('B012345678')

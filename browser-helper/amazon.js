@@ -1,7 +1,9 @@
 // 监听当前商品页面并将采集结果回传插件。
 // 加载中的临时空值和需要员工处理的页面状态要分开报告。
 (/* 初始化此标签页的采集观察器，人工操作期间保留任务归属。 */ () => {
-  // Observe the page only. All CAPTCHA interaction remains with the user.
+  // 已识别的复选框页面使用共用流程；其他验证保留人工处理。
+  let checkpointStep, checkpointDenied = false, checkpointReleased = false, requestId;
+  const send = message => chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', requestId, ...message });
   let running = false, misses = 0, imageWait = 0, imageStable = 0, lastGallery = '';
   const locationState = globalThis.jiwuLocationState();
   /** 判断候选元素在本页是否可见，为采集状态的判断提供依据。 */
@@ -10,15 +12,15 @@
   let lastStage = '';
   /** 阶段变化才通知商品库；普通采集进度保持在后台，人工处理沿用原有入口。 */
   async function report(task, stage, manual = false, observed = '') {
-    const signature = stage + observed;
+    const signature = stage + observed + manual;
     if (lastStage === signature) return;
     lastStage = signature;
     if (manual || task.mode === 'source')
-      await chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', action: manual ? 'attention' : 'stage', reason: stage, observed });
+      await send({ action: manual ? 'attention' : 'stage', reason: stage, observed });
   }
   /** 让已绑定的商品库页面收到具体失败原因，然后结束这次监听。 */
   async function fail(reason, observed = '', replacementAsin = '') {
-    try { await chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', action: 'failed', reason, observed, replacementAsin }); }
+    try { await send({ action: 'failed', reason, observed, replacementAsin }); }
     finally { stop(); }
   }
   /** 结束本轮页面监听及定时工作，避免任务完成后继续报告旧状态。 */
@@ -31,8 +33,35 @@
     if (running) return;
     running = true;
     try {
-      const task = await chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', action: 'task' });
+      const task = await send({ action: 'task' });
       if (!task?.asin) { if (++misses >= 4) stop(); return; }
+      requestId = task.requestId;
+      if (/^\/checkpoint\/continue\/?$/.test(location.pathname)) {
+        identityWaitSince = undefined;
+        if (!checkpointStep && !checkpointDenied) {
+          const grant = await send({ action: 'checkpoint' });
+          if (grant?.busy) { await report(task, 'verification'); return; }
+          if (grant?.allowed && globalThis.jiwuCheckpointHandler) checkpointStep = globalThis.jiwuCheckpointHandler();
+          else checkpointDenied = true;
+        }
+        const state = checkpointStep ? checkpointStep() : { state: 'manual' };
+        if (state.state === 'manual' && !checkpointReleased) {
+          await send({ action: 'checkpoint-release' });
+          checkpointReleased = true;
+        }
+        await report(task, 'verification', state.state === 'manual');
+        return;
+      }
+      if (task.checkpointAttempts && !checkpointReleased) {
+        await send({ action: 'checkpoint-release' });
+        checkpointReleased = true;
+      }
+      // Amazon 有时返回首页；由扩展核验任务后回到同一 ASIN，不另开标签页。
+      if (task.checkpointAttempts && location.pathname === '/') {
+        await send({ action: 'checkpoint-return' });
+        return;
+      }
+      // 验证页的表单和提示可能延迟加载，先按当前 Amazon 标签页的实际路径识别。
       if (document.querySelector('form[action*="validateCaptcha"], input#captchacharacters') ||
           /sorry, we just need to make sure|click the button below to continue shopping|verify you are human|robot check|press and hold/i.test(document.body?.innerText || '')) {
         identityWaitSince = undefined;
@@ -104,7 +133,7 @@
         if (imageStable < 2 && imageWait < 8) return;
         const html = asinInput.outerHTML + snippet + globalThis.jiwuProductDetails() + gallery.html;
         if (html.length > 6 * 1024 * 1024) { await fail('size'); return; }
-        const result = await chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', action: 'page', asin, html });
+        const result = await send({ action: 'page', asin, html });
         if (result?.accepted) stop();
         else if (result?.rejected) await fail(result.rejected);
         return;
@@ -117,7 +146,7 @@
       if (imageStable < 2 && imageWait < 8) return;
       const html = asinInput.outerHTML + gallery.html;
       if (html.length > 6 * 1024 * 1024) { await fail('size'); return; }
-      const result = await chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', action: 'page', asin, html });
+      const result = await send({ action: 'page', asin, html });
       if (result?.accepted) stop();
       else if (result?.rejected) await fail(result.rejected);
     } catch { await fail('reader').catch(() => {}); }

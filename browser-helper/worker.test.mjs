@@ -19,7 +19,7 @@ async function setup() {
       // 读取绑定标签页最终地址，用于核对站内变体重定向。
       get: async id => ({url: urls.get(id)}),
       // 记录新建标签页的参数并返回可关联的标签 ID。
-      create: async options => { opened.push(options); return { id: 22 }; }, /* 记录切前台或修改的标签页及选项。 */ update: async (id,options) => { focused.push({id,...options}); },
+      create: async options => { const id = 22 + opened.length; opened.push(options); urls.set(id, options.url); return { id }; }, /* 记录切前台或修改的标签页及选项。 */ update: async (id,options) => { focused.push({id,...options}); if (options.url) urls.set(id, options.url); },
       // 记录关闭的标签 ID。
       remove: async tab => { closed.push(tab); },
       sendMessage: async (tab, data) => sent.push({ tab, data }),
@@ -28,9 +28,10 @@ async function setup() {
     alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
   };
   runInNewContext(await readFile(new URL('./worker.js', import.meta.url), 'utf8'), { chrome, URL, Date });
-  const send = (data, tab = 11, url = 'https://catalog.test/') => new Promise(resolve => receive({
-    channel: 'catalog-capture-v1', ...data,
-  }, { tab: { id: tab }, url, frameId: 0 }, resolve));
+  // 向模拟扩展投递带来源标签和频道的请求并等待回执。
+  const send = (data, tab = 11, url = 'https://catalog.test/', documentId = 'document:' + tab + ':' + url) => new Promise(/* 把模拟消息传给真实注册的监听器并等待其异步答复。 */ resolve => receive({
+    channel: 'catalog-capture-v1', requestId: Object.values(store).find(job => job.amazon === tab && job.requestId)?.requestId, ...data,
+  }, { tab: { id: tab }, url, frameId: 0, documentId }, resolve));
   return { store, sent, send, removed, opened, focused, closed, urls };
 }
 
@@ -47,7 +48,7 @@ test('only the bound Amazon tab and ASIN may complete a pending job', async () =
   assert.equal(b.sent.length, 1);
   assert.equal(b.sent[0].tab, 11);
   assert.equal(b.sent[0].data.requestId, 'first');
-  assert.equal(Object.keys(b.store).length, 0);
+  assert.equal(Object.keys(b.store).filter(key => key.startsWith('capture:')).length, 0);
   await b.send(result, 22, url);
   assert.equal(b.sent.length, 1);
 });
@@ -61,7 +62,7 @@ test('closed verification tabs and cancellations never return gallery success', 
   assert.match(b.sent[0].data.error, /关闭/);
   await b.send({ action: 'start', asin: 'B012345678', requestId: 'second' });
   await b.send({ action: 'cancel', requestId: 'second' });
-  assert.equal(Object.keys(b.store).length, 0);
+  assert.equal(Object.keys(b.store).filter(key => key.startsWith('capture:')).length, 0);
 });
 
 test('source mode is announced and remains bound to its requesting tab', async () => {
@@ -98,7 +99,7 @@ test('a verified background source capture does not steal foreground focus', asy
   await b.send({ action: 'start', asin: 'B012345678', mode: 'source', requestId: 'source' });
   await b.send({ action: 'page', asin: 'B012345678', html: 'offer' }, 22, 'https://www.amazon.com/dp/B012345678');
   assert.equal(b.focused.length, 0);
-  assert.deepEqual(b.closed, [22]);
+  assert.deepEqual(b.closed, []);
 });
 
 
@@ -110,7 +111,9 @@ test('manual foreground applies to one request only, without changing later coll
   await b.send({ action: 'page', asin: 'B012345678', html: '10001' }, 22, 'https://www.amazon.com/dp/B012345678');
   assert.equal(b.closed.length, 0);
   await b.send({ action: 'start', asin: 'B012345679', mode: 'source', requestId: 'next' });
-  assert.equal(b.opened[1].active, false);
+  assert.equal(b.opened.length, 1);
+  assert.equal(b.focused.at(-1).url, 'https://www.amazon.com/dp/' + b.store['capture:11'].asin + '?th=1&psc=1');
+  assert.equal(b.focused.at(-1).active, undefined);
 });
 
 test('import verification stays background; only ZIP or explicit reveal focuses', async () => {
@@ -128,7 +131,9 @@ test('import verification stays background; only ZIP or explicit reveal focuses'
   assert.equal(b.focused.length, 1);
   await b.send({ action: 'page', asin: 'B012345678', html: 'product' }, 22, url);
   await b.send({ action: 'start', asin: 'B012345678', mode: 'import', requestId: 'import2' });
-  assert.equal(b.opened[1].active, false);
+  assert.equal(b.opened.length, 1);
+  assert.equal(b.focused.at(-1).url, 'https://www.amazon.com/dp/' + b.store['capture:11'].asin + '?th=1&psc=1');
+  assert.equal(b.focused.at(-1).active, undefined);
   await b.send({ action: 'reveal', requestId: 'import2' });
   assert.equal(b.focused.at(-1).id, 22);
 });
@@ -141,4 +146,101 @@ test('opens the requested CA child and confirms any replacement against the live
   b.urls.set(22, 'https://www.amazon.ca/dp/' + actual + '?th=1');
   await b.send({action:'failed',reason:'identity',observed:actual,replacementAsin:actual},22,b.opened[0].url);
   assert.equal(b.sent[0].data.replacementAsin, actual);
+});
+
+test('checkpoint attempts are scoped to the bound task, survive navigation and stop at three', async () => {
+  const b = await setup();
+  const url = 'https://www.amazon.com/checkpoint/continue';
+  await b.send({ action: 'start', asin: 'B012345678', mode: 'source', requestId: 'checkpoint' });
+  assert.equal((await b.send({ action: 'checkpoint' }, 33, url)).allowed, undefined);
+  assert.equal((await b.send({ action: 'checkpoint' }, 22, 'https://www.amazon.ca/checkpoint/continue')).allowed, undefined);
+  assert.equal((await b.send({ action: 'checkpoint' }, 22, 'https://www.amazon.com/dp/B012345678')).allowed, false);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    assert.equal((await b.send({ action: 'checkpoint' }, 22, url)).allowed, true);
+    assert.equal((await b.send({ action: 'task' }, 22, url)).checkpointAttempts, attempt);
+  }
+  assert.equal((await b.send({ action: 'checkpoint' }, 22, url)).allowed, false);
+  await b.send({ action: 'task' }, 22, 'https://www.amazon.com/');
+  await b.send({ action: 'checkpoint-return' }, 22, 'https://www.amazon.com/');
+  await b.send({ action: 'checkpoint-return' }, 22, 'https://www.amazon.com/');
+  assert.deepEqual(b.focused, [{ id: 22, url: 'https://www.amazon.com/dp/B012345678?th=1&psc=1' }]);
+  await b.send({ action: 'cancel', requestId: 'checkpoint' });
+  assert.equal((await b.send({ action: 'checkpoint' }, 22, url)).allowed, undefined);
+});
+
+test('checkpoint slot waits for other tasks and releases after return or cancellation', async () => {
+  const b = await setup();
+  const url = 'https://www.amazon.com/checkpoint/continue';
+  await b.send({ action: 'start', asin: 'B012345678', mode: 'source', requestId: 'one' });
+  b.store['capture:44'] = { ...b.store['capture:11'], owner: 44, amazon: 55, requestId: 'two' };
+  const results = await Promise.all([b.send({ action: 'checkpoint' }, 22, url), b.send({ action: 'checkpoint' }, 55, url)]);
+  assert.equal(results.filter(r => r.allowed).length, 1);
+  assert.equal(results.filter(r => r.busy).length, 1);
+  await b.send({ action: 'checkpoint-release' }, 22, url);
+  assert.equal((await b.send({ action: 'checkpoint' }, 55, url)).allowed, true);
+  await b.send({ action: 'cancel', requestId: 'two' }, 44);
+  assert.equal((await b.send({ action: 'checkpoint' }, 22, url)).allowed, true);
+});
+
+test('sequential captures reuse one tab and reject results from the previous document even for same ASIN', async () => {
+  const b = await setup(), asin = 'B012345678', url = 'https://www.amazon.com/dp/' + asin;
+  await b.send({ action: 'start', asin, mode: 'source', requestId: 'old' });
+  await b.send({ action: 'task' }, 22, url, 'old-doc');
+  await b.send({ action: 'page', asin, html: 'old' }, 22, url, 'old-doc');
+  assert.equal(b.closed.length, 0);
+  await b.send({ action: 'start', asin, mode: 'source', requestId: 'new' });
+  assert.equal(b.opened.length, 1);
+  assert.equal(b.focused.at(-1).id, 22);
+  assert.equal((await b.send({ action: 'task' }, 22, url, 'old-doc')).asin, undefined);
+  await b.send({ action: 'page', requestId: 'old', asin, html: 'late old result' }, 22, url, 'old-doc');
+  assert.equal(b.sent.filter(m => m.data.html).length, 1);
+  assert.equal((await b.send({ action: 'task' }, 22, url, 'new-doc')).requestId, 'new');
+  await b.send({ action: 'page', asin, html: 'new' }, 22, url, 'new-doc');
+  assert.deepEqual(b.sent.filter(m => m.data.html).map(m => m.data.html), ['old', 'new']);
+});
+
+test('concurrent tasks reserve different tabs, then reuse both without creating a third', async () => {
+  const b = await setup(), asin = 'B012345678', url = 'https://www.amazon.com/dp/' + asin;
+  await b.send({ action: 'start', asin, mode: 'source', requestId: 'seed' });
+  await b.send({ action: 'page', asin, html: 'seed' }, 22, url);
+  await Promise.all([
+    b.send({ action: 'start', asin, mode: 'source', requestId: 'one' }, 11),
+    b.send({ action: 'start', asin, mode: 'source', requestId: 'two' }, 44),
+  ]);
+  assert.equal(b.opened.length, 2);
+  assert.notEqual(b.store['capture:11'].amazon, b.store['capture:44'].amazon);
+  await b.send({ action: 'page', asin, html: 'one' }, b.store['capture:11'].amazon, url);
+  await b.send({ action: 'page', asin, html: 'two' }, b.store['capture:44'].amazon, url);
+  await Promise.all([
+    b.send({ action: 'start', asin, mode: 'source', requestId: 'three' }, 11),
+    b.send({ action: 'start', asin, mode: 'source', requestId: 'four' }, 44),
+  ]);
+  assert.equal(b.opened.length, 2);
+  assert.notEqual(b.store['capture:11'].amazon, b.store['capture:44'].amazon);
+});
+
+test('US and CA tabs stay separate and closed or repurposed tabs are not reused', async () => {
+  const b = await setup(), asin = 'B012345678';
+  await b.send({ action: 'start', asin, mode: 'source', requestId: 'us' });
+  await b.send({ action: 'page', asin, html: 'us' }, 22, 'https://www.amazon.com/dp/' + asin);
+  await b.send({ action: 'start', asin, mode: 'source', marketplace: 'CA', requestId: 'ca' });
+  assert.equal(b.opened.length, 2);
+  await b.send({ action: 'page', asin, html: 'ca' }, 23, 'https://www.amazon.ca/dp/' + asin);
+  b.urls.set(22, 'https://unrelated.example/');
+  await b.send({ action: 'start', asin, mode: 'source', requestId: 'other-us' });
+  assert.equal(b.opened.length, 3);
+  await b.removed(23);
+  assert.equal(b.store['amazon-idle:23'], undefined);
+});
+
+test('cancellation and errors keep the old tab available for the next capture', async () => {
+  const b = await setup(), asin = 'B012345678', url = 'https://www.amazon.com/dp/' + asin;
+  await b.send({ action: 'start', asin, mode: 'source', requestId: 'one' });
+  await b.send({ action: 'cancel', requestId: 'one' });
+  await b.send({ action: 'start', asin, mode: 'source', requestId: 'two' });
+  assert.equal(b.opened.length, 1);
+  await b.send({ action: 'failed', reason: 'reader' }, 22, url);
+  await b.send({ action: 'start', asin, mode: 'source', requestId: 'three' });
+  assert.equal(b.opened.length, 1);
+  assert.deepEqual(b.closed, []);
 });
