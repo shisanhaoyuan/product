@@ -37,6 +37,8 @@ import CanadaTaxCodeField from './CanadaTaxCodeField.vue';
 import ListingStatusNotices from './ListingStatusNotices.vue';
 import ProductImage from './ProductImage.vue';
 import ListingProductDetails from './ListingProductDetails.vue';
+import ListingCardSource from './ListingCardSource.vue';
+import { listingCardSource } from '../utils/listingCardSource';
 import ProductStoreHistory from './ProductStoreHistory.vue';
 import ListingImagePicker from './ListingImagePicker.vue';
 import ListingImageDiagnostics from './ListingImageDiagnostics.vue';
@@ -267,6 +269,14 @@ const dirty = computed(() => !!doc.value && serialized.value !== saved.value);
 const current = computed(() => doc.value?.rows.find(/* 按活动平台 SKU 取得编辑行。 */ (r) => r.platform_sku === activeSku.value));
 // 建立来源商品及变体身份的 ASIN 对照。
 const asins = computed(() => doc.value ? listingAsins(doc.value.rows, doc.value.basis) : {});
+// 来源档案按 ID 建索引，切换分页或编辑价格时为每张卡片关联自己的子商品。
+const sourceCards = computed(() => {
+  const items = new Map(doc.value?.basis.items.map(item => [item.listing_id, item]));
+  return Object.fromEntries((doc.value?.rows || []).map(row => [row.platform_sku,
+    listingCardSource(row, items.get(row.listing_id), doc.value?.currency || 'USD',
+      doc.value?.source_price_reviews?.[row.platform_sku]?.original_price),
+  ]));
+});
 /** 用当前行的平台 SKU 和可确认 ASIN 生成身份标签。 */
 const identityLabel = (row: ListingRow) => listingIdentityLabel(row.platform_sku, asins.value);
 watch(/* 监听当前行商品类型。 */ () => current.value?.product_type, /* 类目改变时收起旧规格的可选项。 */ () => (activeOptional.value = new Set()));
@@ -1761,6 +1771,7 @@ onBeforeUnmount(() => {
             >
               查看商品档案
             </button>
+            <ListingCardSource v-if="sourceCards[row.platform_sku]" :details="sourceCards[row.platform_sku]!" :listing-id="row.listing_id" />
           </div>
             </div>
           </section>

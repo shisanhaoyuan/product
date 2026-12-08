@@ -1,0 +1,57 @@
+import { describe, expect, it } from 'vitest';
+import type { ListingRow } from '../api/publishing';
+import type { PrelistingPreview } from '../api/types';
+import { listingCardSource } from './listingCardSource';
+
+/** 构造同一商品的两条变体，故意把目标放在第二条以检查身份匹配。 */
+function sample() {
+  const row: ListingRow = {
+    listing_id: 'parent', platform_sku: 'MY12TARGET', source_sku: 'B000000002',
+    product_type: '', fulfillment_center_id: '', visible: {}, extra: {},
+    identification: { mode: 'identifier', type: 'GTIN', value: '', submission_id: '' },
+    orderable: { price: '42.50' },
+  };
+  const item = {
+    listing_id: 'parent', source: 'Amazon_CA', title: 'Source title',
+    variants: [
+      { platform_sku: 'MY12OTHER', asin: 'B000000001', original: '999' },
+      { platform_sku: 'MY12TARGET', asin: ' b000000002 ', original: '25', source_price: '20',
+        current_price: '42.50', currency: 'CAD', content: { source_url: 'https://www.amazon.com/dp/B000000001' } },
+    ],
+  } as PrelistingPreview['items'][number];
+  return { row, item };
+}
+
+describe('listing card source details', () => {
+  it('matches the exact variant and keeps source and listing currencies separate', () => {
+    const { row, item } = sample();
+    expect(listingCardSource(row, item, 'USD')).toMatchObject({
+      url: 'https://www.amazon.ca/dp/B000000002', sourcePrice: 'CAD 25.00', listingPrice: '$42.50',
+    });
+    item.source = 'Amazon';
+    expect(listingCardSource(row, item, 'CAD').url).toBe('https://www.amazon.com/dp/B000000002');
+  });
+
+  it('uses reviewed original prices and reflects unsaved listing price edits', () => {
+    const { row, item } = sample();
+    row.orderable.price = '51';
+    expect(listingCardSource(row, item, 'CAD', '30')).toMatchObject({
+      sourceLabel: '核对原价', sourcePrice: 'CAD 30.00', listingPrice: 'CAD 51.00',
+    });
+  });
+
+  it('labels a source selling-price fallback without using the marked-up current price', () => {
+    const { row, item } = sample();
+    item.variants[1]!.original = null;
+    expect(listingCardSource(row, item, 'CAD')).toMatchObject({ sourceLabel: '来源售价', sourcePrice: 'CAD 20.00' });
+    item.variants[1]!.source_price = null;
+    expect(listingCardSource(row, item, 'CAD').sourcePrice).toBe('未采集');
+  });
+
+  it('does not borrow links or prices from another or ambiguously matched variant', () => {
+    const { row, item } = sample();
+    item.variants.push({ ...item.variants[1]! });
+    expect(listingCardSource(row, item, 'CAD')).toMatchObject({ url: '', sourcePrice: '未采集' });
+    expect(listingCardSource(row, undefined, 'CAD')).toMatchObject({ url: '', sourcePrice: '未采集' });
+  });
+});
