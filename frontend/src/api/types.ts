@@ -389,6 +389,10 @@ export interface BatchPage {
     id: string;
     status: PrelistingBatch['status'];
     review_failed_count: number;
+    processing_count?: number;
+    awaiting_publication_count?: number;
+    unknown_count?: number;
+    published_count?: number;
     unsubmitted_count: number;
     created_at: string;
     store: string;

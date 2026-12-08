@@ -735,7 +735,7 @@ def prelisting_routes(catalog):
     # 显式错误：422 开始时间不能晚于结束时间。
     @router.get('/api/prelisting/batches')
     def batches(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
-                status:Literal['','draft','confirmed','cancelled','review_failed']='',store_id:int=Query(0,ge=0),
+                status:Literal['','draft','confirmed','cancelled','review_failed','unsubmitted','processing','awaiting_publication','unknown','published']='',store_id:int=Query(0,ge=0),
                 q:str=Query('',max_length=200),trash:bool=False,
                 created_from:AwareDatetime | None=None,created_to:AwareDatetime | None=None):
         if created_from and created_to and created_from>created_to:
@@ -748,18 +748,37 @@ def prelisting_routes(catalog):
             where=['t.batch_id IS NOT NULL' if trash else 't.batch_id IS NULL'];args=[]
             from .walmart_review import queue_sql
             prefix=queue_sql(catalog.postgres)
-            failed="(SELECT count(*) FROM ranked r WHERE r.batch_id=b.id AND r.position=1 AND r.status IN ('failed','rejected','unpublished'))"
+            # 批次保留自己的每个 SKU 最新回执；重试不会重复计数，也不因另一批提交而消失。
+            prefix += ''', batch_latest AS (
+                SELECT batch_id,status,ROW_NUMBER() OVER (
+                    PARTITION BY batch_id,platform_sku ORDER BY created_at DESC,attempt_id DESC
+                ) AS batch_position FROM ranked
+            ), batch_outcomes AS (
+                SELECT batch_id,
+                    sum(CASE WHEN status IN ('failed','rejected','unpublished') THEN 1 ELSE 0 END) AS review_failed_count,
+                    sum(CASE WHEN status IN ('queued','processing') THEN 1 ELSE 0 END) AS processing_count,
+                    sum(CASE WHEN status IN ('ingested','stock_pending') THEN 1 ELSE 0 END) AS awaiting_publication_count,
+                    sum(CASE WHEN status='unknown' THEN 1 ELSE 0 END) AS unknown_count,
+                    sum(CASE WHEN status='published' THEN 1 ELSE 0 END) AS published_count
+                FROM batch_latest WHERE batch_position=1 GROUP BY batch_id
+            ) '''
+            counters = ('review_failed_count','processing_count','awaiting_publication_count','unknown_count','published_count')
+            failed='COALESCE(o.review_failed_count,0)'
             if catalog.postgres:
                 doc_rows=f"jsonb_array_elements({stored_jsonb('d.rows_json')}) AS v(value)"
                 sku="v.value->>'platform_sku'"
             else:
                 doc_rows='json_each(d.rows_json) AS v'
                 sku="json_extract(v.value,'$.platform_sku')"
-            pending=f"(SELECT count(*) FROM walmart_listing_documents d CROSS JOIN {doc_rows} WHERE d.batch_id=b.id AND NOT EXISTS (SELECT 1 FROM expanded e WHERE e.batch_id=b.id AND e.platform_sku={sku}))"
-            if not trash:
-                where.append(f"(NOT EXISTS (SELECT 1 FROM walmart_listing_attempts a WHERE a.batch_id=b.id) OR {failed}>0 OR {pending}>0)")
+            total_skus=f"CAST({stored_jsonb('b.preview_json')}->>'variant_count' AS INTEGER)" if catalog.postgres else "CAST(json_extract(b.preview_json,'$.variant_count') AS INTEGER)"
+            pending=f"(CASE WHEN EXISTS (SELECT 1 FROM walmart_listing_documents d WHERE d.batch_id=b.id) THEN (SELECT count(*) FROM walmart_listing_documents d CROSS JOIN {doc_rows} WHERE d.batch_id=b.id AND NOT EXISTS (SELECT 1 FROM expanded e WHERE e.batch_id=b.id AND e.platform_sku={sku})) ELSE COALESCE({total_skus},0) END)"
             # 审核失败按各 SKU 最新尝试统计，同一批次可同时留有未提交与已退回的行。
             if status=='review_failed':where.append(f'{failed}>0')
+            elif status=='unsubmitted':where.append(f"b.status<>'cancelled' AND {pending}>0")
+            elif status in ('processing','awaiting_publication','unknown'):
+                where.append(f'COALESCE(o.{status}_count,0)>0')
+            elif status=='published':
+                where.append(f'COALESCE(o.published_count,0)>0 AND {pending}=0 AND {failed}=0 AND COALESCE(o.processing_count,0)=0 AND COALESCE(o.awaiting_publication_count,0)=0 AND COALESCE(o.unknown_count,0)=0')
             elif status:where.append('b.status=?');args.append(status)
             if store_id:where.append(f'{store_expr}=?');args.append(str(store_id))
             for value,operator in ((created_from,'>='),(created_to,'<=')):
@@ -775,14 +794,15 @@ def prelisting_routes(catalog):
                 where.append(f"(lower(b.id) LIKE ? ESCAPE '!' OR lower({brand_expr}) LIKE ? ESCAPE '!' OR lower({name_expr}) LIKE ? ESCAPE '!' OR {product_clause})")
                 literal = q.strip().lower().replace('!', '!!').replace('%', '!%').replace('_', '!_')
                 args.extend(['%' + literal + '%'] * (3 + product_params))
-            relation=' FROM prelisting_batches b LEFT JOIN prelisting_batch_trash t ON b.id=t.batch_id WHERE '+' AND '.join(where)
+            relation=' FROM prelisting_batches b LEFT JOIN prelisting_batch_trash t ON b.id=t.batch_id LEFT JOIN batch_outcomes o ON o.batch_id=b.id WHERE '+' AND '.join(where)
             total=db.execute(prefix+'SELECT count(*)'+relation,args).fetchone()[0]
-            rows = db.execute(prefix+f'SELECT b.*,t.deleted_at,{failed} AS review_failed_count,{pending} AS unsubmitted_count'+relation+' ORDER BY b.created_at DESC,b.id LIMIT ? OFFSET ?', (*args,page_size,(page-1)*page_size)).fetchall()
+            counts_sql=','.join(f'COALESCE(o.{key},0) AS {key}' for key in counters)
+            rows = db.execute(prefix+f'SELECT b.*,t.deleted_at,{counts_sql},{pending} AS unsubmitted_count'+relation+' ORDER BY b.created_at DESC,b.id LIMIT ? OFFSET ?', (*args,page_size,(page-1)*page_size)).fetchall()
             items=[]
             for r in rows:
                 p=json.loads(r['preview_json'])
                 items.append(dict(id=r['id'],status=r['status'],created_at=r['created_at'],deleted_at=r['deleted_at'],store=p['store']['name'],
-                                  brand=p['brand'],multiplier=p['multiplier'],total=p['total'],ready_count=p['ready_count'],variant_count=p['variant_count'],review_failed_count=r['review_failed_count'],unsubmitted_count=r['unsubmitted_count']))
+                                  brand=p['brand'],multiplier=p['multiplier'],total=p['total'],ready_count=p['ready_count'],variant_count=p['variant_count'],**{key:r[key] for key in counters},unsubmitted_count=r['unsubmitted_count']))
             return dict(items=items,total=total,page=page,page_size=page_size)
 
     # 批次列表一次读取本页每批最新任务，只返回进度计数，避免轮询下载 SKU 资料和模型报告。

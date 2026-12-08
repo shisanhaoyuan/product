@@ -28,13 +28,15 @@ def outcome(catalog,aid,status,**extra):
         db.execute('UPDATE walmart_listing_attempts SET results_json=? WHERE id=?',(encoded(results),aid))
 
 
-# 提交进入审核队列，失败后回到可重试状态。
-def test_submission_moves_to_review_failure_returns_retry_moves_back(publishing):
+# 提交、失败重试与发布后均保留批次，并更新各 SKU 的平台状态计数。
+def test_submission_remains_visible_through_review_retry_and_publication(publishing):
     c,catalog,_,_,b,base,remote=publishing
     assert queue(c)['total']==0
     assert c.get('/api/prelisting/batches').json()['total']==1
     doc=ready(publishing);a=send(publishing,doc)
-    assert c.get('/api/prelisting/batches').json()['total']==0
+    assert c.get('/api/prelisting/batches').json()['total']==1
+    processing=c.get('/api/prelisting/batches?status=processing').json()
+    assert processing['total']==1 and processing['items'][0]['processing_count']==2
     rows=queue(c)
     assert rows['total']==2 and rows['counts']['processing']==2
     assert all(r['feed_id']==a['feed_id'] and r['batch_id']==b['id'] for r in rows['items'])
@@ -43,14 +45,17 @@ def test_submission_moves_to_review_failure_returns_retry_moves_back(publishing)
     assert batches['total']==1 and batches['items'][0]['review_failed_count']==2
     doc=ready(publishing);retry=send(publishing,doc)
     assert retry['id']!=a['id']
-    assert c.get('/api/prelisting/batches').json()['total']==0
+    assert c.get('/api/prelisting/batches').json()['total']==1
     assert queue(c,status='failed')['total']==0
     assert queue(c)['total']==2 and queue(c,history=True)['total']==4
     assert all(r['attempt_id']==retry['id'] for r in queue(c)['items'])
     assert queue(c,history=True,status='failed')['total']==2
     outcome(catalog,retry['id'],'published',stock_verified=True)
     assert queue(c,status='published')['total']==2
-    assert c.get('/api/prelisting/batches').json()['total']==0
+    assert c.get('/api/prelisting/batches').json()['total']==1
+    published=c.get('/api/prelisting/batches?status=published').json()
+    assert published['total']==1 and published['items'][0]['published_count']==2
+    assert c.get('/api/prelisting/batches?status=processing').json()['total']==0
 
 
 # 部分提交保留未选任务，未知结果不得标成失败。
@@ -63,6 +68,30 @@ def test_partial_submission_keeps_unsubmitted_work_and_unknown_is_not_failure(pu
     outcome(catalog,a['id'],'unknown')
     assert c.get('/api/prelisting/batches?status=review_failed').json()['total']==0
     assert queue(c,status='unknown')['total']==1
+
+
+def test_batch_status_filters_keep_mixed_rows_and_completed_history(publishing):
+    """混合批次按最新 SKU 回执计数，筛选、搜索及分页不隐藏已提交记录。"""
+    c,catalog,_,_,batch,base,_=publishing
+    doc=ready(publishing)
+    attempt=send(publishing,doc,skus=[doc['rows'][0]['platform_sku']])
+    for state,field,filter_value in [
+        ('queued','processing_count','processing'),
+        ('unknown','unknown_count','unknown'),
+        ('ingested','awaiting_publication_count','awaiting_publication'),
+        ('stock_pending','awaiting_publication_count','awaiting_publication'),
+        ('published','published_count',''),
+    ]:
+        outcome(catalog,attempt['id'],state)
+        response=c.get('/api/prelisting/batches',params={'status':filter_value,'q':batch['id'],'page_size':1})
+        assert response.status_code==200,response.text
+        result=response.json()
+        assert result['total']==1 and result['items'][0][field]==1
+        assert result['items'][0]['unsubmitted_count']==1
+        assert c.get('/api/prelisting/batches?status=unsubmitted').json()['total']==1
+        assert c.get('/api/prelisting/batches?status=published').json()['total']==0
+        beyond=c.get('/api/prelisting/batches',params={'q':batch['id'],'page_size':1,'page':2}).json()
+        assert beyond['total']==1 and not beyond['items']
 
 
 # 审核图按真实提交 SKU 匹配并保留历史。

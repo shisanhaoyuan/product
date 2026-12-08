@@ -550,6 +550,7 @@ const missingSelectedStock = computed(() => (doc.value?.rows || []).filter(row =
   reviewSkus.value.includes(row.platform_sku) && eligibleSkus.value.has(row.platform_sku) && row.target_stock == null));
 /** 一次补齐当前勾选的空库存并保存，手填零或其他数量都不覆盖。 */
 async function fillSelectedStock() {
+  if (busy.value || saving.value || generating.value || !missingSelectedStock.value.length) return;
   const quantity = Number(batchStockQuantity.value);
   if (batchStockQuantity.value === '' || !Number.isInteger(quantity) || quantity < 0 || quantity > 999999999) {
     error.value = '请输入 0 到 999999999 之间的整数库存';
@@ -1402,12 +1403,6 @@ onBeforeUnmount(() => {
         <ul><li v-for="issue in stockSync.issues" :key="issue.label">{{ issue.label }} · {{ issue.reason }}</li></ul>
       </details>
     </section>
-    <form v-if="!reviewTarget && doc && missingSelectedStock.length" class="notice notice-space listing-stock-fill" @submit.prevent="fillSelectedStock">
-      <div><strong>选中商品有 {{ missingSelectedStock.length }} 个 SKU 未填写目标库存</strong>
-        <p class="muted">默认每个 SKU 为 10，仅补空值，保留已填写数量。</p></div>
-      <label>每个 SKU 库存 <input v-model="batchStockQuantity" type="number" min="0" max="999999999" step="1" required :disabled="busy || saving || generating" /></label>
-      <button type="submit" class="btn primary" :disabled="busy || saving || generating">补填并保存库存（{{ missingSelectedStock.length }}）</button>
-    </form>
     <div v-if="!reviewTarget && doc?.marketplace === 'CA'" class="notice notice-space">
       <strong>加拿大站刊登 · CAD</strong>
       <p>
@@ -1726,6 +1721,15 @@ onBeforeUnmount(() => {
             全选当前筛选 · 待校验已选 {{ reviewSkus.length }} 个
           </label>
           <p class="listing-group-hint">同一框内为同一商品的子变体；不同商品独立分组提交。</p>
+          <form class="listing-stock-fill" aria-label="批量补填目标库存" @submit.prevent="fillSelectedStock">
+            <strong>批量补填库存</strong>
+            <p v-if="!eligibleSkus.size" class="muted">本批没有可编辑的 SKU。已发布商品请使用“一键同步本批次库存”。</p>
+            <p v-else-if="!reviewSkus.length" class="muted">请先勾选待校验商品。</p>
+            <p v-else-if="!missingSelectedStock.length" class="muted">已选 {{ reviewSkus.length }} 个 SKU 均已填写目标库存，无需补填。</p>
+            <p v-else class="muted">已选 {{ reviewSkus.length }} 个，缺库存 {{ missingSelectedStock.length }} 个。仅补空值，保留已填写数量。</p>
+            <label>每个 SKU 库存 <input v-model="batchStockQuantity" type="number" min="0" max="999999999" step="1" required :disabled="busy || saving || generating || !missingSelectedStock.length" /></label>
+            <button type="submit" class="btn primary" :disabled="busy || saving || generating || !missingSelectedStock.length">补填并保存库存（{{ missingSelectedStock.length }}）</button>
+          </form>
           <nav v-if="skuPages > 1" class="actions" aria-label="商品分组分页">
               <button type="button" class="btn small" :disabled="skuPage <= 1" @click="skuPage--">上一页</button>
               <span>{{ skuPage }} / {{ skuPages }}</span>
@@ -2709,9 +2713,8 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.listing-stock-fill { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 20px; }
-.listing-stock-fill > div { flex: 1 1 260px; }
-.listing-stock-fill p { margin: 5px 0 0; }
+.listing-stock-fill { display: grid; gap: 10px; margin: 12px 0; padding: 12px; border: 1px solid #cbdbe7; border-radius: 10px; background: #f1f6fa; }
+.listing-stock-fill p { margin: 0; font-size: 12px; line-height: 1.6; }
 .listing-stock-fill label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .listing-stock-fill input { width: 100px; padding: 8px 10px; border: 1px solid #cbdbe7; border-radius: 8px; background: white; }
 .focused-field { padding: 18px; }

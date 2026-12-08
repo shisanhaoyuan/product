@@ -12,10 +12,10 @@ from .database import read_snapshot, stored_jsonb
 from .walmart_publishing import admin, refresh_attempt
 from .walmart_publication import RETRYABLE_STATUSES as RETRYABLE, normalize_saved_result
 
-Status = Literal['', 'processing', 'published', 'failed', 'ingested', 'unpublished',
+Status = Literal['', 'queued', 'processing', 'published', 'failed', 'ingested', 'unpublished',
                  'stock_pending', 'unknown', 'rejected']
 LABELS = {
-    'processing': '平台处理中', 'published': '已发布', 'failed': '审核失败',
+    'queued': '排队待提交', 'processing': '平台处理中', 'published': '已发布', 'failed': '审核失败',
     'ingested': '资料已接收，待发布', 'unpublished': '未发布',
     'stock_pending': '库存待核验', 'unknown': '结果待确认', 'rejected': '提交被拒绝',
 }
@@ -64,7 +64,7 @@ def queue_sql(postgres):
         SELECT *,ROW_NUMBER() OVER (PARTITION BY store_id,partner_id,platform_sku
                                    ORDER BY created_at DESC,attempt_id DESC) AS position,
                CASE WHEN {state}='ingested' AND upper({published})='SYSTEM_PROBLEM' THEN 'unpublished'
-                    WHEN {state} IN ('processing','published','failed','ingested','unpublished',
+                    WHEN {state} IN ('queued','processing','published','failed','ingested','unpublished',
                                      'stock_pending','unknown','rejected') THEN {state}
                     WHEN attempt_state='rejected' THEN 'rejected' ELSE 'unknown' END AS status
         FROM expanded
