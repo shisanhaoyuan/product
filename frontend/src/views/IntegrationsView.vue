@@ -5,8 +5,6 @@ import SaleyeeIntegration from '../components/SaleyeeIntegration.vue';
 import GigaIntegration from '../components/GigaIntegration.vue';
 import ImportUploader from '../components/ImportUploader.vue';
 import StatusBadge from '../components/StatusBadge.vue';
-import { useAuth } from '../composables/useAuth';
-const { auth } = useAuth();
 </script>
 <template>
   <div class="page-heading">
@@ -27,10 +25,7 @@ const { auth } = useAuth();
         <StatusBadge>SCHEMA V1</StatusBadge>
       </div>
       <div class="section-body">
-        <p v-if="auth.enabled && auth.user?.role === 'viewer'" class="notice">
-          当前账号为只读成员，导入需由编辑员或管理员操作。
-        </p>
-        <ImportUploader v-else />
+        <ImportUploader />
       </div>
     </section>
     <section class="section">

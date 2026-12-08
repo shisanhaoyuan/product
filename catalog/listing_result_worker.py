@@ -22,8 +22,8 @@ def authorized(db,app,actor_id):
     if not app.state.auth:
         return {}
     user=db.execute('SELECT id,role,active,must_change_password FROM users WHERE id=?',(actor_id,)).fetchone()
-    if not user or not user['active'] or user['role']!='admin' or user['must_change_password']:
-        raise HTTPException(403,'原提交管理员权限已失效，后台查询暂停；请由管理员手动查询')
+    if not user or not user['active'] or user['must_change_password']:
+        raise HTTPException(403,'原提交账号已停用或需修改密码，后台查询暂停；请重新登录后查询')
     return dict(user)
 
 

@@ -4,16 +4,14 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { reviewApi, type ReviewPage, type ReviewRow } from '../api/review';
 import { publishingApi, type ListingRow } from '../api/publishing';
 import { ApiError } from '../api/client';
-import { useAuth } from '../composables/useAuth';
 import { errorMessage } from '../utils/display';
 import FilterSelect from '../components/FilterSelect.vue';
 import AppIcon from '../components/AppIcon.vue';
 import ProductImage from '../components/ProductImage.vue';
 import WalmartResultReasons from '../components/WalmartResultReasons.vue';
-const { auth } = useAuth();
 // 仅允许具备权限的用户刷新远端状态。
-const canPoll = computed(() => !auth.enabled || auth.user?.role === 'admin');
-const canEdit = computed(() => canPoll.value || auth.user?.role === 'editor');
+const canPoll = computed(() => true);
+const canEdit = computed(() => true);
 const data = ref<ReviewPage>();
 const page = ref(1),
   storeId = ref(''),

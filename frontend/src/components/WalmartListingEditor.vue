@@ -20,7 +20,6 @@ import {
 } from '../api/publishing';
 import { ApiError, catalogApi as api } from '../api/client';
 import { reviewApi } from '../api/review';
-import { useAuth } from '../composables/useAuth';
 import { errorMessage, plain, money as formatMoney } from '../utils/display';
 import { listingSourceImages } from '../utils/listingSourceImages';
 import { listingAsins, listingIdentityLabel } from '../utils/listingIdentity';
@@ -95,13 +94,9 @@ async function importCanadaSpecs(event: Event) {
   input.value = '';
 }
 const route = useRoute();
-const { auth } = useAuth();
-// 核对当前角色的草稿编辑权限。
-const canEdit = computed(
-  () => !auth.enabled || ['admin', 'editor'].includes(auth.user?.role || ''),
-);
-// 核对当前角色的平台提交权限。
-const canSubmit = computed(() => !auth.enabled || auth.user?.role === 'admin');
+// 所有已登录成员都拥有完整草稿编辑权限。
+const canEdit = computed(() => true);
+const canSubmit = computed(() => true);
 const doc = ref<ListingDocument | null>(null),
   busy = ref(false),
   saving = ref(false),

@@ -102,7 +102,7 @@ onErrorCaptured((error) => {
       <div class="header-status">
         <template v-if="auth.enabled && auth.user">
           <RouterLink
-            v-if="auth.user.role === 'admin' && !auth.user.must_change_password"
+            v-if="!auth.user.must_change_password"
             class="detail-link"
             to="/users"
             >团队</RouterLink

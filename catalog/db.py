@@ -5,7 +5,7 @@ import sqlite3
 import threading
 import weakref
 from contextlib import contextmanager, nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from .models import ImportBundle
 from .giga_presentation import summary as giga_summary
@@ -97,6 +97,11 @@ class Catalog:
                 CREATE TABLE IF NOT EXISTS imports(
                     id INTEGER PRIMARY KEY, at TEXT NOT NULL, namespace TEXT NOT NULL,
                     label TEXT NOT NULL, digest TEXT NOT NULL, result_json TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS listing_import_attribution(
+                    listing_id TEXT NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
+                    actor_key TEXT NOT NULL, actor_id INTEGER, actor_name TEXT NOT NULL DEFAULT '', imported_at TEXT NOT NULL,
+                    PRIMARY KEY(listing_id,actor_key));
+                CREATE INDEX IF NOT EXISTS listing_imported_at ON listing_import_attribution(imported_at);
             """)
 
             from .supplier_schema import initialize as initialize_suppliers
@@ -188,10 +193,29 @@ class Catalog:
                 write_lock(db)
             from .import_history import context_data, previous_result
             context = context_data(bundle.import_context, actor_id)
+            imported_at = datetime.now(timezone.utc).isoformat()
+            actor_name = ''
+            if actor_id is not None:
+                users_exist = (db.execute("SELECT to_regclass('public.users')").fetchone()[0]
+                               if self.postgres else db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").fetchone())
+                if users_exist:
+                    user = db.execute('SELECT username FROM users WHERE id=?', (actor_id,)).fetchone()
+                    actor_name = user['username'] if user else ''
+
+            def record_importer(listing_id):
+                actor_key = str(actor_id) if actor_id is not None else 'local'
+                db.execute('''INSERT INTO listing_import_attribution(listing_id,actor_key,actor_id,actor_name,imported_at)
+                    VALUES(?,?,?,?,?) ON CONFLICT(listing_id,actor_key) DO UPDATE SET actor_id=excluded.actor_id,
+                    actor_name=excluded.actor_name,imported_at=excluded.imported_at''',
+                    (listing_id, actor_key, actor_id, actor_name, imported_at))
             bundle_digest = hashlib.sha256(encoded(bundle.model_dump()).encode()).hexdigest()
             if context:
                 previous = previous_result(db, self.postgres, context, bundle_digest)
                 if previous is not None:
+                    for item in bundle.listings:
+                        lid = hashlib.sha256(f"{bundle.namespace}:{item.external_id}".encode()).hexdigest()[:24]
+                        if db.execute('SELECT 1 FROM listings WHERE id=?', (lid,)).fetchone():
+                            record_importer(lid)
                     return previous
             for item in bundle.listings:
                 if item.external_id in seen:
@@ -215,11 +239,13 @@ class Catalog:
                             raise ValueError(f"子 SKU 身份冲突：{variant['sku']}；不能更换或清空已确认的 ASIN")
                     if old["digest"] == digest:
                         result["unchanged"] += 1
+                        record_importer(lid)
                         continue
                     if datetime.fromisoformat(item.observed_at) < datetime.fromisoformat(old["observed_at"]) or (
                         rank[item.evidence_kind] < rank[old["evidence_kind"]]
                     ):
                         result["older_skipped"] += 1
+                        record_importer(lid)
                         continue
                     if datetime.fromisoformat(item.observed_at) == datetime.fromisoformat(old["observed_at"]):
                         raise ValueError(f"同一采集时间内容冲突：{item.external_id}；请使用真实的新采集时间")
@@ -244,6 +270,7 @@ class Catalog:
                 result["snapshots_added"] += cur.rowcount
                 result["updated" if old else "created"] += 1
                 self.refresh(db, lid)
+                record_importer(lid)
             db.execute("INSERT INTO imports(at,namespace,label,digest,result_json) VALUES(?,?,?,?,?)",
                        (datetime.now(timezone.utc).isoformat(),bundle.namespace,bundle.label,
                         bundle_digest,encoded(result | ({'_context': context} if context else {}))))
@@ -290,7 +317,7 @@ class Catalog:
             return counts
 
     def filter_sql(self, q="", store="", brand="", status="", date="", category="", seller_status="",
-                   listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None):
+                   listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, importer="", import_hour=""):
         clauses, args = ["1=1"], []
         from .product_filters import normalize_multi
         groups = json.loads(normalize_multi(multi) or '{}')
@@ -329,6 +356,17 @@ class Catalog:
                 clauses.append(f"{key}=?"); args.append(value)
         if date:
             clauses.append("substr(uploaded_at,1,10)=?"); args.append(date)
+        if importer or import_hour:
+            importer_conditions = ['ia.listing_id=listings.id']
+            if importer:
+                importer_conditions.append('lower(ia.actor_name) LIKE ?')
+                args.append('%' + importer.strip().casefold() + '%')
+            if import_hour:
+                hour_start = datetime.fromisoformat(import_hour + ':00:00+08:00').astimezone(timezone.utc)
+                hour_end = hour_start.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+                importer_conditions.extend(('ia.imported_at>=?', 'ia.imported_at<?'))
+                args.extend((hour_start.isoformat(), hour_end.isoformat()))
+            clauses.append('EXISTS (SELECT 1 FROM listing_import_attribution ia WHERE ' + ' AND '.join(importer_conditions) + ')')
         if status in {"complete","review","saved","unconfirmed","reopened","snapshot"}:
             clauses.append({"complete":"complete=1","review":"complete=0","saved":"saved=1",
                 "unconfirmed":"saved=0","reopened":"evidence_kind='persisted_readback'",
@@ -387,10 +425,10 @@ class Catalog:
 
     # 在同一筛选条件下取总数与当前页摘要，并补上展示所需的商品关联。
     def find(self, q="", store="", brand="", status="", date="", page=1, page_size=24, category="", seller_status="", deduplicate=False,
-             listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, sort=""):
+             listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, sort="", importer="", import_hour=""):
         query, args = self.selection_sql(keys_only=True,q=q,store=store,brand=brand,status=status,date=date,
                                          category=category,seller_status=seller_status,deduplicate=deduplicate,
-                                         listing_count_min=listing_count_min,listing_count_max=listing_count_max,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,stock_min=stock_min,stock_max=stock_max,price_min=price_min,price_max=price_max)
+                                         listing_count_min=listing_count_min,listing_count_max=listing_count_max,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,stock_min=stock_min,stock_max=stock_max,price_min=price_min,price_max=price_max,importer=importer,import_hour=import_hour)
         with self.connect() as db:
             read_snapshot(db)
             order = 'listings.uploaded_at DESC, listings.id'
@@ -437,6 +475,12 @@ class Catalog:
             store_history=histories(db,[r['id'] for r in rows])
             from .product_thumbnails import page_image_evidence, thumbnail_urls
             evidence = page_image_evidence(db, [r['id'] for r in rows])
+            import_history = {}
+            if rows:
+                placeholders = ','.join('?' for _ in rows)
+                for item in db.execute(f"SELECT listing_id,actor_name,imported_at FROM listing_import_attribution WHERE listing_id IN ({placeholders}) ORDER BY actor_name", [row['id'] for row in rows]):
+                    import_history.setdefault(item['listing_id'], []).append(
+                        dict(importer=item['actor_name'] or '本机/未知', imported_at=item['imported_at']))
             entries = active_entries(db)
             items=[]
             for r, d in zip(rows, documents):
@@ -447,6 +491,7 @@ class Catalog:
                 items.append({k:d[k] for k in ('asin','sku','source','source_url','seller','store','brand',
                     'template','creator','uploaded_at','observed_at','evidence_kind','save_succeeded',
                     'fill_complete','readback_verified','local_edit')} | dict(manual_review=d.get('manual_review'),id=r['id'],title=d['copy']['title'],
+                    import_history=import_history.get(r['id'],[]),
                     image=covers[0] if covers else '', image_fallbacks=covers[1:],
                     saleyee_summary={k:d.get('source_facts',{}).get(k) for k in ('inventory','shipping','landed','warnings')} if d['source']=='Saleyee' else None,
                     giga_summary=giga_summary(d.get('source_facts')) if d['source'] in ('GigaB2B', 'GigaB2B_CA') else None,

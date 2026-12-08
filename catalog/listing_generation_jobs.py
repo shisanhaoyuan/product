@@ -274,7 +274,7 @@ def checked_context(db, job, check_sources=True):
         raise ListingAIError('生成任务已停止，旧任务不会继续覆盖资料')
     if job.get('actor_id') is not None:
         actor=db.execute('SELECT role,active,must_change_password FROM users WHERE id=?',(job['actor_id'],)).fetchone()
-        if not actor or not actor['active'] or actor['must_change_password'] or actor['role'] not in ('admin','editor'):
+        if not actor or not actor['active'] or actor['must_change_password']:
             raise ListingAIError('生成操作者权限已失效，已停止写入；保存资料保留')
     batch(db,job['batch_id'])
     _,bound = binding(db,job['store_id'],job['partner_id'])

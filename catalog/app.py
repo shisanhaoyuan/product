@@ -152,10 +152,6 @@ def create_app(database=None):
             request.state.user=user
             if user['must_change_password'] and path not in {'/api/auth/password','/api/auth/logout'}:
                 return Response('首次登录请先修改密码',status_code=403)
-            if path.startswith(('/api/admin/', '/api/walmart/')) and user['role'] != 'admin':
-                return Response('需要管理员权限',status_code=403)
-            if writing and (path == '/api/imports' or path.startswith(('/api/seller-blacklist', '/api/prelisting', '/api/listing-stores', '/api/products/', '/api/integrations/', '/api/store-items'))) and user['role'] not in {'admin','editor'}:
-                return Response('只读成员不能修改商品库数据',status_code=403)
             if writing and not secrets.compare_digest(request.headers.get('x-csrf-token',''),user['csrf_token']):
                 return Response('登录校验已过期，请刷新后重试',status_code=403)
         if writing:
@@ -246,8 +242,8 @@ def create_app(database=None):
             raise HTTPException(422, str(exc)) from None
 
     @app.get('/api/products')
-    def products(q:str='',store:str='',brand:str='',status:str='',date:str='',page:int=Query(1,ge=1),page_size:int=Query(50,ge=1,le=500),category:str='',seller_status:str=Query('',pattern='^(blocked|unblocked)?$'),deduplicate:bool=False,counts:dict=Depends(listing_counts),ranges:dict=Depends(product_ranges),source:Literal['', 'Amazon', 'Amazon_CA', 'GigaB2B', 'GigaB2B_CA', 'Saleyee']='',inventory_status:Literal['', 'out_of_stock', 'in_stock']='',identifiers:str=Depends(batch_identifiers),listed_store:str=Query('',pattern='^([0-9]+)?$'),price_change:Literal['', 'up', 'down', 'unchanged', 'unknown']='',multi:str=Depends(multi_filters),shipping_address:str=Query('',pattern='^([a-f0-9]{64})?$'),return_address:str=Query('',pattern='^([a-f0-9]{64})?$'),sort:Literal['','template_stores_desc','published_stores_desc']=''):
-        return catalog.find(q,store,brand,status,date,page,page_size,category=category,seller_status=seller_status,deduplicate=deduplicate,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,sort=sort,**counts,**ranges)
+    def products(q:str='',store:str='',brand:str='',status:str='',date:str='',page:int=Query(1,ge=1),page_size:int=Query(50,ge=1,le=500),category:str='',seller_status:str=Query('',pattern='^(blocked|unblocked)?$'),deduplicate:bool=False,counts:dict=Depends(listing_counts),ranges:dict=Depends(product_ranges),source:Literal['', 'Amazon', 'Amazon_CA', 'GigaB2B', 'GigaB2B_CA', 'Saleyee']='',inventory_status:Literal['', 'out_of_stock', 'in_stock']='',identifiers:str=Depends(batch_identifiers),listed_store:str=Query('',pattern='^([0-9]+)?$'),price_change:Literal['', 'up', 'down', 'unchanged', 'unknown']='',multi:str=Depends(multi_filters),shipping_address:str=Query('',pattern='^([a-f0-9]{64})?$'),return_address:str=Query('',pattern='^([a-f0-9]{64})?$'),sort:Literal['','template_stores_desc','published_stores_desc']='',importer:str=Query('',max_length=100),import_hour:str=Query('',pattern='^(\\d{4}-\\d{2}-\\d{2}T\\d{2})?$')):
+        return catalog.find(q,store,brand,status,date,page,page_size,category=category,seller_status=seller_status,deduplicate=deduplicate,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,sort=sort,importer=importer,import_hour=import_hour,**counts,**ranges)
 
     @app.get('/api/products/{listing_id}')
     def detail(listing_id:str):
@@ -294,19 +290,21 @@ def create_app(database=None):
                         headers={'Content-Disposition':'attachment; filename="catalog-backup.json"'})
 
     @app.get('/api/export.csv')
-    def export_csv(q:str='',store:str='',brand:str='',status:str='',date:str='',category:str='',seller_status:str=Query('',pattern='^(blocked|unblocked)?$'),counts:dict=Depends(listing_counts),ranges:dict=Depends(product_ranges),source:Literal['', 'Amazon', 'Amazon_CA', 'GigaB2B', 'GigaB2B_CA', 'Saleyee']='',inventory_status:Literal['', 'out_of_stock', 'in_stock']='',identifiers:str=Depends(batch_identifiers),listed_store:str=Query('',pattern='^([0-9]+)?$'),price_change:Literal['', 'up', 'down', 'unchanged', 'unknown']='',multi:str=Depends(multi_filters),shipping_address:str=Query('',pattern='^([a-f0-9]{64})?$'),return_address:str=Query('',pattern='^([a-f0-9]{64})?$'),sort:Literal['','template_stores_desc','published_stores_desc']=''):
+    def export_csv(q:str='',store:str='',brand:str='',status:str='',date:str='',category:str='',seller_status:str=Query('',pattern='^(blocked|unblocked)?$'),counts:dict=Depends(listing_counts),ranges:dict=Depends(product_ranges),source:Literal['', 'Amazon', 'Amazon_CA', 'GigaB2B', 'GigaB2B_CA', 'Saleyee']='',inventory_status:Literal['', 'out_of_stock', 'in_stock']='',identifiers:str=Depends(batch_identifiers),listed_store:str=Query('',pattern='^([0-9]+)?$'),price_change:Literal['', 'up', 'down', 'unchanged', 'unknown']='',multi:str=Depends(multi_filters),shipping_address:str=Query('',pattern='^([a-f0-9]{64})?$'),return_address:str=Query('',pattern='^([a-f0-9]{64})?$'),sort:Literal['','template_stores_desc','published_stores_desc']='',importer:str=Query('',max_length=100),import_hour:str=Query('',pattern='^(\\d{4}-\\d{2}-\\d{2}T\\d{2})?$')):
         buffer=io.StringIO();writer=csv.writer(buffer)
-        writer.writerow(['ASIN','商品SKU','平台SKU','店铺','品牌','商品来源','来源链接','商品卖家','标题','子变体数','保存确认','填写完整','证据类型','上传时间','商品类目','卖家黑名单原因'])
+        writer.writerow(['ASIN','商品SKU','平台SKU','店铺','品牌','商品来源','来源链接','商品卖家','标题','子变体数','保存确认','填写完整','证据类型','上传时间','商品类目','导入人员','最近导入时间','卖家黑名单原因'])
         page=1
         def safe(value):
             text='' if value is None else str(value)
             return "'"+text if text.lstrip().startswith(('=','+','-','@')) else text
         while True:
-            found=catalog.find(q,store,brand,status,date,page,100,category=category,seller_status=seller_status,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,sort=sort,**counts,**ranges)
+            found=catalog.find(q,store,brand,status,date,page,100,category=category,seller_status=seller_status,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,sort=sort,importer=importer,import_hour=import_hour,**counts,**ranges)
             for row in found['items']:
                 detail=catalog.get(row['id'])
                 writer.writerow([safe(v) for v in [row['asin'],row['sku'],detail['platform_sku'],row['store'],row['brand'],row['source'],
-                    row['source_url'],row['seller'],row['title'],row['variant_count'],row['save_succeeded'],row['fill_complete'],row['evidence_kind'],row['uploaded_at'],row['category'], '\n'.join(f"{b['seller']}：{b['reason']}" for b in row['seller_blacklist'])]])
+                    row['source_url'],row['seller'],row['title'],row['variant_count'],row['save_succeeded'],row['fill_complete'],row['evidence_kind'],row['uploaded_at'],row['category'],
+                    '、'.join(entry['importer'] for entry in row['import_history']), '、'.join(entry['imported_at'] for entry in row['import_history']),
+                    '\n'.join(f"{b['seller']}：{b['reason']}" for b in row['seller_blacklist'])]])
             if page*100>=found['total']:break
             page+=1
         return Response('\ufeff'+buffer.getvalue(),media_type='text/csv; charset=utf-8',

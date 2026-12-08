@@ -51,9 +51,8 @@ interface History {
   message: string;
 }
 const { auth } = useAuth();
-const editable = computed(
-  () => !auth.enabled || ['admin', 'editor'].includes(auth.user?.role || ''),
-);
+// 所有已登录成员都可以修改店铺商品。
+const editable = computed(() => true);
 const stores = ref<Store[]>([]),
   sid = ref(''),
   search = ref(''),

@@ -3,14 +3,11 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { catalogApi } from '../api/client';
 import type { SellerBlock, SellerBlockPage } from '../api/types';
-import { useAuth } from '../composables/useAuth';
 import { errorMessage } from '../utils/display';
 import StatusBadge from '../components/StatusBadge.vue';
 const route = useRoute();
-const { auth } = useAuth();
-const canEdit = computed(
-  () => !auth.enabled || ['admin', 'editor'].includes(auth.user?.role || ''),
-);
+// 所有已登录成员都拥有完整操作权限。
+const canEdit = computed(() => true);
 const data = ref<SellerBlockPage>();
 const loading = ref(false),
   busy = ref(false),
@@ -188,7 +185,6 @@ onBeforeUnmount(() => controller?.abort());
       </div>
     </form>
   </section>
-  <p v-else class="notice notice-space">当前账号为只读成员，可查看黑名单与原因。</p>
   <p v-if="message" role="status" class="notice notice-space">{{ message }}</p>
   <div v-if="error" role="alert" class="error-box">{{ error }}</div>
   <section class="section">

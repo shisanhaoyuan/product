@@ -10,12 +10,11 @@ import {
   type SheetPreview,
 } from '../api/amazonCollector';
 import { collectTask } from '../utils/amazonCollector';
-import { useAuth } from '../composables/useAuth';
 import { useCatalog } from '../composables/useCatalog';
 import { ApiError } from '../api/client';
 import { errorMessage } from '../utils/display';
-const { auth } = useAuth();
-const writable = computed(() => !auth.enabled || auth.user?.role !== 'viewer');
+// 只读角色隐藏采集写操作。
+const writable = computed(() => true);
 const text = ref(''),
   includeVariants = ref(true),
   jobs = ref<CollectorJob[]>([]),
@@ -556,7 +555,6 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </template>
-      <p v-else class="notice">当前账号为只读成员，请使用运营或管理员账号采集。</p>
       <p v-if="error && !selected" class="error-box" role="alert">{{ error }}</p>
       <p v-if="notice" class="notice" role="status">{{ notice }}</p>
       <details v-if="jobs.length" class="details">

@@ -7,10 +7,8 @@ const { auth } = useAuth();
 const users = ref<User[]>([]),
   username = ref(''),
   password = ref(''),
-  role = ref('viewer'),
   busy = ref(false),
   error = ref('');
-const labels = { admin: '管理员', editor: '编辑员', viewer: '只读成员' };
 const audit = ref<
   { id: number; at: number; username: string | null; action: string; target: string }[]
 >([]);
@@ -35,7 +33,7 @@ async function create() {
       body: JSON.stringify({
         username: username.value,
         password: password.value,
-        role: role.value,
+        role: 'admin',
       }),
     });
     username.value = '';
@@ -73,7 +71,7 @@ async function update(user: User, nextRole: string, active: boolean) {
     </div>
   </div>
   <p class="subtitle">
-    管理员管理账号与导入，编辑员可以导入，只读成员可查看和导出。所有成员访问整个商品库，暂不按店铺隔离。
+    所有启用账号拥有相同的系统操作权限。这里仅管理账号状态和登录资料。
   </p>
   <p v-if="error" class="error-box" role="alert">{{ error }}</p>
   <div class="integration-grid">
@@ -84,7 +82,6 @@ async function update(user: User, nextRole: string, active: boolean) {
           <thead>
             <tr>
               <th>账号</th>
-              <th>权限</th>
               <th>状态</th>
               <th>操作</th>
             </tr>
@@ -92,19 +89,6 @@ async function update(user: User, nextRole: string, active: boolean) {
           <tbody>
             <tr v-for="user in users" :key="user.id">
               <td>{{ user.username }}</td>
-              <td>
-                <select
-                  class="filter"
-                  :aria-label="user.username + '的角色'"
-                  :value="user.role"
-                  :disabled="busy || user.id === auth.user?.id"
-                  @change="update(user, ($event.target as HTMLSelectElement).value, !!user.active)"
-                >
-                  <option v-for="(label, value) in labels" :key="value" :value="value">
-                    {{ label }}
-                  </option>
-                </select>
-              </td>
               <td>{{ user.active ? '启用' : '禁用' }}</td>
               <td>
                 <button
@@ -144,14 +128,7 @@ async function update(user: User, nextRole: string, active: boolean) {
             required
             :disabled="busy"
         /></label>
-        <label
-          >权限<select v-model="role" class="filter" :disabled="busy">
-            <option v-for="(label, value) in labels" :key="value" :value="value">
-              {{ label }}
-            </option>
-          </select></label
-        >
-        <p class="subtitle">新成员首次登录必须修改密码。禁用账号或变更权限会立即撤销其已有登录。</p>
+        <p class="subtitle">新成员首次登录必须修改密码。禁用账号会立即撤销其已有登录。</p>
         <button class="btn primary" :disabled="busy">添加成员</button>
       </form>
     </section>

@@ -141,6 +141,7 @@ export interface ProductSummary extends EvidenceStatus {
   prices: (string | null)[];
   currency?: string;
   issue_count: number;
+  import_history?: { importer: string; imported_at: string }[];
 }
 export interface ProductDetail extends EvidenceStatus {
   store_history?: StoreHistory[];

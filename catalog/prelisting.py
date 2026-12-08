@@ -143,6 +143,8 @@ class Filters(StrictInput, ProductRanges):
     date: str = Field(default='', max_length=32)
     category: str = Field(default='', max_length=300)
     seller_status: Literal['', 'blocked', 'unblocked'] = ''
+    importer: str = Field(default='', max_length=100)
+    import_hour: str = Field(default='', pattern=r'^(\d{4}-\d{2}-\d{2}T\d{2})?$')
     listing_count_min: int | None = Field(default=None, ge=1, le=2147483647)
     listing_count_max: int | None = Field(default=None, ge=1, le=2147483647)
 

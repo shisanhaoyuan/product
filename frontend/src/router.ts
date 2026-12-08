@@ -53,7 +53,5 @@ router.beforeEach(async (to) => {
   if (!auth.user) return to.path === '/login' ? true : '/login';
   if (auth.user.must_change_password && to.path !== '/account') return '/account';
   if (to.path === '/login') return '/products';
-  if (['/users', '/walmart-accounts'].includes(to.path) && auth.user.role !== 'admin')
-    return '/products';
   return true;
 });

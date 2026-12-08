@@ -24,12 +24,9 @@ import StatusBadge from '../components/StatusBadge.vue';
 import PrelistingComposer from '../components/PrelistingComposer.vue';
 import { parseBatchIdentifiers, productSearch } from '../utils/batchSearch';
 import { filterGroups, selectedValues } from '../utils/filterSelection';
-import { useAuth } from '../composables/useAuth';
-const { auth } = useAuth();
 const variants = useVariantPreview();
-const canEdit = computed(
-  () => !auth.enabled || ['admin', 'editor'].includes(auth.user?.role || ''),
-);
+// 所有已登录成员都拥有完整商品编辑权限。
+const canEdit = computed(() => true);
 const selected = ref(new Set<string>()),
   allFiltered = ref(false),
   composer = ref(false);
@@ -90,6 +87,8 @@ const filters = computed(() => {
     'brand',
     'status',
     'date',
+    'importer',
+    'import_hour',
     'category',
     'seller_status',
     'listing_count_min',
@@ -675,6 +674,12 @@ onBeforeUnmount(() => {
         :options="dateOptions"
         @update:model-value="changeMultiFilter('date', $event)"
       />
+      <input class="filter" type="search" aria-label="导入人员" placeholder="导入人员"
+        :value="filterValue('importer')" @change="changeFilter('importer', ($event.target as HTMLInputElement).value.trim())" />
+      <label class="import-hour-filter">导入时间（北京时间）
+        <input class="filter" type="datetime-local" step="3600" aria-label="按小时筛选导入时间"
+          :value="filterValue('import_hour') ? filterValue('import_hour') + ':00' : ''" @change="changeFilter('import_hour', ($event.target as HTMLInputElement).value.slice(0, 13))" />
+      </label>
       <ListingCountFilter
         v-if="!isWarehouse"
         :minimum="filters.get('listing_count_min') || ''"
@@ -895,6 +900,9 @@ onBeforeUnmount(() => {
                   {{ product.source }}<br /><span class="muted">{{
                     product.seller || '卖家未采集'
                   }}</span>
+                  <div v-for="entry in product.import_history || []" :key="entry.importer" class="muted">
+                    导入 {{ entry.importer }} · {{ new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(entry.imported_at)) }}
+                  </div>
                   <div v-if="product.seller_blacklist.length" class="seller-risk-label">
                     卖家已拉黑 · {{ product.seller_blacklist.length }} 位
                   </div>

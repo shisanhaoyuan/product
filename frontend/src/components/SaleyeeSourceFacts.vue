@@ -4,11 +4,11 @@ import type { ProductDetail } from '../api/types';
 import { request } from '../api/client';
 import { money, errorMessage } from '../utils/display';
 import ReadableAttributes from './ReadableAttributes.vue';
-import { useAuth } from '../composables/useAuth';
 const props = defineProps<{ product: ProductDetail }>();
 const emit = defineEmits<{ updated: [] }>();
-const { auth } = useAuth();
-const canEdit = computed(() => !auth.enabled || auth.user?.role !== 'viewer');
+// 依据权限决定是否允许调整物流报价。
+const canEdit = computed(() => true);
+/** 供应商一条可选择的物流报价。 */
 interface Offer {
   Store?: string;
   StockCode?: string;

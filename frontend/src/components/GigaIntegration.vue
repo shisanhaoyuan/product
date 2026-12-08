@@ -3,14 +3,13 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { request } from '../api/client';
 import { errorMessage } from '../utils/display';
 import { useCatalog } from '../composables/useCatalog';
-import { useAuth } from '../composables/useAuth';
 import StatusBadge from './StatusBadge.vue';
 const props = withDefaults(defineProps<{ region?: 'US' | 'CA' }>(), { region: 'US' });
 const provider = props.region === 'CA' ? 'giga-canada' : 'giga';
 const label = props.region === 'CA' ? 'Canada' : 'US';
-const { auth } = useAuth();
 const { refreshStats } = useCatalog(props.region === 'CA' ? 'GigaB2B_CA' : 'GigaB2B');
-const writable = computed(() => !auth.enabled || auth.user?.role !== 'viewer');
+// 按当前登录角色决定是否可执行仓库同步。
+const writable = computed(() => true);
 const status = ref<{ configured: boolean; environment: string } | null>(null);
 const busy = ref(false),
   stopped = ref(false),

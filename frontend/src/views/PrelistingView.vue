@@ -4,7 +4,6 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { prelistingApi, type BatchSkuProgress } from '../api/prelisting';
 import type { BatchPage, PrelistingBatch, ListingStore } from '../api/types';
-import { useAuth } from '../composables/useAuth';
 import { errorMessage } from '../utils/display';
 import PrelistingPreview from '../components/PrelistingPreview.vue';
 import BatchReviewIssues from '../components/BatchReviewIssues.vue';
@@ -24,11 +23,8 @@ import {
 } from '../utils/batchPreparation';
 import type { BatchPreparationResult } from '../utils/batchPreparation';
 const route = useRoute();
-const { auth } = useAuth();
-// 按当前角色控制预上架编辑。
-const canEdit = computed(
-  () => !auth.enabled || ['admin', 'editor'].includes(auth.user?.role || ''),
-);
+// 所有已登录成员都拥有完整操作权限。
+const canEdit = computed(() => true);
 const data = ref<BatchPage>(),
   batch = ref<PrelistingBatch>(),
   loading = ref(false),
