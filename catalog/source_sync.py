@@ -5,6 +5,7 @@ import re
 from html import unescape
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
+from .source_prices import PRICE_KEYS, valid_price, later_than
 
 
 ALIASES = {
@@ -62,6 +63,32 @@ def sync_capture(catalog, db, lid, sku, asin, result, actor_id):
     filled = []
     preserved = []
 
+    # 同商品的旧任务可能更晚返回。按观察时间判断价格，不按请求结束顺序覆盖。
+    from .amazon_pricing import regular_price_basis
+    scopes = [sku or '']
+    if current['asin'] == asin and len(same) == 1:
+        scopes = ['', same[0]['sku']]
+    quote_row = db.execute(f'''SELECT data_json FROM source_captures
+        WHERE listing_id=? AND asin=? AND variant_sku IN ({','.join('?' for _ in scopes)})
+        ORDER BY captured_at DESC,id DESC LIMIT 1''', (lid, asin, *scopes)).fetchone()
+    newest_quote = json.loads(quote_row[0]) if quote_row else {}
+    stale_price = later_than(newest_quote.get('captured_at'), result.get('captured_at'))
+    raw = json.loads(row['data_json'])
+    raw_target = raw if not sku else next(v for v in raw['variants'] if v['sku'] == sku)
+    raw_facts = raw_target.get('source_facts') or {}
+    stale_price = stale_price or (valid_price(raw_facts.get('price')) and later_than(
+        raw_facts.get('collected_at') or raw.get('observed_at'), result.get('captured_at')))
+    quote_valid = (not stale_price and not result.get('offer_ambiguous')
+                   and result.get('currency') == ('CAD' if market == 'CA' else 'USD')
+                   and valid_price(result.get('price')))
+    # 页面已明确没有参考价时，清除旧划线价，改用此次普通售价作定价依据。
+    clear_original = quote_valid and regular_price_basis(result)
+
+    def refresh_price(key):
+        """来源价以本次有效报价为准；卖家、图片和上架售价仍各自按原规则处理。"""
+        return quote_valid and key in PRICE_KEYS and (
+            key == 'currency' or valid_price(result.get(key)) or key == 'original_price' and clear_original)
+
     def inherited(target_sku, field, key=''):
         return any(c.get('inherited_parent_seller') and c['variant_sku'] == target_sku
                    and c['field'] == field and c['key'] == key for c in changes)
@@ -72,9 +99,13 @@ def sync_capture(catalog, db, lid, sku, asin, result, actor_id):
         if shared_seller:
             change.update(capture_target_asin=item['asin'], inherited_parent_seller=True)
         identity = lambda c: (c['variant_sku'], c['field'], c['key'])
-        # A deliberately edited blank is also a user decision: don't overwrite it.
+        # 来源价格明确采用新报价，其他人工字段（包括刻意清空）继续保留。
         prior = next((c for c in changes if identity(c) == identity(change)), None)
-        if prior and not prior.get('capture_asin'):
+        if prior and not prior.get('capture_asin') and not (
+                field == 'source_facts' and refresh_price(key)
+                or field == 'price' and current['evidence_kind'] == 'source_only' and quote_valid
+                or field in ('fields', 'attributes') and refresh_price(next(
+                    (name for name, names in ALIASES.items() if key.casefold() in names), ''))):
             preserved.append(f'{target_sku or "主商品"}:{key or field}')
             return
         changes[:] = [c for c in changes if identity(c) != identity(change)]
@@ -84,6 +115,9 @@ def sync_capture(catalog, db, lid, sku, asin, result, actor_id):
         filled.append(f'{target_sku or "主商品"}:{key or field}')
 
     for target_sku, item, shared_seller in targets:
+        # 自有采集库的 price 是来源售价；ERP 证据中的 price 则可能是上架价，不能混改。
+        if not shared_seller and quote_valid and current['evidence_kind'] == 'source_only' and item.get('price') != result['price']:
+            add(target_sku, 'price', '', result['price'])
         collection = result.get('image_collection') or {}
         if not shared_seller and collection.get('images'):
             mapping = {r['source_url']: r['url'] for r in collection.get('saved', [])}
@@ -103,7 +137,10 @@ def sync_capture(catalog, db, lid, sku, asin, result, actor_id):
             'seller', 'price', 'shipping', 'delivery', 'original_price', 'basis_price', 'currency')
         for key in keys:
             value = result.get(key)
-            if not empty(value) and empty(facts.get(key)):
+            if key in PRICE_KEYS and not shared_seller:
+                if refresh_price(key) and facts.get(key) != value:
+                    add(target_sku, 'source_facts', key, value)
+            elif not empty(value) and empty(facts.get(key)):
                 add(target_sku, 'source_facts', key, value)
         container = 'attributes' if target_sku else 'fields'
         for key, previous in list(item[container].items()):
@@ -112,7 +149,11 @@ def sync_capture(catalog, db, lid, sku, asin, result, actor_id):
             if shared_seller and canonical != 'seller':
                 continue
             replace_inherited = not shared_seller and canonical == 'seller' and inherited(target_sku, container, key)
-            if canonical and (empty(previous) or replace_inherited) and not empty(value):
+            if refresh_price(canonical) and not shared_seller:
+                replacement = filled_value(previous, value or '')
+                if previous != replacement:
+                    add(target_sku, container, key, replacement)
+            elif canonical and canonical not in PRICE_KEYS and (empty(previous) or replace_inherited) and not empty(value):
                 add(target_sku, container, key, filled_value(previous, value))
         dynamic = item[container].get('dynamic_attributes')
         if isinstance(dynamic, dict):
@@ -123,7 +164,9 @@ def sync_capture(catalog, db, lid, sku, asin, result, actor_id):
                 if shared_seller and canonical != 'seller':
                     continue
                 replace_inherited = not shared_seller and canonical == 'seller' and inherited(target_sku, container, 'dynamic_attributes')
-                if canonical and (empty(previous) or replace_inherited) and not empty(value):
+                if refresh_price(canonical) and not shared_seller:
+                    updated[key] = filled_value(previous, value or '')
+                elif canonical and canonical not in PRICE_KEYS and (empty(previous) or replace_inherited) and not empty(value):
                     updated[key] = filled_value(previous, value)
             if updated != dynamic:
                 add(target_sku, container, 'dynamic_attributes', updated)
