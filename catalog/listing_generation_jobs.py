@@ -207,6 +207,9 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         from .listing_prerequisites import allocate_document_identifiers
         allocate_document_identifiers(db,stored,actor_id)
         stored = document(db,bid)
+        # 先持久化默认库存，再冻结任务版本；后续 AI 仍必须保留这个明确目标。
+        from .listing_stock import initialize_missing_stock
+        stored = initialize_missing_stock(db, stored, actor_id)
         basis = unchanged_sources(db,stored)
         _,bound = binding(db,basis['store']['id'])
         schemas = {r['product_type']: cache_value(db,bound,'spec',stored['version'],r['product_type'])

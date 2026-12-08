@@ -390,6 +390,7 @@ def fresh_basis(catalog, db, record):
 
 # 把冻结的预览转换为按平台 SKU 独立的默认草稿行。
 def default_rows(preview):
+    from .listing_stock import default_target_stock
     result = []
     for item in preview['items']:
         for v in item['variants']:
@@ -429,6 +430,9 @@ def default_rows(preview):
             result.append(dict(platform_sku=v['platform_sku'], listing_id=item['listing_id'],source_sku=v['sku'],
                 product_type='',fulfillment_center_id='__DEFAULT_CA__' if preview.get('store',{}).get('marketplace')=='CA' else '', identification=dict(mode='identifier',type=code_type,value=code,submission_id=''),
                 visible=visible,orderable=orderable,extra={}))
+            target_stock = default_target_stock(v, item.get('source'))
+            if target_stock is not None:
+                result[-1]['target_stock'] = target_stock
     if len(result) > 1000:
         raise HTTPException(422, '正式上架每批最多 1000 个 SKU，请拆分批次')
     return result

@@ -3,8 +3,17 @@ import html
 import json
 import re
 
-BRAND_POLICY = 'brand_consistency_v2'
+BRAND_POLICY = 'brand_consistency_title_199_words_v3'
+MAX_TITLE_WORDS = 199
 COPY_FIELDS = ('productName', 'shortDescription', 'longDescription', 'keyFeatures')
+
+
+def limit_title_words(title):
+    """刊登标题最多 199 个空白分隔词，品牌计入总数，截断时保留完整单词。"""
+    if not isinstance(title, str):
+        return title
+    words = list(re.finditer(r'\S+', title))
+    return title[:words[MAX_TITLE_WORDS - 1].end()] if len(words) > MAX_TITLE_WORDS else title
 
 
 def source_brands(source):
@@ -89,6 +98,8 @@ def brand_errors(visible, target, brands):
     for field in COPY_FIELDS:
         check(visible.get(field), 'visible.'+field)
     title = html.unescape(re.sub(r'<[^>]*>', '', str(visible.get('productName', '')))).strip()
+    if len(title.split()) > MAX_TITLE_WORDS:
+        errors.append(dict(path='visible.productName', message='商品标题最多 199 个词（含品牌），请缩短标题'))
     if target and not re.match(brand_pattern(target), title, re.I):
         errors.append(dict(path='visible.productName', message='商品标题必须以目标店铺品牌开头'))
     return errors
@@ -98,10 +109,10 @@ def branded_title(title, brand, brands=()):
     """Remove known brands as whole tokens, then prefix the target exactly once.
 
     Unknown words are retained: guessing that a title's first word is a brand
-    could erase actual product facts. No truncation of dimensions or words.
+    could erase actual product facts. The 199-word cap keeps complete words.
     """
     if not isinstance(title, str) or not isinstance(brand, str) or not brand.strip():
-        return title
+        return limit_title_words(title)
     body = html.unescape(re.sub(r'<[^>]*>', ' ', title)).strip()
     brand = brand.strip()
     for known in sorted({brand, *(v.strip() for v in brands if isinstance(v, str) and v.strip())}, key=len, reverse=True):
@@ -113,4 +124,4 @@ def branded_title(title, brand, brands=()):
     body = re.sub(r'\(\s*\)|\[\s*\]', '', body)
     body = re.sub(r'([-|:;·–—])\s*[-|:;·–—](?=\s|$)', r'\1', body)
     body = re.sub(r'\s+', ' ', body).strip(' \t\r\n-|:;,·–—™®')
-    return f'{brand} {body}' if body else ''
+    return limit_title_words(f'{brand} {body}') if body else ''

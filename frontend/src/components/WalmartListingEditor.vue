@@ -39,6 +39,7 @@ import ProductImage from './ProductImage.vue';
 import ListingProductDetails from './ListingProductDetails.vue';
 import ListingCardSource from './ListingCardSource.vue';
 import { listingCardSource } from '../utils/listingCardSource';
+import { assertTargetStockPreserved } from '../utils/listingStock';
 import ProductStoreHistory from './ProductStoreHistory.vue';
 import ListingImagePicker from './ListingImagePicker.vue';
 import ListingImageDiagnostics from './ListingImageDiagnostics.vue';
@@ -114,6 +115,15 @@ const taxonomy = ref<ProductType[]>([]),
 const specs = ref<Record<string, ListingSpec>>({});
 const reviewSelection = ref<string[]>([]);
 const validationStage = ref('');
+// 批量校验只报告失败项，不擅自切换当前正在编辑的 SKU。
+const validationFailureSku = ref('');
+const canShowValidationFailure = computed(() => !!validationFailureSku.value &&
+  !busy.value && !dirty.value && validationFailureSku.value !== activeSku.value &&
+  doc.value?.validation.rows?.[validationFailureSku.value]?.valid === false);
+/** 仅在用户明确点击后定位未通过商品，避免把另一 SKU 的空库存误认为当前值被清空。 */
+function showValidationFailure() {
+  if (canShowValidationFailure.value) activeSku.value = validationFailureSku.value;
+}
 const selected = ref<string[]>([]),
   confirmDialog = ref<HTMLDialogElement>();
 const optionalQuery = ref('');
@@ -535,6 +545,23 @@ function setTargetStock(event: Event) {
   const value = (event.target as HTMLInputElement).value;
   current.value.target_stock = value === '' ? null : Number(value);
 }
+const batchStockQuantity = ref<number | string>(10);
+const missingSelectedStock = computed(() => (doc.value?.rows || []).filter(row =>
+  reviewSkus.value.includes(row.platform_sku) && eligibleSkus.value.has(row.platform_sku) && row.target_stock == null));
+/** 一次补齐当前勾选的空库存并保存，手填零或其他数量都不覆盖。 */
+async function fillSelectedStock() {
+  const quantity = Number(batchStockQuantity.value);
+  if (batchStockQuantity.value === '' || !Number.isInteger(quantity) || quantity < 0 || quantity > 999999999) {
+    error.value = '请输入 0 到 999999999 之间的整数库存';
+    return;
+  }
+  await run(async () => {
+    const rows = [...missingSelectedStock.value];
+    for (const row of rows) row.target_stock = quantity;
+    await save();
+    message.value = `已为选中的 ${rows.length} 个 SKU 保存目标库存 ${quantity}，请再点击“校验选中”。`;
+  });
+}
 // 匹配当前行的来源子商品。
 const sourceVariant = computed(() =>
   source.value?.variants.find(/* 按平台 SKU 匹配当前子商品。 */ (v) => v.platform_sku === activeSku.value),
@@ -933,6 +960,7 @@ async function save() {
     try {
       const value = await publishingApi.save(props.bid, input);
       if (!live || !doc.value) return;
+      assertTargetStockPreserved(input.rows, value.rows);
       if (serialized.value === before) install(value);
       else {
         const localRows = doc.value.rows,
@@ -1042,6 +1070,7 @@ async function validate() {
   if (!reviewSkus.value.length) { message.value = '请先勾选需要校验的商品'; return; }
   const targets = [...reviewSkus.value];
   await run(/* 先保存并读取选中行对应的规格，再按草稿版本校验。 */ async () => {
+    validationFailureSku.value = '';
     selected.value = [];
     validationStage.value = '正在保存并加载店铺规格…';
     await save();
@@ -1055,7 +1084,10 @@ async function validate() {
       specs.value[type] = await publishingApi.spec(props.bid, JSON.parse(JSON.stringify(row)));
     }
     validationStage.value = '正在校验选中商品并复查相关图片…';
-    install(await publishingApi.validate(props.bid, doc.value.revision, targets));
+    const stockSnapshot = doc.value.rows.map(row => ({ ...row }));
+    const checked = await publishingApi.validate(props.bid, doc.value.revision, targets);
+    assertTargetStockPreserved(stockSnapshot, checked.rows);
+    install(checked);
     const groups = doc.value.variant_groups || [];
     selected.value = completeGroupCandidates(
       validSkus.value.filter(/* 只把本次勾选且可提交的 SKU 加入提交范围。 */ sku => targets.includes(sku)),
@@ -1067,9 +1099,10 @@ async function validate() {
     message.value = `本次校验 ${targets.length} 个 SKU，通过 ${passed} 个。`;
     if (failed.length) {
       const first = failed[0]!;
-      activeSku.value = first;
+      validationFailureSku.value = first;
       const issue = doc.value.validation.rows?.[first]?.errors[0];
       message.value += ` ${first}：${issue?.message || '请查看该商品的校验明细'}。`;
+      if (first !== activeSku.value) message.value += ' 当前仍显示原商品，可点击“查看未通过商品”定位。';
     }
     if (passed && !validationCurrent.value) {
       message.value += ' 校验结果已过期，请重新校验选中商品。';
@@ -1369,6 +1402,12 @@ onBeforeUnmount(() => {
         <ul><li v-for="issue in stockSync.issues" :key="issue.label">{{ issue.label }} · {{ issue.reason }}</li></ul>
       </details>
     </section>
+    <form v-if="!reviewTarget && doc && missingSelectedStock.length" class="notice notice-space listing-stock-fill" @submit.prevent="fillSelectedStock">
+      <div><strong>选中商品有 {{ missingSelectedStock.length }} 个 SKU 未填写目标库存</strong>
+        <p class="muted">默认每个 SKU 为 10，仅补空值，保留已填写数量。</p></div>
+      <label>每个 SKU 库存 <input v-model="batchStockQuantity" type="number" min="0" max="999999999" step="1" required :disabled="busy || saving || generating" /></label>
+      <button type="submit" class="btn primary" :disabled="busy || saving || generating">补填并保存库存（{{ missingSelectedStock.length }}）</button>
+    </form>
     <div v-if="!reviewTarget && doc?.marketplace === 'CA'" class="notice notice-space">
       <strong>加拿大站刊登 · CAD</strong>
       <p>
@@ -1403,7 +1442,9 @@ onBeforeUnmount(() => {
     <p v-else-if="error" class="error-box" role="alert">
       {{ error }} <button v-if="dirty" class="btn small" @click="run(save)">重试保存</button>
     </p>
-    <p v-if="message" class="notice notice-space" role="status">{{ message }}</p>
+    <p v-if="message" class="notice notice-space" role="status">{{ message }}
+      <button v-if="canShowValidationFailure" type="button" class="btn small" @click="showValidationFailure">查看未通过商品</button>
+    </p>
     <p v-if="reviewTarget && !doc" role="status">{{ busy ? '读取商品资料…' : '商品资料暂不可用' }}</p>
     <div v-else-if="!doc" class="listing-start">
       <h3>补齐沃尔玛要求的信息，再正式上架</h3>
@@ -1793,7 +1834,7 @@ onBeforeUnmount(() => {
             <div class="listing-price-overview">
               <strong>{{ money(String(current.orderable.price ?? '')) }}</strong
               >
-              <label class="listing-stock-input" data-listing-path="target_stock">目标库存
+              <label class="listing-stock-input" data-listing-path="target_stock" :title="'仅修改当前 SKU：' + current.platform_sku">目标库存
                 <input type="number" min="0" max="999999999" step="1" aria-label="目标库存"
                   :value="current.target_stock ?? sourceVariant?.stock ?? ''"
                   :disabled="locked || busy" @input="setTargetStock" />
@@ -2081,7 +2122,7 @@ onBeforeUnmount(() => {
               <input type="number" min="0" max="999999999" step="1"
                 :value="current.target_stock ?? sourceVariant?.stock ?? ''"
                 :disabled="locked || busy" @input="setTargetStock" />
-              <small class="muted">填写非负整数，0 表示暂无库存。保存后按此数量提交；来源库存记录不变。</small>
+              <small class="muted">仅修改当前 SKU {{ current.platform_sku }}。填写非负整数，0 表示暂无库存；勾选多个商品校验不会把此数量复制给其他 SKU。</small>
             </label>
             <ListingPriceRecovery
               v-if="needsSourcePrice"
@@ -2516,6 +2557,7 @@ onBeforeUnmount(() => {
           <template v-else>
             <span v-if="error" class="seller-risk-label">{{ error }}</span>
             <span v-if="message">{{ message }}</span>
+            <button v-if="canShowValidationFailure" type="button" class="btn small" @click="showValidationFailure">查看未通过商品</button>
           </template>
         </div>
         <div class="listing-selection">
@@ -2667,6 +2709,11 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.listing-stock-fill { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 20px; }
+.listing-stock-fill > div { flex: 1 1 260px; }
+.listing-stock-fill p { margin: 5px 0 0; }
+.listing-stock-fill label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.listing-stock-fill input { width: 100px; padding: 8px 10px; border: 1px solid #cbdbe7; border-radius: 8px; background: white; }
 .focused-field { padding: 18px; }
 .review-editing .listing-workspace { display: block; border: 0; border-radius: 0; }
 .review-actions { position: sticky; bottom: 0; z-index: 3; background: white; padding: 12px 16px; border-top: 1px solid var(--line); display: flex; gap: 10px; align-items: center; justify-content: flex-end; }
