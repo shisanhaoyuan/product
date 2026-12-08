@@ -359,8 +359,8 @@ class Catalog:
         if importer or import_hour:
             importer_conditions = ['ia.listing_id=listings.id']
             if importer:
-                importer_conditions.append('lower(ia.actor_name) LIKE ?')
-                args.append('%' + importer.strip().casefold() + '%')
+                importer_conditions.append('lower(ia.actor_name)=?')
+                args.append(importer.strip().casefold())
             if import_hour:
                 hour_start = datetime.fromisoformat(import_hour + ':00:00+08:00').astimezone(timezone.utc)
                 hour_end = hour_start.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)

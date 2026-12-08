@@ -122,6 +122,8 @@ def create_app(database=None):
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
+        if request.url.path.startswith('/api/admin/users/') and request.url.path.endswith('/password'):
+            return JSONResponse({'detail': '密码格式不正确，请输入文本密码'}, status_code=422)
         if request.url.path.startswith('/api/prelisting/') and '/walmart' in request.url.path:
             # Do not echo arbitrary payloads (including non-finite numbers) in errors.
             return JSONResponse({'detail':'刊登资料格式不正确，请检查商品编码、SKU、数值及资料版本'},status_code=422)

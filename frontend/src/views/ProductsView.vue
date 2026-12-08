@@ -5,7 +5,8 @@ import SaleyeeQuickFacts from '../components/SaleyeeQuickFacts.vue';
 import GigaQuickFacts from '../components/GigaQuickFacts.vue';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { catalogApi } from '../api/client';
+import { catalogApi, request } from '../api/client';
+import { useAuth, type User } from '../composables/useAuth';
 import type { ProductPage, PrelistingSelection, ListingStore } from '../api/types';
 import { prelistingApi } from '../api/prelisting';
 import { useCatalog } from '../composables/useCatalog';
@@ -47,6 +48,45 @@ const data = ref<ProductPage>();
 const listingStores = ref<ListingStore[]>([]);
 const storeFilterError = ref('');
 const statsError = ref('');
+const { auth } = useAuth();
+const importMembers = ref<User[]>([]);
+const importerError = ref('');
+let loadingImportMembers = false;
+let importMemberTimer: ReturnType<typeof setInterval> | undefined;
+// 账号来自团队管理接口，停用成员仍可用于查询其历史导入。
+const importerOptions = computed(() => [
+  { value: '', label: '全部导入人员' },
+  ...importMembers.value.map(member => ({
+    value: member.username,
+    label: member.username + (member.active ? '' : '（已停用）'),
+  })),
+  ...(!importMembers.value.some(member => member.username === filterValue('importer')) && filterValue('importer')
+    ? [{ value: filterValue('importer'), label: filterValue('importer') + '（历史筛选）' }]
+    : []),
+]);
+/** 与团队成员列表同步。刷新失败时保留上次选项并显示原因。 */
+async function loadImportMembers() {
+  if (!auth.enabled || document.hidden || loadingImportMembers) return;
+  loadingImportMembers = true;
+  try {
+    importMembers.value = await request<User[]>('/api/admin/users');
+    importerError.value = '';
+  } catch (reason) {
+    importerError.value = errorMessage(reason);
+  } finally {
+    loadingImportMembers = false;
+  }
+}
+onMounted(() => {
+  void loadImportMembers();
+  importMemberTimer = setInterval(loadImportMembers, 15000);
+  document.addEventListener('visibilitychange', loadImportMembers);
+});
+onBeforeUnmount(() => {
+  clearInterval(importMemberTimer);
+  document.removeEventListener('visibilitychange', loadImportMembers);
+});
+// 加载已绑定的刊登店铺供列表筛选。
 onMounted(async () => {
   try {
     listingStores.value = await prelistingApi.stores();
@@ -674,8 +714,14 @@ onBeforeUnmount(() => {
         :options="dateOptions"
         @update:model-value="changeMultiFilter('date', $event)"
       />
-      <input class="filter" type="search" aria-label="导入人员" placeholder="导入人员"
-        :value="filterValue('importer')" @change="changeFilter('importer', ($event.target as HTMLInputElement).value.trim())" />
+      <FilterSelect
+        label="导入人员"
+        searchable
+        :model-value="filterValue('importer')"
+        :options="importerOptions"
+        @toggle="($event.target as HTMLDetailsElement).open && loadImportMembers()"
+        @update:model-value="changeFilter('importer', $event)"
+      />
       <label class="import-hour-filter">导入时间（北京时间）
         <input class="filter" type="datetime-local" step="3600" aria-label="按小时筛选导入时间"
           :value="filterValue('import_hour') ? filterValue('import_hour') + ':00' : ''" @change="changeFilter('import_hour', ($event.target as HTMLInputElement).value.slice(0, 13))" />
@@ -719,6 +765,7 @@ onBeforeUnmount(() => {
     </p>
     <p v-if="statsError" class="error-box">商品统计加载失败：{{ statsError }}</p>
     <p v-if="storeFilterError" class="error-box">上架店铺列表加载失败：{{ storeFilterError }}</p>
+    <p v-if="importerError" class="error-box">团队成员列表加载失败：{{ importerError }}</p>
     <p
       v-if="filterValue('listed_store') || filterValue('price_change') || filters.get('multi')"
       class="batch-search-hint"
