@@ -92,14 +92,19 @@ def public_row(record):
 
 
 # 正式重试沿用审核队列的跨批次排序和绑定判断。调用方持有刊登写锁，核对后在同一事务创建新尝试。
-def require_retryable_row(db, postgres, bid, store_id, partner_id, sku, attempt_id):
-    row = db.execute(queue_sql(postgres) + """
-        SELECT batch_id,attempt_id,status,binding_matches FROM ranked
-        WHERE store_id=? AND partner_id=? AND platform_sku=? AND position=1
-    """, (store_id, partner_id, sku)).fetchone()
-    if (not row or row['batch_id'] != bid or row['attempt_id'] != attempt_id
-            or not row['binding_matches'] or row['status'] not in RETRYABLE):
-        raise HTTPException(409, '该商品的提交记录、审核状态或店铺绑定已变化，请刷新审核进度后再操作')
+def require_retryable_rows(db, postgres, bid, store_id, partner_id, attempts):
+    """在同一快照中逐 SKU 比对原审核记录，避免批量重试覆盖新的提交。"""
+    if not attempts:
+        raise HTTPException(409, '请选择要重试的商品')
+    marks = ','.join('?' for _ in attempts)
+    rows = db.execute(queue_sql(postgres) + f"""
+        SELECT platform_sku,batch_id,attempt_id,status,binding_matches FROM ranked
+        WHERE store_id=? AND partner_id=? AND platform_sku IN ({marks}) AND position=1
+    """, (store_id, partner_id, *attempts)).fetchall()
+    eligible = {r['platform_sku']:r['attempt_id'] for r in rows
+                if r['batch_id'] == bid and r['binding_matches'] and r['status'] in RETRYABLE}
+    if eligible != attempts:
+        raise HTTPException(409, '商品的提交记录、审核状态或店铺绑定已变化，请刷新审核进度后再操作')
 
 
 def review_routes(catalog):
