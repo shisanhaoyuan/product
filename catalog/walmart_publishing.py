@@ -35,7 +35,7 @@ from .projection import category
 from .walmart_accounts import account, now, store
 from .walmart_client import WalmartError
 from .walmart_publication import lookup_publication, normalize_saved_result, publication_errors
-from .walmart_publishing_client import SubmissionUnknown, InventoryWriteRateLimited
+from .walmart_publishing_client import InventoryWriteRateLimited
 from .walmart_markets import market_of, require_sources, spec_version, session as market_session, header as market_header
 from .walmart_listing_schema import (LABELS, feed_item, identifier_errors,
     IMAGE_SUFFIXES, image_signature, listing_media_origin, normalize_spec, schema_errors, sections, taxonomy_options, upstream_reason)
@@ -67,6 +67,11 @@ def initialize(db):
             created_at TEXT NOT NULL,updated_at TEXT NOT NULL)''',
         '''CREATE UNIQUE INDEX IF NOT EXISTS walmart_listing_feed
             ON walmart_listing_attempts(store_id,feed_id) WHERE feed_id<>'' ''',
+        '''CREATE TABLE IF NOT EXISTS walmart_submit_queue(
+            attempt_id TEXT PRIMARY KEY REFERENCES walmart_listing_attempts(id),position BIGINT NOT NULL UNIQUE,
+            actor_id INTEGER,blocked_until BIGINT NOT NULL)''',
+        'CREATE INDEX IF NOT EXISTS walmart_submit_cooldown ON walmart_submit_queue(blocked_until)',
+        "CREATE INDEX IF NOT EXISTS walmart_submit_waiting ON walmart_listing_attempts(id) WHERE state='queued'",
         '''CREATE TABLE IF NOT EXISTS walmart_listing_claims(
             store_id INTEGER NOT NULL REFERENCES listing_stores(id),platform_sku TEXT NOT NULL,
             batch_id TEXT NOT NULL REFERENCES prelisting_batches(id),
@@ -175,6 +180,7 @@ class Submit(Revision):
     validation_id: str = Field(min_length=32, max_length=64)
     request_key: uuid.UUID
     retry_attempt_id: str | None = Field(default=None, min_length=1, max_length=64)
+    retry_attempts: dict[str, str] | None = Field(default=None, max_length=1000)
     skus: list[str] = Field(min_length=1, max_length=1000)
     confirm_store_id: int = Field(gt=0)
     confirm_partner_id: str = Field(min_length=1, max_length=300)
@@ -184,6 +190,10 @@ class Submit(Revision):
     def unique(self):
         if self.retry_attempt_id and len(self.skus) != 1:
             raise ValueError('审核页重试每次仅可提交当前 SKU')
+        if self.retry_attempts is not None and (self.retry_attempt_id or set(self.retry_attempts) != set(self.skus)):
+            raise ValueError('批量重试须逐项提供所选 SKU 的原审核记录')
+        if len(self.skus) > 1 and (self.retry_attempt_id or self.retry_attempts is not None):
+            raise ValueError('单件审核页重试与批量重试参数不能用于多 SKU 请求')
         if len(set(self.skus)) != len(self.skus):
             raise ValueError('不能重复提交同一 SKU')
         return self
@@ -788,8 +798,10 @@ def attempt(db, bid, aid):
 
 def assert_not_sending(db, store_id, *, skus=None):
     """店铺绑定与所有同步互斥；刊登只与涉及本次 SKU 的同步互斥。调用方持有写锁。"""
-    if db.execute("SELECT 1 FROM walmart_listing_attempts WHERE store_id=? AND state='sending'",(store_id,)).fetchone():
-        raise HTTPException(409,'该店铺有正在提交或中断的请求，请先查询／核对原提交记录')
+    selected = set(skus or ())
+    for entry in db.execute("SELECT rows_json FROM walmart_listing_attempts WHERE store_id=? AND state IN ('queued','sending')",(store_id,)):
+        if skus is None or any(row['platform_sku'] in selected for row in json.loads(entry['rows_json'])):
+            raise HTTPException(409,'该店铺有相关商品正在排队或提交，请先查看原提交记录')
     active_polls = '''FROM walmart_listing_polls AS p
         JOIN walmart_listing_attempts AS a ON a.id=p.attempt_id
         WHERE a.store_id=? AND p.started_at>?'''
@@ -1038,7 +1050,7 @@ def publishing_routes(catalog):
     def refresh_source(bid: str,data: Revision,request: Request):
         with catalog.connect() as db:
             write_lock(db);current=batch(db,bid);doc=document(db,bid);revision_check(doc,data.revision)
-            if db.execute("SELECT 1 FROM walmart_listing_attempts WHERE batch_id=? AND state IN ('sending','unknown','processing')",(bid,)).fetchone():
+            if db.execute("SELECT 1 FROM walmart_listing_attempts WHERE batch_id=? AND state IN ('queued','sending','unknown','processing')",(bid,)).fetchone():
                 raise HTTPException(409,'存在未结束的提交，请先查询处理结果')
             basis=fresh_basis(catalog,db,current);latest=latest_results(db,bid)
             defaults={r['platform_sku']:r for r in default_rows(basis)}
@@ -1213,6 +1225,7 @@ def publishing_routes(catalog):
     # 管理员用 request_key 标识本次写请求。相同参数重试返回原尝试，换批次或换参数复用同一键会返回 409。
     @router.post('/submit')
     def submit(bid: str,data: Submit,request: Request):
+        from .listing_submit_queue import enqueue, claim as claim_next, deliver, receipt
         admin(request)
         request_hash=fingerprint(data.model_dump(mode='json', exclude_none=True))
         with catalog.connect() as db:
@@ -1220,11 +1233,10 @@ def publishing_routes(catalog):
             if prior:
                 if prior['batch_id']!=bid or prior['request_hash']!=request_hash:
                     raise HTTPException(409,'提交请求编号已使用且参数不同，请刷新')
-                return public_attempt(prior)
+                return receipt(db,prior)
         try:
             bound,_=context(request,bid)
             with market_session(request.app.state.walmart_publisher,bound,writing=True) as remote:
-                aid=uuid.uuid4().hex
                 with catalog.connect() as db:
                     write_lock(db);b=batch(db,bid);doc=document(db,bid);revision_check(doc,data.revision)
                     # Recheck after acquiring the durable write lock (double click / concurrent workers).
@@ -1232,7 +1244,7 @@ def publishing_routes(catalog):
                     if prior:
                         if prior['request_hash']!=request_hash or prior['batch_id']!=bid:
                             raise HTTPException(409,'请求编号冲突')
-                        return public_attempt(prior)
+                        return receipt(db,prior)
                     basis=unchanged_sources(db,doc);_,current_binding=binding(db,bound['store_id'])
                     report=json.loads(doc['validation_json'])
                     from .listing_prerequisites import validation_current
@@ -1241,10 +1253,10 @@ def publishing_routes(catalog):
                         raise HTTPException(409,'资料、来源、规格或店铺配置已变化，请重新校验')
                     if data.confirm_store_id!=bound['store_id'] or data.confirm_partner_id!=bound['partner_id']:
                         raise HTTPException(409,'确认店铺与批次绑定不一致，未提交')
-                    if data.retry_attempt_id:
-                        from .walmart_review import require_retryable_row
-                        require_retryable_row(db, catalog.postgres, bid, bound['store_id'], bound['partner_id'],
-                                              data.skus[0], data.retry_attempt_id)
+                    retries = {data.skus[0]:data.retry_attempt_id} if data.retry_attempt_id else data.retry_attempts
+                    if retries:
+                        from .walmart_review import require_retryable_rows
+                        require_retryable_rows(db,catalog.postgres,bid,bound['store_id'],bound['partner_id'],retries)
                     assert_not_sending(db,bound['store_id'],skus=data.skus)
                     latest=latest_results(db,bid);all_rows={r['platform_sku']:r for r in json.loads(doc['rows_json'])}
                     from .listing_variants import context as variant_context, plan as variant_plan, submission_errors
@@ -1309,40 +1321,12 @@ def publishing_routes(catalog):
                     chosen_headers=[report.get('feed_headers',{}).get(sku) for sku in data.skus]
                     if any(h is None for h in chosen_headers):
                         raise HTTPException(409,'提交格式已更新，请重新校验上架资料')
-                    if len({encoded(h) for h in chosen_headers}) != 1:
-                        raise HTTPException(409,'加拿大不同官方子类目或语言 Header 的商品需分开选择提交')
-                    payload={'MPItemFeedHeader':chosen_headers[0],
-                             'MPItem':[report['payloads'][sku] for sku in data.skus]}
-                    if len(encoded(payload).encode())>20*1024*1024:
-                        raise HTTPException(413,'沃尔玛提交文件过大，请拆分批次')
-                    results={r['platform_sku']:dict(status='unknown',message='正在提交；中断时请核对原批次，勿重复提交',errors=[]) for r in chosen}
-                    at=now()
-                    db.execute('INSERT INTO walmart_listing_attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                        (aid,bid,bound['store_id'],bound['partner_id'],bound['revision'],doc['revision'],str(data.request_key),request_hash,
-                         'sending','',encoded(payload),encoded(chosen),encoded(results),'',at,at))
-                    for sku in data.skus:
-                        db.execute('''INSERT INTO walmart_listing_claims VALUES(?,?,?,?)
-                            ON CONFLICT(store_id,platform_sku) DO UPDATE SET attempt_id=excluded.attempt_id''',(bound['store_id'],sku,bid,aid))
-                    event(db,bid,request,'submit_started',{'attempt_id':aid,'store_id':bound['store_id'],'partner_id':bound['partner_id'],'skus':data.skus,'payload_digest':fingerprint(payload)})
-                # The sending record is now committed. Never retry this POST automatically.
-                try:
-                    feed_id=remote.submit(payload,aid);state='processing';message='沃尔玛已接收，等待逐项处理'
-                    results={r['platform_sku']:dict(status='processing',message=message,errors=[]) for r in chosen}
-                # 传输中断可能发生在平台接收之后，这时保留未知状态，供原提交核对 feed。
-                except SubmissionUnknown as exc:
-                    feed_id='';state='unknown';message=str(exc)
-                except WalmartError as exc:
-                    feed_id='';state='rejected';message=str(exc)
-                    results={r['platform_sku']:dict(status='rejected',message=message,errors=[]) for r in chosen}
+                    aid=enqueue(db,bid,bound,data,request_hash,chosen,groups,report,request)
+                    entry=claim_next(db,expected=aid)
+                if entry:
+                    deliver(request.app,entry,remote)
                 with catalog.connect() as db:
-                    write_lock(db)
-                    db.execute('UPDATE walmart_listing_attempts SET state=?,feed_id=?,results_json=?,message=?,updated_at=? WHERE id=?',
-                        (state,feed_id,encoded(results),message,now(),aid))
-                    if feed_id:
-                        from .listing_result_worker import enqueue
-                        enqueue(db,aid,getattr(request.state,'user',{}).get('id'))
-                    event(db,bid,request,'submit_'+state,{'attempt_id':aid,'feed_id':feed_id})
-                    return public_attempt(attempt(db,bid,aid))
+                    return receipt(db,attempt(db,bid,aid))
         except (WalmartError,VaultError) as exc:
             raise HTTPException(400,str(exc)) from None
 

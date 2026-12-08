@@ -1,0 +1,187 @@
+"""持久化沃尔玛刊登小批队列；所有店铺共用图片出口和发送间隔。"""
+import asyncio
+import json
+import logging
+import time
+import uuid
+from types import SimpleNamespace
+
+from fastapi import HTTPException
+
+from .concurrency import background_call, setting
+from .credential_vault import VaultError
+from .database import write_lock
+from .prelisting import encoded, fingerprint
+from .walmart_accounts import now
+from .walmart_client import WalmartError
+from .walmart_markets import session
+from .walmart_publishing_client import SubmissionUnknown
+
+
+def small_feeds(rows, groups, headers, limit):
+    """按勾选顺序装箱。需要一起首发的变体组是一个整体，超出上限时独占一批。"""
+    selected = {row['platform_sku'] for row in rows}
+    families = {sku: group['group_id'] for group in groups if group['submission_mode'] == 'together'
+                if (selected.intersection(group['skus']) - set(group['retry_skus']))
+                for sku in group['skus']}
+    units = {}
+    for row in rows:
+        sku = row['platform_sku']
+        key = ('group', families[sku]) if sku in families else ('sku', sku)
+        units.setdefault(key, []).append(row)
+    compatible = {}
+    for unit in units.values():
+        shapes = {encoded(headers[row['platform_sku']]) for row in unit}
+        if len(shapes) != 1:
+            raise HTTPException(409, '同一首发变体组的规格头不一致，请核对类目')
+        compatible.setdefault(shapes.pop(), []).append(unit)
+    for units_for_header in compatible.values():
+        current = []
+        for unit in units_for_header:
+            if current and len(current) + len(unit) > limit:
+                yield current
+                current = []
+            current.extend(unit)
+        if current:
+            yield current
+
+
+def receipt(db, first):
+    """同时返回所有子批的轻量回执，重复点击用同一请求键查到同一组结果。"""
+    from .walmart_publishing import public_attempt
+    key = first['request_key']
+    children = db.execute("""SELECT a.id,a.state,a.message,a.feed_id,a.results_json,a.rows_json
+        FROM walmart_listing_attempts a
+        LEFT JOIN walmart_submit_queue q ON q.attempt_id=a.id
+        WHERE a.request_key LIKE ? ORDER BY q.position,a.created_at,a.id""", (key + '/%',))
+    result = public_attempt(first)
+    result['parts'] = [{k: result[k] for k in ('id','state','message','feed_id','skus')}]
+    for child in children:
+        result['parts'].append({k: child[k] for k in ('id','state','message','feed_id')}
+                               | {'skus': [row['platform_sku'] for row in json.loads(child['rows_json'])]})
+    return result
+
+
+def enqueue(db, bid, bound, data, request_hash, chosen, groups, report, request):
+    """原子冻结全部子批载荷、授权主体及 SKU 归属；请求幂等键指向首批。"""
+    from .walmart_publishing import event
+    chunks = list(small_feeds(chosen, groups, report['feed_headers'], setting('CATALOG_WALMART_FEED_SIZE', 5, maximum=100)))
+    position = db.execute('SELECT COALESCE(MAX(position),0) FROM walmart_submit_queue').fetchone()[0]
+    actor = getattr(request.state, 'user', {}).get('id')
+    first = None
+    for index, rows in enumerate(chunks):
+        aid = uuid.uuid4().hex
+        skus = [row['platform_sku'] for row in rows]
+        payload = {'MPItemFeedHeader': report['feed_headers'][skus[0]],
+                   'MPItem': [report['payloads'][sku] for sku in skus]}
+        if len(encoded(payload).encode()) > 20 * 1024 * 1024:
+            raise HTTPException(413, '沃尔玛提交文件过大，请拆分批次')
+        message = f'等待后台提交 · 第 {index + 1}/{len(chunks)} 小批 · {len(skus)} 个 SKU'
+        results = {sku: dict(status='queued', message=message, errors=[]) for sku in skus}
+        at = now()
+        key = str(data.request_key) if index == 0 else f'{data.request_key}/{index}'
+        db.execute('INSERT INTO walmart_listing_attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                   (aid, bid, bound['store_id'], bound['partner_id'], bound['revision'], data.revision,
+                    key, request_hash, 'queued', '', encoded(payload), encoded(rows), encoded(results), message, at, at))
+        db.execute('INSERT INTO walmart_submit_queue(attempt_id,position,actor_id,blocked_until) VALUES(?,?,?,0)',
+                   (aid, position + index + 1, actor))
+        db.executemany('''INSERT INTO walmart_listing_claims VALUES(?,?,?,?)
+            ON CONFLICT(store_id,platform_sku) DO UPDATE SET attempt_id=excluded.attempt_id''',
+                       [(bound['store_id'], sku, bid, aid) for sku in skus])
+        event(db, bid, request, 'submit_queued', dict(attempt_id=aid, skus=skus, payload_digest=fingerprint(payload)))
+        first = first or aid
+    db.execute('UPDATE walmart_submit_queue SET blocked_until=0 WHERE attempt_id=?', (first,))
+    return first
+
+
+def claim(db, expected=None):
+    """在全局写锁下依 FIFO 领取一批。已进入发送态的尝试在重启后也不会自动重发。"""
+    timestamp = int(time.time())
+    if db.execute('SELECT 1 FROM walmart_submit_queue WHERE blocked_until>? LIMIT 1', (timestamp,)).fetchone():
+        return
+    entry = db.execute("""SELECT a.*,q.actor_id FROM walmart_submit_queue q
+        JOIN walmart_listing_attempts a ON a.id=q.attempt_id WHERE a.state='queued'
+        ORDER BY q.position LIMIT 1""").fetchone()
+    if not entry or (expected and expected != entry['id']):
+        return
+    # 工作进程意外退出时仅释放后续小批；中断的尝试保留 sending，沿用原有人工核对流程。
+    db.execute('UPDATE walmart_submit_queue SET blocked_until=? WHERE attempt_id=?', (timestamp + 900, entry['id']))
+    message = '正在向沃尔玛提交本小批'
+    outcomes = {sku: dict(status='unknown', message=message, errors=[]) for sku in json.loads(entry['results_json'])}
+    db.execute("UPDATE walmart_listing_attempts SET state='sending',message=?,results_json=?,updated_at=? WHERE id=?",
+               (message, encoded(outcomes), now(), entry['id']))
+    return dict(entry)
+
+
+def deliver(app, entry, remote=None):
+    """只发送已领取的冻结载荷；平台接收不确定时保留原尝试以供对账。"""
+    from .walmart_publishing import batch, binding, event
+    from .listing_result_worker import authorized, enqueue as poll
+    from .blacklist import active_entries, matches
+    from contextlib import nullcontext
+    catalog = app.state.catalog
+    aid, bid = entry['id'], entry['batch_id']
+    actor = entry['actor_id']
+    feed_id = ''
+    result_status = 'rejected'
+    state = 'rejected'
+    try:
+        with catalog.connect() as db:
+            authorized(db, app, actor)
+            batch(db, bid)
+            store, bound = binding(db, entry['store_id'], entry['partner_id'])
+            if not store['active'] or bound['revision'] != entry['binding_revision']:
+                raise HTTPException(409, '排队期间店铺绑定已变化，请核对后重新提交')
+            blacklist = active_entries(db)
+            if blacklist:
+                for lid in {row['listing_id'] for row in json.loads(entry['rows_json'])}:
+                    source = db.execute('SELECT data_json FROM current_listings WHERE id=?', (lid,)).fetchone()
+                    if source and matches(json.loads(source[0]), blacklist):
+                        raise HTTPException(409, '本小批有商品卖家已被拉黑，已阻止提交')
+        with (nullcontext(remote) if remote else session(app.state.walmart_publisher, bound, writing=True)) as client:
+            feed_id = client.submit(json.loads(entry['payload_json']), aid)
+        state = result_status = 'processing'
+        message = '沃尔玛已接收，等待逐项处理'
+    except SubmissionUnknown as exc:
+        state = result_status = 'unknown'
+        message = str(exc)
+    except (WalmartError, VaultError, HTTPException) as exc:
+        message = str(exc.detail if isinstance(exc, HTTPException) else exc)
+    except Exception:
+        logging.exception('Unexpected Walmart feed dispatch error for %s', aid)
+        state = result_status = 'unknown'
+        message = '提交中断，请核对原批次后关联平台编号'
+    request = SimpleNamespace(state=SimpleNamespace(user={'id': actor}))
+    outcomes = {sku: dict(status=result_status, message=message, errors=[]) for sku in json.loads(entry['results_json'])}
+    with catalog.connect() as db:
+        write_lock(db)
+        interval = setting('CATALOG_WALMART_FEED_INTERVAL', 90, minimum=0, maximum=3600)
+        db.execute('UPDATE walmart_submit_queue SET blocked_until=? WHERE attempt_id=?',
+                   (int(time.time()) + interval, aid))
+        updated = db.execute("""UPDATE walmart_listing_attempts SET state=?,feed_id=?,results_json=?,message=?,updated_at=?
+            WHERE id=? AND state='sending' AND feed_id=''""", (state, feed_id, encoded(outcomes), message, now(), aid))
+        if updated.rowcount:
+            if feed_id:
+                poll(db, aid, actor)
+            event(db, bid, request, 'submit_' + state, dict(attempt_id=aid, feed_id=feed_id))
+
+
+def tick(app):
+    """服务重启后继续领取尚未发送的小批；多个进程争用同一数据库队列。"""
+    with app.state.catalog.connect() as db:
+        if not db.execute("SELECT 1 FROM walmart_listing_attempts WHERE state='queued' LIMIT 1").fetchone():
+            return
+        write_lock(db)
+        entry = claim(db)
+    if entry:
+        deliver(app, entry)
+
+
+async def serve(app):
+    """定期唤醒队列，关服时等待正在发送的小批写入回执。"""
+    while True:
+        try:
+            await background_call(tick, app)
+        except Exception:
+            logging.exception('Walmart submission queue worker')
+        await asyncio.sleep(3)

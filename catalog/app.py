@@ -61,7 +61,8 @@ def create_app(database=None):
         previous_tokens=limiter.total_tokens
         limiter.total_tokens=setting('CATALOG_HTTP_THREADS',32,minimum=16,maximum=128)
         catalog._closing=False
-        tasks=[]
+        from .listing_submit_queue import serve as serve_submit_queue
+        tasks=[asyncio.create_task(serve_submit_queue(app))]
         if os.environ.get('CATALOG_LISTING_RESULT_WORKER','1')=='1':
             tasks.append(asyncio.create_task(serve(app)))
         tasks.append(asyncio.create_task(serve_generation(app)))

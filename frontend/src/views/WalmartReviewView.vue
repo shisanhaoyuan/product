@@ -2,7 +2,7 @@
 // 按平台提交尝试展示审核队列，轮询进度与商品最终发布状态分别显示，便于跟进失败原因。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { reviewApi, type ReviewPage, type ReviewRow } from '../api/review';
-import { publishingApi } from '../api/publishing';
+import { publishingApi, type ListingRow } from '../api/publishing';
 import { ApiError } from '../api/client';
 import { useAuth } from '../composables/useAuth';
 import { errorMessage } from '../utils/display';
@@ -33,11 +33,12 @@ const retryStage = ref('');
 const retryError = ref('');
 const batchRetrying = ref(false);
 const retryTotal = ref(0);
-type RetryOutcome = { state: 'accepted' | 'failed' | 'unknown'; detail: string };
+type RetryOutcome = { state: 'queued' | 'accepted' | 'failed' | 'unknown'; detail: string };
 const singleReceipt = ref<RetryOutcome>();
-const receiptLabels = { accepted: '沃尔玛已接收', failed: '本次提交被拒绝', unknown: '本次提交结果待确认' };
+const receiptLabels = { queued: '已排队待提交', accepted: '沃尔玛已接收', failed: '本次提交被拒绝', unknown: '本次提交结果待确认' };
 const retryResults = ref<(RetryOutcome & { sku: string; store: string })[]>([]);
 const retryCounts = computed(() => ({
+  queued: retryResults.value.filter(item => item.state === 'queued').length,
   accepted: retryResults.value.filter(item => item.state === 'accepted').length,
   failed: retryResults.value.filter(item => item.state === 'failed').length,
   unknown: retryResults.value.filter(item => item.state === 'unknown').length,
@@ -56,6 +57,7 @@ const retryAvailable = computed(() => data.value?.items.some(
     row.platform_sku === retryTarget.value?.platform_sku && row.can_retry,
 ));
 const labels: Record<string, string> = {
+  queued: '排队待提交',
   processing: '平台处理中',
   published: '已发布',
   failed: '审核失败',
@@ -146,36 +148,56 @@ async function openRetry(row: ReviewRow) {
   retryDialog.value?.showModal();
 }
 
-/** 读取已保存的单件商品，刷新校验所需规格后，以原审核记录为条件正式提交。 */
-async function retryRow(target: ReviewRow): Promise<RetryOutcome> {
-  const { batch_id: bid, platform_sku: sku, attempt_id: aid } = target;
-    retryStage.value = sku + ' 正在校验';
-    const draft = await publishingApi.read(bid);
+/** 同一原批次只校验一次；逐项保留错误，通过的 SKU 交给服务端按规格和数量分批。 */
+async function retryGroup(targets: ReviewRow[]): Promise<Map<string, RetryOutcome>> {
+  const bid = targets[0].batch_id;
+  const outcomes = new Map<string, RetryOutcome>();
+  const active = new Map<string, string>();
+  const specs = new Map<string, ListingRow>();
+  retryStage.value = `正在校验 ${targets.length} 个 SKU`;
+  const draft = await publishingApi.read(bid);
+  for (const target of targets) {
+    const sku = target.platform_sku;
     const row = draft?.rows.find(item => item.platform_sku === sku);
-    if (!draft || !row || draft.results[sku]?.attempt_id !== aid)
-      throw new Error('商品或提交记录已变化，请刷新审核进度。');
-    await Promise.all([publishingApi.taxonomy(bid), publishingApi.nodes(bid)]);
-    if (row.product_type) await publishingApi.spec(bid, row);
-    const checked = await publishingApi.validate(bid, draft.revision, [sku]);
-    const result = checked.validation.rows?.[sku];
-    if (!result?.valid)
-      throw new Error(result?.errors.map(issue => [issue.path, issue.message].filter(Boolean).join('：')).join('\n')
-        || '商品校验未通过，请编辑商品资料后重试。');
-    if (!checked.validation.current || !checked.validation.id)
-      throw new Error('商品资料或店铺配置发生变化，请重新校验。');
-    if (!live || !canPoll.value) throw new Error('本次提交已停止');
-    retryStage.value = sku + ' 正在提交沃尔玛';
-  try {
-    const attempt = await publishingApi.submit(bid, checked, [sku], crypto.randomUUID(), aid);
-    const state = attempt.state === 'rejected' ? 'failed' : attempt.feed_id ? 'accepted' : 'unknown';
-    const detail = (attempt.message || labels[attempt.state] || '请查看最新审核记录')
-      + (attempt.feed_id ? ' · Feed ID：' + attempt.feed_id
-        : state === 'failed' ? '。本次未取得 Feed ID，无法查询平台进度。' : '');
-    return { state, detail };
-  } catch (e) {
-    if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408) throw e;
-    return { state: 'unknown', detail: '提交结果待确认，请查询平台进度。' + errorMessage(e) };
+    if (!row || draft?.results[sku]?.attempt_id !== target.attempt_id) {
+      outcomes.set(sku, { state: 'failed', detail: '商品或提交记录已变化，请刷新审核进度。' });
+      continue;
+    }
+    active.set(sku, target.attempt_id);
+    if (row.product_type) specs.set(row.product_type, row);
   }
+  if (!draft || !active.size) return outcomes;
+  try {
+    await Promise.all([publishingApi.taxonomy(bid), publishingApi.nodes(bid)]);
+    for (const row of specs.values()) await publishingApi.spec(bid, row);
+    const checked = await publishingApi.validate(bid, draft.revision, [...active.keys()]);
+    for (const sku of [...active.keys()]) {
+      const result = checked.validation.rows?.[sku];
+      if (result?.valid) continue;
+      outcomes.set(sku, { state: 'failed', detail: result?.errors.map(issue =>
+        [issue.path, issue.message].filter(Boolean).join('：')).join('\n') || '商品校验未通过，请编辑后重试。' });
+      active.delete(sku);
+    }
+    if (!active.size) return outcomes;
+    if (!checked.validation.current || !checked.validation.id) throw new Error('商品资料或店铺配置发生变化，请重新校验。');
+    if (!live || !canPoll.value) throw new Error('本次提交已停止');
+    retryStage.value = `正在安排 ${active.size} 个 SKU 分批提交`;
+    try {
+      const attempt = await publishingApi.submit(bid, checked, [...active.keys()], crypto.randomUUID(),
+        targets.length === 1 ? targets[0].attempt_id : Object.fromEntries(active));
+      for (const part of attempt.parts || [attempt]) {
+        const state = part.state === 'queued' ? 'queued' : part.state === 'rejected' ? 'failed' : part.feed_id ? 'accepted' : 'unknown';
+        const detail = part.message + (part.feed_id ? ' · Feed ID：' + part.feed_id : '');
+        for (const sku of part.skus) outcomes.set(sku, { state, detail });
+      }
+    } catch (e) {
+      if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408) throw e;
+      for (const sku of active.keys()) outcomes.set(sku, { state: 'unknown', detail: '提交结果待确认。' + errorMessage(e) });
+    }
+  } catch (e) {
+    for (const sku of active.keys()) outcomes.set(sku, { state: 'failed', detail: errorMessage(e) });
+  }
+  return outcomes;
 }
 
 /** 使用单行操作面板重试，并在原位置保留校验错误。 */
@@ -185,7 +207,7 @@ async function retrySubmission() {
   retryError.value = '';
   message.value = '';
   try {
-    singleReceipt.value = await retryRow(target);
+    singleReceipt.value = (await retryGroup([target])).get(target.platform_sku);
   } catch (e) {
     retryError.value = errorMessage(e);
   } finally {
@@ -194,25 +216,33 @@ async function retrySubmission() {
   }
 }
 
-/** 固定点击时的目标并串行重试，避免同一批草稿的逐件校验互相覆盖。 */
+/** 固定点击时的目标，按原批次提交，防止跨店铺或跨草稿合并。 */
 async function retryPage() {
   if (!canPoll.value || busy.value || loading.value || batchRetrying.value || retryStage.value) return;
   const targets = retryRows.value.slice();
   if (!targets.length) return;
-  batchRetrying.value = true;
   retryTotal.value = targets.length;
+  batchRetrying.value = true;
   retryResults.value = [];
   message.value = pollError.value = '';
   try {
+    const batches = new Map<string, ReviewRow[]>();
     for (const row of targets) {
+      if (!batches.has(row.batch_id)) batches.set(row.batch_id, []);
+      batches.get(row.batch_id)!.push(row);
+    }
+    for (const rows of batches.values()) {
       if (!live || !canPoll.value) break;
-      let result: RetryOutcome;
+      let outcomes: Map<string, RetryOutcome>;
       try {
-        result = await retryRow(row);
+        outcomes = await retryGroup(rows);
       } catch (e) {
-        result = { state: 'failed', detail: errorMessage(e) };
+        outcomes = new Map(rows.map(row => [row.platform_sku, { state: 'failed', detail: errorMessage(e) }]));
       }
-      retryResults.value.push({ ...result, sku: row.platform_sku, store: row.store_name });
+      for (const row of rows) {
+        const result = outcomes.get(row.platform_sku) || { state: 'unknown' as const, detail: '请查看最新审核记录' };
+        retryResults.value.push({ ...result, sku: row.platform_sku, store: row.store_name });
+      }
     }
   } finally {
     retryStage.value = '';
@@ -374,10 +404,10 @@ onBeforeUnmount(() => {
       已处理 {{ retryResults.length }} / {{ retryTotal }} 件 · {{ retryStage || '正在刷新审核记录' }}
     </p>
     <details v-if="retryResults.length" class="retry-report" :open="retryCounts.failed + retryCounts.unknown > 0">
-      <summary>本次重试 · 平台已接收 {{ retryCounts.accepted }} 件 · 失败 {{ retryCounts.failed }} 件 · 待确认 {{ retryCounts.unknown }} 件</summary>
+      <summary>本次重试 · 已排队 {{ retryCounts.queued }} 件 · 平台已接收 {{ retryCounts.accepted }} 件 · 失败 {{ retryCounts.failed }} 件 · 待确认 {{ retryCounts.unknown }} 件</summary>
       <ul><li v-for="item in retryResults" :key="item.store + ':' + item.sku">
         <strong>{{ item.store }} / {{ item.sku }}</strong> ·
-        {{ { accepted: '已接收', failed: '失败', unknown: '待确认' }[item.state] }} · {{ item.detail }}
+        {{ { queued: '已排队', accepted: '已接收', failed: '失败', unknown: '待确认' }[item.state] }} · {{ item.detail }}
       </li></ul>
     </details>
     <p v-if="error || pollError" class="error-box review-error" role="alert">

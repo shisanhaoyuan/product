@@ -106,6 +106,7 @@ export interface Attempt {
   updated_at: string;
   skus: string[];
   results: Record<string, ListingResult>;
+  parts?: Pick<Attempt, 'id' | 'state' | 'message' | 'feed_id' | 'skus'>[];
   polling?: { state: string; next_at: number; tries: number; last_error: string } | null;
 }
 /** 描述变体维度如何映射到已选类目的正式字段。 */
@@ -339,14 +340,15 @@ export const publishingApi = {
     request<{ updated: number; revision: number }>(path(bid) + '/fill-missing-stock',
       body('POST', { revision, validation_id: validationId, quantity })),
   /** 提交本次选择及请求标识，返回可追踪的平台提交尝试。POST 请求，返回 Attempt。 */
-  submit: (bid: string, doc: ListingDocument, skus: string[], key: string, retryAttemptId?: string) =>
+  submit: (bid: string, doc: ListingDocument, skus: string[], key: string, retryAttemptId?: string | Record<string, string>) =>
     request<Attempt>(
       path(bid) + '/submit',
       body('POST', {
         revision: doc.revision,
         validation_id: doc.validation.id,
         request_key: key,
-        ...(retryAttemptId ? { retry_attempt_id: retryAttemptId } : {}),
+        ...(typeof retryAttemptId === 'string' ? { retry_attempt_id: retryAttemptId }
+          : retryAttemptId ? { retry_attempts: retryAttemptId } : {}),
         skus,
         confirm_store_id: doc.store.id,
         confirm_partner_id: doc.validation.partner_id,
