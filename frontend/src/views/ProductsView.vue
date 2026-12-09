@@ -187,10 +187,11 @@ const storeOptions = computed(() => [
   ...(stats.value?.stores.map((item) => ({ value: item.store, label: item.store })) || []),
 ]);
 const listedStoreOptions = computed(() => [
-  { value: '', label: '全部上架记录' },
-  { value: 'published', label: '有已上架记录（任意店铺）' },
-  { value: 'unlisted', label: '没有已上架记录' },
-  ...listingStores.value.map((store) => ({
+  { value: '', label: '全部发布 / 处理记录' },
+  { value: 'published', label: 'API 确认已发布（任意店铺）' },
+  { value: 'unlisted', label: '暂无 API 确认已发布（含已处理）' },
+  { value: 'no_history', label: '没有任何店铺处理记录' },
+  ...listingStores.value.map(/* 以刊登店铺 ID 作为筛选值并显示真实店名。 */ (store) => ({
     value: String(store.id),
     label:
       store.name + (store.marketplace_name !== store.name ? ' · ' + store.marketplace_name : ''),
@@ -773,7 +774,7 @@ onBeforeUnmount(() => {
       class="batch-search-hint"
     >
       同一筛选项可多选，匹配任一选中值即可；不同筛选项需同时满足。上架店铺仅匹配沃尔玛 API
-      最近一次回读确认为已发布的商品；“没有已上架记录”表示没有上述发布记录，预上架、审核中或失败不算已上架。 价格比较最近两次同
+      最近一次回读确认为已发布的商品；“暂无 API 确认已发布”仍包含预上架、审核中或失败的商品；“没有任何店铺处理记录”排除曾加入预上架批次的商品（含取消、回收站批次）。 价格比较最近两次同
       SKU、同币种的来源单价（不含运费、倍率）；云仓使用同步或巡查记录，亚马逊使用来源采集记录。
       多变体只要有一个涨价或降价即可命中；全部可比较且相同才算未变化。
     </p>
@@ -827,7 +828,7 @@ onBeforeUnmount(() => {
         >{{
           isWarehouse
             ? '按供应商账号与 SKU 独立建档'
-            : '按 ASIN 去重 · 上架次数按亚马逊店铺模板统计'
+            : '按 ASIN 去重 · 来源记录数包含直接采集，不代表沃尔玛发布次数'
         }}</span
       >
     </div>
@@ -882,7 +883,7 @@ onBeforeUnmount(() => {
               <th v-if="canEdit">选择</th>
               <th>商品</th>
               <th v-if="rankedLabel" aria-sort="descending">{{ rankedLabel }}</th>
-              <th v-if="!isWarehouse">上架次数 / 店铺</th>
+              <th v-if="!isWarehouse">来源记录 / 店铺</th>
               <th>{{ isWarehouse ? '供应商 SKU' : 'ASIN / SKU' }}</th>
               <th>店铺 / 品牌</th>
               <th>来源 / 卖家</th>

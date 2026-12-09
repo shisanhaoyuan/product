@@ -526,7 +526,8 @@ def test_retry_validation_survives_nonsemantic_poll_updates(publishing):
     assert checked['validation']['rows'][sku]['valid']
     # 后台轮询可能刷新消息或库存核验标记，但最新尝试和可重试原因均未改变。
     outcome(catalog,original['id'],'failed',ingestion_status='DATA_ERROR',errors=[issue],
-            message='结果已再次核对',stock_verified=True,stock_message='库存已核验')
+            message='结果已再次核对',stock_verified=True,stock_message='库存已核验',
+            publication_checks=[{'endpoint':'item','checked_at':'2026-12-09T04:00:00Z','reasons':[]}])
     payload=submission(checked,skus=[sku],retry_attempt_id=original['id'])
     response=client.post(base+'/submit',json=payload)
     assert response.status_code==200,response.text
@@ -548,3 +549,38 @@ def test_retry_validation_expires_when_latest_feedback_reason_changes(publishing
     response=client.post(base+'/submit',json=payload)
     assert response.status_code==409 and '重新校验' in response.json()['detail']
     assert len(remote.posts)==1
+
+
+def test_replaced_validation_reports_safe_conflict_and_latest_proof_can_submit(publishing):
+    """另一轮校验替换凭据时明确返回未提交，使用新凭据仍只创建一次重试。"""
+    c, catalog, _, _, _, base, remote = publishing
+    original = send(publishing, ready(publishing))
+    outcome(catalog, original['id'], 'failed', ingestion_status='SYSTEM_ERROR')
+    sku = original['skus'][0]
+    data = {'revision': c.get(base).json()['revision'], 'skus': [sku]}
+    old = c.post(base + '/validate', json=data).json()
+    fresh = c.post(base + '/validate', json={'revision': old['revision'], 'skus': [sku]}).json()
+    response = c.post(base + '/submit', json=submission(old, skus=[sku], retry_attempt_id=original['id']))
+    assert response.status_code == 409
+    assert response.json()['detail'] == '校验凭据已被另一轮校验替换，未提交，请重新校验'
+    assert len(remote.posts) == 1
+    response = c.post(base + '/submit', json=submission(fresh, skus=[sku], retry_attempt_id=original['id']))
+    assert response.status_code == 200
+    assert len(remote.posts) == 2
+
+
+def test_feedback_conflict_can_revalidate_but_changed_reason_remains_checked(publishing):
+    """平台新增错误先使旧凭据过期，重新校验不能绕过新增必填项错误。"""
+    c, catalog, _, _, _, base, remote = publishing
+    original = send(publishing, ready(publishing))
+    outcome(catalog, original['id'], 'failed', ingestion_status='SYSTEM_ERROR')
+    sku = original['skus'][0]
+    checked = c.post(base + '/validate', json={'revision': c.get(base).json()['revision'], 'skus': [sku]}).json()
+    outcome(catalog, original['id'], 'failed', ingestion_status='DATA_ERROR',
+            errors=[{'code':'REQUIRED','message':'缺少属性','original':'Missing required manufacturerPartNumber'}])
+    response = c.post(base + '/submit', json=submission(checked, skus=[sku], retry_attempt_id=original['id']))
+    assert response.status_code == 409
+    assert response.json()['detail'] == '审核反馈已更新，未提交，请重新校验'
+    assert len(remote.posts) == 1
+    fresh = c.post(base + '/validate', json={'revision': checked['revision'], 'skus': [sku]}).json()
+    assert not fresh['validation']['rows'][sku]['valid']

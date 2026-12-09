@@ -4,6 +4,7 @@ import re
 
 from .database import stored_jsonb
 
+
 def normalize_multi(value):
     if not value:
         return ''
@@ -21,7 +22,7 @@ def normalize_multi(value):
         for v in values:
             if key in {'shipping_address', 'return_address'} and not re.fullmatch('[a-f0-9]{64}', v):
                 raise ValueError('地址筛选值无效')
-            if key=='listed_store' and v not in {'published', 'unlisted'} and not re.fullmatch('[0-9]+', v):
+            if key=='listed_store' and v not in {'published', 'unlisted', 'no_history'} and not re.fullmatch('[0-9]+', v):
                 raise ValueError('上架店铺筛选值无效')
             enums = {'price_change': {'up','down','unchanged','unknown'}, 'seller_status': {'blocked','unblocked'}, 'inventory_status': {'out_of_stock', 'in_stock'}}
             if key in enums and v not in enums[key]:
@@ -71,8 +72,12 @@ def published_listing_stores(postgres):
 
 def store_clause(postgres, scope=''):
     """按同一来源主商品查已发布店铺，供列表、导出和批量选择共用。"""
-    match = f"covered.product_id=listings.product_id"
-    if scope not in {'published', 'unlisted'}:
+    if scope == 'no_history':
+        return """NOT EXISTS (SELECT 1 FROM listings related
+            JOIN prelisting_items item ON item.listing_id=related.id
+            WHERE related.product_id=listings.product_id)"""
+    match = "covered.product_id=listings.product_id"
+    if scope not in {'published', 'unlisted', 'no_history'}:
         match += ' AND CAST(covered.store_id AS TEXT)=?'
     exists = f'EXISTS (SELECT 1 FROM ({published_listing_stores(postgres)}) covered WHERE {match})'
     return ('NOT ' if scope == 'unlisted' else '') + exists

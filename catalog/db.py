@@ -339,7 +339,7 @@ class Catalog:
         if listed_store:
             from .product_filters import store_clause
             clauses.append(store_clause(self.postgres, listed_store))
-            if listed_store not in {'published', 'unlisted'}:
+            if listed_store not in {'published', 'unlisted', 'no_history'}:
                 args.append(str(listed_store))
         if price_change in {'up', 'down', 'unchanged', 'unknown'}:
             from .product_filters import price_clause

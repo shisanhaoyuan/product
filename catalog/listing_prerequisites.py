@@ -137,7 +137,7 @@ def validation_feedback_digest(latest):
 # 对照当前文档及前置资源判断已有校验能否继续用于提交。
 # 除草稿版本外，还比较店铺绑定、资源摘要、平台最新反馈和各项规则版本。
 # 运营在旧页面看到的通过结果只有在这些依赖仍一致时才能用于提交。
-def validation_current(db, doc, bound, report):
+def validation_problem(db, doc, bound, report):
     from .listing_variants import POLICY
     from .listing_titles import BRAND_POLICY
     from .walmart_listing_schema import listing_media_origin
@@ -145,19 +145,24 @@ def validation_current(db, doc, bound, report):
             or not bound or bound['status']!='verified' or not bound['encrypted_credentials']
             or report.get('binding_revision')!=bound['revision'] or report.get('partner_id')!=bound['partner_id']
             or report.get('resources_digest')!=resource_digest(db,bound)):
-        return False
+        return '商品资料、店铺设置或校验规则已变化，请重新校验'
     from .walmart_publishing import unchanged_sources, cache_value, latest_results
-    if report.get('feedback_digest')!=validation_feedback_digest(latest_results(db,doc['batch_id'])):
-        return False
     try:
         unchanged_sources(db,doc)
     except HTTPException:
-        return False
+        return '来源商品资料已更新，请重新校验'
     for pt,digest in report.get('schema_digests',{}).items():
         schema=cache_value(db,bound,'spec',doc['version'],pt)
         if not schema or fingerprint(schema)!=digest:
-            return False
-    return True
+            return '商品类型规格已更新，请重新校验'
+    if report.get('feedback_digest')!=validation_feedback_digest(latest_results(db,doc['batch_id'])):
+        return '审核反馈已更新，未提交，请重新校验'
+    return ''
+
+
+def validation_current(db, doc, bound, report):
+    """沿用同一套失效判定，界面与提交端不会各自判断。"""
+    return not validation_problem(db, doc, bound, report)
 
 
 def pool_lookup(db, source_system, source_sku, brand):

@@ -56,12 +56,12 @@ function apply() {
 </script>
 
 <template>
-  <div class="listing-count-filter" role="group" aria-label="上架次数筛选">
+  <div class="listing-count-filter" role="group" aria-label="来源记录数筛选">
     <FilterSelect
-      label="筛选上架次数"
+      label="筛选来源记录数"
       :model-value="mode"
       :options="[
-        { value: '', label: '全部上架次数' },
+        { value: '', label: '全部来源记录数' },
         { value: 'repeat', label: '重复上架（≥2 次）' },
         { value: 'exact', label: '恰好 N 次' },
         { value: 'min', label: '至少 N 次' },
@@ -77,7 +77,7 @@ function apply() {
         min="1"
         max="2147483647"
         step="1"
-        :aria-label="mode === 'range' ? '上架次数下限' : '上架次数'"
+        :aria-label="mode === 'range' ? '来源记录数下限' : '来源记录数'"
         @keydown.enter.prevent.stop="apply"
       />
       <template v-if="mode === 'range'">
@@ -88,7 +88,7 @@ function apply() {
           min="1"
           max="2147483647"
           step="1"
-          aria-label="上架次数上限"
+          aria-label="来源记录数上限"
           @keydown.enter.prevent.stop="apply"
         />
       </template>

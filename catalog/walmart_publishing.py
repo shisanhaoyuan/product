@@ -1255,10 +1255,14 @@ def publishing_routes(catalog):
                         return receipt(db,prior)
                     basis=unchanged_sources(db,doc);_,current_binding=binding(db,bound['store_id'])
                     report=json.loads(doc['validation_json'])
-                    from .listing_prerequisites import validation_current
-                    if (report.get('id')!=data.validation_id or not validation_current(db,doc,current_binding,report)
-                        or current_binding['revision']!=bound['revision']):
-                        raise HTTPException(409,'资料、来源、规格或店铺配置已变化，请重新校验')
+                    from .listing_prerequisites import validation_problem
+                    problem = validation_problem(db, doc, current_binding, report)
+                    if current_binding['revision'] != bound['revision']:
+                        raise HTTPException(409, '店铺绑定在提交期间发生变化，请重新校验')
+                    if problem:
+                        raise HTTPException(409, problem)
+                    if report.get('id') != data.validation_id:
+                        raise HTTPException(409, '校验凭据已被另一轮校验替换，未提交，请重新校验')
                     if data.confirm_store_id!=bound['store_id'] or data.confirm_partner_id!=bound['partner_id']:
                         raise HTTPException(409,'确认店铺与批次绑定不一致，未提交')
                     retries = {data.skus[0]:data.retry_attempt_id} if data.retry_attempt_id else data.retry_attempts

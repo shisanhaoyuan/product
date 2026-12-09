@@ -124,7 +124,7 @@ class Filters(StrictInput, ProductRanges):
     q: str = Field(default='', max_length=300)
     identifiers: str = Field(default='', max_length=6000)
     inventory_status: Literal['', 'out_of_stock', 'in_stock'] = ''
-    listed_store: str = Field(default='', pattern='^([0-9]+|published|unlisted)?$')
+    listed_store: str = Field(default='', pattern='^([0-9]+|published|unlisted|no_history)?$')
     price_change: Literal['', 'up', 'down', 'unchanged', 'unknown'] = ''
     shipping_address: str = Field(default='', pattern='^([a-f0-9]{64})?$')
     return_address: str = Field(default='', pattern='^([a-f0-9]{64})?$')

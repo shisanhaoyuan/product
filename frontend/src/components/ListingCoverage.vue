@@ -5,10 +5,10 @@ defineProps<{ product: ProductSummary }>();
 
 <template>
   <div class="listing-coverage">
-    <span class="listing-count">上架 {{ product.listing_count }} 次</span>
+    <span class="listing-count">来源记录 {{ product.listing_count }} 条</span>
     <span class="listing-stores">
       <span v-for="entry in product.listing_stores" :key="entry.store">
-        {{ entry.store }}<span class="muted"> · {{ entry.count }} 次</span>
+        {{ entry.store }}<span class="muted"> · {{ entry.count }} 条</span>
       </span>
     </span>
   </div>

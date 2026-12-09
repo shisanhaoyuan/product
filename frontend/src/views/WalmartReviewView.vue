@@ -60,7 +60,7 @@ const batchRetrying = ref(false);
 const retryTotal = ref(0);
 type RetryOutcome = { state: 'queued' | 'accepted' | 'failed' | 'unknown'; detail: string };
 const singleReceipt = ref<RetryOutcome>();
-const receiptLabels = { queued: '已排队待提交', accepted: '沃尔玛已接收', failed: '本次提交被拒绝', unknown: '本次提交结果待确认' };
+const receiptLabels = { queued: '已排队待提交', accepted: '沃尔玛已接收', failed: '本次重试未完成', unknown: '本次提交结果待确认' };
 const retryResults = ref<(RetryOutcome & { sku: string; store: string })[]>([]);
 const retryCounts = computed(() => ({
   queued: retryResults.value.filter(item => item.state === 'queued').length,
@@ -186,13 +186,15 @@ async function openRetry(row: ReviewRow) {
 }
 
 /** 同一原批次只校验一次；逐项保留错误，通过的 SKU 交给服务端按规格和数量分批。 */
-async function retryGroup(targets: ReviewRow[]): Promise<Map<string, RetryOutcome>> {
+async function retryGroup(targets: ReviewRow[], recovery = 0, expectedRevision?: number): Promise<Map<string, RetryOutcome>> {
   const bid = targets[0].batch_id;
   const outcomes = new Map<string, RetryOutcome>();
   const active = new Map<string, string>();
   const specs = new Map<string, ListingRow>();
   retryStage.value = `正在校验 ${targets.length} 个 SKU`;
   const draft = await publishingApi.read(bid);
+  if (expectedRevision !== undefined && draft?.revision !== expectedRevision)
+    throw new Error('商品资料已在重试期间修改，请查看最新资料后重新操作');
   for (const target of targets) {
     const sku = target.platform_sku;
     const row = draft?.rows.find(item => item.platform_sku === sku);
@@ -229,6 +231,13 @@ async function retryGroup(targets: ReviewRow[]): Promise<Map<string, RetryOutcom
         for (const sku of part.skus) outcomes.set(sku, { state, detail });
       }
     } catch (e) {
+      if (recovery === 0 && live && e instanceof ApiError && e.status === 409 &&
+          ['审核反馈已更新，未提交，请重新校验', '校验凭据已被另一轮校验替换，未提交，请重新校验'].includes(e.message)) {
+        retryStage.value = '审核记录已更新，正在重新校验一次';
+        const refreshed = await retryGroup(targets.filter(row => active.has(row.platform_sku)), 1, checked.revision);
+        for (const [sku, outcome] of refreshed) outcomes.set(sku, outcome);
+        return outcomes;
+      }
       if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408) throw e;
       for (const sku of active.keys()) outcomes.set(sku, { state: 'unknown', detail: '提交结果待确认。' + errorMessage(e) });
     }

@@ -109,6 +109,32 @@ def test_edit_save_is_idempotent_and_does_not_reprice(publishing):
     assert again['revision']==saved['revision'] and again['rows']==saved['rows']
 
 
+def test_long_titles_are_capped_on_save_legacy_validation_and_submission(publishing):
+    """人工保存、旧草稿校验以及最终发送的标题均遵守字符上限。"""
+    c,catalog,_,_,b,base,remote=publishing
+    doc=ready(publishing)
+    long_title='Chair with comfortable cushions and solid wood frame ' * 8
+    doc['rows'][0]['visible']['productName']=long_title
+    response=c.patch(base,json={k:doc[k] for k in ('revision','version','rows')})
+    assert response.status_code==200,response.text
+    saved=response.json()
+    assert len(saved['rows'][0]['visible']['productName'])<=200
+    with catalog.connect() as db:
+        rows=copy.deepcopy(saved['rows'])
+        rows[1]['visible']['productName']=long_title
+        db.execute('UPDATE walmart_listing_documents SET rows_json=? WHERE batch_id=?',(encoded(rows),b['id']))
+    response=c.post(base+'/validate',json={'revision':saved['revision']})
+    assert response.status_code==200,response.text
+    checked=response.json()
+    assert checked['validation']['valid_count']==2,checked['validation']
+    assert all(len(r['visible']['productName'])<=200 for r in checked['rows'])
+    send(publishing,checked)
+    for item in remote.feeds['feed-1']['MPItem']:
+        for visible in item['Visible'].values():
+            assert visible['productName'].startswith('NewBrand ')
+            assert len(visible['productName'])<=200
+
+
 @pytest.mark.parametrize('source', [
     {'source':'Amazon_CA','brand':'','fields':{'Brand':'Tangkula'}},
     {'source':'Amazon','variants':[{'attributes':{'Brand':{'val':['Tangkula']}}}]},

@@ -13,6 +13,8 @@ const props = defineProps<{
   issues?: string[];
 }>();
 const emit = defineEmits<{ 'update:modelValue': [value: unknown] }>();
+const titleField = computed(() => props.name === 'productName' || /(?:^|\.)productName(?:\.|$)/.test(props.path));
+const textLimit = computed(() => titleField.value ? Math.min(200, props.schema.maxLength ?? 200) : props.schema.maxLength);
 const object = computed(() =>
   props.modelValue && typeof props.modelValue === 'object' && !Array.isArray(props.modelValue)
     ? (props.modelValue as Record<string, unknown>)
@@ -273,11 +275,14 @@ function parseJson() {
         :step="schema.type === 'integer' ? 1 : schema.multipleOf || 'any'"
         :min="schema.minimum"
         :max="schema.maximum"
-        :maxlength="schema.maxLength"
+        :maxlength="textLimit"
         :disabled="disabled"
         :aria-label="labels[name] || schema.title || name"
         @input="scalar"
       />
+      <small v-if="titleField && schema.type !== 'object'" class="muted">
+        {{ Array.from(String(modelValue ?? '')).length }} / {{ textLimit }} 个字符（含品牌、空格和标点）
+      </small>
       <p v-for="issue in issues" :key="issue" class="listing-field-error">{{ issue }}</p>
       <details v-if="schema.description || schema.comments" class="listing-field-help">
         <summary>填写说明</summary>
