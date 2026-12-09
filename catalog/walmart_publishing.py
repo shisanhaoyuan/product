@@ -168,6 +168,8 @@ class FillMissingStock(Revision):
 class ValidationSelection(Revision):
     skus: list[str] | None = Field(default=None, min_length=1, max_length=1000)
     take_over_waiting_repair: bool = False
+    # 审核页显式重试可沿用原资料；历史失败不作为本次校验的修改要求。
+    retry_unchanged: bool = False
 
 
 # 针对一个平台 SKU 确认来源价格，可提交人工查到的原价。
@@ -573,7 +575,7 @@ def feedback_errors(db,doc,row,spec,image_rechecks=None):
 
 
 # 对选中 SKU 运行正式规格及业务校验，返回逐行结果与可定位的错误。
-def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image_rechecks=None):
+def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image_rechecks=None, retry_unchanged=False):
     basis = unchanged_sources(db, doc)
     require_sources(basis['items'], market_of(binding_row))
     by_sku = {v['platform_sku']: (i,v) for i in basis['items'] for v in i['variants']}
@@ -629,7 +631,9 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
         else:
             from .canada_tax_codes import errors as tax_errors
             errors.extend(tax_errors(row, schema))
-            errors.extend(feedback_errors(db,doc,row,schema,image_rechecks))
+            # 显式重试保留历史回执，但不要求修改被平台退回的字段。
+            if not retry_unchanged:
+                errors.extend(feedback_errors(db,doc,row,schema,image_rechecks))
             schema_digests[pt] = fingerprint(schema)
             exempt = False
             if row['identification']['mode'] == 'exemption' and pt in types:
@@ -746,7 +750,7 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None):
 # 写回结果时再检查草稿版本，防止校验结论落到后来编辑过的资料上。
 # 按请求版本校验文档，远端或图片检查结束后再次校验版本再保存。
 def validate_document(catalog, bid, revision, remote, bound, *, allow_generation=True, skus=None,
-                      take_over_waiting_repair=False):
+                      take_over_waiting_repair=False, retry_unchanged=False):
     """Shared, read-only upstream validation with guarded persistence afterward."""
     with catalog.connect() as db:
         write_lock(db);batch(db,bid);doc=document(db,bid);revision_check(doc,revision)
@@ -765,9 +769,10 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
     from .listing_media_diagnostics import recheck_failed_images
     image_rechecks={**{sku:proof for sku,proof in json.loads(doc['validation_json']).get('image_rechecks',{}).items()
                       if skus is not None and sku not in skus},
-                    **recheck_failed_images(catalog,doc,skus)}
+                    **({} if retry_unchanged else recheck_failed_images(catalog,doc,skus))}
     with catalog.connect() as db:
-        report=check_rows(db,doc,remote,bound,skus=skus,image_rechecks=image_rechecks)
+        report=check_rows(db,doc,remote,bound,skus=skus,image_rechecks=image_rechecks,
+                          retry_unchanged=retry_unchanged)
         if skus is not None:
             from .listing_prerequisites import validation_current
             previous=json.loads(doc['validation_json'])
@@ -1219,9 +1224,9 @@ def publishing_routes(catalog):
             bound,session=context(request,bid)
             with session as remote:
                 report=validate_document(catalog,bid,data.revision,remote,bound,allow_generation=False,skus=data.skus,
-                                         take_over_waiting_repair=data.take_over_waiting_repair)
+                                         take_over_waiting_repair=data.take_over_waiting_repair, retry_unchanged=data.retry_unchanged)
             with catalog.connect() as db:
-                event(db,bid,request,'validate',{'valid_count':report['valid_count'],'revision':data.revision,'skus':data.skus})
+                event(db,bid,request,'validate',{'valid_count':report['valid_count'],'revision':data.revision,'skus':data.skus,'retry_unchanged':data.retry_unchanged})
                 return public_document(db,bid)
         except (WalmartError,VaultError) as exc:
             raise HTTPException(400,str(exc)) from None

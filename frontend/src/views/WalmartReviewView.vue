@@ -209,8 +209,8 @@ async function retryGroup(targets: ReviewRow[], recovery = 0, expectedRevision?:
   try {
     await Promise.all([publishingApi.taxonomy(bid), publishingApi.nodes(bid)]);
     for (const row of specs.values()) await publishingApi.spec(bid, row);
-    // 明确重试可接管无人采集的自动修复等待，后端仍保护运行任务和人工任务。
-    const checked = await publishingApi.validate(bid, draft.revision, [...active.keys()], true);
+    // 原资料可直接重试：停止旧自动重填，并跳过历史退回原因和图片复查门槛。
+    const checked = await publishingApi.validate(bid, draft.revision, [...active.keys()], true, true);
     for (const sku of [...active.keys()]) {
       const result = checked.validation.rows?.[sku];
       if (result?.valid) continue;
@@ -231,6 +231,7 @@ async function retryGroup(targets: ReviewRow[], recovery = 0, expectedRevision?:
         for (const sku of part.skus) outcomes.set(sku, { state, detail });
       }
     } catch (e) {
+      // 仅服务端明确确认未提交的校验竞态允许重新校验一次。网络超时、429、5xx 不自动重发。
       if (recovery === 0 && live && e instanceof ApiError && e.status === 409 &&
           ['审核反馈已更新，未提交，请重新校验', '校验凭据已被另一轮校验替换，未提交，请重新校验'].includes(e.message)) {
         retryStage.value = '审核记录已更新，正在重新校验一次';
@@ -614,6 +615,7 @@ onBeforeUnmount(() => {
       </div>
       <strong>{{ retryTarget.title || retryTarget.source_sku }}</strong>
       <p>{{ retryTarget.store_name }} · <code>{{ retryTarget.platform_sku }}</code></p>
+      <p class="muted">可直接使用当前资料重新提交，无需先修改商品。最终结果以沃尔玛返回为准。</p>
       <p v-if="retryError" class="error-box review-error" role="alert">{{ retryError }}</p>
       <div v-if="singleReceipt" :class="singleReceipt.state === 'failed' ? 'error-box review-error' : 'notice'" role="status">
         <strong>{{ receiptLabels[singleReceipt.state] }}</strong>
