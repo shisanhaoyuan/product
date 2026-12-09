@@ -50,9 +50,9 @@ globalThis.jiwuOfferReader = function () {
       }
     }
     /** 剔除不属于有效报价范围的节点，防止误读无关金额。 */
-    function excluded(node) {
+    function excluded(node, referenceOnly = false) {
       for (let p = node; p; p = p.parentElement) {
-        if (/primeSavings|recommend|sponsored/i.test(p.id || '')) return true;
+        if (/recommend|sponsored/i.test(p.id || '') || (!referenceOnly && /primeSavings/i.test(p.id || ''))) return true;
         if (p.matches('.a-accordion-row') && !(p.getAttribute('aria-expanded') === 'true' ||
             (p.getAttribute('aria-expanded') !== 'false' && p.closest('.a-accordion-active')))) return true;
         const style = getComputedStyle(p);
@@ -80,6 +80,8 @@ globalThis.jiwuOfferReader = function () {
       return result;
     }
     const wrapper = document.createElement('section'); wrapper.id = 'catalog-main-offer';
+    // 变体色块可能独立展示原价。只读取当前选中且 ASIN 一致的卡片，
+    // 不把同一行其他颜色的价格、Prime 现价或尺寸数字混入报价。
     const asin = document.querySelector('#ASIN, input[name="ASIN"]')?.value;
     const reference = document.createElement('section');
     reference.id = 'catalog-selected-variant-reference';
@@ -90,23 +92,41 @@ globalThis.jiwuOfferReader = function () {
       const card = selected.closest('[data-asin], [data-defaultasin]') || selected;
       const cardAsin = card.getAttribute('data-asin') || card.getAttribute('data-defaultasin');
       if (!asin || cardAsin !== asin || !visible(card) || excluded(card)) continue;
-      for (const node of card.querySelectorAll('span, s, del, strike')) {
-        if (excluded(node)) continue;
+      collectReferences(card, referenceTexts, false);
+    }
+    /** 只序列化明确划线的金额，保留 CSS 划线；当前售价和促销金额不作为原价。 */
+    function collectReferences(root, values, mainPrice) {
+      for (const node of [root, ...root.querySelectorAll('*')]) {
+        if (excluded(node, mainPrice)) continue;
         let struck = false;
-        for (let parent = node; parent && card.contains(parent); parent = parent.parentElement) {
-          if (parent.matches('s, del, strike, [data-a-strike="true"], .a-text-price') ||
+        for (let parent = node; parent && root.contains(parent); parent = parent.parentElement) {
+          if (parent.matches('s, del, strike, [data-a-strike="true"], .a-text-price:not([data-a-strike="false"])') ||
               getComputedStyle(parent).textDecorationLine.includes('line-through')) struck = true;
         }
-        const text = node.textContent.trim();
+        const text = node.textContent.replace(/[\u200e\u200f\u202a-\u202e]/g, '').trim();
         if (struck && /^(?:(?:US|USD|CA|CAD|CDN|C)\s*)?\$\s*[0-9]+(?:,[0-9]{3})*(?:\.[0-9]{2})?$/.test(text))
-          referenceTexts.add(text);
+          values.add(text);
       }
     }
-    for (const text of referenceTexts) {
-      const price = document.createElement('s'), label = document.createElement('span');
-      label.className = 'a-offscreen'; label.textContent = text;
-      price.append(label); reference.append(price);
+    /** 规范片段仅含 ASIN 和价格，不携带页面动作或会话数据。 */
+    function appendReferences(section, values) {
+      for (const text of values) {
+        const price = document.createElement('s'), label = document.createElement('span');
+        label.className = 'a-offscreen'; label.textContent = text;
+        price.append(label); section.append(price);
+      }
     }
+    appendReferences(reference, referenceTexts);
+    // 主商品的 List Price 即使处于 Prime 区域仍可读取，普通售价继续排除会员价。
+    const mainReference = document.createElement('section');
+    mainReference.id = 'catalog-main-reference'; mainReference.setAttribute('data-asin', asin || '');
+    const mainReferenceTexts = new Set();
+    for (const root of document.querySelectorAll('#corePriceDisplay_desktop_feature_div, #corePrice_feature_div, #corePrice_desktop, #corePrice_mobile_feature_div')) {
+      const owner = root.closest('[data-asin]');
+      if (asin && (!owner || owner.getAttribute('data-asin') === asin) && visible(root) && !excluded(root, true))
+        collectReferences(root, mainReferenceTexts, true);
+    }
+    appendReferences(mainReference, mainReferenceTexts);
     const selectors = ['#corePriceDisplay_desktop_feature_div', '#corePrice_feature_div', '#apex_desktop', '#apex_mobile', '#corePrice_desktop', '#corePrice_mobile_feature_div', '#desktop_buybox', '#buybox', '#buybox_feature_div', '#mobile_buybox',
       '#merchant-info', '#merchantInfoFeature_feature_div', '#tabular-buybox', '#sellerProfileTriggerId', '[tabular-attribute-name="Sold by"]', '#deliveryBlockMessage', '#deliveryMessageMirId',
       '#price_inside_buybox', '#newBuyBoxPrice', '#priceblock_ourprice', '#priceblock_dealprice',
@@ -114,9 +134,9 @@ globalThis.jiwuOfferReader = function () {
     const nodes = [...new Set(selectors.flatMap(/* 汇集各报价区域中的候选节点。 */ s => [...document.querySelectorAll(s)]))].filter(/* 仅保留当前可见且属于报价的节点。 */ node => visible(node) && !excluded(node));
     for (const node of nodes) if (!nodes.some(/* 排除已包含在另一个候选区域中的重复片段。 */ other => other !== node && other.contains(node))) wrapper.append(clone(node));
     const priceNodes = wrapper.querySelectorAll('.a-price, .a-offscreen, .apex-pricetopay-accessibility-label, .apex-basisprice-offscreen-label, #price_inside_buybox, #priceblock_ourprice, #priceblock_dealprice');
-    const hasPrice = referenceTexts.size > 0 || [...priceNodes].some(/* 检查报价文本是否有明确币种或金额标记。 */ node => /(?:\$|CAD|USD)\s*[0-9]/.test(node.textContent));
+    const hasPrice = mainReferenceTexts.size > 0 || referenceTexts.size > 0 || [...priceNodes].some(/* 检查报价文本是否有明确币种或金额标记。 */ node => /(?:\$|CAD|USD)\s*[0-9]/.test(node.textContent));
     const unavailable = /currently unavailable|out of stock/i.test(document.querySelector('#availability')?.textContent || '');
-    const signature = wrapper.textContent + reference.textContent;
+    const signature = wrapper.textContent + mainReference.textContent + reference.textContent;
     quoteStable = signature === quoteSignature ? quoteStable + 1 : 0;
     quoteSignature = signature;
     // Stable empty HTML is not a completed offer. Wait for hydration (bounded),
@@ -131,6 +151,6 @@ globalThis.jiwuOfferReader = function () {
     wrapper.setAttribute('data-collector-offer-nodes', String(nodes.length));
     const location = document.querySelector('#glow-ingress-line2, #contextualIngressPtLabel_deliveryShortLine');
     if (incomplete) wrapper.setAttribute('data-offers-incomplete', 'true');
-    return wrapper.outerHTML + reference.outerHTML + (location?.outerHTML || '') + (panelVisible ? clone(panel).outerHTML : '');
+    return wrapper.outerHTML + mainReference.outerHTML + reference.outerHTML + (location?.outerHTML || '') + (panelVisible ? clone(panel).outerHTML : '');
   };
 };

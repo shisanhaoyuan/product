@@ -293,6 +293,7 @@ def amazon_source(html, asin, marketplace="US"):
                 raise ValueError('主报价 ASIN 不匹配，未保存采集结果')
         result = parse_offer(roots[0], 'main_offer', marketplace) if roots else {}
         if roots and re.search(r'(?:prime|members?)[ -]*(?:exclusive|only|price)|join prime to buy|prime members', roots[0].text(), re.I):
+            # 会员现价不可用，但同一区域明确展示的划线原价仍可作定价依据。
             original = result.get('original_price')
             result = dict(original_price=original, basis_price=original,
                           original_price_state='verified', currency=market_config(marketplace)['currency'],
@@ -300,14 +301,17 @@ def amazon_source(html, asin, marketplace="US"):
             issues.append('尚未切换到可核验的普通报价')
         return result
     primary = main_offer()
-    references = [parse_offer(n, 'selected_variant_reference', marketplace)
-                  for n in doc.ids('catalog-selected-variant-reference')
-                  if n.attrs.get('data-asin') == asin]
-    originals = unique(r.get('original_price') for r in references)
-    if not primary.get('original_price') and len(originals) == 1:
-        primary.update(original_price=originals[0], basis_price=originals[0],
-                       original_price_state='verified', currency=market_config(marketplace)['currency'],
-                       reference_scope='selected_variant_reference')
+    # 插件单独回传主报价或选中卡片的划线价；再次核对 ASIN、币种和唯一金额。
+    # 此片段只补原价，不能用其他颜色卡片的会员价推断当前售价或库存。
+    for section, scope in (('catalog-main-reference', 'main_offer_reference'),
+                           ('catalog-selected-variant-reference', 'selected_variant_reference')):
+        references = [parse_offer(n, scope, marketplace) for n in doc.ids(section)
+                      if n.attrs.get('data-asin') == asin]
+        originals = unique(r.get('original_price') for r in references)
+        if not primary.get('original_price') and len(originals) == 1:
+            primary.update(original_price=originals[0], basis_price=originals[0],
+                           original_price_state='verified', currency=market_config(marketplace)['currency'],
+                           reference_scope=scope)
     # The visible main offer is the selected product's quote. Other sellers
     # must not erase it just because their drawer has multiple/incomplete rows.
     location = ' '.join(unique(n.text() for n in doc.ids('glow-ingress-line2', 'contextualIngressPtLabel_deliveryShortLine')))

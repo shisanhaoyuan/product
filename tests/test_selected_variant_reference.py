@@ -9,19 +9,22 @@ def page(reference, main=''):
     return f'<input id="ASIN" value="{ASIN}"><span id="glow-ingress-line2">10001</span><section id="catalog-main-offer">{main}</section>{reference}'
 
 
-def reference(value='119.99', asin=ASIN):
-    return f'<section id="catalog-selected-variant-reference" data-asin="{asin}"><s><span class="a-offscreen">${value}</span></s></section>'
+def reference(value='119.99', asin=ASIN, section='catalog-selected-variant-reference'):
+    return f'<section id="{section}" data-asin="{asin}"><s><span class="a-offscreen">${value}</span></s></section>'
 
 
-def test_reference_alone_can_price_without_inventing_current_offer():
-    result = amazon_source(page(reference()), ASIN)
+@pytest.mark.parametrize('section', ['catalog-selected-variant-reference', 'catalog-main-reference'])
+def test_reference_alone_can_price_without_inventing_current_offer(section):
+    result = amazon_source(page(reference(section=section)), ASIN)
     assert result['original_price'] == result['basis_price'] == '119.99'
     assert result['currency'] == 'USD'
     assert result.get('price') is None and result.get('seller') is None
 
 
 @pytest.mark.parametrize('fragment', [reference(asin='B0G1MZDQTZ'), reference() + reference('139.99'), reference().replace('$119.99', 'CA$119.99')])
-def test_wrong_asin_conflicting_or_foreign_reference_not_used(fragment):
+@pytest.mark.parametrize('section', ['catalog-selected-variant-reference', 'catalog-main-reference'])
+def test_wrong_asin_conflicting_or_foreign_reference_not_used(fragment, section):
+    fragment = fragment.replace('catalog-selected-variant-reference', section)
     assert not amazon_source(page(fragment), ASIN).get('original_price')
 
 
@@ -35,13 +38,14 @@ def test_prime_current_price_is_not_used_but_reference_survives():
 from test_amazon_import import local_import, new, action
 
 
-def test_reference_survives_import_and_drives_prelisting_price(local_import):
+@pytest.mark.parametrize('section', ['catalog-selected-variant-reference', 'catalog-main-reference'])
+def test_reference_survives_import_and_drives_prelisting_price(local_import, section):
     from decimal import Decimal
     from catalog.amazon_pricing import price_plan
     client, catalog = local_import
     jid = new(client, ASIN)
     task = action(client, jid, 'claim')['task']
-    markup = page(reference()) + '<h1 id="productTitle">Desk 55 Inch Vintage</h1>'
+    markup = page(reference(section=section)) + '<h1 id="productTitle">Desk 55 Inch Vintage</h1>'
     action(client, jid, 'page', dict(**task, html=markup, source_url='https://www.amazon.com/dp/' + ASIN))
     lid = action(client, jid, 'finish')['result']['listing_ids'][0]
     item = catalog.get(lid)
