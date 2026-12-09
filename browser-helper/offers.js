@@ -10,15 +10,28 @@ globalThis.jiwuOfferReader = function () {
       [...node.querySelectorAll('*')].some(/* 子节点实际可见时也视为报价区域可见。 */ child => child.getClientRects().length && getComputedStyle(child).visibility !== 'hidden'));
   const started = Date.now();
   let quoteSignature = '', quoteStable = 0;
+  let referenceAsin = '';
+  const beforeRegularReferences = new Set();
 
   let regularSelected = false, opened = false, ticks = 0, last = '', stable = 0;
   return /* 逐次读取当前页面已展示的报价和身份片段。 */ function () {
+    const asin = document.querySelector('#ASIN, input[name="ASIN"]')?.value;
+    if (referenceAsin !== asin) {
+      referenceAsin = asin || ''; beforeRegularReferences.clear(); regularSelected = false;
+    }
     const regular = [...document.querySelectorAll('#rightCol label, #rightCol button, #rightCol a, #rightCol span')]
       .find(/* 定位可见的常规价格标签。 */ node => visible(node) && /^(?:Regular|Non[-\s]Deal)\s+Price$/i.test(node.textContent.trim()));
     if (!regularSelected && regular) {
       regularSelected = true;
       const header = regular.closest('.a-accordion-row');
       if (!(header?.getAttribute('aria-expanded') === 'true' || header?.closest('.a-accordion-active'))) {
+        // 切到普通价会让 Amazon 隐藏 List Price；先保留本 ASIN 当前可见的划线价。
+        for (const root of document.querySelectorAll('#corePriceDisplay_desktop_feature_div, #corePrice_feature_div')) {
+          const owner = root.closest('[data-asin], [data-csa-c-asin]');
+          const ownerAsin = owner?.getAttribute('data-asin') || owner?.getAttribute('data-csa-c-asin');
+          if (asin && (!ownerAsin || ownerAsin === asin) && visible(root) && !excluded(root, true))
+            collectReferences(root, beforeRegularReferences, true);
+        }
         (header || regular).click();
         return '';
       }
@@ -52,6 +65,7 @@ globalThis.jiwuOfferReader = function () {
     /** 剔除不属于有效报价范围的节点，防止误读无关金额。 */
     function excluded(node, referenceOnly = false) {
       for (let p = node; p; p = p.parentElement) {
+        if (p.matches('#pep_feature_div, #primeExclusivePricingMessage, .prime-signup-ingress')) return true;
         if (/recommend|sponsored/i.test(p.id || '') || (!referenceOnly && /primeSavings/i.test(p.id || ''))) return true;
         if (p.matches('.a-accordion-row') && !(p.getAttribute('aria-expanded') === 'true' ||
             (p.getAttribute('aria-expanded') !== 'false' && p.closest('.a-accordion-active')))) return true;
@@ -82,12 +96,11 @@ globalThis.jiwuOfferReader = function () {
     const wrapper = document.createElement('section'); wrapper.id = 'catalog-main-offer';
     // 变体色块可能独立展示原价。只读取当前选中且 ASIN 一致的卡片，
     // 不把同一行其他颜色的价格、Prime 现价或尺寸数字混入报价。
-    const asin = document.querySelector('#ASIN, input[name="ASIN"]')?.value;
     const reference = document.createElement('section');
     reference.id = 'catalog-selected-variant-reference';
     reference.setAttribute('data-asin', asin || '');
     const referenceTexts = new Set();
-    const cards = document.querySelectorAll('[id^="variation_"] .swatchSelect, [id^="variation_"] .a-button-selected, #twister [aria-checked="true"], #twister_feature_div [aria-selected="true"]');
+    const cards = document.querySelectorAll('[id^="variation_"] .swatchSelect, [id^="variation_"] .a-button-selected, #twister [aria-checked="true"], #twister_feature_div [aria-selected="true"], #twister_feature_div [aria-checked="true"], #twister_feature_div .a-button-selected');
     for (const selected of cards) {
       const card = selected.closest('[data-asin], [data-defaultasin]') || selected;
       const cardAsin = card.getAttribute('data-asin') || card.getAttribute('data-defaultasin');
@@ -100,7 +113,7 @@ globalThis.jiwuOfferReader = function () {
         if (excluded(node, mainPrice)) continue;
         let struck = false;
         for (let parent = node; parent && root.contains(parent); parent = parent.parentElement) {
-          if (parent.matches('s, del, strike, [data-a-strike="true"], .a-text-price:not([data-a-strike="false"])') ||
+          if (parent.matches('s, del, strike, [data-a-strike="true"], .a-text-price:not([data-a-strike="false"]):not(.apex-pricetopay-value)') ||
               getComputedStyle(parent).textDecorationLine.includes('line-through')) struck = true;
         }
         const text = node.textContent.replace(/[\u200e\u200f\u202a-\u202e]/g, '').trim();
@@ -120,7 +133,7 @@ globalThis.jiwuOfferReader = function () {
     // 主商品的 List Price 即使处于 Prime 区域仍可读取，普通售价继续排除会员价。
     const mainReference = document.createElement('section');
     mainReference.id = 'catalog-main-reference'; mainReference.setAttribute('data-asin', asin || '');
-    const mainReferenceTexts = new Set();
+    const mainReferenceTexts = new Set(beforeRegularReferences);
     for (const root of document.querySelectorAll('#corePriceDisplay_desktop_feature_div, #corePrice_feature_div, #corePrice_desktop, #corePrice_mobile_feature_div')) {
       const owner = root.closest('[data-asin]');
       if (asin && (!owner || owner.getAttribute('data-asin') === asin) && visible(root) && !excluded(root, true))

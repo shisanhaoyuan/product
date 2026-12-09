@@ -47,5 +47,27 @@ with sync_playwright() as p:
         html = page.evaluate('reader()')
         quote = amazon_source(f'<input id="ASIN" value="{ASIN}">'+html, ASIN)
         assert quote.get('original_price') == expected, (name, quote)
+    # 从真实 ASIN 页提取的脱敏 DOM：新版 twister 单选框与普通价旁的 Prime 推广。
+    page.goto('about:blank')
+    page.set_content((ROOT/'tests/fixtures/amazon/b0g1mzycv5-price.html').read_text())
+    page.add_script_tag(path=str(ROOT/'browser-helper/offers.js'))
+    page.evaluate('globalThis.reader=jiwuOfferReader(); Date.now = () => 9999999999999')
+    html = page.evaluate('reader()')
+    quote = amazon_source(f'<input id="ASIN" value="{ASIN}">'+html, ASIN)
+    assert quote['price'] == quote['original_price'] == '119.99', quote
+    assert 'Join Prime' not in html and '$99.99' not in html, html
+    # 普通价切换隐藏划线区域时，保留切换前已看到的同 ASIN 原价；换 ASIN 必须清空。
+    page.goto('about:blank')
+    page.set_content(f'''<input id="ASIN" value="{ASIN}"><span id="glow-ingress-line2">10001</span>
+    <div id="primeSavings"><div id="corePriceDisplay_desktop_feature_div"><s><span class="a-offscreen">$119.99</span></s></div></div>
+    <div id="rightCol"><span onclick="document.getElementById('primeSavings').hidden=true;this.remove()">Regular Price</span></div>''')
+    page.add_script_tag(path=str(ROOT/'browser-helper/offers.js'))
+    page.evaluate('globalThis.reader=jiwuOfferReader(); Date.now = () => 9999999999999')
+    assert page.evaluate('reader()') == ''
+    html = page.evaluate('reader()')
+    assert amazon_source(f'<input id="ASIN" value="{ASIN}">'+html, ASIN)['original_price'] == '119.99'
+    page.evaluate("document.getElementById('ASIN').value='B0G1MZDQTZ'")
+    html = page.evaluate('reader()')
+    assert not amazon_source('<input id="ASIN" value="B0G1MZDQTZ">'+html, 'B0G1MZDQTZ').get('original_price')
     browser.close()
-print('US/CA selected variant reference: 10 browser cases passed')
+print('US/CA selected variant reference: 13 browser cases passed')

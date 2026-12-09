@@ -132,7 +132,8 @@ def crossed(node, root, explicit=False):
     while node is not root:
         if (node.tag in {'s', 'del', 'strike'}
                 or (not explicit and 'a-text-price' in node.attrs.get('class', '').split()
-                    and node.attrs.get('data-a-strike') != 'false')
+                    and node.attrs.get('data-a-strike') != 'false'
+                    and 'apex-pricetopay-value' not in node.attrs.get('class', '').split())
                 or node.attrs.get('data-a-strike') == 'true'
                 or 'line-through' in node.attrs.get('style', '')):
             return True
@@ -284,7 +285,9 @@ def amazon_source(html, asin, marketplace="US"):
             # Ignore panels/recommendations when locating buybox facts in #ppd.
             for node in list(root.nodes()):
                 ident = node.attrs.get('id', '')
-                if re.search(r'recommend|sponsored|aod-|all-offers|primeSavings', ident, re.I):
+                if (re.search(r'recommend|sponsored|aod-|all-offers|primeSavings', ident, re.I)
+                        or ident in ('pep_feature_div', 'primeExclusivePricingMessage')
+                        or 'prime-signup-ingress' in node.attrs.get('class', '').split()):
                     node.attrs['hidden'] = ''
         if roots:
             ids = {n.attrs.get('value', '') for n in roots[0].nodes()

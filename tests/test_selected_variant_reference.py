@@ -66,3 +66,12 @@ def test_reference_survives_import_and_drives_prelisting_price(local_import, sec
         targets, rows = plan_amazon_sources(db, basis, {}, {})
     assert targets == []  # 有原价和商品资料时，AI 生成直接复用，不再进入采集队列。
     assert rows['MYTEST01']['source_collection']['state'] == 'catalog'
+
+
+def test_live_regular_offer_is_not_erased_by_prime_signup_ad():
+    """真实页面的普通价旁存在会员推广，不能因此清空普通价。"""
+    from pathlib import Path
+    markup = (Path(__file__).parent / 'fixtures/amazon/b0g1mzycv5-price.html').read_text()
+    result = amazon_source(markup.replace('id="apex_desktop"', 'id="catalog-main-offer"'), ASIN)
+    assert result['price'] == '119.99', result
+    assert result.get('original_price') is None  # 变体卡片未经插件归一化，不从任意全页金额猜价。
