@@ -201,7 +201,7 @@ onBeforeUnmount(() => {
   controller?.abort();
   templateController?.abort();
 });
-async function calculate() {
+async function calculate(collectPrices = false) {
   if (busy.value) return;
   busy.value = true;
   error.value = '';
@@ -220,9 +220,9 @@ async function calculate() {
   try {
     const signal = controller.signal;
     let result = await prelistingApi.preview(input, signal);
-    const collected = await collectMissingPrices(result, signal, (message) => {
+    const collected = collectPrices ? await collectMissingPrices(result, signal, /* 展示预上架前补采价格的当前进度。 */ (message) => {
       collectionProgress.value = message;
-    });
+    }) : { attempted: 0, errors: [] };
     if (collected.attempted) result = await prelistingApi.preview(input, signal);
     signal.throwIfAborted();
     preview.value = result;
@@ -387,11 +387,15 @@ async function create() {
         </div>
         <p v-if="selectedCount === 0" class="seller-risk-label">请至少选择一个 SKU 上架。</p>
       </section>
+      <div v-if="preview?.items.some(item => item.variants.some(variant => variant.capture_required))" class="notice">
+        部分商品缺少可用原价，已保留预览。可先核对商品库资料，再手动补采缺价商品。
+        <button class="btn small" :disabled="busy || !valid" @click="calculate(true)">补采缺失原价并重新预览</button>
+      </div>
       <p v-if="collectionProgress" class="notice" role="status">{{ collectionProgress }}</p>
       <button v-if="collectionProgress" class="btn small" @click="controller?.abort()">
         取消采集
       </button>
-      <form id="prelisting-settings" class="plan-form composer-form" @submit.prevent="calculate">
+      <form id="prelisting-settings" class="plan-form composer-form" @submit.prevent="calculate(false)">
         <div class="composer-store-field">
           <span>上架店铺</span>
           <FilterSelect
@@ -466,7 +470,7 @@ async function create() {
           <span>{{
             ['GigaB2B', 'GigaB2B_CA'].includes(source || '') || source === 'Saleyee'
               ? '供应商按供应商 SKU 独立计价 · 保留两位小数'
-              : '按当前 SKU／ASIN 计价 · 保留两位小数 · 缺少原价自动采集'
+              : '按当前 SKU／ASIN 使用库内原价计价 · 缺价时手动补采'
           }}</span>
         </p>
         <button

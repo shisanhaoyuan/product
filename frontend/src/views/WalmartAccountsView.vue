@@ -7,6 +7,29 @@ import type { WalmartConnections, WalmartStore, WalmartVerification } from '../a
 import { errorMessage } from '../utils/display';
 import FilterSelect from '../components/FilterSelect.vue';
 import AppIcon from '../components/AppIcon.vue';
+import { prelistingApi } from '../api/prelisting';
+const addingStore = ref(false), newStoreName = ref(''), newStoreAlias = ref(''), newStoreCode = ref('');
+const creatingStore = ref(false), createError = ref('');
+async function createStore() {
+  if (creatingStore.value || !newStoreName.value.trim()) return;
+  creatingStore.value = true;
+  createError.value = '';
+  try {
+    const created = await prelistingApi.addStore(newStoreName.value.trim(), newStoreAlias.value.trim(), newStoreCode.value.trim().toUpperCase() || undefined);
+    addingStore.value = false;
+    newStoreName.value = newStoreAlias.value = newStoreCode.value = '';
+    search.value = '';
+    statusFilter.value = '';
+    await load();
+    const store = data.value?.stores.find(item => item.store_id === created.id);
+    if (store) open(store);
+    message.value = '店铺已添加，请选择站点并绑定该店铺的 API。';
+  } catch (e) {
+    createError.value = errorMessage(e);
+  } finally {
+    creatingStore.value = false;
+  }
+}
 const data = ref<WalmartConnections>(),
   loading = ref(true),
   busy = ref(false),
@@ -191,8 +214,20 @@ onBeforeUnmount(() => {
       <h1>店铺管理</h1>
       <p class="subtitle">各店铺独立选择美国或加拿大站，验证 API 授权后确认绑定。</p>
     </div>
+    <button class="btn primary" :disabled="creatingStore || busy" @click="addingStore = !addingStore; createError = ''">
+      {{ addingStore ? '收起添加' : '添加店铺' }}
+    </button>
   </div>
   <StoreManagementNav />
+  <section v-if="addingStore" class="section">
+    <form class="section-body plan-form" @submit.prevent="createStore">
+      <label>系统店铺名<input v-model="newStoreName" required maxlength="100" placeholder="例如 MYZ-L-25" :disabled="creatingStore" /></label>
+      <label>平台显示名（可选）<input v-model="newStoreAlias" maxlength="100" placeholder="与系统名称不同时填写" :disabled="creatingStore" /></label>
+      <label>SKU 店铺编码（可选）<input v-model="newStoreCode" pattern="[A-Za-z0-9]{2}" maxlength="2" placeholder="如 25、H3" :disabled="creatingStore" /></label>
+      <button class="btn primary" :disabled="creatingStore || !newStoreName.trim()">{{ creatingStore ? '正在添加…' : '添加并绑定 API' }}</button>
+    </form>
+  </section>
+  <p v-if="createError" class="error-box" role="alert">{{ createError }}</p>
   <div class="wm-filters">
     <span class="muted">默认发货仓与已批准豁免可在各店铺卡片配置。</span>
   </div>

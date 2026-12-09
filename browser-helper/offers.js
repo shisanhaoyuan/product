@@ -80,6 +80,33 @@ globalThis.jiwuOfferReader = function () {
       return result;
     }
     const wrapper = document.createElement('section'); wrapper.id = 'catalog-main-offer';
+    const asin = document.querySelector('#ASIN, input[name="ASIN"]')?.value;
+    const reference = document.createElement('section');
+    reference.id = 'catalog-selected-variant-reference';
+    reference.setAttribute('data-asin', asin || '');
+    const referenceTexts = new Set();
+    const cards = document.querySelectorAll('[id^="variation_"] .swatchSelect, [id^="variation_"] .a-button-selected, #twister [aria-checked="true"], #twister_feature_div [aria-selected="true"]');
+    for (const selected of cards) {
+      const card = selected.closest('[data-asin], [data-defaultasin]') || selected;
+      const cardAsin = card.getAttribute('data-asin') || card.getAttribute('data-defaultasin');
+      if (!asin || cardAsin !== asin || !visible(card) || excluded(card)) continue;
+      for (const node of card.querySelectorAll('span, s, del, strike')) {
+        if (excluded(node)) continue;
+        let struck = false;
+        for (let parent = node; parent && card.contains(parent); parent = parent.parentElement) {
+          if (parent.matches('s, del, strike, [data-a-strike="true"], .a-text-price') ||
+              getComputedStyle(parent).textDecorationLine.includes('line-through')) struck = true;
+        }
+        const text = node.textContent.trim();
+        if (struck && /^(?:(?:US|USD|CA|CAD|CDN|C)\s*)?\$\s*[0-9]+(?:,[0-9]{3})*(?:\.[0-9]{2})?$/.test(text))
+          referenceTexts.add(text);
+      }
+    }
+    for (const text of referenceTexts) {
+      const price = document.createElement('s'), label = document.createElement('span');
+      label.className = 'a-offscreen'; label.textContent = text;
+      price.append(label); reference.append(price);
+    }
     const selectors = ['#corePriceDisplay_desktop_feature_div', '#corePrice_feature_div', '#apex_desktop', '#apex_mobile', '#corePrice_desktop', '#corePrice_mobile_feature_div', '#desktop_buybox', '#buybox', '#buybox_feature_div', '#mobile_buybox',
       '#merchant-info', '#merchantInfoFeature_feature_div', '#tabular-buybox', '#sellerProfileTriggerId', '[tabular-attribute-name="Sold by"]', '#deliveryBlockMessage', '#deliveryMessageMirId',
       '#price_inside_buybox', '#newBuyBoxPrice', '#priceblock_ourprice', '#priceblock_dealprice',
@@ -87,9 +114,9 @@ globalThis.jiwuOfferReader = function () {
     const nodes = [...new Set(selectors.flatMap(/* 汇集各报价区域中的候选节点。 */ s => [...document.querySelectorAll(s)]))].filter(/* 仅保留当前可见且属于报价的节点。 */ node => visible(node) && !excluded(node));
     for (const node of nodes) if (!nodes.some(/* 排除已包含在另一个候选区域中的重复片段。 */ other => other !== node && other.contains(node))) wrapper.append(clone(node));
     const priceNodes = wrapper.querySelectorAll('.a-price, .a-offscreen, .apex-pricetopay-accessibility-label, .apex-basisprice-offscreen-label, #price_inside_buybox, #priceblock_ourprice, #priceblock_dealprice');
-    const hasPrice = [...priceNodes].some(/* 检查报价文本是否有明确币种或金额标记。 */ node => /(?:\$|CAD|USD)\s*[0-9]/.test(node.textContent));
+    const hasPrice = referenceTexts.size > 0 || [...priceNodes].some(/* 检查报价文本是否有明确币种或金额标记。 */ node => /(?:\$|CAD|USD)\s*[0-9]/.test(node.textContent));
     const unavailable = /currently unavailable|out of stock/i.test(document.querySelector('#availability')?.textContent || '');
-    const signature = wrapper.textContent;
+    const signature = wrapper.textContent + reference.textContent;
     quoteStable = signature === quoteSignature ? quoteStable + 1 : 0;
     quoteSignature = signature;
     // Stable empty HTML is not a completed offer. Wait for hydration (bounded),
@@ -104,6 +131,6 @@ globalThis.jiwuOfferReader = function () {
     wrapper.setAttribute('data-collector-offer-nodes', String(nodes.length));
     const location = document.querySelector('#glow-ingress-line2, #contextualIngressPtLabel_deliveryShortLine');
     if (incomplete) wrapper.setAttribute('data-offers-incomplete', 'true');
-    return wrapper.outerHTML + (location?.outerHTML || '') + (panelVisible ? clone(panel).outerHTML : '');
+    return wrapper.outerHTML + reference.outerHTML + (location?.outerHTML || '') + (panelVisible ? clone(panel).outerHTML : '');
   };
 };

@@ -85,6 +85,10 @@ def schedule_job(catalog, publisher, jid, ai):
 
 # 恢复超时任务的状态，并按运营与入队顺序尝试派发可运行批次。
 def dispatch_queued(catalog, publisher):
+    from .listing_retry_takeover import stop_automatic_repairs
+    with catalog.connect() as db:
+        write_lock(db)
+        stop_automatic_repairs(db)
     if not ListingAISettings().configured:
         return
     with catalog.connect() as db:
@@ -273,7 +277,8 @@ def auto_start(catalog, publisher, bid, actor_id=None):
 # 核对草稿版本、店铺绑定和来源快照，使旧生成结果不能覆盖人工变更。
 def checked_context(db, job, check_sources=True):
     active = db.execute('SELECT state FROM listing_generation_jobs WHERE id=?', (job['id'],)).fetchone()
-    if not active or active['state'] not in ('queued','running','awaiting_sources'):
+    if (not active or active['state'] not in ('queued','running','awaiting_sources')
+            or db.execute('SELECT 1 FROM listing_result_tasks WHERE repair_job_id=? LIMIT 1', (job['id'],)).fetchone()):
         raise ListingAIError('生成任务已停止，旧任务不会继续覆盖资料')
     if job.get('actor_id') is not None:
         actor=db.execute('SELECT role,active,must_change_password FROM users WHERE id=?',(job['actor_id'],)).fetchone()

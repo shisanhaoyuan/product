@@ -361,29 +361,21 @@ def test_captcha_supplement_preserves_same_sku_frozen_facts_and_returns_handoff(
     assert report['listing_id']=='one' and report['asin']=='B012345678'
 
 
-def test_platform_attribute_error_drives_new_draft_without_resubmission(publishing,monkeypatch):
+def test_platform_attribute_error_does_not_generate_or_resubmit(publishing,monkeypatch):
     c,catalog,*_,b,base,remote=publishing
-    shape=sections(remote.schema,PT)['visible'];shape['properties']['color']={'type':'string','enum':['Black','White']};shape['required'].append('color')
-    doc,prior=run(publishing,RepairAI());attempt=send(publishing,doc)
+    doc=ready(publishing);attempt=send(publishing,doc)
     for sku in attempt['skus']:remote.item_status[sku]='DATA_ERROR'
-    started=[]
-    def queue(catalog,publisher,bid,actor):
-        result=start_job(catalog,publisher,bid,actor,ai=RepairAI(),schedule=False);started.append(result);return result
-    monkeypatch.setattr('catalog.listing_result_worker.ListingAISettings',lambda:SimpleNamespace(configured=True))
-    monkeypatch.setattr('catalog.listing_generation_jobs.start_job',queue)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('DATA_ERROR must not trigger AI generation')
+    monkeypatch.setattr('catalog.listing_generation_jobs.start_job',forbidden)
     with catalog.connect() as db:db.execute('UPDATE listing_result_tasks SET next_at=0')
-    assert tick(c.app) and len(started)==1
-    assert started[0]['id']!=prior['id']
-    class White(RepairAI):
-        def query(self,purpose,payload):
-            result=super().query(purpose,payload)
-            if purpose=='repair_attributes':
-                for action in result['actions']:action['value']='White'
-            return result
-    run_job(catalog,c.app.state.walmart_publisher,started[0]['id'],White())
+    assert tick(c.app)
     current=c.get(base).json()
-    assert current['validation']['valid_count']==2,current['validation']
-    assert all(row['visible']['color']=='White' for row in current['rows'])
+    assert current['rows']==doc['rows']
+    with catalog.connect() as db:
+        task=db.execute('SELECT * FROM listing_result_tasks WHERE attempt_id=?',(attempt['id'],)).fetchone()
+        assert task['state']=='complete' and not task['repair_job_id']
+        assert db.execute('SELECT count(*) FROM listing_generation_jobs').fetchone()[0]==0
     assert len(remote.posts)==1 and not remote.stock
 
 
@@ -584,34 +576,20 @@ def test_worker_rechecks_original_admin_before_any_remote_query(publishing):
         assert task['state']=='paused' and '权限' in task['last_error']
 
 
-def test_worker_recovers_queued_repair_and_tracks_completion(publishing,monkeypatch):
+def test_completed_data_error_stays_complete_without_repair(publishing,monkeypatch):
     c,catalog,*_,b,base,remote=publishing
     doc=ready(publishing);attempt=send(publishing,doc)
     for sku in attempt['skus']:remote.item_status[sku]='DATA_ERROR'
-    original_start=start_job
-    def queue(catalog,publisher,bid,actor):
-        return original_start(catalog,publisher,bid,actor,ai=AI(),schedule=False)
-    monkeypatch.setattr('catalog.listing_result_worker.ListingAISettings',lambda:SimpleNamespace(configured=True))
-    monkeypatch.setattr('catalog.listing_generation_jobs.start_job',queue)
-    with catalog.connect() as db:db.execute('UPDATE listing_result_tasks SET next_at=0')
-    assert tick(c.app)
-    with catalog.connect() as db:
-        task=dict(db.execute('SELECT * FROM listing_result_tasks').fetchone())
-        assert task['state']=='repair_pending' and task['repair_job_id']
-        db.execute('UPDATE listing_result_tasks SET next_at=0')
-    dispatched=[]
-    monkeypatch.setattr('catalog.listing_result_worker.ListingAIClient',lambda:AI(),raising=False)
-    monkeypatch.setattr('catalog.listing_ai_client.ListingAIClient',lambda:AI())
-    monkeypatch.setattr('catalog.listing_generation_jobs.POOL',SimpleNamespace(submit=lambda *args:dispatched.append(args)))
-    assert tick(c.app) and len(dispatched)==1
-    assert dispatched[0][3]==task['repair_job_id']
-    run_job(catalog,c.app.state.walmart_publisher,task['repair_job_id'],AI())
+    assert c.post(base+f"/attempts/{attempt['id']}/refresh").status_code==200
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Existing DATA_ERROR must not enqueue generation')
+    monkeypatch.setattr('catalog.listing_generation_jobs.start_job',forbidden)
     with catalog.connect() as db:db.execute('UPDATE listing_result_tasks SET next_at=0')
     assert tick(c.app)
     with catalog.connect() as db:
         assert db.execute('SELECT state FROM listing_result_tasks').fetchone()[0]=='complete'
-        assert db.execute('SELECT count(*) FROM listing_generation_jobs').fetchone()[0]==1
-    assert len(remote.posts)==1 and not remote.stock
+        assert db.execute('SELECT count(*) FROM listing_generation_jobs').fetchone()[0]==0
+    assert len(remote.posts)==1
 
 
 # 来源文案改写可容忍，关键规格变化必须标记身份冲突。
