@@ -3,7 +3,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { reviewApi, type ReviewPage, type ReviewRow } from '../api/review';
 import { publishingApi, type ListingRow } from '../api/publishing';
-import { ApiError } from '../api/client';
+import { ApiError, request } from '../api/client';
+import { useAuth, type User } from '../composables/useAuth';
 import { errorMessage } from '../utils/display';
 import FilterSelect from '../components/FilterSelect.vue';
 import AppIcon from '../components/AppIcon.vue';
@@ -12,7 +13,33 @@ import WalmartResultReasons from '../components/WalmartResultReasons.vue';
 // 仅允许具备权限的用户刷新远端状态。
 const canPoll = computed(() => true);
 const canEdit = computed(() => true);
+const { auth } = useAuth();
+const submitterId = ref(auth.user ? String(auth.user.id) : '');
+const members = ref<User[]>([]);
+const membersError = ref('');
+const submitterOptions = computed(() => {
+  const choices = members.value.slice();
+  if (auth.user && !choices.some(user => user.id === auth.user?.id)) choices.unshift(auth.user);
+  return [{ value: '', label: '全部账号' }, ...choices.map(user => ({
+    value: String(user.id),
+    label: user.username + (user.id === auth.user?.id ? '（当前账号）' : '') + (!user.active ? '（已停用）' : ''),
+  })), ...(!choices.some(user => String(user.id) === submitterId.value) && submitterId.value
+    ? [{ value: submitterId.value, label: '历史账号 #' + submitterId.value }] : [])];
+});
+/** 复用团队成员接口；回到页面时刷新，成员调整后无需重新登录。 */
+async function loadMembers() {
+  if (!auth.enabled) return;
+  try {
+    const result = await request<User[]>('/api/admin/users');
+    if (live) { members.value = result; membersError.value = ''; }
+  } catch (cause) {
+    if (live) membersError.value = '账号列表加载失败：' + errorMessage(cause);
+  }
+}
 const data = ref<ReviewPage>();
+const pageInput = ref<number | string>(1);
+const pageError = ref('');
+const totalPages = computed(() => Math.max(1, Math.ceil((data.value?.total || 0) / (data.value?.page_size || 20))));
 const page = ref(1),
   storeId = ref(''),
   status = ref(''),
@@ -43,7 +70,7 @@ const retryCounts = computed(() => ({
 }));
 const listParams = computed(() => new URLSearchParams({
   page: String(page.value), store_id: storeId.value || '0', status: status.value,
-  q: query.value.trim(), history: String(history.value),
+  q: query.value.trim(), history: String(history.value), submitter_id: submitterId.value || '0',
 }).toString());
 const loadedParams = ref('');
 // 搜索防抖及翻页期间仍可能显示上一页数据，只有筛选条件一致时才允许批量操作。
@@ -128,9 +155,21 @@ async function load(quiet = false) {
 }
 /** 切换审核列表页码并重新加载。 */
 function changePage(offset: number) {
-  page.value += offset;
+  page.value = Math.min(totalPages.value, Math.max(1, page.value + offset));
   void load();
 }
+/** 校验整数页码后跳转，复用筛选条件与在途请求取消逻辑。 */
+function jumpPage() {
+  const target = Number(pageInput.value);
+  if (!Number.isInteger(target) || target < 1 || target > totalPages.value) {
+    pageError.value = `请输入 1 到 ${totalPages.value} 之间的整数页码`;
+    return;
+  }
+  pageError.value = '';
+  page.value = target;
+  void load();
+}
+watch(page, value => { pageInput.value = value; pageError.value = ''; });
 /** 按行的店铺、批次和 SKU 打开对应资料或结果。 */
 async function open(row: ReviewRow) {
   selected.value = row;
@@ -291,7 +330,7 @@ async function poll(rows: ReviewRow[]) {
     busy.value = false;
   }
 }
-watch([storeId, status, history], /* 店铺或状态变化后回到首页。 */ () => {
+watch([storeId, status, history, submitterId], /* 店铺或状态变化后回到首页。 */ () => {
   page.value = 1;
   void load();
 });
@@ -304,6 +343,8 @@ watch(query, /* 搜索连续输入期间仅保留最后一次请求。 */ () => 
 });
 // 首次加载审核列表后启动周期刷新。
 onMounted(() => {
+  void loadMembers();
+  window.addEventListener('focus', loadMembers);
   void load();
   timer = setInterval(/* 仅页面可见且无其他操作时静默刷新。 */ () => {
     if (!document.hidden && !busy.value && !batchRetrying.value && !retryStage.value && !controller) void load(true);
@@ -312,6 +353,7 @@ onMounted(() => {
 // 关闭时取消在途请求并清理刷新和搜索定时器。
 onBeforeUnmount(() => {
   live = false;
+  window.removeEventListener('focus', loadMembers);
   controller?.abort();
   clearInterval(timer);
   clearTimeout(searchTimer);
@@ -347,6 +389,7 @@ onBeforeUnmount(() => {
   </div>
   <section class="review-panel">
     <div class="review-toolbar">
+      <FilterSelect v-if="auth.enabled" v-model="submitterId" label="提交账号" :options="submitterOptions" />
       <FilterSelect
         v-model="storeId"
         label="审核店铺"
@@ -397,6 +440,7 @@ onBeforeUnmount(() => {
       记录每 15 秒自动刷新。后台任务负责查询平台；管理员也可手动查询。Feed ID
       仅表示平台接收，只有“已发布”代表发布成功。
     </p>
+    <p v-if="membersError" class="error-box" role="alert">{{ membersError }}</p>
     <p v-if="message" class="notice" role="status">{{ message }}</p>
     <p v-if="batchRetrying" class="notice" role="status">
       已处理 {{ retryResults.length }} / {{ retryTotal }} 件 · {{ retryStage || '正在刷新审核记录' }}
@@ -509,7 +553,7 @@ onBeforeUnmount(() => {
     <div class="review-pagination">
       <span
         >第 {{ page }} /
-        {{ Math.max(1, Math.ceil((data?.total || 0) / (data?.page_size || 20))) }} 页</span
+        {{ totalPages }} 页</span
       ><button class="btn small" :disabled="page <= 1 || loading || busy" @click="changePage(-1)">
         上一页</button
       ><button
@@ -519,7 +563,12 @@ onBeforeUnmount(() => {
       >
         下一页
       </button>
+      <form class="review-page-jump" @submit.prevent="jumpPage">
+        <label>跳至 <input v-model="pageInput" type="number" min="1" :max="totalPages" step="1" required aria-label="跳转页码" :disabled="loading || busy" /> 页</label>
+        <button class="btn small" type="submit" :disabled="!data || loading || busy">跳转</button>
+      </form>
     </div>
+    <p v-if="pageError" class="error-box" role="alert">{{ pageError }}</p>
   </section>
   <dialog ref="retryDialog" class="review-dialog review-retry-dialog" aria-labelledby="review-retry-title"
     @cancel="retryStage && $event.preventDefault()">
@@ -884,7 +933,10 @@ button.review-product-photo:hover {
   text-align: center;
   font-size: 12px;
 }
+.review-page-jump { display: flex; align-items: center; gap: 8px; }
+.review-page-jump input { width: 72px; padding: 7px 8px; border: 1px solid #cbd5e1; border-radius: 6px; }
 .review-pagination {
+  flex-wrap: wrap;
   display: flex;
   gap: 10px;
   justify-content: flex-end;

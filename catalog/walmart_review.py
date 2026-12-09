@@ -113,12 +113,25 @@ def review_routes(catalog):
     @router.get('')
     def queue(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
               store_id: int = Query(0, ge=0), status: Status = '',
+              submitter_id: int = Query(0, ge=0),
               q: str = Query('', max_length=200), history: bool = False):
         with catalog.connect() as db:
             read_snapshot(db)
             prefix = queue_sql(catalog.postgres)
             conditions = [] if history else ['position=1']
             args = []
+            if submitter_id:
+                # 队列保留最初提交人；历史提交从审计恢复，不使用会被手动查询改写的轮询执行人。
+                event_attempt = (f"{stored_jsonb('e.details_json')}->>'attempt_id'" if catalog.postgres
+                                 else "json_extract(e.details_json,'$.attempt_id')")
+                conditions.append(f'''COALESCE(
+                    (SELECT q.actor_id FROM walmart_submit_queue q WHERE q.attempt_id=ranked.attempt_id),
+                    (SELECT e.actor_id FROM walmart_listing_events e
+                     WHERE e.batch_id=ranked.batch_id AND {event_attempt}=ranked.attempt_id
+                       AND e.action LIKE 'submit%'
+                     ORDER BY e.at,e.id LIMIT 1)
+                )=?''')
+                args.append(submitter_id)
             if store_id:
                 conditions.append('store_id=?'); args.append(store_id)
             if q.strip():

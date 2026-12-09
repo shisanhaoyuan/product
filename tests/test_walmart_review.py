@@ -385,3 +385,61 @@ def test_spu_count_groups_variants_across_status_pages_and_retries(publishing):
         assert queue(c, **params)['spu_count'] == 1
     assert queue(c, history=True)['total'] == 4
     assert queue(c, q='does_not_exist')['spu_count'] == 0
+
+
+def test_submitter_filter_scopes_counts_spu_search_and_pagination(publishing):
+    """不同提交人的 SKU、SPU 和分页总数使用同一个筛选范围。"""
+    c,catalog,_,_,_,_,_=publishing
+    doc=ready(publishing)
+    first=send(publishing,doc,skus=[doc['rows'][0]['platform_sku']])
+    second=send(publishing,ready(publishing),skus=[doc['rows'][1]['platform_sku']])
+    with catalog.connect() as db:
+        for attempt,actor in [(first,101),(second,202)]:
+            db.execute('UPDATE walmart_submit_queue SET actor_id=? WHERE attempt_id=?',(actor,attempt['id']))
+    outcome(catalog,first['id'],'failed')
+    outcome(catalog,second['id'],'published')
+    mine=queue(c,submitter_id=101,page_size=1)
+    assert mine['total']==1 and mine['spu_count']==1
+    assert mine['counts']['failed']==1 and mine['counts']['published']==0
+    assert mine['items'][0]['attempt_id']==first['id']
+    assert queue(c,submitter_id=202)['items'][0]['attempt_id']==second['id']
+    assert queue(c,submitter_id=101,page_size=1,page=2)['items']==[]
+    assert queue(c,submitter_id=101,status='published')['total']==0
+    assert queue(c,submitter_id=101,q=second['skus'][0])['total']==0
+    assert queue(c,submitter_id=999)['total']==0
+    assert queue(c,submitter_id=0)['total']==2
+    assert c.get('/api/walmart-review?submitter_id=-1').status_code==422
+
+
+def test_submitter_filter_recovers_legacy_actor_without_using_poll_actor(publishing):
+    """历史提交从提交审计恢复归属，后续查询人的身份不能抢占该记录。"""
+    c,catalog,_,_,_,_,_=publishing
+    attempt=send(publishing,ready(publishing))
+    with catalog.connect() as db:
+        db.execute('DELETE FROM walmart_submit_queue WHERE attempt_id=?',(attempt['id'],))
+        db.execute('UPDATE walmart_listing_events SET actor_id=? WHERE details_json LIKE ?',
+                   (101,'%'+attempt['id']+'%'))
+        db.execute('UPDATE listing_result_tasks SET actor_id=? WHERE attempt_id=?',(202,attempt['id']))
+    assert queue(c,submitter_id=101)['total']==2
+    assert queue(c,submitter_id=202)['total']==0
+    with catalog.connect() as db:
+        db.execute('UPDATE walmart_listing_events SET actor_id=NULL WHERE details_json LIKE ?',
+                   ('%'+attempt['id']+'%',))
+    assert queue(c,submitter_id=101)['total']==0
+    assert queue(c)['total']==2
+
+
+def test_submitter_filter_keeps_global_latest_when_other_member_retries(publishing):
+    """先判断最新回执再筛提交人，避免旧失败被误显示为可重试。"""
+    c,catalog,_,_,_,_,_=publishing
+    first=send(publishing,ready(publishing))
+    outcome(catalog,first['id'],'failed')
+    retry=send(publishing,ready(publishing))
+    with catalog.connect() as db:
+        for attempt,actor in [(first,101),(retry,202)]:
+            db.execute('UPDATE walmart_submit_queue SET actor_id=? WHERE attempt_id=?',(actor,attempt['id']))
+    assert queue(c,submitter_id=101)['total']==0
+    historical=queue(c,submitter_id=101,history=True)
+    assert historical['total']==2
+    assert all(not row['is_latest'] and not row['can_retry'] for row in historical['items'])
+    assert queue(c,submitter_id=202)['total']==2
