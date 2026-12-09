@@ -118,17 +118,36 @@ def identifier_ownership_errors(db,doc,row,item):
     return errors
 
 
+# 只对会影响重试安全与变体分组的最新审核字段签名。
+# 忽略轮询时间、展示文案和库存核验回执，避免后台无关刷新误作废用户刚完成的校验。
+def validation_feedback_digest(latest):
+    relevant = {}
+    for sku, result in latest.items():
+        status = result.get('status', 'unknown')
+        row = {'attempt_id': result.get('attempt_id', ''), 'status': status}
+        if status in {'failed', 'unpublished'}:
+            row.update(ingestion_status=result.get('ingestion_status', ''),
+                       published_status=result.get('published_status', ''),
+                       errors=[{key: error.get(key, '') for key in ('code', 'message', 'original')}
+                               for error in result.get('errors', []) if isinstance(error, dict)])
+        relevant[sku] = row
+    return fingerprint(relevant)
+
+
+# 对照当前文档及前置资源判断已有校验能否继续用于提交。
+# 除草稿版本外，还比较店铺绑定、资源摘要、平台最新反馈和各项规则版本。
+# 运营在旧页面看到的通过结果只有在这些依赖仍一致时才能用于提交。
 def validation_current(db, doc, bound, report):
     from .listing_variants import POLICY
     from .listing_titles import BRAND_POLICY
     from .walmart_listing_schema import listing_media_origin
-    if (not report or report.get('media_origin')!=listing_media_origin() or report.get('variant_policy')!=POLICY or report.get('feedback_policy')!='publication_feedback_v3' or report.get('content_policy')!='default8_manual_images_copy_origin_v3' or report.get('title_policy')!=BRAND_POLICY or report.get('revision')!=doc['revision']
+    if (not report or report.get('media_origin')!=listing_media_origin() or report.get('variant_policy')!=POLICY or report.get('feedback_policy')!='publication_feedback_v4' or report.get('content_policy')!='default8_manual_images_copy_origin_v3' or report.get('title_policy')!=BRAND_POLICY or report.get('revision')!=doc['revision']
             or not bound or bound['status']!='verified' or not bound['encrypted_credentials']
             or report.get('binding_revision')!=bound['revision'] or report.get('partner_id')!=bound['partner_id']
             or report.get('resources_digest')!=resource_digest(db,bound)):
         return False
     from .walmart_publishing import unchanged_sources, cache_value, latest_results
-    if report.get('feedback_digest')!=fingerprint(latest_results(db,doc['batch_id'])):
+    if report.get('feedback_digest')!=validation_feedback_digest(latest_results(db,doc['batch_id'])):
         return False
     try:
         unchanged_sources(db,doc)

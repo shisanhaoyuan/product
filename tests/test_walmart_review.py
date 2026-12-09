@@ -443,3 +443,91 @@ def test_submitter_filter_keeps_global_latest_when_other_member_retries(publishi
     assert historical['total']==2
     assert all(not row['is_latest'] and not row['can_retry'] for row in historical['items'])
     assert queue(c,submitter_id=202)['total']==2
+
+
+@pytest.mark.parametrize('feed_size', [1, 5])
+def test_bulk_retry_accepts_per_sku_attempts_and_queues_small_feeds(publishing, monkeypatch, feed_size):
+    """审核页多 SKU 重试应按映射核对原记录，再按小批设置入队且保持幂等。"""
+    client,catalog,_,_,_,base,remote=publishing
+    original=send(publishing,ready(publishing))
+    outcome(catalog,original['id'],'failed')
+    checked=ready(publishing)
+    monkeypatch.setenv('CATALOG_WALMART_FEED_SIZE', str(feed_size))
+    payload=submission(checked,retry_attempts={sku:original['id'] for sku in original['skus']})
+    response=client.post(base+'/submit',json=payload)
+    assert response.status_code==200,response.text
+    retry=response.json()
+    parts=retry['parts']
+    assert [len(part['skus']) for part in parts]==([1,1] if feed_size==1 else [2])
+    assert {sku for part in parts for sku in part['skus']}==set(original['skus'])
+    assert all(part['state'] in ('processing','queued') for part in parts)
+    calls=len(remote.posts)
+    repeated=client.post(base+'/submit',json=payload)
+    assert repeated.status_code==200 and repeated.json()['id']==retry['id']
+    assert len(remote.posts)==calls
+    # 使用新请求键重放旧审核记录应被拒绝，不能绕过“最新失败尝试”检查。
+    stale=client.post(base+'/submit',json=payload|{'request_key':str(__import__('uuid').uuid4())})
+    assert stale.status_code==409
+    assert len(remote.posts)==calls
+
+
+def test_bulk_retry_requires_complete_mapping_and_supports_different_attempts(publishing):
+    """同批商品可以来自不同原始尝试，但每个 SKU 都必须精确匹配最新失败记录。"""
+    client,catalog,_,_,_,base,remote=publishing
+    original=send(publishing,ready(publishing))
+    first,second=original['skus']
+    outcome(catalog,original['id'],'failed')
+    single=send(publishing,ready(publishing),skus=[first],retry_attempt_id=original['id'])
+    outcome(catalog,single['id'],'failed')
+    checked=ready(publishing)
+    attempts={first:single['id'],second:original['id']}
+    payload=submission(checked,retry_attempts=attempts)
+    calls=len(remote.posts)
+    for changes,expected in [
+        ({'retry_attempts':{first:single['id']}},422),
+        ({'retry_attempts':attempts|{'foreign-sku':original['id']}},422),
+        ({'retry_attempt_id':original['id']},422),
+        ({'retry_attempts':{first:original['id'],second:original['id']}},409),
+    ]:
+        response=client.post(base+'/submit',json=payload|changes)
+        assert response.status_code==expected,response.text
+        assert len(remote.posts)==calls
+    response=client.post(base+'/submit',json=payload)
+    assert response.status_code==200,response.text
+    assert set(response.json()['skus'])=={first,second}
+
+
+def test_retry_validation_survives_nonsemantic_poll_updates(publishing):
+    """轮询只更新展示文字和库存回执时，不应让刚完成的单件重试校验失效。"""
+    client,catalog,_,_,_,base,remote=publishing
+    original=send(publishing,ready(publishing))
+    sku=original['skus'][0]
+    issue=dict(code='EXT_SYSTEM_ERROR_67495100555860',message='沃尔玛临时异常',
+               original='Unexpected error. Please resubmit this item.')
+    outcome(catalog,original['id'],'failed',ingestion_status='DATA_ERROR',errors=[issue])
+    checked=client.post(base+'/validate',json={'revision':client.get(base).json()['revision'],'skus':[sku]}).json()
+    assert checked['validation']['rows'][sku]['valid']
+    # 后台轮询可能刷新消息或库存核验标记，但最新尝试和可重试原因均未改变。
+    outcome(catalog,original['id'],'failed',ingestion_status='DATA_ERROR',errors=[issue],
+            message='结果已再次核对',stock_verified=True,stock_message='库存已核验')
+    payload=submission(checked,skus=[sku],retry_attempt_id=original['id'])
+    response=client.post(base+'/submit',json=payload)
+    assert response.status_code==200,response.text
+    assert len(remote.posts)==2
+
+
+def test_retry_validation_expires_when_latest_feedback_reason_changes(publishing):
+    """原审核原因或状态改变仍必须重新校验，不能沿用旧的通过结论。"""
+    client,catalog,_,_,_,base,remote=publishing
+    original=send(publishing,ready(publishing))
+    sku=original['skus'][0]
+    first=dict(code='EXT_SYSTEM_ERROR_67495100555860',message='临时异常',
+               original='Unexpected error. Please resubmit this item.')
+    outcome(catalog,original['id'],'failed',ingestion_status='DATA_ERROR',errors=[first])
+    checked=client.post(base+'/validate',json={'revision':client.get(base).json()['revision'],'skus':[sku]}).json()
+    changed=dict(code='REQUIRED',message='商品名无效',original='Invalid productName')
+    outcome(catalog,original['id'],'failed',ingestion_status='DATA_ERROR',errors=[changed])
+    payload=submission(checked,skus=[sku],retry_attempt_id=original['id'])
+    response=client.post(base+'/submit',json=payload)
+    assert response.status_code==409 and '重新校验' in response.json()['detail']
+    assert len(remote.posts)==1

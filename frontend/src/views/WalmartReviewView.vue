@@ -377,7 +377,7 @@ onBeforeUnmount(() => {
       <span>已提交 SPU</span><strong>{{ data?.spu_count ?? '—' }}</strong>
     </div>
     <button
-      v-for="key in ['processing', 'published', 'failed', 'stock_pending', 'unknown']"
+      v-for="key in ['queued', 'processing', 'published', 'failed', 'stock_pending', 'unknown']"
       :key="key"
       class="review-counter"
       :class="[tone(key), { chosen: status === key }]"

@@ -1,4 +1,4 @@
-"""持久化沃尔玛刊登小批队列；所有店铺共用图片出口和发送间隔。"""
+"""持久化沃尔玛刊登小批队列；各店铺独立串行发送、独立计算提交间隔。"""
 import asyncio
 import json
 import logging
@@ -95,14 +95,29 @@ def enqueue(db, bid, bound, data, request_hash, chosen, groups, report, request)
 
 
 def claim(db, expected=None):
-    """在全局写锁下依 FIFO 领取一批。已进入发送态的尝试在重启后也不会自动重发。"""
+    """短事务锁内领取一个可发送小批：店内 FIFO，冷却和发送租约只影响本店。
+
+    expected 用于请求线程立即发送刚入队的小批；不能越过同店旧任务，
+    但无需等待其他店铺。后台不传 expected，优先处理最早的可发送小批。
+    """
     timestamp = int(time.time())
-    if db.execute('SELECT 1 FROM walmart_submit_queue WHERE blocked_until>? LIMIT 1', (timestamp,)).fetchone():
-        return
+    expected_sql = ' AND a.id=?' if expected else ''
     entry = db.execute("""SELECT a.*,q.actor_id FROM walmart_submit_queue q
-        JOIN walmart_listing_attempts a ON a.id=q.attempt_id WHERE a.state='queued'
-        ORDER BY q.position LIMIT 1""").fetchone()
-    if not entry or (expected and expected != entry['id']):
+        JOIN walmart_listing_attempts a ON a.id=q.attempt_id
+        WHERE a.state='queued'
+          AND NOT EXISTS (
+            SELECT 1 FROM walmart_submit_queue locked
+            JOIN walmart_listing_attempts owner ON owner.id=locked.attempt_id
+            WHERE owner.store_id=a.store_id AND locked.blocked_until>?
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM walmart_submit_queue earlier
+            JOIN walmart_listing_attempts older ON older.id=earlier.attempt_id
+            WHERE older.store_id=a.store_id AND older.state='queued'
+              AND (earlier.position<q.position OR (earlier.position=q.position AND older.id<a.id))
+          )""" + expected_sql + ' ORDER BY q.position,a.id LIMIT 1',
+        (timestamp, expected) if expected else (timestamp,)).fetchone()
+    if not entry:
         return
     # 工作进程意外退出时仅释放后续小批；中断的尝试保留 sending，沿用原有人工核对流程。
     db.execute('UPDATE walmart_submit_queue SET blocked_until=? WHERE attempt_id=?', (timestamp + 900, entry['id']))
@@ -177,11 +192,29 @@ def tick(app):
         deliver(app, entry)
 
 
-async def serve(app):
-    """定期唤醒队列，关服时等待正在发送的小批写入回执。"""
+async def dispatch_worker(app):
+    """单个工作协程领取可发送店铺；慢请求只占用此协程，其他店铺继续调度。"""
     while True:
         try:
             await background_call(tick, app)
         except Exception:
             logging.exception('Walmart submission queue worker')
         await asyncio.sleep(3)
+
+
+async def serve(app):
+    """启动有界工作池；数据库租约防止多个协程/进程同时发送同店小批。
+
+    关服时等待在途发送写回结果，未领取的小批保留在数据库中供重启恢复。
+    """
+    workers = [asyncio.create_task(dispatch_worker(app)) for _ in range(
+        setting('CATALOG_WALMART_SUBMIT_WORKERS', 5, maximum=16))]
+    group = asyncio.gather(*workers, return_exceptions=True)
+    try:
+        # 父任务取消时不要让 gather 先取消工作协程，再在 finally 重复取消，
+        # 否则会打断 background_call 等待实际发送线程完成的保护。
+        await asyncio.shield(group)
+    finally:
+        for worker in workers:
+            worker.cancel()
+        await group

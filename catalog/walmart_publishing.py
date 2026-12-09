@@ -192,8 +192,8 @@ class Submit(Revision):
             raise ValueError('审核页重试每次仅可提交当前 SKU')
         if self.retry_attempts is not None and (self.retry_attempt_id or set(self.retry_attempts) != set(self.skus)):
             raise ValueError('批量重试须逐项提供所选 SKU 的原审核记录')
-        if len(self.skus) > 1 and (self.retry_attempt_id or self.retry_attempts is not None):
-            raise ValueError('单件审核页重试与批量重试参数不能用于多 SKU 请求')
+        # 单件重试使用 retry_attempt_id；批量重试使用逐 SKU 映射，允许多条商品。
+        # 原记录是否仍为最新、属于本店本批且可重试，由提交事务逐项核对。
         if len(set(self.skus)) != len(self.skus):
             raise ValueError('不能重复提交同一 SKU')
         return self
@@ -661,7 +661,8 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
         return dict(advisory=True,revision=doc['revision'],rows=results,image_rechecks=image_rechecks,
                     valid_count=sum(r['valid'] for r in results.values()))
     from .listing_prerequisites import resource_digest
-    return dict(variant_policy=POLICY,media_origin=listing_media_origin(),feedback_policy='publication_feedback_v3',image_rechecks=image_rechecks,content_policy='default8_manual_images_copy_origin_v3',title_policy=BRAND_POLICY,feedback_digest=fingerprint(latest_results(db,doc['batch_id'])),resources_digest=resource_digest(db,binding_row),id=uuid.uuid4().hex,revision=doc['revision'],at=int(time.time()),binding_revision=binding_row['revision'],
+    from .listing_prerequisites import validation_feedback_digest
+    return dict(variant_policy=POLICY,media_origin=listing_media_origin(),feedback_policy='publication_feedback_v4',image_rechecks=image_rechecks,content_policy='default8_manual_images_copy_origin_v3',title_policy=BRAND_POLICY,feedback_digest=validation_feedback_digest(latest_results(db,doc['batch_id'])),resources_digest=resource_digest(db,binding_row),id=uuid.uuid4().hex,revision=doc['revision'],at=int(time.time()),binding_revision=binding_row['revision'],
                 partner_id=binding_row['partner_id'],rows=results,schema_digests=schema_digests,payloads=payloads,
                 feed_headers=headers, marketplace=market_of(binding_row), valid_count=sum(r['valid'] for r in results.values()))
 
