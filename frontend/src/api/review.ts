@@ -50,6 +50,7 @@ export interface ReviewRow {
   stock_message?: string;
   stock_verified: boolean;
   published_status: string;
+  publication_checks?: ListingResult['publication_checks'];
   created_at: string;
   updated_at: string;
   is_latest: boolean;

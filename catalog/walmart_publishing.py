@@ -167,6 +167,7 @@ class FillMissingStock(Revision):
 # 在指定草稿修订上校验所选平台 SKU。
 class ValidationSelection(Revision):
     skus: list[str] | None = Field(default=None, min_length=1, max_length=1000)
+    take_over_waiting_repair: bool = False
 
 
 # 针对一个平台 SKU 确认来源价格，可提交人工查到的原价。
@@ -744,12 +745,11 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None):
 # 校验可能包含耗时的图片复查。
 # 写回结果时再检查草稿版本，防止校验结论落到后来编辑过的资料上。
 # 按请求版本校验文档，远端或图片检查结束后再次校验版本再保存。
-def validate_document(catalog, bid, revision, remote, bound, *, allow_generation=True, skus=None):
+def validate_document(catalog, bid, revision, remote, bound, *, allow_generation=True, skus=None,
+                      take_over_waiting_repair=False):
     """Shared, read-only upstream validation with guarded persistence afterward."""
     with catalog.connect() as db:
         write_lock(db);batch(db,bid);doc=document(db,bid);revision_check(doc,revision)
-        if not allow_generation and db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')",(bid,)).fetchone():
-            raise HTTPException(409,'该批次正在采集或生成，请完成后再审核资料')
         if skus is not None:
             available={r['platform_sku'] for r in json.loads(doc['rows_json'])}
             if not skus or len(set(skus))!=len(skus) or not set(skus)<=available:
@@ -757,6 +757,9 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
             latest=latest_results(db,bid)
             if any(latest.get(s,{}).get('status','unsubmitted') not in EDITABLE for s in skus):
                 raise HTTPException(409,'所选商品正在处理或已发布，请取消选择后重试')
+        if not allow_generation:
+            from .listing_retry_takeover import release_waiting_repair
+            release_waiting_repair(db, bid, skus, enabled=take_over_waiting_repair)
         doc=normalize_document_titles(db,doc,skus=skus)
         revision=doc['revision']
     from .listing_media_diagnostics import recheck_failed_images
@@ -1215,7 +1218,8 @@ def publishing_routes(catalog):
         try:
             bound,session=context(request,bid)
             with session as remote:
-                report=validate_document(catalog,bid,data.revision,remote,bound,allow_generation=False,skus=data.skus)
+                report=validate_document(catalog,bid,data.revision,remote,bound,allow_generation=False,skus=data.skus,
+                                         take_over_waiting_repair=data.take_over_waiting_repair)
             with catalog.connect() as db:
                 event(db,bid,request,'validate',{'valid_count':report['valid_count'],'revision':data.revision,'skus':data.skus})
                 return public_document(db,bid)

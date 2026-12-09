@@ -145,6 +145,9 @@ def test_ca_system_problem_is_unpublished_and_keeps_quality_reason(ca_publishing
     assert row['status']=='unpublished' and row['published_status']=='SYSTEM_PROBLEM'
     assert row['errors'][0]['original']==REASON
     assert row['errors'][0]['code']=='CONTENT_QUALITY'
+    saved = c.get('/api/walmart-review', params={'q': target}).json()['items'][0]
+    assert saved['publication_checks'][0]['reasons']['reason']['description'] == REASON
+    assert saved['errors'][0]['original'] == REASON
     assert len(remote.posts)==1 and not any(r.method=='PUT' for r in remote.calls)
     assert c.get('/api/prelisting/batches?status=review_failed').json()['total']==1
     # A temporary read error must not turn a known rejection back into waiting.

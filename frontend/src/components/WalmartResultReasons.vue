@@ -2,6 +2,8 @@
 import type { ListingResult } from '../api/publishing';
 defineProps<{ errors: ListingResult['errors'] }>();
 function explanation(reason: ListingResult['errors'][number]) {
+  if (/content[ _]quality/i.test(reason.original + ' ' + reason.code))
+    return '商品因内容质量问题被取消发布。请优先核对商品类型（Product Type）是否与实物匹配；如认为平台判断有误，可在卖家中心“未发布商品”页面申诉。';
   // Existing saved attempts retain old summaries; explain their original response too.
   if (/\b(?:main\s*image(?:\s*url)?|primary\s+image)\b/i.test(reason.original))
     return '沃尔玛未取得可用主图。请检查主图链接能否公开访问、图片格式是否有效，处理后重新校验提交。';

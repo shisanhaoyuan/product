@@ -207,7 +207,8 @@ async function retryGroup(targets: ReviewRow[]): Promise<Map<string, RetryOutcom
   try {
     await Promise.all([publishingApi.taxonomy(bid), publishingApi.nodes(bid)]);
     for (const row of specs.values()) await publishingApi.spec(bid, row);
-    const checked = await publishingApi.validate(bid, draft.revision, [...active.keys()]);
+    // 明确重试可接管无人采集的自动修复等待，后端仍保护运行任务和人工任务。
+    const checked = await publishingApi.validate(bid, draft.revision, [...active.keys()], true);
     for (const sku of [...active.keys()]) {
       const result = checked.validation.rows?.[sku];
       if (result?.valid) continue;
@@ -687,6 +688,24 @@ onBeforeUnmount(() => {
         <h3>需要处理的问题</h3>
         <WalmartResultReasons :errors="selected.errors" />
       </div>
+      <section v-if="selected.status === 'unpublished' || selected.publication_checks?.length" class="publication-evidence">
+        <h3>平台原因核对</h3>
+        <p v-if="!selected.errors.some(reason => reason.original)">当前没有取得具体原因说明。可点击下方“查询平台进度”补查；若接口仍未提供，请在卖家中心查看该 SKU 的错误状态。</p>
+        <p v-if="!selected.publication_checks?.length">旧记录未保存接口核对明细，查询后将在这里显示。</p>
+        <article v-for="(check, index) in selected.publication_checks" :key="index">
+          <strong>{{ check.endpoint === 'item' ? '商品详情接口' : '按 SKU 查询商品列表' }}</strong>
+          <small>{{ date(check.checked_at) }}</small>
+          <p v-if="check.error">本次查询未成功：{{ check.error }}</p>
+          <template v-else>
+            <p>{{ check.sku }} · 发布状态：{{ check.published_status || '未返回' }}</p>
+            <details v-if="check.reason_present && check.reasons != null">
+              <summary>查看接口返回的原始原因</summary>
+              <pre>{{ JSON.stringify(check.reasons, null, 2) }}</pre>
+            </details>
+            <p v-else>接口未提供未发布原因字段内容。</p>
+          </template>
+        </article>
+      </section>
       <p v-if="pollError" class="error-box review-error">{{ pollError }}</p>
       <div class="review-dialog-footer">
         <RouterLink
@@ -1093,6 +1112,12 @@ button.review-product-photo:hover {
   overflow-wrap: anywhere;
   font-size: 12px;
 }
+.publication-evidence { margin-top: 20px; padding: 16px; border: 1px solid #dce3eb; border-radius: 12px; background: #f8faff; }
+.publication-evidence article { border-top: 1px solid #e1e8ef; padding-top: 12px; margin-top: 12px; }
+.publication-evidence small { display: block; color: #718298; margin-top: 4px; }
+.publication-evidence p { font-size: 13px; overflow-wrap: anywhere; }
+.publication-evidence summary { cursor: pointer; font-size: 13px; }
+.publication-evidence pre { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 .review-dialog-footer {
   display: flex;
   gap: 12px;
