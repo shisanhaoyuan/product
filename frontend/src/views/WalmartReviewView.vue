@@ -445,13 +445,35 @@ onBeforeUnmount(() => {
     <p v-if="batchRetrying" class="notice" role="status">
       已处理 {{ retryResults.length }} / {{ retryTotal }} 件 · {{ retryStage || '正在刷新审核记录' }}
     </p>
-    <details v-if="retryResults.length" class="retry-report" :open="retryCounts.failed + retryCounts.unknown > 0">
-      <summary>本次重试 · 已排队 {{ retryCounts.queued }} 件 · 平台已接收 {{ retryCounts.accepted }} 件 · 失败 {{ retryCounts.failed }} 件 · 待确认 {{ retryCounts.unknown }} 件</summary>
-      <ul><li v-for="item in retryResults" :key="item.store + ':' + item.sku">
-        <strong>{{ item.store }} / {{ item.sku }}</strong> ·
-        {{ { queued: '已排队', accepted: '已接收', failed: '失败', unknown: '待确认' }[item.state] }} · {{ item.detail }}
-      </li></ul>
-    </details>
+    <section v-if="retryResults.length" class="retry-report" aria-label="本次重试结果">
+      <header class="retry-report-heading">
+        <div>
+          <span class="retry-report-kicker">RETRY SUMMARY</span>
+          <h2>本次重试</h2>
+          <p>{{ retryResults.length }} / {{ retryTotal }} 件已处理</p>
+        </div>
+        <span class="retry-report-total">{{ retryResults.length }}<small>件</small></span>
+      </header>
+      <div class="retry-stat-grid" aria-label="重试结果统计">
+        <div class="retry-stat queued"><span class="retry-stat-mark"></span><span>已排队</span><strong>{{ retryCounts.queued }}</strong><small>等待后台提交</small></div>
+        <div class="retry-stat accepted"><span class="retry-stat-mark"></span><span>平台已接收</span><strong>{{ retryCounts.accepted }}</strong><small>等待平台处理</small></div>
+        <div class="retry-stat failed"><span class="retry-stat-mark"></span><span>失败</span><strong>{{ retryCounts.failed }}</strong><small>需要检查原因</small></div>
+        <div class="retry-stat unknown"><span class="retry-stat-mark"></span><span>待确认</span><strong>{{ retryCounts.unknown }}</strong><small>请刷新审核记录</small></div>
+      </div>
+      <details class="retry-details" :open="retryCounts.failed + retryCounts.unknown > 0">
+        <summary><span>查看商品结果</span><span class="retry-details-count">{{ retryResults.length }} 件 <span aria-hidden="true">⌄</span></span></summary>
+        <ul class="retry-result-list">
+          <li v-for="item in retryResults" :key="item.store + ':' + item.sku" class="retry-result" :class="item.state">
+            <div class="retry-result-main">
+              <div class="retry-result-identity"><strong>{{ item.sku }}</strong><span>{{ item.store }}</span></div>
+              <span class="retry-result-state" :class="item.state">{{ { queued: '已排队', accepted: '平台已接收', failed: '失败', unknown: '待确认' }[item.state] }}</span>
+            </div>
+            <p>{{ item.detail }}</p>
+          </li>
+        </ul>
+      </details>
+      <p class="retry-report-footnote">平台已接收表示取得 Feed ID，最终是否上架成功请以审核状态为准。</p>
+    </section>
     <p v-if="error || pollError" class="error-box review-error" role="alert">
       {{ [error, pollError].filter(Boolean).join('\n') }}
     </p>
@@ -780,9 +802,47 @@ button.review-counter {
   background: #f6f8fb;
   border-block: 1px solid #e5eaf0;
 }
-.retry-report { padding: 12px 20px; font-size: 14px; }
-.retry-report summary { cursor: pointer; }
-.retry-report li { margin-top: 6px; white-space: pre-line; overflow-wrap: anywhere; }
+.retry-report {
+  margin: 16px 20px;
+  padding: 22px;
+  border: 1px solid #e1e8f0;
+  border-radius: 18px;
+  background: linear-gradient(145deg, #fff 0%, #f8faff 100%);
+  box-shadow: 0 10px 28px #243b530c;
+}
+.retry-report-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.retry-report-heading h2 { margin: 4px 0 2px; color: #21344a; font-size: 19px; letter-spacing: -.02em; }
+.retry-report-heading p { margin: 0; color: #718198; font-size: 13px; }
+.retry-report-kicker { color: #8091a7; font-size: 10px; font-weight: 750; letter-spacing: .14em; }
+.retry-report-total { display: grid; width: 54px; height: 54px; place-content: center; border-radius: 16px; background: #edf3ff; color: #3867b2; font-size: 20px; font-weight: 750; text-align: center; }
+.retry-report-total small { display: inline; margin-left: 2px; font-size: 11px; font-weight: 600; }
+.retry-stat-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 18px 0; }
+.retry-stat { position: relative; display: grid; grid-template-columns: 10px 1fr auto; align-items: center; gap: 6px 9px; min-height: 74px; padding: 12px; border: 1px solid #e5ebf2; border-radius: 13px; background: #fff; color: #52647a; font-size: 12px; }
+.retry-stat strong { color: #263a52; font-size: 21px; line-height: 1; }
+.retry-stat small { grid-column: 2 / 4; color: #8694a6; font-size: 11px; }
+.retry-stat-mark { width: 8px; height: 8px; border-radius: 50%; background: #8293a9; }
+.retry-stat.queued .retry-stat-mark { background: #5883c5; }
+.retry-stat.accepted .retry-stat-mark { background: #36a57c; }
+.retry-stat.failed .retry-stat-mark { background: #dd6864; }
+.retry-stat.unknown .retry-stat-mark { background: #d69b3d; }
+.retry-details { overflow: hidden; border: 1px solid #e5ebf2; border-radius: 12px; background: #fff; }
+.retry-details summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 15px; color: #33475e; cursor: pointer; font-size: 13px; font-weight: 650; list-style: none; }
+.retry-details summary::-webkit-details-marker { display: none; }
+.retry-details-count { color: #8090a3; font-size: 12px; font-weight: 500; }
+.retry-details[open] .retry-details-count span { display: inline-block; transform: rotate(180deg); }
+.retry-result-list { display: grid; gap: 8px; max-height: 360px; overflow: auto; margin: 0; padding: 0 10px 10px; list-style: none; }
+.retry-result { padding: 11px 12px; border: 1px solid #e9eef4; border-radius: 10px; background: #fbfcfe; }
+.retry-result-main { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.retry-result-identity { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 10px; min-width: 0; }
+.retry-result-identity strong { color: #30445d; font-size: 13px; overflow-wrap: anywhere; }
+.retry-result-identity span { color: #8290a2; font-size: 12px; }
+.retry-result-state { flex: 0 0 auto; padding: 3px 8px; border-radius: 999px; background: #edf2f8; color: #61758f; font-size: 11px; font-weight: 650; }
+.retry-result-state.queued { background: #edf3ff; color: #426eaf; }
+.retry-result-state.accepted { background: #e8f7f1; color: #24815f; }
+.retry-result-state.failed { background: #fff0ef; color: #b34e4a; }
+.retry-result-state.unknown { background: #fff6e7; color: #9d6d1d; }
+.retry-result p { margin: 7px 0 0; color: #697b91; font-size: 12px; line-height: 1.6; white-space: pre-line; overflow-wrap: anywhere; }
+.retry-report-footnote { margin: 12px 2px 0; color: #8290a2; font-size: 11px; }
 .review-actions .actions { flex-wrap: wrap; }
 .review-table-wrap {
   overflow: auto;
@@ -1057,5 +1117,8 @@ button.review-product-photo:hover {
   .review-dialog-footer {
     flex-direction: column;
   }
+  .retry-report { margin: 12px; padding: 16px; border-radius: 14px; }
+  .retry-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .retry-stat { min-height: 68px; padding: 10px; }
 }
 </style>
