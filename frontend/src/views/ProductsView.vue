@@ -187,7 +187,9 @@ const storeOptions = computed(() => [
   ...(stats.value?.stores.map((item) => ({ value: item.store, label: item.store })) || []),
 ]);
 const listedStoreOptions = computed(() => [
-  { value: '', label: '全部上架店铺' },
+  { value: '', label: '全部上架记录' },
+  { value: 'published', label: '有已上架记录（任意店铺）' },
+  { value: 'unlisted', label: '没有已上架记录' },
   ...listingStores.value.map((store) => ({
     value: String(store.id),
     label:
@@ -686,12 +688,12 @@ onBeforeUnmount(() => {
         @update:model-value="changeMultiFilter('brand', $event)"
       />
       <FilterSelect
-        label="上架店铺（含预上架记录）"
+        label="已上架记录 / 店铺"
         multiple
         :model-value="filterValue('listed_store')"
         :options="listedStoreOptions"
         searchable
-        search-placeholder="搜索上架店铺"
+        search-placeholder="搜索上架状态或店铺"
         @update:model-value="changeMultiFilter('listed_store', $event)"
       />
       <FilterSelect
@@ -771,7 +773,7 @@ onBeforeUnmount(() => {
       class="batch-search-hint"
     >
       同一筛选项可多选，匹配任一选中值即可；不同筛选项需同时满足。上架店铺仅匹配沃尔玛 API
-      最近一次回读确认为已发布的商品，不含预上架、审核中或失败记录。 价格比较最近两次同
+      最近一次回读确认为已发布的商品；“没有已上架记录”表示没有上述发布记录，预上架、审核中或失败不算已上架。 价格比较最近两次同
       SKU、同币种的来源单价（不含运费、倍率）；云仓使用同步或巡查记录，亚马逊使用来源采集记录。
       多变体只要有一个涨价或降价即可命中；全部可比较且相同才算未变化。
     </p>

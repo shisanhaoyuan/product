@@ -28,6 +28,23 @@ def outcome(catalog,aid,status,**extra):
         db.execute('UPDATE walmart_listing_attempts SET results_json=? WHERE id=?',(encoded(results),aid))
 
 
+def test_every_status_counter_reconciles_with_submitted_sku_total(publishing):
+    """状态计数覆盖每个 SKU；状态筛选和分页不能改变顶部统计范围。"""
+    from catalog.walmart_review import LABELS
+    c, catalog, _, _, _, _, _ = publishing
+    attempt = send(publishing, ready(publishing))
+    for state in LABELS:
+        outcome(catalog, attempt['id'], state)
+        all_rows = queue(c, page_size=1)
+        assert set(all_rows['counts']) == set(LABELS)
+        assert all_rows['total'] == sum(all_rows['counts'].values()) == 2
+        assert all_rows['counts'][state] == 2
+        assert len(all_rows['items']) == 1
+        filtered = queue(c, status=state, page_size=1)
+        assert filtered['counts'] == all_rows['counts']
+        assert filtered['total'] == filtered['counts'][state]
+
+
 # 提交、失败重试与发布后均保留批次，并更新各 SKU 的平台状态计数。
 def test_submission_remains_visible_through_review_retry_and_publication(publishing):
     c,catalog,_,_,b,base,remote=publishing

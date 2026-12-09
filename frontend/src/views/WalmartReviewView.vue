@@ -119,7 +119,7 @@ let controller: AbortController | undefined,
   searchTimer: ReturnType<typeof setTimeout> | undefined;
 let live = true;
 /** 按筛选条件取得审核队列，静默刷新时保留当前上下文。 */
-async function load(quiet = false) {
+async function load(quiet = false, force = false) {
   controller?.abort();
   const pending = new AbortController();
   controller = pending;
@@ -127,12 +127,12 @@ async function load(quiet = false) {
   error.value = '';
   try {
     const params = listParams.value;
-    const result = await reviewApi.list(new URLSearchParams(params), pending.signal);
+    const result = await reviewApi.list(new URLSearchParams(params), pending.signal, force);
     if (!live || pending.signal.aborted) return;
     const last = Math.max(1, Math.ceil(result.total / result.page_size));
     if (page.value > last) {
       page.value = last;
-      await load(quiet);
+      await load(quiet, force);
       return;
     }
     data.value = result;
@@ -248,7 +248,8 @@ async function retrySubmission() {
   } catch (e) {
     retryError.value = errorMessage(e);
   } finally {
-    if (live) await load(true);
+    reviewApi.invalidate();
+    if (live) await load(true, true);
     retryStage.value = '';
   }
 }
@@ -283,7 +284,8 @@ async function retryPage() {
     }
   } finally {
     retryStage.value = '';
-    if (live) await load(true);
+    reviewApi.invalidate();
+    if (live) await load(true, true);
     batchRetrying.value = false;
   }
 }
@@ -324,7 +326,8 @@ async function poll(rows: ReviewRow[]) {
     }
   }
   if (live) {
-    await load(true);
+    reviewApi.invalidate();
+    await load(true, true);
     pollError.value = failures.join('\n');
     message.value = `已查询 ${done} 个提交批次${failures.length ? `，${failures.length} 个查询失败，原结果保留` : ''}。`;
     busy.value = false;
@@ -377,13 +380,13 @@ onBeforeUnmount(() => {
       <span>已提交 SPU</span><strong>{{ data?.spu_count ?? '—' }}</strong>
     </div>
     <button
-      v-for="key in ['queued', 'processing', 'published', 'failed', 'stock_pending', 'unknown']"
+      v-for="(label, key) in labels"
       :key="key"
       class="review-counter"
       :class="[tone(key), { chosen: status === key }]"
       @click="status = status === key ? '' : key"
     >
-      <span>{{ labels[key] }}</span
+      <span>{{ label }}</span
       ><strong>{{ data?.counts[key] || 0 }}</strong>
     </button>
   </div>
@@ -422,7 +425,7 @@ onBeforeUnmount(() => {
         {{ data?.total || 0 }} 条</span
       >
       <div class="actions">
-        <button class="btn small" :disabled="loading || busy || batchRetrying" @click="load()">刷新记录</button
+        <button class="btn small" :disabled="loading || busy || batchRetrying" @click="reviewApi.invalidate(); load(false, true)">刷新记录</button
         ><button
           v-if="canPoll"
           class="btn primary small"
@@ -437,7 +440,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <p class="review-note">
-      记录每 15 秒自动刷新。后台任务负责查询平台；管理员也可手动查询。Feed ID
+      列表缓存 1 分钟，每 15 秒检查更新；“刷新记录”立即获取最新记录。后台任务负责查询平台，也可手动查询。Feed ID
       仅表示平台接收，只有“已发布”代表发布成功。
     </p>
     <p v-if="membersError" class="error-box" role="alert">{{ membersError }}</p>

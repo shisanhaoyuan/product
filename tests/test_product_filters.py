@@ -42,6 +42,32 @@ def publish(env):
     return attempt
 
 
+def test_publication_scope_filters_match_list_export_and_batch_selection(publishing):
+    """没有平台确认发布的记录归为未上架；多选和批量选品采用相同口径。"""
+    c, catalog, _, _, batch, base, remote = publishing
+    sid = str(batch['preview']['store']['id'])
+    assert ids(c, listed_store='unlisted') == {'W1', 'W2'}
+    assert ids(c, listed_store='published') == set()
+    doc = ready(publishing)
+    attempt = send(publishing, doc)
+    assert ids(c, listed_store='unlisted') == {'W1', 'W2'}
+    first, other = doc['rows']
+    remote.item_status[other['platform_sku']] = 'DATA_ERROR'
+    assert c.post(base + f"/attempts/{attempt['id']}/refresh").status_code == 200
+    assert ids(c, listed_store='published') == {first['source_sku']}
+    assert ids(c, listed_store='unlisted') == {other['source_sku']}
+    multi = json.dumps({'listed_store': [sid, 'unlisted']})
+    assert ids(c, multi=multi) == {'W1', 'W2'}
+    csv = c.get('/api/export.csv', params={'listed_store': 'unlisted'})
+    assert csv.status_code == 200
+    assert other['source_sku'] in csv.text and first['source_sku'] not in csv.text
+    query = PlanInput.model_validate(plan(c) | {'filters': {'listed_store': 'unlisted'}})
+    with catalog.connect() as db:
+        assert {r['sku'] for r in selected_rows(catalog, db, query)} == {other['source_sku']}
+    assert c.get('/api/products', params={'listed_store': 'invalid'}).status_code == 422
+
+
+# 云仓价格筛选应与店铺、搜索、导出及选择使用相同结果。
 def test_giga_price_filters_combine_store_search_export_and_selection(publishing):
     c,catalog,_,_,b,_,_=publishing
     publish(publishing)

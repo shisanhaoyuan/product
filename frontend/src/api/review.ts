@@ -1,5 +1,34 @@
 import { request } from './client';
 import type { Attempt, ListingResult } from './publishing';
+import { useAuth } from '../composables/useAuth';
+
+// 按登录会话和完整筛选条件复用分页结果，返回副本以隔离详情编辑。
+const pages = new Map<string, { at: number; value: ReviewPage }>();
+let cacheSession = '';
+let cacheRevision = 0;
+const cacheTtl = 60_000;
+
+/** 刷新或提交操作后使全部筛选页失效，避免回到旧页继续显示旧状态。 */
+function invalidate() { pages.clear(); cacheRevision++; }
+
+/** 一分钟内重复进入或切换页面优先读缓存，显式刷新始终访问服务端。 */
+async function list(params: URLSearchParams, signal?: AbortSignal, force = false) {
+  const { auth } = useAuth();
+  const session = `${auth.enabled}:${auth.user?.id ?? 'local'}:${auth.csrf}`;
+  if (session !== cacheSession) { invalidate(); cacheSession = session; }
+  const revision = cacheRevision;
+  const key = params.toString();
+  const cached = pages.get(key);
+  signal?.throwIfAborted();
+  if (!force && cached && Date.now() - cached.at < cacheTtl) return structuredClone(cached.value);
+  const result = await request<ReviewPage>(`/api/walmart-review?${params}`, { signal });
+  // 已取消或已切换账号的旧请求不得回填缓存。
+  if (!signal?.aborted && cacheSession === session && cacheRevision === revision) {
+    if (pages.size >= 40) pages.delete(pages.keys().next().value!);
+    pages.set(key, { at: Date.now(), value: structuredClone(result) });
+  }
+  return result;
+}
 export interface ReviewRow {
   attempt_id: string;
   batch_id: string;
@@ -41,8 +70,8 @@ export interface ReviewPage {
   stores: { id: number; name: string }[];
 }
 export const reviewApi = {
-  list: (params: URLSearchParams, signal?: AbortSignal) =>
-    request<ReviewPage>(`/api/walmart-review?${params}`, { signal }),
+  list,
+  invalidate,
   refresh: (aid: string) =>
     request<Attempt>(`/api/walmart-review/attempts/${encodeURIComponent(aid)}/refresh`, {
       method: 'POST',
