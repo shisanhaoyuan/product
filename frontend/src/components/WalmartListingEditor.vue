@@ -39,6 +39,7 @@ import ProductImage from './ProductImage.vue';
 import ListingProductDetails from './ListingProductDetails.vue';
 import ListingCardSource from './ListingCardSource.vue';
 import { listingCardSource } from '../utils/listingCardSource';
+import { listingVariantPrices, priceOnlyGroup } from '../utils/listingVariantPrices';
 import { assertTargetStockPreserved } from '../utils/listingStock';
 import ProductStoreHistory from './ProductStoreHistory.vue';
 import ListingImagePicker from './ListingImagePicker.vue';
@@ -500,11 +501,15 @@ const source = computed(() =>
 );
 // 定位本 SKU 所在的变体组。
 const variantGroup = computed(() => doc.value?.variant_groups?.find(/* 按父商品定位本行所属变体组。 */ (g) => g.listing_id === current.value?.listing_id));
+// 价格展示独立于分组是否生成及属性是否勾选；未生成分组时也展示当前商品的所有 SKU。
+const displayedVariantGroup = computed(() => variantGroup.value || priceOnlyGroup(doc.value?.rows || [], current.value?.listing_id || ''));
+const variantPrices = computed(() => doc.value ? listingVariantPrices(doc.value) : {});
 // 问题侧栏与完整表单共用组级编辑和逐行版本保存逻辑。
 const groupEditorProps = computed(() => ({
   rows: doc.value!.rows, activeSku: activeSku.value, specs: specs.value, asins: asins.value,
   labels: doc.value!.labels, disabled: busy.value || generating.value || allocatingCodes.value || !canEdit.value,
   editableSkus: eligible.value.map(row => row.platform_sku),
+  prices: variantPrices.value,
 }));
 const groupEvents = { refresh: refreshVariantFields, select: (sku: string) => { activeSku.value = sku; },
   axes: setVariantAxes, primary: setPrimaryVariant, value: setVariantValue };
@@ -1968,7 +1973,7 @@ onBeforeUnmount(() => {
                 >
               </div>
             </div>
-            <ListingVariantGroup v-if="variantGroup" v-bind="groupEditorProps" :group="variantGroup" v-on="groupEvents" />
+            <ListingVariantGroup v-bind="groupEditorProps" :group="displayedVariantGroup" :prices-only="!variantGroup" v-on="groupEvents" />
             <div class="listing-field" data-listing-path="fulfillment_center_id">
               <label class="listing-field-label"
                 ><span><i class="listing-required">*</i>沃尔玛发货仓</span

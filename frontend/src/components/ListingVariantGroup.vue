@@ -4,6 +4,7 @@ import type { ListingVariantGroup, ListingRow, ListingSpec } from '../api/publis
 import ListingSchemaField from './ListingSchemaField.vue';
 import { variantEditorColumns } from '../utils/listingVariants';
 import { listingIdentityLabel } from '../utils/listingIdentity';
+import type { VariantPriceDisplay } from '../utils/listingVariantPrices';
 const props = defineProps<{
   group: ListingVariantGroup;
   rows: ListingRow[];
@@ -14,6 +15,8 @@ const props = defineProps<{
   disabled: boolean;
   selectable?: boolean;
   editableSkus: string[];
+  prices?: Record<string, VariantPriceDisplay>;
+  pricesOnly?: boolean;
 }>();
 const emit = defineEmits<{
   select: [sku: string];
@@ -35,7 +38,7 @@ const members = computed(() =>
     values: props.rows.find((r) => r.platform_sku === m.platform_sku)?.visible || m.values,
   })),
 );
-const columns = computed(() => variantEditorColumns(axes.value));
+const columns = computed(() => props.pricesOnly ? [] : variantEditorColumns(axes.value));
 function fieldSchema(sku: string, key: string) {
   const row = props.rows.find((r) => r.platform_sku === sku);
   return row ? props.specs[row.product_type]?.sections.visible?.properties?.[key] : undefined;
@@ -67,92 +70,97 @@ function display(value: unknown) {
 </script>
 <template>
   <section class="variant-group" data-listing-path="visible.variantGroupId">
-    <header>
-      <div>
-        <h3>多变体上架 · {{ group.members.length }} 个规格</h3>
-        <p>同一来源商品、同一店铺共享一个变体组，各规格保留独立编码、价格和库存。</p>
+    <template v-if="!pricesOnly">
+      <header>
+        <div>
+          <h3>多变体上架 · {{ group.members.length }} 个规格</h3>
+          <p>同一来源商品、同一店铺共享一个变体组，各规格保留独立编码、价格和库存。</p>
+        </div>
+        <span class="group-badge">{{
+          group.locked ? '沿用已提交分组' : manual ? '人工复验中' : '自动分组'
+        }}</span>
+      </header>
+      <small class="group-id">组编号：{{ group.group_id }}</small>
+      <div class="skill-mapping">
+        <strong>自动匹配规则</strong>
+        <p>优先同名属性，再匹配可自定义字段；必要时用 ** 合并同一规格的原始属性值。</p>
+        <p>下表固定显示各 SKU 的价格，并显示已选规格属性；属性修改与子商品编辑区同步。</p>
+        <p v-if="manual">
+          已进入人工复验：保存、校验及再次生成保留人工修改；相同规格组合会提示修正。
+        </p>
+        <p v-else-if="!group.locked">
+          首次自动匹配后可更换差异属性和参数，人工编辑后系统不再自动替换。
+        </p>
+        <details v-if="group.rule_mappings?.length">
+          <summary>查看属性对应依据（{{ group.rule_mappings.length }} 项）</summary>
+          <div v-for="(rule, index) in group.rule_mappings" :key="index" class="mapping-row">
+            <strong>{{ rule.source }} → {{ labels[rule.target] || rule.target }}</strong>
+            <span>{{ rule.reason }}</span>
+            <small v-if="rule.source_values[activeSku]"
+              >当前规格原值：{{ rule.source_values[activeSku] }}</small
+            >
+          </div>
+        </details>
       </div>
-      <span class="group-badge">{{
-        group.locked ? '沿用已提交分组' : manual ? '人工复验中' : '自动分组'
-      }}</span>
-    </header>
-    <small class="group-id">组编号：{{ group.group_id }}</small>
-    <div class="skill-mapping">
-      <strong>自动匹配规则</strong>
-      <p>优先同名属性，再匹配可自定义字段；必要时用 ** 合并同一规格的原始属性值。</p>
-      <p>下表仅显示已选的规格区分属性，与子商品编辑区共享数据；在任一处修改都会同步。</p>
-      <p v-if="manual">
-        已进入人工复验：保存、校验及再次生成保留人工修改；相同规格组合会提示修正。
-      </p>
-      <p v-else-if="!group.locked">
-        首次自动匹配后可更换差异属性和参数，人工编辑后系统不再自动替换。
-      </p>
-      <details v-if="group.rule_mappings?.length">
-        <summary>查看属性对应依据（{{ group.rule_mappings.length }} 项）</summary>
-        <div v-for="(rule, index) in group.rule_mappings" :key="index" class="mapping-row">
-          <strong>{{ rule.source }} → {{ labels[rule.target] || rule.target }}</strong>
-          <span>{{ rule.reason }}</span>
-          <small v-if="rule.source_values[activeSku]"
-            >当前规格原值：{{ rule.source_values[activeSku] }}</small
+      <div class="group-errors" v-if="group.errors.length">
+        <p v-for="(issue, index) in group.errors" :key="index">{{ issue.message }}</p>
+      </div>
+      <div data-listing-path="visible.variantAttributeNames">
+        <strong>用哪些属性区分规格</strong>
+        <button type="button" class="refresh-fields" :disabled="disabled" @click="emit('refresh')">
+          刷新类目属性
+        </button>
+        <p v-if="!group.allowed_axes.length" class="field-notice">
+          {{
+            group.spec_ready === false
+              ? '类目规格尚未加载或已过期，请刷新后选择。'
+              : '该类目没有可选的变体属性，请刷新字段或核对商品类型。'
+          }}
+        </p>
+        <div class="axis-options">
+          <label v-for="key in group.allowed_axes" :key="key"
+            ><input
+              type="checkbox"
+              :checked="axes.includes(key)"
+              :disabled="disabled || group.locked"
+              @change="toggle(key)"
+            />{{ labels[key] || key }}<small>{{ key }}</small></label
           >
         </div>
-      </details>
-    </div>
-    <div class="group-errors" v-if="group.errors.length">
-      <p v-for="(issue, index) in group.errors" :key="index">{{ issue.message }}</p>
-    </div>
-    <div data-listing-path="visible.variantAttributeNames">
-      <strong>用哪些属性区分规格</strong>
-      <button type="button" class="refresh-fields" :disabled="disabled" @click="emit('refresh')">
-        刷新类目属性
-      </button>
-      <p v-if="!group.allowed_axes.length" class="field-notice">
-        {{
-          group.spec_ready === false
-            ? '类目规格尚未加载或已过期，请刷新后选择。'
-            : '该类目没有可选的变体属性，请刷新字段或核对商品类型。'
-        }}
-      </p>
-      <div class="axis-options">
-        <label v-for="key in group.allowed_axes" :key="key"
-          ><input
-            type="checkbox"
-            :checked="axes.includes(key)"
-            :disabled="disabled || group.locked"
-            @change="toggle(key)"
-          />{{ labels[key] || key }}<small>{{ key }}</small></label
+        <small
+          >仅显示该类目允许的变体属性。修改后保存并重新校验；首次提交须选中整组，失败后可重试失败项。</small
         >
       </div>
-      <small
-        >仅显示该类目允许的变体属性。修改后保存并重新校验；首次提交须选中整组，失败后可重试失败项。</small
+      <label class="primary-picker" data-listing-path="visible.isPrimaryVariant"
+        >主变体<select
+          :value="primary"
+          :disabled="disabled || group.locked"
+          @change="emit('primary', ($event.target as HTMLSelectElement).value)"
+        >
+          <option v-for="member in members" :key="member.platform_sku" :value="member.platform_sku">
+            {{ listingIdentityLabel(member.platform_sku, asins)
+            }}<template v-if="asins[member.platform_sku]"> · {{ member.platform_sku }}</template>
+          </option>
+        </select></label
       >
-    </div>
-    <label class="primary-picker" data-listing-path="visible.isPrimaryVariant"
-      >主变体<select
-        :value="primary"
-        :disabled="disabled || group.locked"
-        @change="emit('primary', ($event.target as HTMLSelectElement).value)"
-      >
-        <option v-for="member in members" :key="member.platform_sku" :value="member.platform_sku">
-          {{ listingIdentityLabel(member.platform_sku, asins)
-          }}<template v-if="asins[member.platform_sku]"> · {{ member.platform_sku }}</template>
-        </option>
-      </select></label
-    >
+    </template>
     <div class="table-heading">
       <strong>规格参数 · 同页编辑全部子 SKU</strong
-      ><small>只显示当前商品用于区分规格的属性；普通属性在子商品编辑区填写。表格可左右滚动。</small>
+      ><small>所有 SKU 始终显示价格，无需选择变体属性。倍率价为计算结果，当前上架价随草稿修改同步；表格可左右滚动。</small>
     </div>
     <div class="variant-table-wrap">
       <table>
         <thead>
           <tr>
             <th>ASIN / 店铺 SKU</th>
+            <th>{{ prices?.[activeSku]?.sourceHeading || '亚马逊价格' }}<small v-if="prices?.[activeSku]?.sourceHeading === '亚马逊价格'">优先划线原价，无原价用普通售价</small></th>
+            <th>倍率计算价</th>
+            <th>当前上架价<small>实际提交使用此价格</small></th>
             <th v-for="key in columns" :key="key">
               {{ labels[key] || key }}<small>{{ key }}</small
               ><span v-if="axes.includes(key)" class="axis-badge">分组</span>
             </th>
-            <th>角色</th>
+            <th v-if="!pricesOnly">角色</th>
           </tr>
         </thead>
         <tbody>
@@ -170,6 +178,17 @@ function display(value: unknown) {
                 {{ listingIdentityLabel(member.platform_sku, asins) }}</button
               ><span v-else>{{ listingIdentityLabel(member.platform_sku, asins) }}{{ member.in_batch ? '' : '（历史成员）' }}</span
               ><small v-if="asins[member.platform_sku]">{{ member.platform_sku }}</small>
+            </td>
+            <td class="price-cell">
+              <strong>{{ prices?.[member.platform_sku]?.sourcePrice || '未采集' }}</strong>
+              <small>{{ prices?.[member.platform_sku]?.sourceLabel || '暂无来源价格' }}</small>
+            </td>
+            <td class="price-cell">
+              <strong>{{ prices?.[member.platform_sku]?.calculatedPrice || '—' }}</strong>
+              <small>倍率 ×{{ prices?.[member.platform_sku]?.multiplier || '—' }}</small>
+            </td>
+            <td class="price-cell listing-price">
+              <strong>{{ prices?.[member.platform_sku]?.listingPrice || '—' }}</strong>
             </td>
             <td
               v-for="key in columns"
@@ -195,7 +214,7 @@ function display(value: unknown) {
               >
               <small v-else-if="!fieldSchema(member.platform_sku, key)">请刷新类目属性后编辑</small>
             </td>
-            <td>{{ member.platform_sku === primary ? '主变体' : '子变体' }}</td>
+            <td v-if="!pricesOnly">{{ member.platform_sku === primary ? '主变体' : '子变体' }}</td>
           </tr>
         </tbody>
       </table>
@@ -352,6 +371,19 @@ th small {
 .variant-edit-cell {
   min-width: 220px;
   vertical-align: top;
+}
+.price-cell {
+  min-width: 140px;
+  vertical-align: top;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.price-cell small {
+  color: #617889;
+  font-size: 12px;
+}
+.listing-price strong {
+  color: #176546;
 }
 .variant-edit-cell :deep(.listing-field) {
   display: block;
