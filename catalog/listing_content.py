@@ -8,6 +8,7 @@ import re
 import unicodedata
 from functools import lru_cache
 from html.parser import HTMLParser
+from .listing_copy_safety import copy_text, unsafe_copy, compact_specifications
 
 DEFAULT_IMAGE_COUNT = 8
 HEADINGS = r'Features?|Key Features|Product Information|Specifications?|Product Description'
@@ -165,7 +166,9 @@ def copy_policy(visible):
     features, seen = [], set()
     for feature in original if isinstance(original, list) else []:
         parts = []
-        for part in sentences(feature):
+        for part in sentences(copy_text(feature)):
+            if unsafe_copy(part):
+                continue
             alternatives = fingerprints(part)
             if not seen.intersection(alternatives):
                 seen.update(alternatives)
@@ -198,7 +201,7 @@ PARAMETER_LABELS = {
 
 
 def description_sections(value):
-    raw = re.sub(r'(?im)^\s*#{1,6}\s*', '', text(value))
+    raw = re.sub(r'(?im)^\s*#{1,6}\s*', '', copy_text(value))
     raw = re.sub(r'\*\*([^*]+)\*\*', r'\1', raw)
     raw = re.sub(r'(?i)(?<!\w)('+HEADINGS+r')\s*:', r'\n\1:\n', raw)
     lines = [strip_numbering(line) for line in raw.splitlines()]
@@ -235,10 +238,12 @@ def description_sections(value):
 def render_sections(sections, seen):
     output = []
     for title, values in sections.items():
+        if title == 'Product Information':
+            values = compact_specifications(values)
         kept = []
         for part in values:
             alternatives = fingerprints(part)
-            if not alternatives or FORBIDDEN.search(part) or seen.intersection(alternatives):
+            if not alternatives or unsafe_copy(part) or FORBIDDEN.search(part) or seen.intersection(alternatives):
                 continue
             seen.update(alternatives)
             kept.append(part)
@@ -256,7 +261,7 @@ def description_policy(visible, field, seen):
     if not rendered:
         if description:
             visible[field] = ''
-    elif len(points) == 1 and points[0] == text(description) and '\n' not in description:
+    elif len(points) == 1 and points[0] == description and '\n' not in description:
         return
     else:
         visible[field] = rendered
@@ -292,9 +297,9 @@ def source_specifications(visible, facts):
         if not isinstance(value, (str, int, float)) or isinstance(value, bool) or not str(value).strip():
             continue
         point = f'{label}: {value}'
-        if not FORBIDDEN.search(point):
+        if not FORBIDDEN.search(point) and not unsafe_copy(point):
             specifications[key(label)] = point
-    sections['Product Information'] = unkeyed + list(specifications.values())
+    sections['Product Information'] = compact_specifications(list(specifications.values()))
     # Replace source brands after rebuilding, not before: the snapshot is immutable.
     from .listing_templates import replace_brand
     brands = facts.get('source_brands', []) + [facts.get('source_brand', '')]

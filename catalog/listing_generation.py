@@ -288,7 +288,8 @@ def source_copy(key, schema, facts, brand):
     old_brand = facts.get('source_brand', '')
     # 拆分并清理来源文案后按顺序去重，再供目标规格作候选。
     def clean(value):
-        value = plain(value)
+        from .listing_copy_safety import copy_text
+        value = copy_text(value)
         if old_brand and brand:
             # 将来源复制文案中的旧品牌替换为目标品牌原文。
             value = re.sub(r'(?<!\w)'+re.escape(old_brand)+r'(?!\w)',lambda _:brand,value,flags=re.I)
@@ -307,8 +308,9 @@ def source_copy(key, schema, facts, brand):
             parts = []  # Features already have their own field; never duplicate them here.
             attrs = facts.get('content.attributes') or facts.get('detail.attributes') or {}
             if isinstance(attrs,dict):
-                specifications = list(dict.fromkeys(clean(f'{k}: {v}') for k,v in attrs.items()
-                    if isinstance(v,(str,int,float)) and not empty(v)))
+                from .listing_copy_safety import compact_specifications
+                specifications = compact_specifications([clean(f'{k}: {v}') for k,v in attrs.items()
+                    if isinstance(v,(str,int,float)) and not empty(v)])
                 specifications = [v for v in specifications if v]
                 if specifications:
                     parts.append('Product Information:\n'+'\n'.join(specifications))
