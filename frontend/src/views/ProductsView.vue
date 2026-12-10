@@ -619,9 +619,6 @@ onBeforeUnmount(() => {
           @paste="pasteSearch"
         />
       </div>
-      <button type="submit" class="btn primary" :disabled="loading" aria-label="查询商品">
-        <AppIcon name="Search" />{{ loading ? '查询中…' : '查询' }}
-      </button>
       <FilterSelect
         label="筛选库存"
         title="按已记录的可售库存筛选；未返回库存不计入有库存或无库存"
@@ -745,16 +742,21 @@ onBeforeUnmount(() => {
         :options="sortOptions"
         @update:model-value="changeFilter('sort', $event)"
       />
-      <button
-        class="btn ghost small"
-        id="reset"
-        type="button"
-        title="重置筛选"
-        aria-label="重置筛选"
-        @click="router.push(libraryPath)"
-      >
-        <AppIcon name="RotateCcw" />
-      </button>
+      <div class="filter-query-actions">
+        <button type="submit" class="btn primary" :disabled="loading" aria-label="查询商品">
+          <AppIcon name="Search" />{{ loading ? '查询中…' : '查询' }}
+        </button>
+        <button
+          class="btn ghost small"
+          id="reset"
+          type="button"
+          title="重置筛选"
+          aria-label="重置筛选"
+          @click="router.push(libraryPath)"
+        >
+          <AppIcon name="RotateCcw" />
+        </button>
+      </div>
       <ProductRangeFilter
         :values="rangeValues"
         :currency="['GigaB2B_CA','Amazon_CA'].includes(source) ? 'CAD' : 'USD'"
@@ -1055,6 +1057,12 @@ onBeforeUnmount(() => {
   </div>
 </template>
 <style scoped>
+.filter-query-actions {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-shrink: 0;
+}
 .product-pagination-dock {
   display: flex;
   align-items: center;
