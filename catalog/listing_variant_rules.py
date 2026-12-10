@@ -26,7 +26,9 @@ SIGNALS = {
 # Identity, commerce and prose are not variant dimensions.
 EXCLUDED = {'sku', 'asin', 'ean', 'upc', 'gtin', 'brand', 'seller', 'sellername',
             'price', 'stock', 'quantity', 'inventory', 'description', 'title',
-            'productname', 'manufacturer', 'modelnumber', 'partnumber', 'mpn', 'url', 'sourceurl'}
+            'productname', 'manufacturer', 'modelnumber', 'partnumber', 'mpn', 'url', 'sourceurl',
+            'category', 'categories', 'categorypath', 'breadcrumb', 'breadcrumbs', 'bestsellersrank',
+            'customerreviews', 'customerrating', 'unspsccode', 'datefirstavailable'}
 
 
 def name(value):
@@ -228,6 +230,10 @@ def mapped_source(rows, content, allowed, props):
                 continue
             if not key or not text or key in EXCLUDED or re.search(r'sku|asin|ean|upc|gtin|identifier|url|price|inventory|stock|brand|seller', key):
                 continue
+            # 常规详情不能因数值不同就被当成变体轴，例如排名、安装说明或抽屉数量。
+            exact = any(name(a) == key or name(props[a].get('title', '')) == key for a in allowed)
+            if not exact and key not in DESCRIPTIVE_FIELDS | COUNT_NAMES:
+                continue
             if key in columns and columns[key]['value'] != text:
                 columns[key] = dict(label=label, value=None)
             else:
@@ -289,7 +295,11 @@ def mapped_source(rows, content, allowed, props):
             assign(source, ranking[0]['target'], 'user_authorized_custom_fallback', ranking)
         else:
             overflow.append(source)
+    distinct_colors = 'color' in targets and len({value_key(v) for v in targets['color'].values()}) == len(rows)
     for source in overflow:
+        # 已有真实颜色且可独立区分整组时，无需再往颜色拼接重量等非颜色事实。
+        if source in {'weight', 'itemweight'} and distinct_colors:
+            continue
         candidates = sorted((k for k in targets if custom_field(k, props[k]) and not (k == 'size' and measured)), key=lambda k: (name(k) != 'color', k))
         for target in candidates:
             combined = {}

@@ -62,12 +62,16 @@ globalThis.jiwuProductDetails = function () {
   const selectors = ['#productTitle', '#feature-bullets', '#featurebullets_feature_div', '#productDescription', '#productOverview_feature_div',
     '#productDetails_techSpec_section_1', '#productDetails_techSpec_section_2', '#productDetails_detailBullets_sections1',
     '#productDetails_db_sections', '#technicalSpecifications_section_1', '#technicalSpecifications_section_2',
-    '#detailBullets_feature_div', '#productFactsDesktopExpander', '#wayfinding-breadcrumbs_feature_div', '#availability'];
+    '#detailBullets_feature_div', '#productFactsDesktopExpander', '#productDetails_expanderSectionTables',
+    '#wayfinding-breadcrumbs_feature_div', '#availability'];
   const nodes = [...new Set(selectors.flatMap(selector => [...document.querySelectorAll(selector)]))];
   for (const node of nodes) if (!nodes.some(other => other !== node && other.contains(node))) root.append(node.cloneNode(true));
   for (const node of root.querySelectorAll('script,style,input,form,iframe,button')) node.remove();
   for (const node of root.querySelectorAll('*')) {
     for (const attr of [...node.attributes]) if (!['id', 'class'].includes(attr.name)) node.removeAttribute(attr.name);
+    // 规格折叠仅影响显示；只展开副本中的详情，不改变报价可见性或点击页面。
+    if (node.closest('#productDetails_expanderSectionTables, #productFactsDesktopExpander'))
+      node.classList.remove('aok-hidden');
   }
   const attributes = {};
   for (const control of document.querySelectorAll('[id^="variation_"]')) {

@@ -12,6 +12,8 @@ export function listingCardSource(row: ListingRow, item: SourceItem | undefined,
   const sourceCurrency = variant?.currency || (item?.source?.endsWith('_CA') ? 'CAD' : 'USD');
   const original = reviewedPrice ?? (amazon ? variant?.original : variant?.unit_price);
   const sourcePrice = original ?? variant?.source_price;
+  const shipping = variant?.shipping_fee;
+  const shippingKnown = shipping != null && String(shipping).trim() !== '' && Number.isFinite(Number(shipping)) && Number(shipping) >= 0;
   const asin = variant?.asin?.trim().toUpperCase() || '';
   let url = safeUrl(variant?.content?.source_url);
   if (amazon) {
@@ -25,6 +27,8 @@ export function listingCardSource(row: ListingRow, item: SourceItem | undefined,
     asin,
     sourceLabel: reviewedPrice != null ? '核对原价' : original != null ? '来源原价' : '来源售价',
     sourcePrice: sourcePrice != null ? money(sourcePrice, sourceCurrency) : '未采集',
+    shippingPrice: shippingKnown ? money(shipping, sourceCurrency) : '须人工核实',
+    shippingKnown,
     listingPrice: money(typeof row.orderable.price === 'number' || typeof row.orderable.price === 'string' ? row.orderable.price : null, currency),
     title: plain(variant?.content?.copy?.title || item?.title || '来源商品'),
     image: variant?.content?.images?.[0] || '',

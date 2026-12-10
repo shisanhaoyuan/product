@@ -154,6 +154,7 @@ function display(value: unknown) {
           <tr>
             <th>ASIN / 店铺 SKU</th>
             <th>{{ prices?.[activeSku]?.sourceHeading || '亚马逊价格' }}<small v-if="prices?.[activeSku]?.sourceHeading === '亚马逊价格'">优先划线原价，无原价用普通售价</small></th>
+            <th>来源运费<small>未取得明确金额须人工核实</small></th>
             <th>倍率计算价</th>
             <th>当前上架价<small>实际提交使用此价格</small></th>
             <th v-for="key in columns" :key="key">
@@ -182,6 +183,9 @@ function display(value: unknown) {
             <td class="price-cell">
               <strong>{{ prices?.[member.platform_sku]?.sourcePrice || '未采集' }}</strong>
               <small>{{ prices?.[member.platform_sku]?.sourceLabel || '暂无来源价格' }}</small>
+            </td>
+            <td class="price-cell">
+              <strong :class="{ 'shipping-unknown': !prices?.[member.platform_sku]?.shippingKnown }">{{ prices?.[member.platform_sku]?.shippingPrice || '须人工核实' }}</strong>
             </td>
             <td class="price-cell">
               <strong>{{ prices?.[member.platform_sku]?.calculatedPrice || '—' }}</strong>
@@ -385,6 +389,7 @@ th small {
 .listing-price strong {
   color: #176546;
 }
+.shipping-unknown { color: #986024; font-size: 13px; }
 .variant-edit-cell :deep(.listing-field) {
   display: block;
   margin: 0;

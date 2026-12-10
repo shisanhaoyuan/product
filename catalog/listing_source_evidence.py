@@ -27,6 +27,17 @@ def amazon_details(html,asin):
     if identity.asins!={asin}:
         raise ListingAIError('补采页面 ASIN 与当前子商品不一致')
     root=Document(html).root
+    # 新版详情表已在 DOM 中，折叠不代表无资料。只解除明确规格区域的隐藏标记，报价仍使用原始可见性规则。
+    def expose_details(node, inside=False):
+        inside = inside or node.attrs.get('id') in {'productDetails_expanderSectionTables', 'productFactsDesktopExpander'}
+        if inside:
+            for key in ('hidden', 'style', 'aria-hidden'):
+                node.attrs.pop(key, None)
+            node.attrs['class'] = ' '.join(c for c in node.attrs.get('class', '').split() if c != 'aok-hidden')
+        for part in node.parts:
+            if hasattr(part, 'attrs'):
+                expose_details(part, inside)
+    expose_details(root)
     title=root.ids('productTitle')
     features=[n.text() for section in root.ids('feature-bullets','featurebullets_feature_div') for n in section.nodes()
               if n.tag=='li' and n.text()]
@@ -34,7 +45,8 @@ def amazon_details(html,asin):
     attrs={}
     for section in root.ids('productOverview_feature_div','productDetails_techSpec_section_1','productDetails_detailBullets_sections1',
                             'productDetails_techSpec_section_2','productDetails_db_sections',
-                            'technicalSpecifications_section_1','technicalSpecifications_section_2'):
+                            'technicalSpecifications_section_1','technicalSpecifications_section_2',
+                            'productDetails_expanderSectionTables','productFactsDesktopExpander'):
         for tr in (n for n in section.nodes() if n.tag=='tr'):
             labels=[n.text() for n in tr.nodes() if n.tag=='th']
             values=[n.text() for n in tr.nodes() if n.tag=='td']
@@ -53,7 +65,8 @@ def amazon_details(html,asin):
             if isinstance(selected,dict):
                 for key,value in selected.items():
                     if isinstance(value,str) and len(key)<=160 and len(value)<=500:
-                        attrs[key]=value
+                        # 选中的变体属性高于详情表的默认值，统一别名后避免 Color 与 color_name 冲突。
+                        attrs=live_attributes(attrs, {key:value})
         except ValueError:pass
     return {'content.copy':dict(title=title[0].text() if len(title)==1 else '',
             features=list(dict.fromkeys(features)),description=description[0].text() if len(description)==1 else ''),

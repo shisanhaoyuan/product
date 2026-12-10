@@ -441,6 +441,10 @@ def mapped_value(key, schema, facts):
                   'assembledProductHeight':'assembledHeight', 'assembledProductDepth':'assembledWidth',
                   'assembledProductWeight':'assembledWeight'}
     if key in dimensions:
+        from .listing_source_attributes import physical_measurement
+        measured = physical_measurement(attrs, key, schema.get('properties', {}).get('unit', {}).get('enum', []))
+        if measured is not None and candidate_value(schema, measured) is not None:
+            return measured, ['content.attributes' if 'content.attributes' in facts else 'detail.attributes']
         field = dimensions[key]; weight = field.endswith('Weight')
         unit_key = 'detail.assembledWeightUnit' if weight else 'detail.assembledLengthUnit'
         units = schema.get('properties', {}).get('unit', {}).get('enum', [])

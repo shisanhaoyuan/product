@@ -324,6 +324,8 @@ def public_document(db, bid):
                 requirements[entry['platform_sku']]={section:sorted(required_keys(shape,entry.get(section,{})))
                     for section,shape in cached['sections'].items() if section in ('visible','orderable')}
     basis = json.loads(row['basis_json'])
+    from .amazon_pricing import display_shipping
+    display_shipping(db, basis)
     # Older documents lack this hint. Resolve only their own source listing;
     # the browser still checks against the current store's actual taxonomy.
     store_history=histories(db,[i['listing_id'] for i in basis['items']])

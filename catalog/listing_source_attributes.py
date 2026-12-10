@@ -5,7 +5,8 @@ import re
 
 # 商品实物尺寸的来源标签；包装和发货尺寸不能作为变体尺寸。
 PRODUCT_DIMENSIONS = {'productdimensions', 'itemdimensions', 'overallproductdimensions',
-                      '商品尺寸', '产品尺寸', 'itemdimensionslxwxh', 'productdimensionslxwxh'}
+                      '商品尺寸', '产品尺寸', 'itemdimensionslxwxh', 'productdimensionslxwxh',
+                      'itemdimensionsdxwxh', 'productdimensionsdxwxh'}
 
 _LENGTH_UNITS = {
     'cm': ('cm', 'centimetre', 'centimeter', 'centimetres', 'centimeters', '厘米'),
@@ -17,6 +18,60 @@ _LENGTH_UNITS = {
 _UNIT = {alias: unit for unit, aliases in _LENGTH_UNITS.items() for alias in aliases}
 _UNIT_PATTERN = '|'.join(re.escape(u) for u in sorted(_UNIT, key=len, reverse=True))
 _MEASURE = re.compile(rf'(\d+(?:\.\d+)?)\s*([dlwh])?\s*({_UNIT_PATTERN})?\s*([dlwh])?', re.I)
+
+
+def physical_measurement(attrs, key, units):
+    """从同一子商品的明确单位和轴标签提取组装尺寸；冲突、包装尺寸和无单位数字不猜测。"""
+    from .listing_variant_rules import name, text_value
+    from .listing_generation import converted
+    axes = {'assembledProductLength': 'l', 'assembledProductDepth': 'l',
+            'assembledProductWidth': 'w', 'assembledProductHeight': 'h', 'assembledProductWeight': 'weight'}
+    axis = axes.get(key)
+    if not axis or not isinstance(attrs, dict):
+        return None
+    candidates = []
+    direct = {'itemlength': 'l', 'itemdepth': 'l', 'itemwidth': 'w', 'itemheight': 'h',
+              'productlength': 'l', 'productdepth': 'l', 'productwidth': 'w', 'productheight': 'h',
+              'itemweight': 'weight', 'productweight': 'weight'}
+    for label, raw in attrs.items():
+        label = name(label)
+        text = text_value(raw)
+        if not text:
+            continue
+        if direct.get(label) == axis:
+            if axis == 'weight':
+                match = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(pounds?|lbs?|kilograms?|kg|grams?|g)', text, re.I)
+                if match:
+                    unit = match[2].lower()
+                    unit = 'lb' if unit.startswith(('pound', 'lb')) else 'kg' if unit.startswith(('kilo', 'kg')) else 'g'
+                    candidates.append((match[1], unit))
+            else:
+                match = _MEASURE.fullmatch(text)
+                if match and match[3]:
+                    candidates.append((match[1], _UNIT[match[3].lower()]))
+        if label not in PRODUCT_DIMENSIONS or axis == 'weight':
+            continue
+        parts = re.split(r'\s*[x×✕]\s*', text.casefold())
+        matches = [_MEASURE.fullmatch(part) for part in parts]
+        if len(parts) != 3 or not all(matches):
+            continue
+        explicit_units = {_UNIT[m[3]] for m in matches if m[3]}
+        if len(explicit_units) != 1:
+            continue
+        unit = next(iter(explicit_units))
+        labels = [(m[2] or m[4] or '').replace('d', 'l') for m in matches]
+        if not any(labels) and label.endswith(('lxwxh', 'dxwxh')):
+            labels = ['l', 'w', 'h']
+        # 没有 L/W/H 标注的三元组不假设顺序；同页通常有带轴的另一行或单独长宽字段。
+        if set(labels) != {'l', 'w', 'h'}:
+            continue
+        candidates.append((matches[labels.index(axis)][1], unit))
+    for unit in units:
+        values = {converted(number, source_unit, unit, axis == 'weight') for number, source_unit in candidates}
+        values.discard(None)
+        if len(values) == 1:
+            return dict(measure=next(iter(values)), unit=unit)
+    return None
 
 
 def product_dimension(attrs):

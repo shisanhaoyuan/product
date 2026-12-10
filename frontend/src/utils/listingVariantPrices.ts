@@ -14,6 +14,8 @@ export function listingVariantPrices(doc: ListingDocument) {
     const source = listingCardSource(row, item, currency, review?.original_price);
     return [row.platform_sku, {
       sourcePrice: source.sourcePrice,
+      shippingPrice: source.shippingPrice,
+      shippingKnown: source.shippingKnown,
       sourceLabel: source.sourceLabel,
       sourceHeading: source.amazon ? '亚马逊价格' : '来源价格',
       calculatedPrice: money(review?.price ?? variant?.price, currency),

@@ -23,6 +23,14 @@ function sample() {
 }
 
 describe('listing card source details', () => {
+  it('shows captured shipping including zero and flags missing or invalid amounts', () => {
+    const { row, item } = sample();
+    for (const [fee, expected, known] of [['9.99', 'CAD 9.99', true], ['0.00', 'CAD 0.00', true],
+      [null, '须人工核实', false], ['', '须人工核实', false], ['-1', '须人工核实', false]] as const) {
+      item.variants[1]!.shipping_fee = fee;
+      expect(listingCardSource(row, item, 'CAD')).toMatchObject({ shippingPrice: expected, shippingKnown: known });
+    }
+  });
   it('matches the exact variant and keeps source and listing currencies separate', () => {
     const { row, item } = sample();
     expect(listingCardSource(row, item, 'USD')).toMatchObject({

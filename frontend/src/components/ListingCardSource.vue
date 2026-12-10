@@ -54,6 +54,7 @@ onBeforeUnmount(() => clearTimeout(closeTimer));
     @focusout="!($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node | null) && scheduleClose()">
     <dl class="prices">
       <div><dt>{{ details.sourceLabel }}</dt><dd>{{ details.sourcePrice }}</dd></div>
+      <div><dt>来源运费</dt><dd :class="{ 'shipping-unknown': !details.shippingKnown }">{{ details.shippingPrice }}</dd></div>
       <div><dt>上架价格</dt><dd class="selling-price">{{ details.listingPrice }}</dd></div>
     </dl>
     <a v-if="details.url" ref="anchor" :href="details.url" target="_blank" rel="noopener noreferrer"
@@ -69,6 +70,7 @@ onBeforeUnmount(() => clearTimeout(closeTimer));
         <p v-if="details.asin" class="muted">ASIN {{ details.asin }}</p>
         <dl class="prices">
           <div><dt>{{ details.sourceLabel }}</dt><dd>{{ details.sourcePrice }}</dd></div>
+          <div><dt>来源运费</dt><dd :class="{ 'shipping-unknown': !details.shippingKnown }">{{ details.shippingPrice }}</dd></div>
           <div><dt>上架价格</dt><dd class="selling-price">{{ details.listingPrice }}</dd></div>
         </dl>
         <p v-if="details.seller">卖家 {{ details.seller }}</p>
@@ -87,6 +89,7 @@ onBeforeUnmount(() => clearTimeout(closeTimer));
 .prices > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
 .prices dt { color: #66798a; }
 .prices dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.shipping-unknown { color: #986024; }
 .selling-price { color: #244e70; }
 .source-preview { position: fixed; margin: 0; box-sizing: border-box; width: min(380px, calc(100vw - 24px)); max-height: min(500px, calc(100vh - 24px)); overflow: auto; padding: 18px; border: 1px solid #cbdbe7; border-radius: 12px; color: #263746; background: white; box-shadow: 0 14px 44px #18354b30; font-size: 13px; }
 .source-preview header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
