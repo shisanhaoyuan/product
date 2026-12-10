@@ -392,7 +392,7 @@ function changeFilter(key: string, value: string) {
   delete query.page;
   return router.push({ path: libraryPath.value, query });
 }
-async function submitSearch() {
+async function submitSearch(refresh = false) {
   clearTimeout(searchTimer);
   const value = productSearch(search.value);
   if (value.error) {
@@ -411,7 +411,8 @@ async function submitSearch() {
   delete query.page;
   const destination = { path: libraryPath.value, query };
   if (router.resolve(destination).fullPath === route.fullPath) {
-    if (error.value) await load();
+    // 手动查询即使条件未改变也重新读取，避免按钮看起来没有响应。
+    if (refresh || error.value) await load();
     return;
   }
   await router.push(destination);
@@ -599,7 +600,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
-    <form class="filter-bar" id="filters" @submit.prevent="submitSearch">
+    <form class="filter-bar" id="filters" @submit.prevent="submitSearch(true)">
       <div class="search-wrap">
         <span><AppIcon name="Search" /></span
         ><input
@@ -618,6 +619,9 @@ onBeforeUnmount(() => {
           @paste="pasteSearch"
         />
       </div>
+      <button type="submit" class="btn primary" :disabled="loading" aria-label="查询商品">
+        <AppIcon name="Search" />{{ loading ? '查询中…' : '查询' }}
+      </button>
       <FilterSelect
         label="筛选库存"
         title="按已记录的可售库存筛选；未返回库存不计入有库存或无库存"
