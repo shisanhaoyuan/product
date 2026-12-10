@@ -25,16 +25,16 @@ def queue_sql(postgres):
     # Expand only submitted rows, not unsubmitted documents. JSON keys are data,
     # including SKUs with punctuation: never concatenate them into JSON paths.
     if postgres:
-        expanded = f"CROSS JOIN LATERAL jsonb_array_elements({stored_jsonb('a.rows_json')}) AS entry(value)"
+        expanded = 'CROSS JOIN LATERAL jsonb_array_elements(a.parsed_rows) AS entry(value)'
         # 按 PostgreSQL JSON 文本运算符取审核字段。
         field = lambda name: f"entry.value->>'{name}'"
         title = "entry.value->'visible'->>'productName'"
         image = "entry.value->'visible'->>'mainImageUrl'"
-        brand = f"{stored_jsonb('b.preview_json')}->>'brand'"
-        result = f"{stored_jsonb('a.results_json')}->(entry.value->>'platform_sku')"
+        brand = "a.parsed_brand"
+        result = "a.parsed_results->(entry.value->>'platform_sku')"
         state = "result_json->>'status'"
         published = "result_json->>'published_status'"
-        market = f"CASE WHEN {stored_jsonb('a.payload_json')}->'MPItemFeedHeader'->>'mart'='WALMART_CA' THEN 'CA' ELSE 'US' END"
+        market = "a.parsed_market"
     else:
         expanded = 'JOIN json_each(a.rows_json) AS entry'
         field = lambda name: f"json_extract(entry.value,'$.{name}')"
@@ -45,7 +45,23 @@ def queue_sql(postgres):
         state = "json_extract(result_json,'$.status')"
         published = "json_extract(result_json,'$.published_status')"
         market = "CASE WHEN json_extract(a.payload_json,'$.MPItemFeedHeader.mart')='WALMART_CA' THEN 'CA' ELSE 'US' END"
-    return f'''WITH expanded AS (
+    # PostgreSQL 会内联普通 CTE：把整批 JSON 解析放在物化的提交层，避免每个 SKU 重复解析整批快照。
+    # expanded 同样只求值一次，状态统计中的多次字段引用复用已经提取的单 SKU 结果。
+    if postgres:
+        prefix = f"""WITH parsed_attempts AS MATERIALIZED (
+            SELECT a.id,a.batch_id,a.store_id,a.partner_id,a.state,a.feed_id,a.message,a.created_at,a.updated_at,
+                {stored_jsonb('a.rows_json')} AS parsed_rows,
+                {stored_jsonb('a.results_json')} AS parsed_results,
+                {stored_jsonb('b.preview_json')}->>'brand' AS parsed_brand,
+                CASE WHEN {stored_jsonb('a.payload_json')}->'MPItemFeedHeader'->>'mart'='WALMART_CA'
+                     THEN 'CA' ELSE 'US' END AS parsed_market
+            FROM walmart_listing_attempts a JOIN prelisting_batches b ON b.id=a.batch_id
+        ), expanded AS MATERIALIZED ("""
+        attempts = 'parsed_attempts a'
+    else:
+        prefix = 'WITH expanded AS ('
+        attempts = 'walmart_listing_attempts a JOIN prelisting_batches b ON b.id=a.batch_id'
+    return prefix + f'''
         SELECT a.id AS attempt_id,a.batch_id,a.store_id,a.partner_id,a.state AS attempt_state,
                a.feed_id,a.message AS attempt_message,a.created_at,a.updated_at,s.name AS store_name,
                {market} AS marketplace,
@@ -56,7 +72,7 @@ def queue_sql(postgres):
                t.state AS polling_state,t.next_at,t.last_error,
                CASE WHEN w.partner_id=a.partner_id AND w.marketplace=({market}) AND w.status='verified'
                          AND w.encrypted_credentials<>'' AND s.active=1 THEN 1 ELSE 0 END AS binding_matches
-        FROM walmart_listing_attempts a JOIN prelisting_batches b ON b.id=a.batch_id
+        FROM {attempts}
         JOIN listing_stores s ON s.id=a.store_id {expanded}
         LEFT JOIN listing_result_tasks t ON t.attempt_id=a.id
         LEFT JOIN walmart_accounts w ON w.store_id=a.store_id
