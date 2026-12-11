@@ -472,6 +472,54 @@ def mapped_value(key, schema, facts):
     return None, []
 
 
+# 组装后重量作为商品本体重量的统一依据，重量单位按目标字段明确转换。
+def synchronize_shipping_weight(row, spec, provenance):
+    """Keep Orderable.ShippingWeight numerically equal to Visible.assembledProductWeight."""
+    visible_props = spec.get('visible', {}).get('properties', {})
+    orderable_props = spec.get('orderable', {}).get('properties', {})
+    assembled_shape = visible_props.get('assembledProductWeight')
+    shipping_shape = orderable_props.get('ShippingWeight')
+    assembled = row.get('visible', {}).get('assembledProductWeight')
+    if not assembled_shape or not shipping_shape or not isinstance(assembled, dict):
+        return
+    if candidate_value(assembled_shape, assembled) is None:
+        return
+    measure = assembled.get('measure')
+    source_unit = assembled.get('unit')
+    if measure is None or source_unit is None:
+        return
+
+    target_value = None
+    if shipping_shape.get('type') == 'object':
+        properties = shipping_shape.get('properties', {})
+        unit_options = properties.get('unit', {}).get('enum', [])
+        candidates = [source_unit] if source_unit in unit_options else unit_options
+        for target_unit in candidates:
+            converted_measure = converted(measure, source_unit, target_unit, weight=True)
+            candidate = {'measure': converted_measure, 'unit': target_unit}
+            if converted_measure is not None and candidate_value(shipping_shape, candidate) is not None:
+                target_value = candidate
+                break
+    elif shipping_shape.get('type') == 'number':
+        converted_measure = converted(measure, source_unit, 'lb', weight=True)
+        if converted_measure is not None:
+            step = shipping_shape.get('multipleOf')
+            if step:
+                increment = Decimal(str(step))
+                converted_measure = float((Decimal(str(converted_measure)) / increment).quantize(Decimal('1')) * increment)
+            if candidate_value(shipping_shape, converted_measure) is not None:
+                target_value = converted_measure
+    if target_value is None:
+        return
+    previous = row.get('orderable', {}).get('ShippingWeight')
+    if previous == target_value:
+        return
+    row['orderable']['ShippingWeight'] = target_value
+    provenance['orderable.ShippingWeight'] = dict(kind='user_rule', value=target_value,
+        previous_value=previous, refs=['visible.assembledProductWeight'],
+        reason='用户规则：运输重量与组装后重量保持一致；按沃尔玛运输重量字段单位确定换算')
+
+
 # 除字段值外还维护其来源，后续修复可以据此判断哪些字段允许调整。
 # 逐轮填充当前 SKU 的规格字段，记录采用的来源、估算及遗留问题。
 def fill_row(row, schema, facts, ai, provenance):
@@ -680,6 +728,7 @@ def fill_row(row, schema, facts, ai, provenance):
                 empty(row.get(p['path'].split('.')[0], {}).get(p['path'].split('.')[-1]))]
     from .listing_variants import preserve_manual
     preserve_manual(row,reviewed_original)
+    synchronize_shipping_weight(row, spec, provenance)
     for key in reviewed_original.get('variant_reviewed_fields',[]):
         provenance['visible.'+key]=dict(kind='manual',value=row['visible'].get(key),refs=[],reason='保留人工复验的变体参数')
     # Run after every AI/source-copy step so later prose generation cannot reintroduce a brand.

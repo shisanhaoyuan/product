@@ -68,11 +68,14 @@ def skill_default(key, schema, current, facts):
         value = copy.deepcopy(current or {})
         options = props[unit].get('enum', [])
         selected = value.get(unit)
-        if blank(selected) or selected in ('请选择', 'Each') and selected not in options:
-            value[unit] = next((v for v in ('Each', 'Case') if v in options), None)
+        # Prefer Count for unit-countable products. Existing Each was the old
+        # fallback; upgrade it when the current official schema also offers Count.
+        if (blank(selected) or selected == 'Each' and 'Count' in options
+                or selected in ('请选择', 'Each') and selected not in options):
+            value[unit] = next((v for v in ('Count', 'Each', 'Case') if v in options), None)
         if blank(value.get(measure)):
             value[measure] = 1
-        reason += '；净内容优先 Each、缺少时选实际 Case，保留已有数量和其他有效单位，不换算'
+        reason += '；净含量单位优先 Count，其次 Each，规格没有这两项时使用 Case；保留已有数量，不换算'
     elif not blank(current):
         return None, ''
     elif token == 'agegroup':

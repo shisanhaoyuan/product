@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from catalog.listing_ai_client import ListingAIError
-from catalog.listing_generation import candidate_value, fill_row
+from catalog.listing_generation import candidate_value, fill_row, synchronize_shipping_weight
 from catalog.listing_skill_defaults import skill_default, length_fallback
 from catalog.walmart_listing_schema import precise_validator, sections, schema_errors, feed_item, DEFAULT_VERSION
 from test_listing_generation import AI, listing
@@ -99,6 +99,10 @@ def test_all_age_defaults_require_exact_evidence_and_atomic_options():
 
 
 @pytest.mark.parametrize('units,current,expected',[
+    (['Count','Each','Case'],None,{'productNetContentUnit':'Count','productNetContentMeasure':1}),
+    (['Count','Each'],{'productNetContentUnit':'Each','productNetContentMeasure':7},
+        {'productNetContentUnit':'Count','productNetContentMeasure':7}),
+    (['Each'],None,{'productNetContentUnit':'Each','productNetContentMeasure':1}),
     (['Each','Case'],None,{'productNetContentUnit':'Each','productNetContentMeasure':1}),
     (['Case'],{'productNetContentUnit':'Each','productNetContentMeasure':7},
         {'productNetContentUnit':'Case','productNetContentMeasure':7}),
@@ -114,6 +118,22 @@ def test_net_content_real_units_and_preserved_quantities(units,current,expected)
         'productNetContentMeasure':{'type':'number'}},'required':['productNetContentUnit','productNetContentMeasure']}
     assert skill_default('netContent',field,current,{})[0]==expected
     assert skill_default('shippingWeight',field,None,{})[0] is None
+
+
+# 运输重量与组装后重量保持一致，并按正式运输重量单位转换。
+def test_shipping_weight_tracks_assembled_product_weight():
+    schema={'visible':{'properties':{'assembledProductWeight':{'type':'object','properties':{
+        'measure':{'type':'number'},'unit':{'type':'string','enum':['kg','lb']}},'required':['measure','unit']}}},
+        'orderable':{'properties':{'ShippingWeight':{'type':'object','properties':{
+            'measure':{'type':'number'},'unit':{'type':'string','enum':['lb']}},'required':['measure','unit']}}}}
+    row={'visible':{'assembledProductWeight':{'measure':2,'unit':'kg'}},
+         'orderable':{'ShippingWeight':{'measure':3,'unit':'lb'}}}
+    audit={}
+
+    synchronize_shipping_weight(row,schema,audit)
+
+    assert row['orderable']['ShippingWeight']=={'measure':4.4092,'unit':'lb'}
+    assert audit['orderable.ShippingWeight']['kind']=='user_rule'
 
 
 def test_fixed_origin_overrides_source_but_other_values_and_ids_are_protected():
