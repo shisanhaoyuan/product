@@ -41,6 +41,16 @@ def test_selected_color_replaces_default_color_alias():
     assert mapped_value('color',{'type':'string'},facts)[0]=='Black'
 
 
+# 插件回传空占位时仍继续读取页面原始副标题节点。
+def test_empty_plugin_subtitle_falls_back_to_amazon_subtitle_node():
+    html='''<input id="ASIN" value="B0B659R165">
+    <span id="productTitle">Nightstand</span>
+    <div id="jiwu-subtitle">""</div>
+    <div id="productSubtitle">Night Stand with 3 Storage Drawers</div>'''
+    facts=amazon_details(html,'B0B659R165')
+    assert facts['content.copy']['subtitle']=='Night Stand with 3 Storage Drawers'
+
+
 def test_category_and_weight_do_not_pollute_distinct_observed_colors():
     attrs=[{'Color':'Grey','category':'Home & Kitchen > Furniture','Item Weight':'28.7 pounds'},
            {'Color':'Black','category':'Home & Kitchen > Bedroom','Item Weight':'30 pounds'}]

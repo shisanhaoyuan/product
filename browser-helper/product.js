@@ -59,7 +59,7 @@ globalThis.jiwuProductDetails = function () {
   }
   add(current);
   const root = document.createElement('section'); root.id = 'jiwu-product-details';
-  const selectors = ['#productTitle', '#productSubtitle', '#feature-bullets', '#featurebullets_feature_div', '#productDescription', '#productOverview_feature_div',
+  const selectors = ['#productTitle', '#productSubtitle', '#subtitle_feature_div', '#feature-bullets', '#featurebullets_feature_div', '#productDescription', '#productOverview_feature_div',
     '#productDetails_techSpec_section_1', '#productDetails_techSpec_section_2', '#productDetails_detailBullets_sections1',
     '#productDetails_db_sections', '#technicalSpecifications_section_1', '#technicalSpecifications_section_2',
     '#detailBullets_feature_div', '#productFactsDesktopExpander', '#productDetails_expanderSectionTables',
@@ -80,6 +80,7 @@ globalThis.jiwuProductDetails = function () {
     if (value && value.length <= 500 && !/^select|choose/i.test(value)) attributes[name] = value;
   }
   const metadata = (id, value) => { const node = document.createElement('div'); node.id = id; node.textContent = JSON.stringify(value); root.append(node); };
+  metadata('jiwu-subtitle', (document.querySelector('#productSubtitle, #subtitle_feature_div')?.textContent || '').trim().slice(0, 2000));
   metadata('jiwu-attributes', attributes);
   metadata('jiwu-variants', [...variants]);
   const standalone = !mapped && parents.size === 1 && parents.has(current) && !controls.length;

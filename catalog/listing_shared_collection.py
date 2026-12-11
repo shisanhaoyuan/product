@@ -52,16 +52,11 @@ def plan_amazon_sources(db, basis, statuses, price_reviews):
             if quote.get('asin') != asin or not location_matches(quote.get('delivery_location'), market):
                 quote = {}
             facts = quote.get('listing_facts') or {}
-            copy_facts = facts.get('content.copy') or {}
             gallery = quote.get('image_collection') or {}
             content = variant.get('content') or {}
             # 亚马逊页面通常没有可核实的库存数量，缺库存交给库存校验，反复抓同一网页不能补出数量。
-            # 旧观察资料从未解析副标题时，只重采一次；新观察用 capture_checks 记下已检查，包括页面没有副标题的情况。
-            subtitle_not_checked = (not str(copy_facts.get('subtitle') or '').strip()
-                                    and (facts.get('capture_checks') or {}).get('subtitle') is not True)
             needs_capture = ((variant.get('price') is None and sku not in price_reviews)
                              or not has_listing_content(content, facts)
-                             or subtitle_not_checked
                              or not (content.get('images') or gallery.get('images')))
             if needs_capture and re.fullmatch('[A-Z0-9]{10}', asin or ''):
                 targets.append(dict(platform_sku=sku, listing_id=lid, sku=variant.get('capture_sku') or '',

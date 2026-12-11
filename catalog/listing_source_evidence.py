@@ -39,7 +39,7 @@ def amazon_details(html,asin):
                 expose_details(part, inside)
     expose_details(root)
     title=root.ids('productTitle')
-    subtitle=root.ids('productSubtitle')
+    subtitles=root.ids('jiwu-subtitle','productSubtitle','subtitle_feature_div')
     features=[n.text() for section in root.ids('feature-bullets','featurebullets_feature_div') for n in section.nodes()
               if n.tag=='li' and n.text()]
     description=root.ids('productDescription')
@@ -69,9 +69,17 @@ def amazon_details(html,asin):
                         # 选中的变体属性高于详情表的默认值，统一别名后避免 Color 与 color_name 冲突。
                         attrs=live_attributes(attrs, {key:value})
         except ValueError:pass
-    return {'capture_checks': {'subtitle': True},
-            'content.copy':dict(title=title[0].text() if len(title)==1 else '',
-            subtitle=subtitle[0].text() if len(subtitle)==1 else '',
+    subtitle_text = ''
+    for subtitle in subtitles:
+        try:
+            value=json.loads(subtitle.text()) if subtitle.attrs.get('id')=='jiwu-subtitle' else subtitle.text()
+        except ValueError:
+            value=subtitle.text()
+        if isinstance(value,str) and value.strip():
+            subtitle_text=value.strip()
+            break
+    return {'content.copy':dict(title=title[0].text() if len(title)==1 else '',
+            subtitle=subtitle_text,
             features=list(dict.fromkeys(features)),description=description[0].text() if len(description)==1 else ''),
             'content.attributes':attrs}
 

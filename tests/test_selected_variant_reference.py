@@ -70,8 +70,8 @@ def test_reference_survives_import_and_drives_prelisting_price(local_import, sec
 
 
 
-# 旧采集快照没有记录是否检查过副标题时，触发一次来源采集以升级快照。
-def test_legacy_complete_amazon_snapshot_is_recaptured_once_for_subtitle(local_import):
+# 副标题是可选补充；旧快照缺少副标题时也不应单独触发补采队列。
+def test_legacy_complete_amazon_snapshot_does_not_recapture_only_for_subtitle(local_import):
     from decimal import Decimal
     from catalog.amazon_pricing import price_plan
     from catalog.listing_shared_collection import plan_amazon_sources
@@ -85,21 +85,13 @@ def test_legacy_complete_amazon_snapshot_is_recaptured_once_for_subtitle(local_i
     variant = item['variants'][0]
     with catalog.connect() as db:
         priced = price_plan(db, lid, item, variant, Decimal('1.4'))
-        row = db.execute('SELECT id,data_json FROM source_captures WHERE listing_id=?', (lid,)).fetchone()
-        capture = json.loads(row['data_json'])
-        capture['listing_facts'].pop('capture_checks', None)
-        db.execute('UPDATE source_captures SET data_json=? WHERE id=?', (json.dumps(capture), row['id']))
         basis = {'items': [{'listing_id': lid, 'source': 'Amazon', 'asin': ASIN, 'variants': [{
             **priced, 'platform_sku': 'MYTEST01', 'asin': ASIN, 'sku': ASIN,
             'content': {'copy': {'title': 'Desk 55 Inch Vintage', 'description': 'Desk'},
                         'attributes': {'Size': '55 Inch'}, 'images': ['saved-image.jpg']},
         }]}]}
         targets, _ = plan_amazon_sources(db, basis, {}, {})
-        capture['listing_facts']['capture_checks'] = {'subtitle': True}
-        db.execute('UPDATE source_captures SET data_json=? WHERE id=?', (json.dumps(capture), row['id']))
-        targets_after_check, _ = plan_amazon_sources(db, basis, {}, {})
-    assert [target['platform_sku'] for target in targets] == ['MYTEST01']
-    assert targets_after_check == []
+    assert targets == []
 
 def test_live_regular_offer_is_not_erased_by_prime_signup_ad():
     """真实页面的普通价旁存在会员推广，不能因此清空普通价。"""
