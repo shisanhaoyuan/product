@@ -69,7 +69,8 @@ def amazon_details(html,asin):
                         # 选中的变体属性高于详情表的默认值，统一别名后避免 Color 与 color_name 冲突。
                         attrs=live_attributes(attrs, {key:value})
         except ValueError:pass
-    return {'content.copy':dict(title=title[0].text() if len(title)==1 else '',
+    return {'capture_checks': {'subtitle': True},
+            'content.copy':dict(title=title[0].text() if len(title)==1 else '',
             subtitle=subtitle[0].text() if len(subtitle)==1 else '',
             features=list(dict.fromkeys(features)),description=description[0].text() if len(description)==1 else ''),
             'content.attributes':attrs}
@@ -117,6 +118,7 @@ def supplement_facts(catalog,source,item,variant,ai,amazon_details_data=None, *,
             market=source_market(source['source'])
             collected=amazon_details_data if amazon_details_data is not None else amazon_details(
                 fetch_amazon_page_with_verification(asin,market),asin)
+            collected = {key: value for key, value in collected.items() if key != 'capture_checks'}
         else:
             return facts,dict(state='unavailable',message='该来源暂未配置定向补采适配器')
         conflicts=[]
