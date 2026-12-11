@@ -296,6 +296,13 @@ def mapped_source(rows, content, allowed, props):
         else:
             overflow.append(source)
     distinct_colors = 'color' in targets and len({value_key(v) for v in targets['color'].values()}) == len(rows)
+    # Keep the selected primary's color as the group's pure base value. When no
+    # primary is marked yet, mirror the planner's stable lowest-SKU fallback.
+    # Child variants may extend that base with facts from their own source row.
+    primary_rows = [row for row in rows if row.get('visible', {}).get('isPrimaryVariant') == 'Yes']
+    primary_sku = primary_rows[0].get('platform_sku') if primary_rows else None
+    if primary_sku is None and rows:
+        primary_sku = min(rows, key=lambda row: row.get('platform_sku', '') or '').get('platform_sku')
     for source in overflow:
         # 已有真实颜色且可独立区分整组时，无需再往颜色拼接重量等非颜色事实。
         if source in {'weight', 'itemweight'} and distinct_colors:
@@ -306,7 +313,13 @@ def mapped_source(rows, content, allowed, props):
             for sku, base in targets[target].items():
                 if isinstance(base, list):
                     base = base[0] if len(base) == 1 else None
-                combined[sku] = adapt(merge(base, columns[source]['values'][sku]), props[target]) if isinstance(base, str) else None
+                if target == 'color' and sku == primary_sku:
+                    # The main product contributes its color as the shared
+                    # starting point; do not copy a child's size/weight rules
+                    # back onto the parent color.
+                    combined[sku] = base if isinstance(base, str) else None
+                else:
+                    combined[sku] = adapt(merge(base, columns[source]['values'][sku]), props[target]) if isinstance(base, str) else None
             if all(v is not None for v in combined.values()):
                 targets[target] = combined
                 mappings.append(dict(source=columns[source]['label'], target=target, method='combined_into_existing',

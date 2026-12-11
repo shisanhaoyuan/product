@@ -60,11 +60,22 @@ def test_overflow_merges_own_values_and_never_doubles_separator_or_loses_units()
                                       {'color': {'type': 'string', 'maxLength': 100}})
     group = plan(rows, basis, schemas, apply=True)[0]
     assert not group['errors'] and group['axes'] == ['color']
-    assert [r['visible']['color'] for r in rows] == ['Black**24 Inch**55 lbs', 'Black**32 Inch**65 lbs']
+    assert [r['visible']['color'] for r in rows] == ['Black', 'Black**32 Inch**65 lbs']
     assert {m['method'] for m in group['rule_mappings']} == {'exact', 'combined_into_existing'}
     snapshot = copy.deepcopy(rows)
     plan(rows, basis, schemas, apply=True)
     assert rows == snapshot
+
+
+def test_explicit_primary_color_is_not_changed_by_child_overflow():
+    rows, basis, schemas = setup_rules([{'Color': 'Black', 'Size': '24 Inch', 'Weight': '55 lbs'},
+                                      {'Color': 'Black', 'Size': '32 Inch', 'Weight': '65 lbs'}],
+                                      {'color': {'type': 'string', 'maxLength': 100}})
+    rows[1]['visible']['isPrimaryVariant'] = 'Yes'
+    group = plan(rows, basis, schemas, apply=True)[0]
+    assert not group['errors'] and group['primary_sku'] == rows[1]['platform_sku']
+    assert rows[1]['visible']['color'] == 'Black'
+    assert rows[0]['visible']['color'] == 'Black**24 Inch**55 lbs'
 
 
 def test_restricted_api_fields_and_missing_or_identical_sources_never_fabricate_difference():
@@ -121,7 +132,12 @@ def test_api_repairs_legacy_duplicate_selection_and_records_skill_provenance(var
     assert checked.status_code == 200, checked.text
     checked = checked.json()
     assert checked['validation']['valid_count'] == 2, checked['validation']
-    assert {r['visible']['color'] for r in checked['rows']} == {'Red**5-Tier (2 Pack)', 'Blue**5-Tier (1 Pack)'}
+    primary_sku = checked['variant_groups'][0]['primary_sku']
+    checked_colors = {r['platform_sku']: r['visible']['color'] for r in checked['rows']}
+    assert checked_colors[primary_sku] in {'Red', 'Blue'}
+    assert '**' not in checked_colors[primary_sku]
+    child_color = next(value for sku, value in checked_colors.items() if sku != primary_sku)
+    assert child_color.startswith(('Red**', 'Blue**'))
     assert not checked['variant_groups'][0]['errors'] and checked['variant_groups'][0]['rule_mappings']
     with catalog.connect() as db:
         events = db.execute("SELECT details_json FROM walmart_listing_events WHERE batch_id=? AND action='variant_group_rule'", (b['id'],)).fetchall()
@@ -129,7 +145,7 @@ def test_api_repairs_legacy_duplicate_selection_and_records_skill_provenance(var
     response = c.post(base+'/submit', json=submission(checked))
     assert response.status_code == 200, response.text
     wire = remote.feeds[response.json()['feed_id']]['MPItem']
-    assert {r['Visible'][PT]['color'] for r in wire} == {'Red**5-Tier (2 Pack)', 'Blue**5-Tier (1 Pack)'}
+    assert {r['Orderable']['sku']: r['Visible'][PT]['color'] for r in wire} == checked_colors
 
 
 def test_previously_submitted_multipack_group_keeps_routing_under_new_rule():
