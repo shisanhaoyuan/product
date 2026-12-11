@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .listing_content import normalize as normalize_content
 from .product_store_history import histories
 from . import platform_sku
-from .listing_titles import branded_title, source_brands, normalize_copy_brand, brand_errors, BRAND_POLICY
+from .listing_titles import branded_title, source_title, source_brands, normalize_copy_brand, brand_errors, BRAND_POLICY
 from .blacklist import active_entries, matches
 from .credential_vault import VaultError
 from .database import write_lock, is_postgres
@@ -424,7 +424,7 @@ def default_rows(preview):
                             if preview.get('store',{}).get('marketplace')=='CA' else float(weight))
                 except Exception:
                     pass
-            visible = dict(productName=branded_title(copy_data.get('title') or '',preview['brand'],item.get('source_brands',[])), brand=preview['brand'],
+            visible = dict(productName=source_title(copy_data,preview['brand'],item.get('source_brands',[])), brand=preview['brand'],
                            shortDescription=copy_data.get('description') or '', keyFeatures=copy_data.get('features') or [],
                            mainImageUrl=images[0] if images else '')
             if len(images) > 1:

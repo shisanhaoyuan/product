@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from catalog.listing_titles import branded_title, source_brands, normalize_copy_brand, brand_errors
+from catalog.listing_titles import branded_title, source_title, source_brands, normalize_copy_brand, brand_errors
 from catalog.prelisting import encoded
 from catalog.walmart_publishing import source_issues
 from catalog.listing_generation import prepare_copy
@@ -29,6 +29,17 @@ from test_walmart_publishing import publishing, ready, send, submission
 def test_brand_prefix_whole_words_preserves_dimensions_and_is_idempotent(title,brand,old,expected):
     assert branded_title(title,brand,old)==expected
     assert branded_title(expected,brand,old)==expected
+
+
+# 亚马逊主标题与副标题合并为刊登标题，保持目标品牌前缀并符合 199 字符上限。
+def test_source_subtitle_is_included_in_listing_title():
+    title=source_title({'title':'ADORNEVE Black Nightstand with Charging Station & Drawers',
+                        'subtitle':'Night Stand for Bedroom,End Table with Hutch & 3 Storage Drawers'},
+                       'Growlume',['ADORNEVE'])
+    assert title.startswith('Growlume Black Nightstand')
+    assert 'Night Stand for Bedroom' in title
+    assert len(title)<=199
+    assert source_title({'title':'Oak Bedside Table','subtitle':'Oak Bedside Table'},'Growlume') == 'Growlume Oak Bedside Table'
 
 
 def test_manual_title_brand_exception_preserves_other_copy():

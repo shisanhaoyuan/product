@@ -10,7 +10,7 @@ from pathlib import Path
 from jsonschema import Draft7Validator
 
 from .listing_ai_client import ListingAIError
-from .listing_titles import branded_title, source_brands, normalize_copy_brand, brand_errors
+from .listing_titles import branded_title, source_title, source_brands, normalize_copy_brand, brand_errors
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, length_fallback, fixed_origin, enforce_origin
 
@@ -298,7 +298,9 @@ def source_copy(key, schema, facts, brand):
             r'\b(?:Amazon|ASIN|SKU|UPC|EAN|GTIN|manufacturer|warranty|shipping|delivery|discount|price|reviews)\b',v,re.I)))
     refs = ['content.copy']
     if key == 'productName':
-        value = branded_title(clean(original.get('title', '')),brand,facts.get('source_brands',[]) + [old_brand])
+        value = source_title({'title':clean(original.get('title', '')),
+                              'subtitle':clean(original.get('subtitle', ''))},
+                             brand,facts.get('source_brands',[]) + [old_brand])
     elif key == 'keyFeatures':
         value = list(dict.fromkeys(clean(v) for v in original.get('features', []) if isinstance(v,str)))
         value = [v for v in value if v]
@@ -538,6 +540,20 @@ def fill_row(row, schema, facts, ai, provenance):
         and empty((facts.get('content.copy') or {}).get('description'))
         and empty(facts.get('detail.description')))
     spec = sections(schema, row['product_type'])
+    copy_data = facts.get('content.copy') or {}
+    subtitle = plain(copy_data.get('subtitle', '')).strip()
+    current_title = row['visible'].get('productName', '')
+    source_only_title = branded_title(plain(copy_data.get('title', '')), row['visible'].get('brand', ''),
+                                     facts.get('source_brands', []) + [facts.get('source_brand', '')])
+    if (subtitle and source_only_title and norm(current_title) == norm(source_only_title)
+            and subtitle.casefold() not in current_title.casefold()):
+        combined = source_title(copy_data, row['visible'].get('brand', ''),
+                                facts.get('source_brands', []) + [facts.get('source_brand', '')])
+        if combined != current_title:
+            row['visible']['productName'] = combined
+            provenance['visible.productName'] = dict(kind='source', value=combined,
+                previous_value=current_title, refs=['content.copy.title', 'content.copy.subtitle'],
+                reason='将同一亚马逊商品页的主标题和副标题合并，按目标品牌及 199 字符限制整理')
     from .listing_schema_cleanup import cleanup
     provenance.update(cleanup(row, schema))
     if '_ca' in schema:

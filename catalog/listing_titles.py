@@ -3,13 +3,13 @@ import html
 import json
 import re
 
-BRAND_POLICY = 'brand_consistency_title_200_characters_v4'
-MAX_TITLE_CHARACTERS = 200
+BRAND_POLICY = 'brand_consistency_title_199_characters_subtitle_v5'
+MAX_TITLE_CHARACTERS = 199
 COPY_FIELDS = ('productName', 'shortDescription', 'longDescription', 'keyFeatures')
 
 
 def limit_title_characters(title):
-    """刊登标题最多 200 个字符（含品牌、空格及标点），优先保留完整单词。"""
+    """刊登标题最多 199 个字符（含品牌、空格及标点），优先保留完整单词。"""
     if not isinstance(title, str):
         return title
     if len(title) <= MAX_TITLE_CHARACTERS:
@@ -20,6 +20,19 @@ def limit_title_characters(title):
         if boundary and boundary.start() >= len(clipped) * 0.75:
             clipped = clipped[:boundary.start()]
     return clipped.rstrip()
+
+
+# 合并同一亚马逊商品页的主标题与副标题，去除重复文本并遵守刊登长度限制。
+def source_title(copy_data, brand, brands=()):
+    """Build a listing title from the source title and subtitle without duplication."""
+    if not isinstance(copy_data, dict):
+        return ''
+    from .listing_copy_safety import copy_text
+    title = ' '.join(copy_text(copy_data.get('title')).split())
+    subtitle = ' '.join(copy_text(copy_data.get('subtitle')).split())
+    if subtitle and subtitle.casefold() not in title.casefold():
+        title = f'{title} {subtitle}'.strip()
+    return branded_title(title, brand, brands)
 
 
 def source_brands(source):
@@ -105,7 +118,7 @@ def brand_errors(visible, target, brands):
         check(visible.get(field), 'visible.'+field)
     title = html.unescape(re.sub(r'<[^>]*>', '', str(visible.get('productName', '')))).strip()
     if len(title) > MAX_TITLE_CHARACTERS:
-        errors.append(dict(path='visible.productName', message='商品标题最多 200 个字符（含品牌、空格和标点），请缩短标题'))
+        errors.append(dict(path='visible.productName', message='商品标题最多 199 个字符（含品牌、空格和标点），请缩短标题'))
     if target and not re.match(brand_pattern(target), title, re.I):
         errors.append(dict(path='visible.productName', message='商品标题必须以目标店铺品牌开头'))
     return errors
@@ -115,7 +128,7 @@ def branded_title(title, brand, brands=()):
     """Remove known brands as whole tokens, then prefix the target exactly once.
 
     Unknown words are retained: guessing that a title's first word is a brand
-    could erase actual product facts. The 200-character cap prefers complete words.
+    could erase actual product facts. The 199-character cap prefers complete words.
     """
     if not isinstance(title, str) or not isinstance(brand, str) or not brand.strip():
         return limit_title_characters(title)

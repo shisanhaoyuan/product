@@ -22,7 +22,7 @@ LOCKED_FIELDS = {
 SIMPLE = {'brand', 'seller', 'price', 'stock', 'msrp', 'ean', 'images'}
 CHILD_SIMPLE = {'seller', 'price', 'stock', 'ean', 'images', 'product_id_type',
                 'swatch_attribute', 'swatch_image', 'shipping_weight'}
-COPY = {'copy.title', 'copy.description', 'copy.features'}
+COPY = {'copy.title', 'copy.subtitle', 'copy.description', 'copy.features'}
 MIRRORS = {'brand': 'Brand Name', 'price': 'dc_price', 'stock': 'dc_initListingQuantity',
            'msrp': 'MSRP', 'ean': 'dc_productId'}
 

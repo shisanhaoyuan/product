@@ -59,7 +59,7 @@ globalThis.jiwuProductDetails = function () {
   }
   add(current);
   const root = document.createElement('section'); root.id = 'jiwu-product-details';
-  const selectors = ['#productTitle', '#feature-bullets', '#featurebullets_feature_div', '#productDescription', '#productOverview_feature_div',
+  const selectors = ['#productTitle', '#productSubtitle', '#feature-bullets', '#featurebullets_feature_div', '#productDescription', '#productOverview_feature_div',
     '#productDetails_techSpec_section_1', '#productDetails_techSpec_section_2', '#productDetails_detailBullets_sections1',
     '#productDetails_db_sections', '#technicalSpecifications_section_1', '#technicalSpecifications_section_2',
     '#detailBullets_feature_div', '#productFactsDesktopExpander', '#productDetails_expanderSectionTables',

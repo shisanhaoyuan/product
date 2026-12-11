@@ -19,6 +19,7 @@ def safe_url(value: str) -> str:
 
 class Copy(BaseModel):
     title: str = ""
+    subtitle: str = ""
     description: str = ""
     features: list[str] = Field(default_factory=list)
 

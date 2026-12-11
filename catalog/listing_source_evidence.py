@@ -39,6 +39,7 @@ def amazon_details(html,asin):
                 expose_details(part, inside)
     expose_details(root)
     title=root.ids('productTitle')
+    subtitle=root.ids('productSubtitle')
     features=[n.text() for section in root.ids('feature-bullets','featurebullets_feature_div') for n in section.nodes()
               if n.tag=='li' and n.text()]
     description=root.ids('productDescription')
@@ -69,6 +70,7 @@ def amazon_details(html,asin):
                         attrs=live_attributes(attrs, {key:value})
         except ValueError:pass
     return {'content.copy':dict(title=title[0].text() if len(title)==1 else '',
+            subtitle=subtitle[0].text() if len(subtitle)==1 else '',
             features=list(dict.fromkeys(features)),description=description[0].text() if len(description)==1 else ''),
             'content.attributes':attrs}
 

@@ -67,3 +67,13 @@ def test_shipping_passes_to_new_and_old_batch_without_changing_sale_price(local,
         assert basis['items'][0]['variants'][0]['shipping_fee']==expected
         assert basis['items'][0]['variants'][0]['price']=='123.45'
         assert basis['items'][0]['variants'][1]['shipping_fee'] is None
+
+
+# 当前 ASIN 页面主标题下的副标题也要完整进入来源文案。
+def test_amazon_subtitle_is_captured_as_separate_copy_fact():
+    html='''<input id="ASIN" value="B0B659R165">
+    <span id="productTitle">ADORNEVE Black Nightstand with Charging Station &amp; Drawers</span>
+    <div id="productSubtitle">Night Stand for Bedroom, End Table with Hutch &amp; 3 Storage Drawers</div>'''
+    facts=amazon_details(html,'B0B659R165')
+    assert facts['content.copy']['title']=='ADORNEVE Black Nightstand with Charging Station & Drawers'
+    assert facts['content.copy']['subtitle']=='Night Stand for Bedroom, End Table with Hutch & 3 Storage Drawers'
