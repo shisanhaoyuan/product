@@ -51,6 +51,17 @@ def test_empty_plugin_subtitle_falls_back_to_amazon_subtitle_node():
     assert facts['content.copy']['subtitle']=='Night Stand with 3 Storage Drawers'
 
 
+# Amazon's current title differentiator block is the actual subtitle source.
+def test_amazon_title_differentiator_is_captured():
+    html='''<input id="ASIN" value="B0B659R165">
+    <div id="titleSection"><span id="productTitle">ADORNEVE Black Nightstand</span>
+    <div class="dp-title-differentiators"><span>Night Stand with 3 Storage Drawers</span></div></div>
+    <input id="productTitle" value="Amazon hidden share title">'''
+    facts=amazon_details(html,'B0B659R165')
+    assert facts['content.copy']['title']=='ADORNEVE Black Nightstand'
+    assert facts['content.copy']['subtitle']=='Night Stand with 3 Storage Drawers'
+
+
 def test_category_and_weight_do_not_pollute_distinct_observed_colors():
     attrs=[{'Color':'Grey','category':'Home & Kitchen > Furniture','Item Weight':'28.7 pounds'},
            {'Color':'Black','category':'Home & Kitchen > Bedroom','Item Weight':'30 pounds'}]

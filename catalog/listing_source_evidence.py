@@ -38,8 +38,12 @@ def amazon_details(html,asin):
             if hasattr(part, 'attrs'):
                 expose_details(part, inside)
     expose_details(root)
-    title=root.ids('productTitle')
+    # Exclude Amazon's hidden input, which reuses the productTitle ID.
+    title=[node for node in root.ids('productTitle') if node.tag!='input' and node.text()]
     subtitles=root.ids('jiwu-subtitle','productSubtitle','subtitle_feature_div')
+    # The live Amazon layout uses this class inside the title section.
+    subtitles.extend(node for section in root.ids('titleSection') for node in section.nodes()
+                     if 'dp-title-differentiators' in node.attrs.get('class','').split())
     features=[n.text() for section in root.ids('feature-bullets','featurebullets_feature_div') for n in section.nodes()
               if n.tag=='li' and n.text()]
     description=root.ids('productDescription')
