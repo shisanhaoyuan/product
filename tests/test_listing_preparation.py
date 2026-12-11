@@ -624,3 +624,13 @@ def test_market_rank_and_reviews_are_dynamic_not_identity_conflicts(market):
         SimpleNamespace(settings=SimpleNamespace(supplement=True)),collected)
     assert report['state'] == 'complete'
     assert any(change['after'] == 'White' for change in report['dynamic_changes'])
+
+
+def test_saved_amazon_attribute_differences_warn_without_blocking_fill():
+    from catalog.listing_source_evidence import blocking_source_conflict
+    collection=dict(state='conflict',conflicts=['.content.attributes.Color'])
+    assert not blocking_source_conflict({'source':'Amazon'},collection)
+    assert not blocking_source_conflict({'source':'Amazon_CA'},collection)
+    assert blocking_source_conflict({'source':'Amazon'},dict(state='conflict',conflicts=['.identity.asin']))
+    assert blocking_source_conflict({'source':'GigaB2B'},collection)
+    assert blocking_source_conflict({'source':'Amazon'},dict(state='conflict'))

@@ -501,7 +501,17 @@ def run_job(catalog, publisher, jid, ai):
                         facts,collection=supplement_facts(catalog,sources[item['listing_id']],item,variant,ai)
                     entry['collection']=collection
                     if collection.get('state')=='conflict':
-                        blockers.append(dict(path='',message=collection['message'],source_digest=item['source_digest']))
+                        from .listing_source_evidence import blocking_source_conflict
+                        if blocking_source_conflict(item, collection):
+                            blockers.append(dict(path='',message=collection['message'],source_digest=item['source_digest']))
+                        else:
+                            fields = [path.removeprefix('.content.attributes.')
+                                      for path in collection.get('conflicts', [])]
+                            collection = collection | dict(
+                                state='warning',
+                                message=('补采属性与商品库当前资料不同' + ('：' + '、'.join(fields[:10]) if fields else '')
+                                         + '；已按当前商品库同 SKU 资料继续填充，最终校验仍检查草稿必填项'))
+                            entry['collection'] = collection
                     row_progress('collecting',f'正在采集并保存 {sku} 的图片')
                     from .source_images import collect_images, localize_row, recover_imported_images
                     urls=[updated['visible'].get('mainImageUrl',''),

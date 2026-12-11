@@ -164,3 +164,18 @@ def supplement_facts(catalog,source,item,variant,ai,amazon_details_data=None, *,
             listing_id=item['listing_id'],source_sku=variant['sku'],asin=variant.get('asin',''))
     except Exception:
         return facts,dict(state='failed',message='该 SKU 来源补采失败，保留已核验来源及现有售价库存')
+
+
+def blocking_source_conflict(source, collection):
+    """Classify source differences that must stop generation rather than only be reported."""
+    if collection.get('state') != 'conflict':
+        return False
+    if str(source.get('source', '')).casefold() not in ('amazon', 'amazon_ca'):
+        return True
+    conflicts = collection.get('conflicts') or []
+    # Catalog facts remain the generation input here. A prior capture's changed
+    # product attributes are shown as a warning; they cannot deadlock filling.
+    return not conflicts or any(
+        not isinstance(path, str) or not path.startswith('.content.attributes.')
+        for path in conflicts
+    )
