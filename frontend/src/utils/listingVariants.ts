@@ -65,7 +65,11 @@ export function reviewVariantValue(
   ))
     member.variant_manual = true;
   row.variant_reviewed_fields = [...new Set([...(row.variant_reviewed_fields || []), key])];
-  if (value === undefined || value === '') delete row.visible[key];
+  if (key === 'color') {
+    row.variant_values ||= {};
+    if (value === undefined || value === '') delete row.variant_values[key];
+    else row.variant_values[key] = value;
+  } else if (value === undefined || value === '') delete row.visible[key];
   else row.visible[key] = value;
   return true;
 }

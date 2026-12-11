@@ -436,7 +436,7 @@ def mapped_value(key, schema, facts):
             return v, [ref]
     attrs = facts.get('content.attributes') or facts.get('detail.attributes') or {}
     from .listing_variants import source_value
-    v = source_value({'attributes': attrs}, key, schema)
+    v = source_value({'attributes': attrs, 'copy': facts.get('content.copy') or {}}, key, schema)
     if v is not None:
         return v, ['content.attributes' if 'content.attributes' in facts else 'detail.attributes']
     dimensions = {'assembledProductLength':'assembledLength', 'assembledProductWidth':'assembledWidth',
@@ -477,6 +477,15 @@ def mapped_value(key, schema, facts):
 def fill_row(row, schema, facts, ai, provenance):
     reviewed_original = copy.deepcopy(row)
     row = copy.deepcopy(row)
+    if (isinstance(row['visible'].get('color'), str) and '**' in row['visible']['color']
+            and not row.get('variant_manual') and 'color' not in row.get('variant_reviewed_fields', [])):
+        color_shape = sections(schema, row['product_type'])['visible'].get('properties', {}).get('color', {})
+        base_color, refs = mapped_value('color', color_shape, facts) if color_shape else (None, [])
+        if base_color is not None:
+            row['visible']['color'] = base_color
+            provenance['visible.color'] = dict(kind='source', value=base_color,
+                previous_value=reviewed_original['visible']['color'], refs=refs,
+                reason='修复旧草稿：恢复本 SKU 的原始颜色，变体规格另存，不混入商品属性')
     compose_description = (empty(row['visible'].get('shortDescription'))
         and empty((facts.get('content.copy') or {}).get('description'))
         and empty(facts.get('detail.description')))
@@ -541,6 +550,8 @@ def fill_row(row, schema, facts, ai, provenance):
                 v, refs = mapped_value(key, props[key], facts) if empty(current) else (None, [])
                 kind = 'source'
                 reason = '来源映射／确定单位换算'
+                if section == 'visible' and key == 'color' and v is None:
+                    continue
                 if v is None and section == 'visible':
                     v,refs = source_copy(key,props[key],facts,row['visible'].get('brand',''))
                 if v is None:

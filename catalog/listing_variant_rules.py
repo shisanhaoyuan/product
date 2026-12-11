@@ -272,6 +272,11 @@ def mapped_source(rows, content, allowed, props):
             continue
         if column['varying']:
             pending.append(key)
+    if 'color' in eligible and 'color' not in targets:
+        existing_colors = {row['platform_sku']: row.get('visible', {}).get('color') for row in rows}
+        if all(isinstance(value, str) and adapt(value, props['color']) is not None
+               for value in existing_colors.values()):
+            targets['color'] = existing_colors
     if not targets and not pending:
         # Identical size/weight can still supply a factual base for an allowed
         # custom label when the category exposes neither source column by name.
@@ -289,6 +294,7 @@ def mapped_source(rows, content, allowed, props):
     overflow = []
     for source in pending:
         candidates = [k for k in eligible if k not in targets and custom_field(k, props[k])
+                      and (name(k) != 'color' or name(source) == 'color')
                       and all(adapt(v, props[k]) is not None for v in columns[source]['values'].values())]
         ranking = rank(columns[source]['label'], list(columns[source]['values'].values()), candidates, props)
         if ranking:

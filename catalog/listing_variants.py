@@ -88,6 +88,26 @@ def value_key(value):
     return json.dumps(value, ensure_ascii=False)
 
 
+def variant_value(row, key):
+    if key == 'color' and key in (row.get('variant_values') or {}):
+        return row['variant_values'][key]
+    return row['visible'].get(key)
+
+
+def set_variant_value(row, key, value):
+    if key == 'color':
+        row.setdefault('variant_values', {})[key] = copy.deepcopy(value)
+    else:
+        row['visible'][key] = copy.deepcopy(value)
+
+
+def variant_view(row):
+    result = copy.deepcopy(row)
+    if 'color' in (row.get('variant_values') or {}):
+        result['visible']['color'] = copy.deepcopy(row['variant_values']['color'])
+    return result
+
+
 def valid_attribute(shape, value):
     def refuse(uri):
         raise NoSuchResource(ref=uri)
@@ -124,8 +144,24 @@ def source_value(content, axis, shape):
         if name(key) not in names:
             continue
         value = unwrap(value)
+        if isinstance(value, list) and len(value) == 1:
+            value = unwrap(value[0])
         if value not in (None, '', [], {}):
             values.append(value)
+    if not values and axis == 'color':
+        title = ((content.get('copy') or {}).get('title') or '')
+        color_names = ('light gray', 'dark gray', 'light grey', 'dark grey', 'navy blue',
+                       'off white', 'off-white', 'multicolor', 'multi color', 'black', 'white',
+                       'red', 'blue', 'green', 'yellow', 'orange', 'purple', 'pink', 'brown',
+                       'beige', 'gray', 'grey', 'ivory', 'cream', 'gold', 'silver', 'navy',
+                       'natural', 'clear', 'espresso', 'walnut', 'oak')
+        matches = [color for color in color_names
+                   if re.search(r'(?<![\w])' + re.escape(color) + r'(?![\w])', title, re.I)
+                   and not any(color != longer and color in longer and
+                               re.search(r'(?<![\w])' + re.escape(longer) + r'(?![\w])', title, re.I)
+                               for longer in color_names)]
+        if len(matches) == 1:
+            values.append(matches[0].title())
     if len({value_key(v) for v in values}) != 1:
         return None
     value = values[0]
@@ -191,6 +227,16 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
     rows = copy.deepcopy(rows)
     from .listing_source_attributes import contents
     source_content = contents(basis, sources)
+    for item in basis['items']:
+        for variant in item['variants']:
+            row = next((r for r in rows if r['platform_sku'] == variant['platform_sku']), None)
+            if not row or 'color' in (row.get('variant_values') or {}):
+                continue
+            saved = row['visible'].get('color')
+            if isinstance(saved, str) and '**' in saved:
+                own_color = source_value(source_content.get(row['platform_sku'], {}), 'color', {'type': 'string'})
+                if own_color is not None:
+                    row['visible']['color'] = own_color
     if apply:
         synchronize_types(rows, latest, history, product_types=product_types)
         fill_shared_attributes(rows, basis, schemas, latest, source_content, history)
@@ -246,15 +292,15 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             issue('同组子 SKU 选择的差异属性不一致，请统一')
         content = {v['platform_sku']: source_content.get(v['platform_sku'], {}) for v in item['variants']}
         def valid_value(row, key):
-            value = row['visible'].get(key)
+            value = variant_value(row, key)
             return value not in (None, '', [], {}) and valid_attribute(props[key], value)
         def combinations(keys):
-            return [tuple(value_key(r['visible'].get(k)) for k in keys) for r in members]
+            return [tuple(value_key(variant_value(r, k)) for k in keys) for r in members]
         def choose_axes(candidate_rows, candidates_allowed):
             candidates = [k for k in candidates_allowed if all(valid_value(r, k) for r in candidate_rows)
-                          and len({value_key(r['visible'][k]) for r in candidate_rows}) > 1]
+                          and len({value_key(variant_value(r, k)) for r in candidate_rows}) > 1]
             def combinations(keys):
-                return [tuple(value_key(r['visible'].get(k)) for k in keys) for r in candidate_rows]
+                return [tuple(value_key(variant_value(r, k)) for k in keys) for r in candidate_rows]
             selected = []
             # Bound search by the actual spec's attribute limit; never manufacture a discriminator.
             limit = min(len(candidates), props['variantAttributeNames'].get('maxItems', len(candidates)))
@@ -288,7 +334,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             if all(r['visible'].get('color') in (None, '', quantity_mapping['values'][r['platform_sku']],
                     source_value(content[r['platform_sku']], 'color', props['color'])) for r in current):
                 for row in current:
-                    row['visible']['color'] = quantity_mapping['values'][row['platform_sku']]
+                    set_variant_value(row, 'color', quantity_mapping['values'][row['platform_sku']])
         axes_valid = (bool(axes) and len(set(axes)) == len(axes) and all(k in allowed for k in axes)
                       and all(valid_value(r,k) for r in members for k in axes)
                       and len(set(combinations(axes))) == len(members))
@@ -299,7 +345,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             if replacement_axes:
                 for row, proposed in zip(current,proposals):
                     for key in replacement_axes:
-                        row['visible'][key] = proposed['visible'][key]
+                        set_variant_value(row, key, proposed['visible'][key])
                 axes = replacement_axes
         if not manual and not axes and allowed:
             axes = choose_axes(members, allowed)
@@ -307,17 +353,17 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         if apply and not errors and not legacy and len(members) > 1 and (not axes or len(set(combinations(axes))) < len(members)):
             # Existing families keep their axes. For a new group, prefer mapped facts
             # and add another axis only when it distinguishes more children.
-            candidates = members
+            candidates = [variant_view(row) for row in members]
             keys = list(axes)
             if not keys and not historical and not manual:
-                candidates = proposals
+                candidates = [variant_view(row) for row in proposals]
                 available = [k for k in dict.fromkeys([m['target'] for m in mappings] + allowed)
                              if all(valid_value(r, k) for r in candidates)]
                 free = [k for k in available if custom_field(k, props[k])]
                 limit = props.get('variantAttributeNames', {}).get('maxItems', len(available))
                 if free and limit:
                     def distinct(keys):
-                        return len({tuple(value_key(r['visible'][k]) for k in keys) for r in candidates})
+                        return len({tuple(value_key(variant_value(r, k)) for k in keys) for r in candidates})
                     keys = [max(free, key=lambda k: (distinct([k]), rule_name(k) == 'color'))]
                     for _ in range(1, min(limit, len(available))):
                         key = max((k for k in available if k not in keys), key=lambda k: distinct(keys + [k]))
@@ -331,24 +377,27 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                     return (sku in current_skus and latest.get(sku, old.get(sku, {})).get('status', 'unsubmitted') in EDITABLE
                             and not row.get('variant_manual') and key not in row.get('variant_reviewed_fields', []))
                 changes = distinguish_combinations(candidates, keys, props, content, writable)
-                if changes and (candidates is members or all(writable(r, k) for r in current for k in keys)):
+                if changes and all(writable(r, k) for r in current for k in keys):
                     axes = keys
                     for target in dict.fromkeys(key for key, _ in changes.values()):
                         suffix_mappings.append(dict(source='同组变体标签', target=target, method='unique_variant_suffix',
                             reason='整组属性重复时，优先附加该子项的差异规格，其次使用稳定排序的变体编号',
                             source_values={r['platform_sku']: r['visible'][target] for r in candidates},
                             values={sku: value for sku, (key, value) in changes.items() if key == target}))
-                    for row, candidate in zip(current, candidates):
+                    candidates_by_sku = {r['platform_sku']: r for r in candidates}
+                    for row in current:
                         sku = row['platform_sku']
-                        if candidates is proposals:
-                            for key in axes:
-                                row['visible'][key] = candidate['visible'][key]
+                        candidate = candidates_by_sku.get(sku)
+                        if candidate is None:
+                            continue
+                        for key in axes:
+                            set_variant_value(row, key, candidate['visible'][key])
                         if sku in changes:
                             key, value = changes[sku]
-                            row['visible'][key] = value
+                            set_variant_value(row, key, value)
         # Show only provenance for values actually retained, never a proposal
         # that failed official type/enum/length checks or a later manual edit.
-        applied_targets = {k for k in axes if all(r['visible'].get(k) == p['visible'].get(k)
+        applied_targets = {k for k in axes if all(variant_value(r, k) == p['visible'].get(k)
                            for r,p in zip(current,proposals)) and any(m['target']==k for m in mappings)}
         rule_mappings = [m for m in mappings if m['target'] in applied_targets] + suffix_mappings
         if not axes:
@@ -401,7 +450,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         groups.append(dict(submission_mode=submission_mode, retry_skus=sorted(retry_skus), listing_id=lid, group_id=gid, axes=axes, allowed_axes=allowed, primary_sku=primary,
                            skus=[r['platform_sku'] for r in current],
                            members=[dict(platform_sku=r['platform_sku'], source_sku=r['source_sku'],
-                                         values={k:r['visible'].get(k) for k in axes},
+                                         values={k:variant_value(r, k) for k in axes},
                                          primary=r['platform_sku']==primary, in_batch=r['platform_sku'] in current_skus)
                                     for r in members], errors=errors, manual=manual, spec_ready=bool(schemas.get(pt)), rule_mappings=rule_mappings, locked=bool(historical or legacy)))
     if apply:
@@ -475,6 +524,11 @@ def preserve_manual(updated, original):
     updated['variant_manual'] = True
     if original.get('variant_reviewed_fields'):
         updated['variant_reviewed_fields'] = copy.deepcopy(original['variant_reviewed_fields'])
+    if 'color' in (original.get('variant_reviewed_fields') or []):
+        if 'color' in (original.get('variant_values') or {}):
+            updated.setdefault('variant_values', {})['color'] = copy.deepcopy(original['variant_values']['color'])
+        else:
+            updated.setdefault('variant_values', {}).pop('color', None)
     axes = original['visible'].get('variantAttributeNames') or []
     saved_axes = [k for k in axes if original['visible'].get(k) not in (None, '', [], {})] if isinstance(axes, list) else []
     for key in (*SYSTEM_FIELDS, *saved_axes, *original.get('variant_reviewed_fields',[])):

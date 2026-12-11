@@ -116,6 +116,7 @@ class ListingRow(Input):
     fulfillment_center_id: str = Field(default='',max_length=100)
     variant_manual: bool = Field(default=False, strict=True)
     variant_reviewed_fields: list[str] = Field(default_factory=list, max_length=100)
+    variant_values: dict[str, Any] = Field(default_factory=dict)
     target_stock: int | None = Field(default=None, ge=0, le=999999999, strict=True)
     identification: Identification
     visible: dict[str, Any]
@@ -932,6 +933,8 @@ def publishing_routes(catalog):
                     r.pop('variant_reviewed_fields',None)
                 if not r.get('variant_manual'):
                     r.pop('variant_manual',None)
+                if not r.get('variant_values'):
+                    r.pop('variant_values',None)
                 if r.get('target_stock') is None:
                     r.pop('target_stock',None)
             # 按相同身份顺序比较新旧草稿，避免行序变化造成误判。

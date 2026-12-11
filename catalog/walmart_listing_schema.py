@@ -206,6 +206,10 @@ def identifier_errors(identity):
 
 def feed_item(row, schema, version, origin, *, exemption=False, stock=None, db=None):
     visible = copy.deepcopy(row['visible'])
+    axes = row['visible'].get('variantAttributeNames') or []
+    variant_values = row.get('variant_values') or {}
+    if 'color' in axes and 'color' in variant_values:
+        visible['color'] = copy.deepcopy(variant_values['color'])
     for key in ('mainImageUrl',):
         if key in visible:
             visible[key] = public_image(visible[key], origin, db)

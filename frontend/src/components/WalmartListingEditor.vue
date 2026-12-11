@@ -1012,7 +1012,7 @@ function fieldIssues(key: string, section = 'Visible') {
 /** 将单字段修改写入草稿并触发后续保存或校验反馈。 */
 function update(section: 'visible' | 'orderable', key: string, value: unknown) {
   if (!current.value) return;
-  if (section === 'visible' && variantGroup.value && (reviewedVariantAttributes.includes(key) || variantGroup.value.axes.includes(key) || (current.value.visible.variantAttributeNames as string[] || []).includes(key))) {
+  if (section === 'visible' && key !== 'color' && variantGroup.value && (reviewedVariantAttributes.includes(key) || variantGroup.value.axes.includes(key) || (current.value.visible.variantAttributeNames as string[] || []).includes(key))) {
     setVariantValue(current.value.platform_sku,key,value);
     return;
   }

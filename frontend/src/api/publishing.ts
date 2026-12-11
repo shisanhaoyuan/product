@@ -34,6 +34,7 @@ export interface ListingRow {
   target_stock?: number | null;
   variant_manual?: boolean;
   variant_reviewed_fields?: string[];
+  variant_values?: Record<string, unknown>;
   identification: {
     mode: 'identifier' | 'exemption';
     type: 'GTIN' | 'UPC' | 'EAN' | 'ISBN';

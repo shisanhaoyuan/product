@@ -33,10 +33,10 @@ const axes = computed<string[]>(() => {
     : props.group.axes;
 });
 const members = computed(() =>
-  props.group.members.map((m) => ({
-    ...m,
-    values: props.rows.find((r) => r.platform_sku === m.platform_sku)?.visible || m.values,
-  })),
+  props.group.members.map((m) => {
+    const row = props.rows.find((r) => r.platform_sku === m.platform_sku);
+    return { ...m, values: row ? { ...row.visible, ...(row.variant_values || {}) } : m.values };
+  }),
 );
 const columns = computed(() => props.pricesOnly ? [] : variantEditorColumns(axes.value));
 function fieldSchema(sku: string, key: string) {
