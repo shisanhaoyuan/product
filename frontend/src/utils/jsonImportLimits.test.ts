@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { catalogApi } from '../api/client';
 import { parseImport, droppedFiles, MAX_IMPORT_BYTES } from './importFiles';
 import { useImportQueue } from '../composables/useImportQueue';
 
@@ -24,12 +25,47 @@ describe('JSON import byte limits', () => {
     const files = await droppedFiles({ items: [{ kind: 'file', webkitGetAsEntry: () => root, getAsFile: () => null }], files: [] } as unknown as DataTransfer);
     expect(files).toHaveLength(501);
   });
-  it('accepts exactly 100 MB but rejects larger files and cumulative queue overflow', async () => {
+  it('accepts a real 80 MiB JSON file without multiplying its byte size', async () => {
+    const raw = JSON.stringify({ schema_version: 1, namespace: 'test', label: 'test', listings: [{ sku: 'large' }] });
+    const size = 80 * 1024 * 1024;
+    const file = new File([raw, ' '.repeat(size - raw.length)], 'actual-80m.json');
+    expect(file.size).toBe(size);
+    const queue = useImportQueue();
+    await queue.addFiles([{ file, path: file.name }]);
+    expect(queue.pending.value).toHaveLength(1);
+    expect(queue.entries.value[0]!.bytes).toBe(size);
+    expect(queue.entries.value[0]!.message).toBe('');
+    queue.clear();
+  });
+  it('limits each file to 100 MB without limiting the queue total', async () => {
     expect(MAX_IMPORT_BYTES).toBe(100 * 1024 * 1024);
     const queue = useImportQueue();
-    await queue.addFiles([input(0, MAX_IMPORT_BYTES), input(1, 1), input(2, MAX_IMPORT_BYTES + 1)]);
-    expect(queue.entries.value.map(entry => entry.state)).toEqual(['ready', 'invalid', 'invalid']);
-    expect(queue.entries.value[1]!.message).toContain('队列内容超过 100 MB');
+    await queue.addFiles([input(0, MAX_IMPORT_BYTES), input(1, MAX_IMPORT_BYTES), input(2, MAX_IMPORT_BYTES + 1)]);
+    expect(queue.entries.value.map(entry => entry.state)).toEqual(['ready', 'ready', 'invalid']);
     expect(queue.entries.value[2]!.message).toContain('文件超过 100 MB');
+    expect(queue.entries.value[2]!.message).toContain((MAX_IMPORT_BYTES + 1).toLocaleString());
+  });
+  it('accepts successive 76 MiB files before and after import and releases successful files', async () => {
+    const queue = useImportQueue();
+    const size = 76 * 1024 * 1024;
+    const send = vi.spyOn(catalogApi, 'importJson').mockResolvedValue({ created: 1, updated: 0, unchanged: 0, older_skipped: 0, snapshots_added: 1 });
+    try {
+      await queue.addFiles([input(0, size)]);
+      await queue.addFiles([input(1, size)]);
+      expect(queue.pending.value).toHaveLength(2);
+      expect(queue.entries.value.every(entry => !('raw' in entry))).toBe(true);
+      await queue.ingest('');
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(queue.finished.value.every(entry => !entry.file)).toBe(true);
+      await queue.addFiles([input(2, size)]);
+      expect(queue.pending.value).toHaveLength(1);
+      expect(queue.pending.value[0]!.message).toBe('');
+      await queue.addFiles([input(0, size)]);
+      expect(queue.entries.value).toHaveLength(3);
+      expect(queue.notice.value).toContain('1 个内容重复');
+    } finally {
+      send.mockRestore();
+      queue.clear();
+    }
   });
 });

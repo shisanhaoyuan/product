@@ -1,5 +1,4 @@
 export const MAX_IMPORT_BYTES = 100 * 1024 * 1024;
-export const MAX_QUEUE_BYTES = 100 * 1024 * 1024;
 
 export interface ImportFile {
   file: File;
