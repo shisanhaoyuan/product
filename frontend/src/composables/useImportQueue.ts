@@ -5,7 +5,6 @@ import { errorMessage } from '../utils/display';
 import {
   MAX_IMPORT_BYTES,
   MAX_QUEUE_BYTES,
-  MAX_QUEUE_FILES,
   parseImport,
   type ImportFile,
 } from '../utils/importFiles';
@@ -61,10 +60,6 @@ export function useImportQueue() {
           ignored++;
           continue;
         }
-        if (entries.value.length >= MAX_QUEUE_FILES) {
-          error.value = '队列最多容纳 500 个 JSON 文件，请清空或分批导入。';
-          break;
-        }
         const entry: QueueEntry = {
           id: ++nextId,
           path,
@@ -74,7 +69,7 @@ export function useImportQueue() {
           message: '',
         };
         try {
-          if (file.size > MAX_IMPORT_BYTES) throw new Error('文件超过 20 MB，未导入。');
+          if (file.size > MAX_IMPORT_BYTES) throw new Error('文件超过 100 MB，未导入。');
           if (bytes + file.size > MAX_QUEUE_BYTES)
             throw new Error('队列内容超过 100 MB，请分批导入。');
           const raw = await file.text();

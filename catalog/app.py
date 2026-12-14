@@ -33,6 +33,7 @@ from .concurrency import AdmissionMiddleware, RequestGate, busy_response, settin
 from starlette.concurrency import run_in_threadpool
 
 ROOT=Path(__file__).resolve().parent.parent
+IMPORT_MAX_BYTES = 100 * 1024 * 1024
 
 
 def create_app(database=None):
@@ -167,7 +168,8 @@ def create_app(database=None):
                 return Response('不允许跨站写入',status_code=403)
             length=request.headers.get('content-length')
             try:
-                limit_mb=150 if path.rstrip('/')=='/api/integrations/amazon-collector/spreadsheet' else 20
+                limit_mb=(150 if path.rstrip('/')=='/api/integrations/amazon-collector/spreadsheet'
+                          else IMPORT_MAX_BYTES // (1024*1024) if path.rstrip('/')=='/api/imports' else 20)
                 if length and (int(length)<0 or int(length)>limit_mb*1024*1024):
                     return Response(f'请求不能超过 {limit_mb} MB',status_code=413)
             except ValueError:
@@ -272,7 +274,7 @@ def create_app(database=None):
             raise HTTPException(415,'需要 application/json')
         raw=bytearray()
         async for chunk in request.stream():
-            if len(raw)+len(chunk)>20*1024*1024:raise HTTPException(413,'导入文件不能超过 20 MB')
+            if len(raw)+len(chunk)>IMPORT_MAX_BYTES:raise HTTPException(413,'导入文件不能超过 100 MB')
             raw.extend(chunk)
         try:
             def process():

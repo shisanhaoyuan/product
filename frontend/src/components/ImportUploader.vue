@@ -108,7 +108,7 @@ function dragEnter(event: DragEvent) {
       <strong>{{
         collecting ? '正在读取文件夹…' : reading ? '正在解析 JSON…' : 'JSON 文件与文件夹'
       }}</strong>
-      <p>拖拽或粘贴至此处 · 每个文件 ≤ 20 MB</p>
+      <p>拖拽或粘贴至此处 · 每个文件 ≤ 100 MB</p>
       <p>点击区域后按 ⌘V / Ctrl+V，可粘贴文件或 JSON 文本</p>
       <div class="import-picker-actions">
         <button class="btn" type="button" :disabled="disabled" @click="fileInput?.click()">
@@ -140,7 +140,7 @@ function dragEnter(event: DragEvent) {
       />
     </div>
     <p class="import-help">
-      自动读取子文件夹，最多 500 个文件 / 100 MB。选择后先解析，点击批量导入才写入；
+      自动读取子文件夹，不限文件数量及每文件商品数量，单文件及队列总大小均不超过 100 MB。选择后先解析，点击批量导入才写入；
       每个文件独立处理，记录按本次上传的顶层文件夹汇总，可展开文件明细；重复数据自动跳过。仅支持商品库格式的
       JSON，原始运行日志请先转换。
     </p>
