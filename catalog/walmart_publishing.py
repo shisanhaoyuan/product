@@ -305,12 +305,13 @@ def public_document(db, bid):
     if not row:
         return None
     p = json.loads(db.execute('SELECT preview_json FROM prelisting_batches WHERE id=?', (bid,)).fetchone()[0])
-    validation=json.loads(row['validation_json'])
+    from .listing_legacy_status import current_report_hints
+    validation=current_report_hints(json.loads(row['validation_json']))
     cached_specs={}
     requirements={}
     account=db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(p['store']['id'],)).fetchone()
     from .listing_prerequisites import validation_current
-    validation['current']=validation_current(db,dict(row),account,validation)
+    validation['current']=validation_current(db,dict(row),account,json.loads(row['validation_json']))
     validation={k:v for k,v in validation.items() if k not in ('payloads','schema_digests','feed_headers')}
     rows=json.loads(row['rows_json'])
     if account:
@@ -496,8 +497,8 @@ def source_issues(item, variant, price_verified=False, target_stock=None):
     # This flag describes an imported ERP snapshot, not the current Walmart
     # draft. check_rows validates this draft's actual required fields instead.
     # 这两项是来源档案的历史状态，不是当前沃尔玛草稿字段缺失。
-    legacy_flags = {'商品填写尚未核验完整', '存在本地手工修改，尚未同步 ERP 或重新核验'}
-    errors = [e for e in item['errors'] if e not in legacy_flags and not e.startswith(ignored)]
+    from .listing_legacy_status import LEGACY_SOURCE_FLAGS
+    errors = [e for e in item['errors'] if e not in LEGACY_SOURCE_FLAGS and not e.startswith(ignored)]
     from .listing_price_review import eligible, MISSING
     # Each row owns its source-price warning; another SKU's acknowledgement cannot clear it.
     other_skus = tuple(f"{v['sku']}：" for v in item.get('variants', []) if v.get('sku') != variant.get('sku'))
@@ -780,8 +781,11 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
                           retry_unchanged=retry_unchanged)
         if skus is not None:
             from .listing_prerequisites import validation_current
+            from .listing_legacy_status import current_report_hints
             previous=json.loads(doc['validation_json'])
-            if validation_current(db,doc,bound,previous):
+            previous_current=validation_current(db,doc,bound,previous)
+            previous=current_report_hints(previous)
+            if previous_current:
                 for key in ('rows','payloads','schema_digests','feed_headers'):
                     report[key]={**previous.get(key,{}),**report[key]}
                 report['valid_count']=sum(r['valid'] for r in report['rows'].values())

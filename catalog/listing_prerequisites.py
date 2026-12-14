@@ -86,8 +86,11 @@ def evidence_errors(db, doc, row, item):
                       (doc['batch_id'],row['platform_sku'])).fetchone()
     if not record:
         return []
+    from .listing_legacy_status import is_legacy_issue
     blockers=json.loads(record[0]);issues=[]
     for blocker in blockers:
+        if is_legacy_issue(blocker):
+            continue
         if blocker.get('source_digest')!=item['source_digest']:
             continue
         if blocker.get('path')=='product_type' and blocker.get('value')!=row['product_type']:
@@ -138,6 +141,9 @@ def validation_feedback_digest(latest):
 # 除草稿版本外，还比较店铺绑定、资源摘要、平台最新反馈和各项规则版本。
 # 运营在旧页面看到的通过结果只有在这些依赖仍一致时才能用于提交。
 def validation_problem(db, doc, bound, report):
+    from .listing_legacy_status import has_legacy_issues
+    if has_legacy_issues(report):
+        return '历史来源状态已更新，请按当前草稿重新校验'
     from .listing_variants import POLICY
     from .listing_titles import BRAND_POLICY
     from .walmart_listing_schema import listing_media_origin

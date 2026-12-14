@@ -33,7 +33,8 @@ def test_imported_incomplete_flag_does_not_block_complete_walmart_draft(local,va
     batch,_=create(client,inputs(client,filters={'q':imported.asin}))
     assert '商品填写尚未核验完整' in batch['preview']['items'][0]['errors']
     if edited:
-        assert '存在本地手工修改，尚未同步 ERP 或重新核验' in batch['preview']['items'][0]['errors']
+        assert '存在本地手工修改，尚未同步 ERP 或重新核验' not in batch['preview']['items'][0]['errors']
+        assert any('无需同步 ERP' in note for note in batch['preview']['items'][0]['warnings'])
     before=catalog.export()
     Remote().install(client.app)
     bind(client,batch['preview']['store']['id'])

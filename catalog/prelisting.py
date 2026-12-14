@@ -377,7 +377,8 @@ def build_preview(catalog, db, data, exclude_batch=None):
         capture_only = bool(edits.get('changes')) and not edits.get('conflicts') and not edits.get('source_changed') and all(
             c.get('capture_asin') for c in edits['changes'])
         if not is_supplier and edits.get('changed') and not capture_only:
-            errors.append('存在本地手工修改，尚未同步 ERP 或重新核验')
+            from .listing_legacy_status import LOCAL_EDIT_NOTE
+            warnings.append(LOCAL_EDIT_NOTE)
         reserved = db.execute('SELECT batch_id FROM prelisting_claims WHERE source_key=? AND asin=? AND store_id=?', (*key, data.store_id)).fetchone()
         if key in seen or (reserved and reserved['batch_id'] != exclude_batch):
             errors.append(('同来源供应商 SKU' if is_supplier else '同来源 ASIN') + ' 已在本次选择或该目标店铺的未取消批次中'); conflict = True
