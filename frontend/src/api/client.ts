@@ -19,6 +19,8 @@ export class ApiError extends Error {
   constructor(
     message: string,
     public readonly status: number,
+    public readonly notStarted = false,
+    public readonly retryAfter = 3,
   ) {
     super(message);
   }
@@ -68,7 +70,10 @@ export async function request<T>(path: string, options?: RequestInit): Promise<T
         message = raw.trim() || message;
       }
     }
-    throw new ApiError(message || `请求失败 ${response.status}`, response.status);
+    const retryAfter = Number(response.headers.get('Retry-After') || 3);
+    throw new ApiError(message || `请求失败 ${response.status}`, response.status,
+      response.headers.get('X-Request-Not-Started') === '1',
+      Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 3);
   }
   return response.json() as Promise<T>;
 }

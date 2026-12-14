@@ -30,6 +30,7 @@ it('saves an ASIN-bound browser result once', async () => {
     'job',
     'page',
     expect.objectContaining({ ...task, html: 'own page' }),
+    expect.objectContaining({ signal: expect.any(AbortSignal), notice: expect.any(Function) }),
   );
   expect(update).toHaveBeenCalledWith(job);
 });
@@ -51,7 +52,7 @@ it('queues Wraith once, polls until saved and cancels browser wait', async () =>
   const promise = collectTask('job', task, new AbortController().signal, true, vi.fn(), vi.fn());
   await vi.advanceTimersByTimeAsync(2100);
   await promise;
-  expect(collectorApi.action).toHaveBeenCalledWith('job', 'fallback', task);
+  expect(collectorApi.action).toHaveBeenCalledWith('job', 'fallback', task, expect.objectContaining({ signal: expect.any(AbortSignal) }));
   expect(
     vi.mocked(collectorApi.action).mock.calls.filter((call) => call[1] === 'fallback'),
   ).toHaveLength(1);

@@ -63,6 +63,8 @@ class Catalog:
                 initialize_product_ranges(db, True)
                 from .amazon_import import initialize as initialize_amazon_import
                 initialize_amazon_import(db)
+                from .import_sources import initialize as initialize_import_sources
+                initialize_import_sources(db, True)
             return
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -131,6 +133,8 @@ class Catalog:
             initialize_product_ranges(db)
             from .amazon_import import initialize as initialize_amazon_import
             initialize_amazon_import(db)
+            from .import_sources import initialize as initialize_import_sources
+            initialize_import_sources(db)
 
     def pool(self):
         from psycopg_pool import ConnectionPool
@@ -218,6 +222,10 @@ class Catalog:
                             record_importer(lid)
                     return previous
             for item in bundle.listings:
+                from .import_sources import canonical_source
+                source = canonical_source(bundle.namespace, item.source)
+                if source != item.source:
+                    item = item.model_copy(update={'source': source})
                 if item.external_id in seen:
                     raise ValueError("同一次导入存在重复 external_id")
                 seen.add(item.external_id)

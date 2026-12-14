@@ -1,4 +1,5 @@
 import { request } from './client';
+import { retryCollectorRequest, type CollectorRetryOptions } from '../utils/collectorRetry';
 export interface CollectorItem {
   root_asin: string;
   asin: string;
@@ -64,12 +65,13 @@ export const collectorApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text, include_variants, request_id, marketplace }),
     }),
-  action: <T = CollectorJob>(id: string, action: string, data?: unknown) =>
-    request<T>(`${base}/jobs/${id}/${action}`, {
+  action: <T = CollectorJob>(id: string, action: string, data?: unknown, retry?: CollectorRetryOptions) =>
+    retryCollectorRequest(() => request<T>(`${base}/jobs/${id}/${action}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Collector-Runner': runnerId },
       body: data ? JSON.stringify(data) : undefined,
-    }),
+      signal: retry?.signal,
+    }), retry),
   sheet: (file: File, marketplace: 'US' | 'CA' = 'US') =>
     request<SheetPreview>(
       `${base}/spreadsheet?filename=${encodeURIComponent(file.name)}&marketplace=${marketplace}`,

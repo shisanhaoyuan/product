@@ -132,7 +132,7 @@ def create_app(database=None):
 
     @app.exception_handler(DatabaseBusy)
     async def database_busy(request,exc):
-        return busy_response()
+        return busy_response('database')
 
     @app.middleware('http')
     async def guard(request:Request, call_next):
@@ -149,7 +149,7 @@ def create_app(database=None):
             try:
                 user=await anyio.to_thread.run_sync(auth.session,request.cookies.get(COOKIE),limiter=auth_limiter)
             except DatabaseBusy:
-                return busy_response()
+                return busy_response('database', not_started=True)
             if not user:
                 return Response('请先登录',status_code=401,headers={'Cache-Control':'no-store'})
             request.state.user=user
