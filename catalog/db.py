@@ -494,7 +494,10 @@ class Catalog:
             items=[]
             for r, d in zip(rows, documents):
                 covers = thumbnail_urls(d, evidence[r['id']])
-                prices=[v.get('price') for v in d['variants']] if d['variants'] else [d['price']]
+                from .product_ranges import matching_variants
+                children = matching_variants(d, price_min=price_min, price_max=price_max,
+                    stock_min=stock_min, stock_max=stock_max, inventory_status=inventory_status, multi=multi)
+                prices=[v.get('price') for v in children] if d['variants'] else [d['price']]
                 prices=[p for p in prices if p not in (None,'')]
                 review = d.get('manual_review') or {}
                 items.append({k:d[k] for k in ('asin','sku','source','source_url','seller','store','brand',
@@ -504,7 +507,9 @@ class Catalog:
                     image=covers[0] if covers else '', image_fallbacks=covers[1:],
                     saleyee_summary={k:d.get('source_facts',{}).get(k) for k in ('inventory','shipping','landed','warnings')} if d['source']=='Saleyee' else None,
                     giga_summary=giga_summary(d.get('source_facts')) if d['source'] in ('GigaB2B', 'GigaB2B_CA') else None,
-                    variant_count=len(d['variants']),prices=prices,currency=(d.get('source_facts',{}).get('currency') or '') if d['source'] in ('GigaB2B','GigaB2B_CA','Saleyee') else ('CAD' if d['source']=='Amazon_CA' else 'USD'),issue_count=0 if review.get('valid') and review.get('complete') else len(d['issues']),category=r['category'],seller_blacklist=matches(d, entries),
+                    variant_count=len(children),
+                    **({'matching_variant_skus': [v['sku'] for v in children]} if d['variants'] and (price_min is not None or price_max is not None) else {}),
+                    prices=prices,currency=(d.get('source_facts',{}).get('currency') or '') if d['source'] in ('GigaB2B','GigaB2B_CA','Saleyee') else ('CAD' if d['source']=='Amazon_CA' else 'USD'),issue_count=0 if review.get('valid') and review.get('complete') else len(d['issues']),category=r['category'],seller_blacklist=matches(d, entries),
                     listing_count=sum(s['count'] for s in coverage.get((d['source'], d['asin']), [])) or 1,
                     **({'ranked_store_count': r['ranked_store_count']} if count_column else {}),
                     store_history=store_history[r['id']],listing_stores=coverage.get((d['source'], d['asin']), [dict(store=d['store'],count=1)])))

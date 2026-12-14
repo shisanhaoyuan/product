@@ -154,3 +154,46 @@ def test_local_edits_source_refresh_and_old_catalog_migration(local):
 def test_unknown_and_invalid_stock_remain_unknown():
     for value in (None, '', -1, 'NaN', 'Infinity', True, '2.5'):
         assert metrics({'source':'Amazon','stock':value,'price':None})==[dict(stock=None,price_low=None,price_high=None)]
+
+
+def test_price_scope_filters_card_children_and_prelisting_without_changing_product(local):
+    client, catalog = local
+    full = client.get('/api/products', params={'source': 'Amazon', 'q': 'AMAZON'}).json()['items'][0]
+    lid = full['id']
+    before = catalog.get(lid)
+    bounds = {'source': 'Amazon', 'price_min': '80'}
+    scoped = client.get('/api/products', params=bounds).json()['items']
+    assert len(scoped) == 1
+    assert scoped[0]['prices'] == ['100.25']
+    assert scoped[0]['variant_count'] == 1
+    assert scoped[0]['matching_variant_skus'] == ['positive']
+    for selection in ({'filters': bounds}, {'listing_ids': [lid], 'variant_filters': bounds}):
+        response = client.post('/api/prelisting/selection', json=selection)
+        assert response.status_code == 200, response.text
+        assert [v['sku'] for v in response.json()['items'][0]['variants']] == ['positive']
+    response = client.post('/api/prelisting/preview', json=inputs(client, filters=bounds))
+    assert response.status_code == 200, response.text
+    assert [v['sku'] for v in response.json()['items'][0]['variants']] == ['positive']
+    assert catalog.get(lid) == before
+    unfiltered = client.get('/api/products', params={'source': 'Amazon', 'q': 'AMAZON'}).json()['items'][0]
+    assert unfiltered['prices'] == ['9.99', '100.25']
+    assert unfiltered['variant_count'] == 2
+    assert 'matching_variant_skus' not in unfiltered
+
+
+def test_matching_children_inclusive_bounds_unknown_and_same_child_stock():
+    from catalog.product_ranges import matching_variants
+    data = {'source': 'Amazon', 'variants': [
+        {'sku': 'cheap', 'price': '79.99', 'stock': '10'},
+        {'sku': 'boundary', 'price': '80', 'stock': '0'},
+        {'sku': 'expensive', 'price': '100', 'stock': '10'},
+        {'sku': 'unknown', 'price': None, 'stock': '10'},
+    ]}
+    def selected(**filters):
+        return [v['sku'] for v in matching_variants(data, **filters)]
+    assert selected(price_min='80') == ['boundary', 'expensive']
+    assert selected(price_min='80', price_max='80') == ['boundary']
+    assert selected(price_max='80') == ['cheap', 'boundary']
+    assert selected(price_min='80', stock_min=1) == ['expensive']
+    assert selected(price_min='80', multi='{"inventory_status":["out_of_stock"]}') == ['boundary']
+    assert selected() == ['cheap', 'boundary', 'expensive', 'unknown']

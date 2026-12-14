@@ -114,6 +114,7 @@ export interface SaleyeeSummary {
   warnings: string[];
 }
 export interface ProductSummary extends EvidenceStatus {
+  matching_variant_skus?: string[];
   saleyee_summary?: SaleyeeSummary | null;
   store_history?: StoreHistory[];
   giga_summary?: GigaSummary | null;
@@ -281,6 +282,7 @@ export interface PrelistingSelectionItem {
   }[];
 }
 export interface PrelistingSelection {
+  variant_filters?: Record<string, string>;
   listing_ids?: string[];
   variant_skus?: Record<string, string[]>;
   filters?: Record<string, string>;

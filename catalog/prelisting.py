@@ -160,6 +160,7 @@ class Filters(StrictInput, ProductRanges):
 
 # 限定预上架选品范围，可按实际商品标识或列表筛选条件选择。
 class SelectionInput(StrictInput):
+    variant_filters: Filters | None = None
     listing_ids: list[str] | None = Field(default=None, min_length=1, max_length=500)
     filters: Filters | None = None
 
@@ -387,7 +388,10 @@ def build_preview(catalog, db, data, exclude_batch=None):
         errors += [f"卖家已拉黑：{b['seller']}（{b['reason']}）" for b in blocked]
         if not is_supplier and not (d['fill_complete'] or capture_only and edits.get('source_status', {}).get('fill_complete')):
             errors.append('商品填写尚未核验完整')
-        children = d['variants']
+        from .product_ranges import matching_variants
+        children = matching_variants(d, **(data.filters.model_dump() if data.filters else {}))
+        if d['variants'] and not children:
+            continue
         if data.variant_skus is not None:
             selected = selected_variant_keys(d, data.variant_skus[row['id']])
             if children:
@@ -654,7 +658,12 @@ def prelisting_routes(catalog):
         items=[]
         for row in rows:
             item=json.loads(row['data_json'])
-            raw_variants=item['variants'] or [dict(sku='__parent__',asin=item.get('asin',''),price=item.get('price'),stock=item.get('stock'),attributes={})]
+            from .product_ranges import matching_variants
+            scope = data.filters or data.variant_filters
+            children = matching_variants(item, **(scope.model_dump() if scope else {}))
+            if item['variants'] and not children:
+                continue
+            raw_variants=children or [dict(sku='__parent__',asin=item.get('asin',''),price=item.get('price'),stock=item.get('stock'),attributes={})]
             images=item.get('images') or next((v.get('images',[]) for v in raw_variants if v.get('images')),[])
             fallback_image=images[0] if images else ''
             items.append(dict(listing_id=row['id'],title=item['copy']['title'],source=item['source'],

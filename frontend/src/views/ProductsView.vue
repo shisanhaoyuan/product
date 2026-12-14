@@ -257,7 +257,7 @@ function togglePage() {
 function openComposer() {
   composerSelection.value = allFiltered.value
     ? { filters: { ...selectionFilters.value } }
-    : { listing_ids: [...selected.value] };
+    : { listing_ids: [...selected.value], variant_filters: { ...selectionFilters.value } };
   composerCount.value = selectedCount.value;
   composer.value = true;
 }
@@ -770,7 +770,7 @@ onBeforeUnmount(() => {
           ? '价格按预计总额筛选，价格区间有交集即可。'
           : source === 'Saleyee'
             ? '价格按采购价筛选。'
-            : '价格按当前售价筛选；任一子变体满足即显示整个商品，卡片仍显示全部变体的价格范围；库存和价格须由同一子变体满足。'
+            : '价格按当前售价筛选；价格区间、子变体和预上架选品仅保留符合范围的子项；库存和价格须由同一子变体满足。'
       }}未知值不按 0 计算。
     </p>
     <p v-if="statsError" class="error-box">商品统计加载失败：{{ statsError }}</p>

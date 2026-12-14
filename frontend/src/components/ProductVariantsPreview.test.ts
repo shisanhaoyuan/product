@@ -114,3 +114,18 @@ describe('search result variant display', () => {
     expect(html.indexOf('</a>')).toBeLessThan(html.indexOf('<button'));
   });
 });
+
+
+it('filters cached children using the current result scope and restores them when cleared', async () => {
+  const render = (matching?: string[]) => renderToString(createSSRApp(ProductVariantsPreview, {
+    product: { ...product, matching_variant_skus: matching },
+    state: { expanded: true, loading: false, error: '', variants },
+  }));
+  const filtered = await render(['red-sku']);
+  expect(filtered).toContain('$89.99');
+  expect(filtered).not.toContain('blue-sku');
+  expect(filtered).toContain('子变体 · 1');
+  expect(await render(['blue-sku'])).not.toContain('red-sku');
+  expect(await render()).toContain('blue-sku');
+  expect(await render([])).not.toContain('red-sku');
+});

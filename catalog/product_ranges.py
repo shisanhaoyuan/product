@@ -52,6 +52,33 @@ def metrics(data):
     return result
 
 
+def matching_variants(data, *, price_min=None, price_max=None, stock_min=None,
+                      stock_max=None, inventory_status='', multi='', **unused):
+    """Return matching children only when price filtering is active; never edit stored data."""
+    children = data.get('variants') or []
+    if (price_min is None and price_max is None) or data.get('source') in ('GigaB2B', 'GigaB2B_CA'):
+        return children
+    groups = json.loads(multi or '{}')
+    states = groups.get('inventory_status', [])
+    def matches(metric):
+        for field, bound, minimum in [('price_high', price_min, True), ('price_low', price_max, False),
+                                       ('stock', stock_min, True), ('stock', stock_max, False)]:
+            if bound is not None:
+                value = metric[field]
+                if value is None:
+                    return False
+                value, bound = Decimal(str(value)), Decimal(str(bound))
+                if (value < bound if minimum else value > bound):
+                    return False
+        for options in ([inventory_status] if inventory_status else [], states):
+            if options and not any(metric['stock'] is not None and
+                    (metric['stock'] > 0 if option == 'in_stock' else metric['stock'] == 0)
+                    for option in options):
+                return False
+        return True
+    return [child for child, metric in zip(children, metrics(data)) if matches(metric)]
+
+
 def encoded_metrics(raw):
     return json.dumps(metrics(json.loads(raw)), separators=(',', ':'))
 

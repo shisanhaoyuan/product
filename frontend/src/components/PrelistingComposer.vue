@@ -182,7 +182,7 @@ onMounted(async () => {
       prelistingApi.selection(
         props.selection.filters
           ? { filters: props.selection.filters }
-          : { listing_ids: props.selection.listing_ids },
+          : { listing_ids: props.selection.listing_ids, variant_filters: props.selection.variant_filters },
       ),
     ]);
     stores.value = availableStores;
