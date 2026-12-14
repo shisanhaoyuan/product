@@ -749,7 +749,8 @@
   font-size: 14px;
   margin-bottom: 10px;
 }
-.listing-issue-list button {
+.listing-issue-list button,
+.listing-issue-row > a {
   display: flex;
   justify-content: space-between;
   gap: 15px;
@@ -764,12 +765,15 @@
   font-size: 13px;
   cursor: pointer;
 }
-.listing-issue-list button span {
+.listing-issue-list button span,
+.listing-issue-row > a span {
   white-space: nowrap;
   font-size: 12px;
 }
 .listing-issue-row { display: flex; align-items: center; gap: 16px; border-top: 1px solid #f3e2dc; }
-.listing-issue-row > button { border-top: 0; min-width: 0; }
+.listing-issue-row > button, .listing-issue-row > a { border-top: 0; min-width: 0; }
+.listing-issue-row > a { text-decoration: none; }
+.listing-issue-row > a:hover { text-decoration: underline; }
 .listing-issue-row > .source-price-verify { width: auto; flex: 0 0 auto; padding: 8px 14px; border: 1px solid #b9cddd; border-radius: 9px; background: #e5eef5; color: #365b77; font-weight: 600; }
 .listing-issue-row > .source-price-verify:disabled { opacity: .5; cursor: wait; }
 .listing-action-bar {

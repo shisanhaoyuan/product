@@ -495,7 +495,9 @@ def source_issues(item, variant, price_verified=False, target_stock=None):
     ignored = ('缺少标题，', '缺少描述，', '缺少卖点，', '缺少商品图片，', '缺少UPC / GTIN', '来源类目缺失，')
     # This flag describes an imported ERP snapshot, not the current Walmart
     # draft. check_rows validates this draft's actual required fields instead.
-    errors = [e for e in item['errors'] if e != '商品填写尚未核验完整' and not e.startswith(ignored)]
+    # 这两项是来源档案的历史状态，不是当前沃尔玛草稿字段缺失。
+    legacy_flags = {'商品填写尚未核验完整', '存在本地手工修改，尚未同步 ERP 或重新核验'}
+    errors = [e for e in item['errors'] if e not in legacy_flags and not e.startswith(ignored)]
     from .listing_price_review import eligible, MISSING
     # Each row owns its source-price warning; another SKU's acknowledgement cannot clear it.
     other_skus = tuple(f"{v['sku']}：" for v in item.get('variants', []) if v.get('sku') != variant.get('sku'))

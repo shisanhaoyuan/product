@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import pytest
 
 from catalog.models import ImportBundle
 from catalog.walmart_publishing import source_issues
@@ -10,7 +11,8 @@ from test_walmart_accounts import vault, Remote, bind
 from test_walmart_publishing import PublisherRemote, ready, send
 
 
-def test_imported_incomplete_flag_does_not_block_complete_walmart_draft(local,vault):
+@pytest.mark.parametrize('edited', [False, True])
+def test_imported_incomplete_flag_does_not_block_complete_walmart_draft(local,vault,edited):
     client,catalog=local
     imported=product(85,brand='NewBrand',fill_complete=False)
     child=imported.variants[0]
@@ -21,8 +23,17 @@ def test_imported_incomplete_flag_does_not_block_complete_walmart_draft(local,va
     child.copy.description='Wood chair for home'
     child.copy.features=['Wood seat']
     catalog.ingest(ImportBundle(namespace='incomplete-import',label='source',listings=[imported]))
+    if edited:
+        lid=client.get('/api/products',params={'q':imported.asin}).json()['items'][0]['id']
+        detail=client.get('/api/products/'+lid).json()
+        response=client.patch(f'/api/products/{lid}/edits',json={
+            'expected_revision':detail['local_edit']['revision'], 'field':'copy.title',
+            'value':'NewBrand edited wood chair'})
+        assert response.status_code==200,response.text
     batch,_=create(client,inputs(client,filters={'q':imported.asin}))
-    assert batch['preview']['items'][0]['errors']==['商品填写尚未核验完整']
+    assert '商品填写尚未核验完整' in batch['preview']['items'][0]['errors']
+    if edited:
+        assert '存在本地手工修改，尚未同步 ERP 或重新核验' in batch['preview']['items'][0]['errors']
     before=catalog.export()
     Remote().install(client.app)
     bind(client,batch['preview']['store']['id'])
@@ -54,10 +65,11 @@ def test_imported_incomplete_flag_does_not_block_complete_walmart_draft(local,va
 
 
 def test_legacy_completion_flag_does_not_waive_other_source_failures():
-    item=dict(errors=['商品填写尚未核验完整','来源 ASIN 与价格证据不一致','卖家已拉黑：test'],
+    item=dict(errors=['商品填写尚未核验完整','存在本地手工修改，尚未同步 ERP 或重新核验','来源 ASIN 与价格证据不一致','卖家已拉黑：test'],
               observed_at='2026-11-01T00:00:00Z')
     errors=source_issues(item,dict(sku='one',price=None,stock='0'))
     assert '商品填写尚未核验完整' not in errors
+    assert '存在本地手工修改，尚未同步 ERP 或重新核验' not in errors
     assert '来源 ASIN 与价格证据不一致' in errors
     assert '卖家已拉黑：test' in errors
     assert any('售价' in e for e in errors) and any('库存' in e for e in errors)

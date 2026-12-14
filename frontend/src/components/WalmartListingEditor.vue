@@ -1855,13 +1855,17 @@ onBeforeUnmount(() => {
             <strong>此 SKU 有 {{ issues.length }} 项需要处理</strong>
             <p class="muted" role="status">{{ dirty || saving ? '正在保存并更新缺项，其他提示继续保留…' : '缺项随填写自动更新；提交前仍需最终校验。' }}</p>
             <div v-for="(issue, index) in issues.slice(0, 3)" :key="index" class="listing-issue-row">
-              <button @click="jump(issue)">{{ issue.message }} <span>定位 →</span></button>
+              <button v-if="issue.path" @click="jump(issue)">{{ issue.message }} <span>定位 →</span></button>
+              <a v-else-if="source" :href="'#' + sourceInfo(source.source).detail + source.listing_id" target="_blank" rel="noopener">{{ issue.message }} <span>查看商品库记录 ↗</span></a>
+              <span v-else>{{ issue.message }}（来源状态提示，无对应填写字段）</span>
               <button v-if="canVerifySourceIssue(issue) && !locked" class="source-price-verify" :disabled="busy || saving" @click="verifySourcePrice()">{{ hasSellingPrice ? '已验证' : '填写价格' }}</button>
             </div>
             <details v-if="issues.length > 3">
               <summary>展开其余 {{ issues.length - 3 }} 项</summary>
               <div v-for="(issue, index) in issues.slice(3)" :key="index" class="listing-issue-row">
-                <button @click="jump(issue)">{{ issue.message }} <span>定位 →</span></button>
+                <button v-if="issue.path" @click="jump(issue)">{{ issue.message }} <span>定位 →</span></button>
+              <a v-else-if="source" :href="'#' + sourceInfo(source.source).detail + source.listing_id" target="_blank" rel="noopener">{{ issue.message }} <span>查看商品库记录 ↗</span></a>
+              <span v-else>{{ issue.message }}（来源状态提示，无对应填写字段）</span>
                 <button v-if="canVerifySourceIssue(issue) && !locked" class="source-price-verify" :disabled="busy || saving" @click="verifySourcePrice()">{{ hasSellingPrice ? '已验证' : '填写价格' }}</button>
               </div>
             </details>
