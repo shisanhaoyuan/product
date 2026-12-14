@@ -58,7 +58,7 @@ def main():
                     range_box.get_by_role('spinbutton',name='库存上限',exact=True).fill(stock)
                     range_box.get_by_role('spinbutton',name='价格下限',exact=True).fill(price)
                     range_box.get_by_role('spinbutton',name='价格上限',exact=True).fill(price)
-                    range_box.get_by_role('spinbutton',name='价格上限',exact=True).press('Enter')
+                    page.get_by_role('button',name='查询商品',exact=True).click()
                     expect(count).to_have_text('1')
                     expect(range_box).to_contain_text('范围已应用')
                     assert 'stock_min='+stock in page.url
@@ -72,6 +72,7 @@ def main():
                     expect(range_box).to_contain_text('库存下限不能大于上限')
                     expect(range_box.get_by_role('button',name='筛选范围',exact=True)).to_be_disabled()
                     range_box.get_by_role('spinbutton',name='库存上限',exact=True).press('Enter')
+                    page.get_by_role('button',name='查询商品',exact=True).click()
                     assert page.url==saved_url
                     range_box.get_by_role('button',name='清空范围',exact=True).click()
                     expect(count).to_have_text(str(available))
@@ -83,6 +84,13 @@ def main():
                     page.locator('#reset').click()
                     expect(count).to_have_text(str(total))
                     expect(range_box.get_by_role('spinbutton',name='价格上限',exact=True)).to_have_value('')
+                    # Draft survives unrelated route filters; reset also clears an unapplied draft.
+                    range_box.get_by_role('spinbutton',name='价格上限',exact=True).fill('123.45')
+                    page.locator('summary[aria-label^="筛选库存："]').click()
+                    page.get_by_role('button',name='有库存（可售库存大于 0）',exact=True).click()
+                    expect(range_box.get_by_role('spinbutton',name='价格上限',exact=True)).to_have_value('123.45')
+                    page.locator('#reset').click()
+                    expect(range_box.get_by_role('spinbutton',name='价格上限',exact=True)).to_have_value('')
                     page.locator('#filters').screenshot(path=str(output/(name+'-filters.png')))
                     if name=='amazon':
                         page.set_viewport_size({'width':390,'height':844})
@@ -91,8 +99,19 @@ def main():
                         page.screenshot(path=str(output/'mobile-filters.png'))
                 assert not errors,errors
                 assert not writes,writes
+                page.set_viewport_size({'width':1440,'height':1000})
+                page.get_by_text('全选本页',exact=True).click()
+                page.get_by_role('button',name='预上架',exact=True).click()
+                cards=page.locator('.variant-selection-sku')
+                expect(cards).to_have_count(4)
+                expect(cards.filter(has_text='B000000001')).to_contain_text('商品库价格 · $9.99')
+                expect(cards.filter(has_text='B000000002')).to_contain_text('商品库价格 · $100.25')
+                expect(cards.filter(has_text='B000000011')).to_contain_text('商品库价格 · $20.00')
+                expect(cards.filter(has_text='B000000012')).to_contain_text('商品库价格 · 未获取')
+                page.locator('.variant-selection').screenshot(path=str(output/'selection-prices.png'))
+                assert not errors,errors
                 browser.close()
-            print('Passed: all four libraries, in-stock toggle, inclusive ranges, Enter/apply, invalid bounds, reload, clear/reset, mobile, no writes.')
+            print('Passed: all four libraries, in-stock toggle, inclusive ranges, Enter/apply, invalid bounds, reload, clear/reset, mobile, child selection prices and missing-price labels.')
         finally:
             server.should_exit=True;thread.join(timeout=10)
 

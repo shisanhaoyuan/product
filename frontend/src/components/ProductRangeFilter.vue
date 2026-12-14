@@ -7,8 +7,8 @@ const emit = defineEmits<{ change: [value: Values] }>();
 const empty = (): Values => ({ stock_min: '', stock_max: '', price_min: '', price_max: '' });
 const draft = reactive(empty());
 watch(
-  () => props.values,
-  (values) => Object.assign(draft, values),
+  () => JSON.stringify(props.values),
+  () => Object.assign(draft, props.values),
   { immediate: true },
 );
 const groups = [
@@ -55,8 +55,17 @@ function input(key: keyof Values, event: Event) {
   const element = event.target as HTMLInputElement;
   draft[key] = element.validity.badInput ? '无效' : element.value;
 }
+function read() {
+  return error.value ? null : { ...draft };
+}
+function resetDraft() {
+  Object.assign(draft, empty());
+}
+defineExpose({ read, resetDraft });
+
 function apply() {
-  if (!error.value) emit('change', { ...draft });
+  const values = read();
+  if (values) emit('change', values);
 }
 function clear() {
   Object.assign(draft, empty());
@@ -106,7 +115,7 @@ function clear() {
         清空范围
       </button>
       <span v-if="error" class="range-error" role="status">{{ error }}</span>
-      <span v-else-if="pending" class="range-note" role="status">点击筛选或按回车应用</span>
+      <span v-else-if="pending" class="range-note" role="status">点击查询、筛选范围或按回车应用</span>
       <span v-else-if="applied" class="range-note" role="status">范围已应用</span>
     </div>
   </div>

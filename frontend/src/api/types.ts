@@ -265,6 +265,7 @@ export interface ListingStore {
   sku_code: string | null;
 }
 export interface PrelistingSelectionItem {
+  currency?: string;
   listing_id: string;
   title: string;
   source: string;

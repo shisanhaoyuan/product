@@ -26,6 +26,7 @@ import PrelistingComposer from '../components/PrelistingComposer.vue';
 import { parseBatchIdentifiers, productSearch } from '../utils/batchSearch';
 import { filterGroups, selectedValues } from '../utils/filterSelection';
 const variants = useVariantPreview();
+const rangeFilter = ref<InstanceType<typeof ProductRangeFilter>>();
 // 所有已登录成员都拥有完整商品编辑权限。
 const canEdit = computed(() => true);
 const selected = ref(new Set<string>()),
@@ -173,14 +174,7 @@ const rangeValues = computed(() => ({
   price_max: filters.value.get('price_max') || '',
 }));
 function changeRanges(values: typeof rangeValues.value) {
-  clearTimeout(searchTimer);
-  const query = Object.fromEntries(filters.value);
-  for (const [key, value] of Object.entries(values)) {
-    if (value) query[key] = value;
-    else delete query[key];
-  }
-  delete query.page;
-  return router.push({ path: libraryPath.value, query });
+  return submitSearch(false, values);
 }
 const storeOptions = computed(() => [
   { value: '', label: '全部来源店铺' },
@@ -392,7 +386,8 @@ function changeFilter(key: string, value: string) {
   delete query.page;
   return router.push({ path: libraryPath.value, query });
 }
-async function submitSearch(refresh = false) {
+async function submitSearch(refresh = false, ranges = rangeFilter.value?.read()) {
+  if (ranges === null) return;
   clearTimeout(searchTimer);
   const value = productSearch(search.value);
   if (value.error) {
@@ -404,6 +399,10 @@ async function submitSearch(refresh = false) {
     return;
   }
   const query = Object.fromEntries(filters.value);
+  for (const [key, bound] of Object.entries(ranges || {})) {
+    if (bound) query[key] = bound;
+    else delete query[key];
+  }
   delete query.q;
   delete query.identifiers;
   if (value.q) query.q = value.q;
@@ -752,12 +751,14 @@ onBeforeUnmount(() => {
           type="button"
           title="重置筛选"
           aria-label="重置筛选"
-          @click="router.push(libraryPath)"
+          @click="rangeFilter?.resetDraft(); router.push(libraryPath)"
         >
           <AppIcon name="RotateCcw" />
         </button>
       </div>
       <ProductRangeFilter
+        :key="libraryPath"
+        ref="rangeFilter"
         :values="rangeValues"
         :currency="['GigaB2B_CA','Amazon_CA'].includes(source) ? 'CAD' : 'USD'"
         @change="changeRanges"
@@ -769,7 +770,7 @@ onBeforeUnmount(() => {
           ? '价格按预计总额筛选，价格区间有交集即可。'
           : source === 'Saleyee'
             ? '价格按采购价筛选。'
-            : '价格按当前售价筛选；库存和价格须由同一子变体满足。'
+            : '价格按当前售价筛选；任一子变体满足即显示整个商品，卡片仍显示全部变体的价格范围；库存和价格须由同一子变体满足。'
       }}未知值不按 0 计算。
     </p>
     <p v-if="statsError" class="error-box">商品统计加载失败：{{ statsError }}</p>
@@ -1011,7 +1012,7 @@ onBeforeUnmount(() => {
     <div v-else class="empty">
       没有找到对应商品
       <p>试试其他 ASIN、SKU，或重置筛选条件。</p>
-      <button class="btn small" @click="router.push(libraryPath)">重置筛选</button>
+      <button class="btn small" @click="rangeFilter?.resetDraft(); router.push(libraryPath)">重置筛选</button>
     </div>
   </section>
   <FloatingDock label="商品库分页" storage-key="catalog-pagination-position">

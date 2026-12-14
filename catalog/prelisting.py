@@ -659,6 +659,8 @@ def prelisting_routes(catalog):
             fallback_image=images[0] if images else ''
             items.append(dict(listing_id=row['id'],title=item['copy']['title'],source=item['source'],
                 asin=item.get('asin',''),image=images[0] if images else '',
+                currency=((item.get('source_facts') or {}).get('currency') or ('CAD' if item['source']=='GigaB2B_CA' else 'USD'))
+                    if item['source'] in ('GigaB2B','GigaB2B_CA','Saleyee') else ('CAD' if item['source']=='Amazon_CA' else 'USD'),
                 variants=[dict(sku=v['sku'],asin=v.get('asin',''),price=v.get('price'),stock=v.get('stock'),
                     image=(v.get('images') or [fallback_image])[0],attributes=v.get('attributes',{})) for v in raw_variants]))
         return dict(items=items,total=len(items))

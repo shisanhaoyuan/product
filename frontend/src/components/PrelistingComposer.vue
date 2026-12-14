@@ -9,12 +9,17 @@ import type {
   PrelistingSelectionItem,
   TemplateOptions,
 } from '../api/types';
-import { errorMessage } from '../utils/display';
+import { errorMessage, money } from '../utils/display';
 import { collectMissingPrices } from '../utils/sourceCollection';
 import { previewVariantAttributes } from '../utils/variantPreview';
 import PrelistingPreview from './PrelistingPreview.vue';
 import AppIcon from './AppIcon.vue';
 import FilterSelect from './FilterSelect.vue';
+function selectionPrice(item: PrelistingSelectionItem, price: string | null) {
+  const currency = item.currency || (['Amazon_CA', 'GigaB2B_CA'].includes(item.source) ? 'CAD' : 'USD');
+  const formatted = money(price, currency);
+  return formatted === '—' ? '未获取' : formatted;
+}
 const props = defineProps<{ selection: PrelistingSelection; count: number; source?: string }>();
 const emit = defineEmits<{ close: []; created: [id: string] }>();
 const dialog = ref<HTMLDialogElement>();
@@ -373,6 +378,9 @@ async function create() {
                 />
                 <span
                   ><b>{{ variant.asin || variant.sku }}</b>
+                  <small class="variant-selection-price">
+                    商品库价格 · {{ selectionPrice(item, variant.price) }}
+                  </small>
                   <small v-if="variant.sku === '__parent__'">单体商品</small>
                   <small v-else-if="previewVariantAttributes(variant.attributes).length">
                     <template
@@ -496,6 +504,12 @@ async function create() {
   </dialog>
 </template>
 <style scoped>
+.variant-selection-price {
+  color: var(--accent, #2563eb);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
 .composer-form {
   align-items: start;
 }

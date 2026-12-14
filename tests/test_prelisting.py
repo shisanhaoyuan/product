@@ -311,3 +311,20 @@ def test_prelisting_selection_supports_parent_products_and_filter_selection(loca
     filtered=client.post('/api/prelisting/selection',json={'filters':{'q':'B000000000'}})
     assert filtered.status_code==200,filtered.text
     assert filtered.json()['total']==1
+
+
+@pytest.mark.parametrize(('source', 'currency'), [('Amazon', 'USD'), ('Amazon_CA', 'CAD')])
+def test_selection_returns_each_child_price_without_parent_fallback(local, source, currency):
+    client, catalog = local
+    item = product(50, source=source, price='999.00', variants=[
+        dict(sku='priced', asin='B000000051', price='19.95'),
+        dict(sku='free', asin='B000000052', price='0'),
+        dict(sku='missing', asin='B000000053', price=None),
+    ])
+    catalog.ingest(ImportBundle(namespace='test', label='prices', listings=[item]))
+    listing_id = catalog.find(q='B000000050')['items'][0]['id']
+    response = client.post('/api/prelisting/selection', json={'listing_ids': [listing_id]})
+    assert response.status_code == 200, response.text
+    selected = response.json()['items'][0]
+    assert selected['currency'] == currency
+    assert [child['price'] for child in selected['variants']] == ['19.95', '0', None]
