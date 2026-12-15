@@ -34,6 +34,19 @@ const busy = ref(false),
 const templates = ref<TemplateOptions['items']>([]);
 const selectedTemplates = ref<Record<string, string>>({});
 const templatesLoading = ref(false);
+const reusableTemplates = computed(() => templates.value.filter(item => item.options.length));
+const selectedTemplateCount = computed(() => reusableTemplates.value.filter(item =>
+  item.options.some(option => option.batch_id === selectedTemplates.value[item.listing_id]),
+).length);
+function reuseAllTemplates() {
+  if (busy.value || templatesLoading.value) return;
+  selectedTemplates.value = Object.fromEntries(reusableTemplates.value.map(item => [
+    item.listing_id,
+    item.options.find(option => option.batch_id === selectedTemplates.value[item.listing_id])?.batch_id
+      || item.options[0]!.batch_id,
+  ]));
+}
+
 const selectionItems = ref<PrelistingSelectionItem[]>([]);
 const selectedVariants = ref<Record<string, string[]>>({});
 const selectionLoading = ref(false);
@@ -437,7 +450,19 @@ async function create() {
         /></label>
       </form>
       <section v-if="storeId" class="template-reuse" aria-label="复用已填写模板">
-        <h3>复用已填写模板</h3>
+        <div class="template-reuse-heading">
+          <div>
+            <h3>复用已填写模板</h3>
+            <span v-if="!templatesLoading" class="muted">已选择 {{ selectedTemplateCount }} / {{ reusableTemplates.length }} 件可复用商品</span>
+          </div>
+          <div class="template-reuse-actions">
+            <button type="button" class="btn small" :disabled="busy || templatesLoading || !reusableTemplates.length || selectedTemplateCount === reusableTemplates.length" @click="reuseAllTemplates">
+              一键复用模板
+            </button>
+            <button v-if="selectedTemplateCount" type="button" class="btn ghost small" :disabled="busy || templatesLoading" @click="selectedTemplates = {}">取消全部复用</button>
+          </div>
+        </div>
+        <p v-if="reusableTemplates.length" class="muted">一键为未选择的商品选用最近更新的可用模板，保留已手动选择的模板；没有模板的商品按原流程新建。</p>
         <p class="muted">
           保留类目、属性、图片和文案，自动替换本店品牌。倍率为空时沿用所选模板；售价按本次倍率计算，平台
           SKU、编码与发货仓按目标店铺处理，提交前需重新校验。
@@ -447,7 +472,7 @@ async function create() {
           所选商品暂无覆盖对应子 SKU 的已填写模板，可按原流程新建。
         </p>
         <label
-          v-for="item in templates.filter((item) => item.options.length)"
+          v-for="item in reusableTemplates"
           :key="item.listing_id"
           class="template-reuse-item"
         >
@@ -504,6 +529,16 @@ async function create() {
   </dialog>
 </template>
 <style scoped>
+.template-reuse-heading,
+.template-reuse-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.template-reuse-heading .muted { font-size: 12px; }
+
 .variant-selection-price {
   color: var(--accent, #2563eb);
   font-weight: 600;
