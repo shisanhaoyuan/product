@@ -67,6 +67,8 @@ def initialize(db):
             created_at TEXT NOT NULL,updated_at TEXT NOT NULL)''',
         '''CREATE UNIQUE INDEX IF NOT EXISTS walmart_listing_feed
             ON walmart_listing_attempts(store_id,feed_id) WHERE feed_id<>'' ''',
+        '''CREATE INDEX IF NOT EXISTS walmart_attempt_batch_latest
+            ON walmart_listing_attempts(batch_id,created_at DESC,id DESC)''',
         '''CREATE TABLE IF NOT EXISTS walmart_submit_queue(
             attempt_id TEXT PRIMARY KEY REFERENCES walmart_listing_attempts(id),position BIGINT NOT NULL UNIQUE,
             actor_id INTEGER,blocked_until BIGINT NOT NULL)''',
@@ -817,10 +819,12 @@ def attempt(db, bid, aid):
     return dict(r)
 
 
-def assert_not_sending(db, store_id, *, skus=None):
+def assert_not_sending(db, store_id, *, skus=None, submitting_batch=None):
     """店铺绑定与所有同步互斥；刊登只与涉及本次 SKU 的同步互斥。调用方持有写锁。"""
     selected = set(skus or ())
-    for entry in db.execute("SELECT rows_json FROM walmart_listing_attempts WHERE store_id=? AND state IN ('queued','sending')",(store_id,)):
+    for entry in db.execute("SELECT batch_id,rows_json FROM walmart_listing_attempts WHERE store_id=? AND state IN ('queued','sending')",(store_id,)):
+        if submitting_batch is not None and entry['batch_id'] != submitting_batch:
+            continue  # Other batches may queue updates; the store FIFO serializes delivery.
         if skus is None or any(row['platform_sku'] in selected for row in json.loads(entry['rows_json'])):
             raise HTTPException(409,'该店铺有相关商品正在排队或提交，请先查看原提交记录')
     active_polls = '''FROM walmart_listing_polls AS p
@@ -1285,7 +1289,7 @@ def publishing_routes(catalog):
                     if retries:
                         from .walmart_review import require_retryable_rows
                         require_retryable_rows(db,catalog.postgres,bid,bound['store_id'],bound['partner_id'],retries)
-                    assert_not_sending(db,bound['store_id'],skus=data.skus)
+                    assert_not_sending(db,bound['store_id'],skus=data.skus,submitting_batch=bid)
                     latest=latest_results(db,bid);all_rows={r['platform_sku']:r for r in json.loads(doc['rows_json'])}
                     from .listing_variants import context as variant_context, plan as variant_plan, submission_errors
                     variant_state=variant_context(db,list(all_rows.values()),basis,doc['version'])
@@ -1324,8 +1328,6 @@ def publishing_routes(catalog):
                         if platform_sku.lookup(db,bound['store_id'],basis_item['source'],basis_variant)!=sku:
                             raise HTTPException(409,'平台 SKU 与目标店铺分配记录不符')
                         claim=db.execute('SELECT * FROM walmart_listing_claims WHERE store_id=? AND platform_sku=?',(bound['store_id'],sku)).fetchone()
-                        if claim and claim['batch_id']!=bid:
-                            raise HTTPException(409,'该店铺 SKU 已由其他批次提交，禁止重复')
                         frozen_row = row | {'stock':row['target_stock'] if row.get('target_stock') is not None else int(basis_variant['stock'])}
                         if market_of(bound)=='CA' and 'inventory' not in report['payloads'][sku]['Orderable']:
                             # 首次提交才登记。资料失败重提可以继承本批次的初始化任务；
@@ -1333,8 +1335,8 @@ def publishing_routes(catalog):
                             if not claim:
                                 frozen_row['initialize_inventory']=True
                             else:
-                                previous=attempt(db,bid,claim['attempt_id'])
-                                frozen_row['initialize_inventory']=any(
+                                previous=attempt(db,claim['batch_id'],claim['attempt_id'])
+                                frozen_row['initialize_inventory']=previous['partner_id']==bound['partner_id'] and any(
                                     old['platform_sku']==sku and old.get('initialize_inventory')
                                     for old in json.loads(previous['rows_json']))
                         if basis_item['source'] in ('GigaB2B', 'GigaB2B_CA', 'Saleyee'):

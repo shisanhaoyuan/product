@@ -496,3 +496,15 @@ def test_equivalent_numeric_and_array_values_cannot_disguise_duplicate_variants(
     assert value_key(1) == value_key(1.0)
     assert value_key(['Blue', 'Red']) == value_key([' red ', 'blue'])
     assert not valid_attribute({'$ref': 'https://untrusted.invalid/schema'}, 'value')
+
+
+def test_existing_other_batch_pending_group_can_be_queued_again_with_same_routing():
+    rows, basis, schemas = family()
+    plan(rows, basis, schemas, apply=True)
+    original = copy.deepcopy(rows)
+    history = {r['platform_sku']: {'row': copy.deepcopy(r), 'status': 'queued'} for r in rows}
+    groups = plan(rows, basis, schemas, history=history, latest={}, apply=True)
+    assert not groups[0]['errors']
+    assert groups[0]['submission_mode'] == 'together'
+    assert not submission_errors(groups, [r['platform_sku'] for r in rows], {}, history)
+    assert [r['visible']['variantGroupId'] for r in rows] == [r['visible']['variantGroupId'] for r in original]

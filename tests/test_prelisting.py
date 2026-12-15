@@ -67,7 +67,7 @@ def test_batch_prices_sku_and_idempotency(local):
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()['status'] == 'confirmed' and confirmed.json()['execution_enabled'] is False
     assert client.post(f"/api/prelisting/batches/{batch['id']}/action",json={'action':'confirm'}).status_code == 200
-    assert client.post('/api/prelisting/preview',json=settings).json()['can_create'] is False
+    assert client.post('/api/prelisting/preview',json=settings).json()['can_create'] is True
     assert catalog.export() == before
     reopened = TestClient(create_app(catalog.path))
     assert reopened.get(f"/api/prelisting/batches/{batch['id']}").json()['status'] == 'confirmed'
@@ -328,3 +328,18 @@ def test_selection_returns_each_child_price_without_parent_fallback(local, sourc
     selected = response.json()['items'][0]
     assert selected['currency'] == currency
     assert [child['price'] for child in selected['variants']] == ['19.95', '0', None]
+
+
+def test_same_store_can_create_multiple_active_batches_with_permanent_skus(local):
+    client, catalog = local
+    settings = inputs(client)
+    first, _ = create(client, settings)
+    second, payload = create(client, settings | {'multiplier': '1.3'})
+    assert first['id'] != second['id']
+    assert [v['platform_sku'] for i in first['preview']['items'] for v in i['variants']] == [
+        v['platform_sku'] for i in second['preview']['items'] for v in i['variants']]
+    assert client.post('/api/prelisting/batches', json=payload).json()['id'] == second['id']
+    assert client.post('/api/prelisting/batches/'+first['id']+'/action', json={'action':'cancel'}).status_code == 200
+    with catalog.connect() as db:
+        assert db.execute('SELECT count(1) FROM prelisting_claims WHERE batch_id=?', (second['id'],)).fetchone()[0] == 3
+        assert db.execute('SELECT count(1) FROM platform_skus').fetchone()[0] == 3

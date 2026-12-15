@@ -438,8 +438,8 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         published = any(h['status'] == 'published' and h['row']['visible'].get('variantGroupId') == gid
                         for h in old.values())
         submission_mode = 'individual' if published else 'together'
-        if any(latest.get(r['platform_sku'], old.get(r['platform_sku'], {})).get('status')
-               in {'processing', 'unknown'} for r in members):
+        if any(latest.get(r['platform_sku'], {} if r['platform_sku'] in current_skus else old.get(r['platform_sku'], {})).get('status')
+               in {'queued', 'processing', 'unknown'} for r in members):
             submission_mode = 'pending'
         # A terminal rejection belongs to one SKU. Its original group routing
         # stays fixed even when Walmart has yet to finish its siblings.
@@ -504,8 +504,9 @@ def submission_errors(groups, selected, latest, history):
             for member in group['members']:
                 sku = member['platform_sku']
                 status = latest.get(sku, history.get(sku, {})).get('status')
-                if status in {'processing', 'unknown'}:
-                    pending.append(f"{sku}（{'处理中' if status == 'processing' else '结果未知'}）")
+                if status in {'queued', 'processing', 'unknown'}:
+                    label = {'queued': '排队中', 'processing': '处理中', 'unknown': '结果未知'}[status]
+                    pending.append(f"{sku}（{label}）")
             errors.append('请查询原批次中以下 SKU 的平台进度后再重试：' + '、'.join(pending))
         if group['submission_mode'] != 'together':
             continue

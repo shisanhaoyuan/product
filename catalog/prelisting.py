@@ -380,9 +380,8 @@ def build_preview(catalog, db, data, exclude_batch=None):
         if not is_supplier and edits.get('changed') and not capture_only:
             from .listing_legacy_status import LOCAL_EDIT_NOTE
             warnings.append(LOCAL_EDIT_NOTE)
-        reserved = db.execute('SELECT batch_id FROM prelisting_claims WHERE source_key=? AND asin=? AND store_id=?', (*key, data.store_id)).fetchone()
-        if key in seen or (reserved and reserved['batch_id'] != exclude_batch):
-            errors.append(('同来源供应商 SKU' if is_supplier else '同来源 ASIN') + ' 已在本次选择或该目标店铺的未取消批次中'); conflict = True
+        if key in seen:
+            errors.append(('同来源供应商 SKU' if is_supplier else '同来源 ASIN') + ' 在本次选择中重复'); conflict = True
         seen.add(key)
         blocked = matches(d, entries)
         errors += [f"卖家已拉黑：{b['seller']}（{b['reason']}）" for b in blocked]
@@ -711,7 +710,7 @@ def prelisting_routes(catalog):
             if result['preview_hash'] != data.preview_hash:
                 raise HTTPException(409, '商品、名单或店铺状态已变化，请重新预览')
             if not result['can_create']:
-                raise HTTPException(409, '包含重复或已在未取消批次中的商品，请调整选择')
+                raise HTTPException(409, '本次选择包含重复商品，请调整选择')
             bid, now = uuid.uuid4().hex, datetime.now(timezone.utc).isoformat()
             from .listing_prerequisites import pool_assignment
             for item in result['items']:
@@ -731,7 +730,8 @@ def prelisting_routes(catalog):
                        (bid, str(data.request_key), request_hash, 'draft', now, now, actor(request), encoded(settings), encoded(result)))
             for row, item in zip(rows, result['items']):
                 db.execute('INSERT INTO prelisting_items VALUES(?,?,?,?)', (bid,row['id'],row['digest'],row['data_json']))
-                db.execute('INSERT INTO prelisting_claims VALUES(?,?,?,?)', (seller_key(item['source']),claim_identity(item),data.store_id,bid))
+                db.execute('''INSERT INTO prelisting_claims VALUES(?,?,?,?)
+                    ON CONFLICT(source_key,asin,store_id) DO UPDATE SET batch_id=excluded.batch_id''', (seller_key(item['source']),claim_identity(item),data.store_id,bid))
             event(db, bid, request, 'create', now)
             if data.template_batches:
                 from .listing_templates import create_document
@@ -758,39 +758,18 @@ def prelisting_routes(catalog):
             brand_expr=f"{stored_jsonb('b.preview_json')}->>'brand'" if catalog.postgres else "json_extract(b.preview_json,'$.brand')"
             name_expr=f"{stored_jsonb('b.preview_json')}->'store'->>'name'" if catalog.postgres else "json_extract(b.preview_json,'$.store.name')"
             where=['t.batch_id IS NOT NULL' if trash else 't.batch_id IS NULL'];args=[]
-            from .walmart_review import queue_sql
-            prefix=queue_sql(catalog.postgres)
-            # 批次保留自己的每个 SKU 最新回执；重试不会重复计数，也不因另一批提交而消失。
-            prefix += ''', batch_latest AS (
-                SELECT batch_id,status,ROW_NUMBER() OVER (
-                    PARTITION BY batch_id,platform_sku ORDER BY created_at DESC,attempt_id DESC
-                ) AS batch_position FROM ranked
-            ), batch_outcomes AS (
-                SELECT batch_id,
-                    sum(CASE WHEN status IN ('failed','rejected','unpublished') THEN 1 ELSE 0 END) AS review_failed_count,
-                    sum(CASE WHEN status IN ('queued','processing') THEN 1 ELSE 0 END) AS processing_count,
-                    sum(CASE WHEN status IN ('ingested','stock_pending') THEN 1 ELSE 0 END) AS awaiting_publication_count,
-                    sum(CASE WHEN status='unknown' THEN 1 ELSE 0 END) AS unknown_count,
-                    sum(CASE WHEN status='published' THEN 1 ELSE 0 END) AS published_count
-                FROM batch_latest WHERE batch_position=1 GROUP BY batch_id
-            ) '''
             counters = ('review_failed_count','processing_count','awaiting_publication_count','unknown_count','published_count')
             failed='COALESCE(o.review_failed_count,0)'
-            if catalog.postgres:
-                doc_rows=f"jsonb_array_elements({stored_jsonb('d.rows_json')}) AS v(value)"
-                sku="v.value->>'platform_sku'"
-            else:
-                doc_rows='json_each(d.rows_json) AS v'
-                sku="json_extract(v.value,'$.platform_sku')"
             total_skus=f"CAST({stored_jsonb('b.preview_json')}->>'variant_count' AS INTEGER)" if catalog.postgres else "CAST(json_extract(b.preview_json,'$.variant_count') AS INTEGER)"
-            pending=f"(CASE WHEN EXISTS (SELECT 1 FROM walmart_listing_documents d WHERE d.batch_id=b.id) THEN (SELECT count(*) FROM walmart_listing_documents d CROSS JOIN {doc_rows} WHERE d.batch_id=b.id AND NOT EXISTS (SELECT 1 FROM expanded e WHERE e.batch_id=b.id AND e.platform_sku={sku})) ELSE COALESCE({total_skus},0) END)"
+            pending=f"(CASE WHEN d.batch_id IS NOT NULL THEN COALESCE(p.unsubmitted_count,0) ELSE COALESCE({total_skus},0) END)"
+            outcome_conditions=[]
             # 审核失败按各 SKU 最新尝试统计，同一批次可同时留有未提交与已退回的行。
-            if status=='review_failed':where.append(f'{failed}>0')
-            elif status=='unsubmitted':where.append(f"b.status<>'cancelled' AND {pending}>0")
+            if status=='review_failed':outcome_conditions.append(f'{failed}>0')
+            elif status=='unsubmitted':outcome_conditions.append(f"b.status<>'cancelled' AND {pending}>0")
             elif status in ('processing','awaiting_publication','unknown'):
-                where.append(f'COALESCE(o.{status}_count,0)>0')
+                outcome_conditions.append(f'COALESCE(o.{status}_count,0)>0')
             elif status=='published':
-                where.append(f'COALESCE(o.published_count,0)>0 AND {pending}=0 AND {failed}=0 AND COALESCE(o.processing_count,0)=0 AND COALESCE(o.awaiting_publication_count,0)=0 AND COALESCE(o.unknown_count,0)=0')
+                outcome_conditions.append(f'COALESCE(o.published_count,0)>0 AND {pending}=0 AND {failed}=0 AND COALESCE(o.processing_count,0)=0 AND COALESCE(o.awaiting_publication_count,0)=0 AND COALESCE(o.unknown_count,0)=0')
             elif status:where.append('b.status=?');args.append(status)
             if store_id:where.append(f'{store_expr}=?');args.append(str(store_id))
             for value,operator in ((created_from,'>='),(created_to,'<=')):
@@ -806,10 +785,21 @@ def prelisting_routes(catalog):
                 where.append(f"(lower(b.id) LIKE ? ESCAPE '!' OR lower({brand_expr}) LIKE ? ESCAPE '!' OR lower({name_expr}) LIKE ? ESCAPE '!' OR {product_clause})")
                 literal = q.strip().lower().replace('!', '!!').replace('%', '!%').replace('_', '!_')
                 args.extend(['%' + literal + '%'] * (3 + product_params))
-            relation=' FROM prelisting_batches b LEFT JOIN prelisting_batch_trash t ON b.id=t.batch_id LEFT JOIN batch_outcomes o ON o.batch_id=b.id WHERE '+' AND '.join(where)
-            total=db.execute(prefix+'SELECT count(*)'+relation,args).fetchone()[0]
+            from .prelisting_queries import batch_status_sql
+            candidates='SELECT b.id FROM prelisting_batches b LEFT JOIN prelisting_batch_trash t ON b.id=t.batch_id WHERE '+' AND '.join(where)
+            prefix=batch_status_sql(catalog.postgres,candidates)
+            relation=(' FROM candidates c JOIN prelisting_batches b ON b.id=c.id'
+                ' LEFT JOIN prelisting_batch_trash t ON b.id=t.batch_id'
+                ' LEFT JOIN batch_outcomes o ON o.batch_id=b.id'
+                ' LEFT JOIN walmart_listing_documents d ON d.batch_id=b.id'
+                ' LEFT JOIN pending_counts p ON p.batch_id=b.id WHERE '+(' AND '.join(outcome_conditions) or '1=1'))
             counts_sql=','.join(f'COALESCE(o.{key},0) AS {key}' for key in counters)
-            rows = db.execute(prefix+f'SELECT b.*,t.deleted_at,{counts_sql},{pending} AS unsubmitted_count'+relation+' ORDER BY b.created_at DESC,b.id LIMIT ? OFFSET ?', (*args,page_size,(page-1)*page_size)).fetchall()
+            # Count and paginate the lightweight batch rows together; fetch full previews only for this page.
+            page_sql=f'SELECT b.id,t.deleted_at,{counts_sql},{pending} AS unsubmitted_count,COUNT(*) OVER () AS match_total'+relation+' ORDER BY b.created_at DESC,b.id LIMIT ? OFFSET ?'
+            rows=db.execute(prefix+'SELECT b.*,page_rows.* FROM ('+page_sql+') page_rows JOIN prelisting_batches b ON b.id=page_rows.id ORDER BY b.created_at DESC,b.id',(*args,page_size,(page-1)*page_size)).fetchall()
+            total=rows[0]['match_total'] if rows else 0
+            if not rows and page>1:
+                total=db.execute(prefix+'SELECT count(*)'+relation,args).fetchone()[0]
             items=[]
             for r in rows:
                 p=json.loads(r['preview_json'])

@@ -676,3 +676,28 @@ def test_explicit_batch_stock_uses_live_offers_even_without_feed(ca_publishing):
     assert sync('other-store-item').status_code == 409
     assert sync(first, binding_revision=999).status_code == 409
     assert sync(first, revision=999).status_code == 409
+
+
+def test_ca_same_sku_new_batch_can_inherit_initial_inventory_without_cross_batch_404(ca_publishing, monkeypatch):
+    c, catalog, first_batch, base, remote = ca_publishing
+    original_spec = canadian_spec
+    def no_inventory():
+        schema = original_spec()
+        del schema['properties']['MPItem']['items']['properties']['Orderable']['properties']['inventory']
+        return schema
+    monkeypatch.setitem(globals(), 'canadian_spec', no_inventory)
+    first_doc = ready_ca(ca_publishing)
+    first = c.post(base+'/submit', json=submission(first_doc))
+    assert first.status_code == 200, first.text
+    second_batch, _ = create(c, inputs(c, filters={'source':'GigaB2B_CA'}))
+    second_base = f"/api/prelisting/batches/{second_batch['id']}/walmart"
+    assert c.post(second_base+'/prepare').status_code == 200
+    doc = ready_ca((c, catalog, second_batch, second_base, remote))
+    second = c.post(second_base+'/submit', json=submission(doc))
+    assert second.status_code == 200, second.text
+    assert second.json()['skus'] == first.json()['skus']
+    with catalog.connect() as db:
+        saved = db.execute('SELECT rows_json FROM walmart_listing_attempts WHERE id=?', (second.json()['id'],)).fetchone()
+        assert all(row['initialize_inventory'] for row in json.loads(saved[0]))
+        claim = db.execute('SELECT batch_id,attempt_id FROM walmart_listing_claims LIMIT 1').fetchone()
+        assert claim['batch_id'] == second_batch['id'] and claim['attempt_id'] == second.json()['id']

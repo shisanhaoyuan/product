@@ -244,10 +244,12 @@ const previewOpen = ref(false);
 const pageProgress = ref<Record<string, BatchSkuProgress>>();
 const progressUnavailable = ref(false);
 let progressTimer: ReturnType<typeof setTimeout> | undefined;
+let progressRequest: AbortSignal | undefined;
 
 /** 仅轮询当前可见批次的计数；沿用列表请求的取消信号，翻页后丢弃旧响应。 */
 async function pollPageProgress(ids: string[], signal: AbortSignal) {
-  if (!ids.length || signal.aborted) return;
+  if (!ids.length || signal.aborted || trash.value || document.hidden || progressRequest === signal) return;
+  progressRequest = signal;
   try {
     const result = await prelistingApi.generationProgress(ids, signal);
     if (signal.aborted) return;
@@ -256,11 +258,21 @@ async function pollPageProgress(ids: string[], signal: AbortSignal) {
   } catch {
     if (!signal.aborted) progressUnavailable.value = true;
   } finally {
-    if (!signal.aborted && !trash.value) {
-      // 分散多台设备同时打开列表的查询；网络暂时不可用时放慢重试。
-      const delay = (progressUnavailable.value ? 9000 : 4500) + Math.random() * 1000;
+    if (progressRequest === signal) progressRequest = undefined;
+    if (!signal.aborted && !trash.value && !document.hidden) {
+      // 活跃任务及时更新；空闲列表降低频率，后台标签不持续占用数据库。
+      const active = bulkRunning.value || Object.values(pageProgress.value || {}).some(
+        row => row.generation && ['awaiting_sources', 'queued', 'running'].includes(row.generation.state),
+      );
+      const delay = (progressUnavailable.value ? 15000 : active ? 4500 : 30000) + Math.random() * 1000;
       progressTimer = setTimeout(() => void pollPageProgress(ids, signal), delay);
     }
+  }
+}
+function resumePageProgress() {
+  clearTimeout(progressTimer);
+  if (!document.hidden && !loading.value && !route.params.id && controller) {
+    void pollPageProgress(data.value?.items.map(item => item.id) || [], controller.signal);
   }
 }
 /** 按当前筛选、时间范围及页码读取预上架列表。 */
@@ -353,6 +365,7 @@ watch(query, /* 合并连续输入的搜索请求。 */ () => {
 });
 // 打开页面后获取目标店铺列表。
 onMounted(async () => {
+  document.addEventListener('visibilitychange', resumePageProgress);
   try {
     stores.value = await prelistingApi.stores();
   } catch (e) {
@@ -361,6 +374,7 @@ onMounted(async () => {
 });
 // 离开时取消批量准备、轮询及列表请求。
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', resumePageProgress);
   live = false;
   preparationController?.abort();
   clearTimeout(preparationTimer);

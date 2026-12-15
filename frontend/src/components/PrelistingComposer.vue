@@ -449,6 +449,7 @@ async function create() {
             :disabled="busy"
         /></label>
       </form>
+      <p v-if="storeId" class="muted">同一商品可再次创建上架批次；同店铺沿用原平台 SKU，提交后更新该 SKU 的商品资料，按店铺队列依次发送。</p>
       <section v-if="storeId" class="template-reuse" aria-label="复用已填写模板">
         <div class="template-reuse-heading">
           <div>

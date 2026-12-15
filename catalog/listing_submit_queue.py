@@ -86,7 +86,7 @@ def enqueue(db, bid, bound, data, request_hash, chosen, groups, report, request)
         db.execute('INSERT INTO walmart_submit_queue(attempt_id,position,actor_id,blocked_until) VALUES(?,?,?,0)',
                    (aid, position + index + 1, actor))
         db.executemany('''INSERT INTO walmart_listing_claims VALUES(?,?,?,?)
-            ON CONFLICT(store_id,platform_sku) DO UPDATE SET attempt_id=excluded.attempt_id''',
+            ON CONFLICT(store_id,platform_sku) DO UPDATE SET batch_id=excluded.batch_id,attempt_id=excluded.attempt_id''',
                        [(bound['store_id'], sku, bid, aid) for sku in skus])
         event(db, bid, request, 'submit_queued', dict(attempt_id=aid, skus=skus, payload_digest=fingerprint(payload)))
         first = first or aid

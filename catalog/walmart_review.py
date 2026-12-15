@@ -134,54 +134,24 @@ def review_routes(catalog):
               q: str = Query('', max_length=200), history: bool = False):
         with catalog.connect() as db:
             read_snapshot(db)
-            prefix = queue_sql(catalog.postgres)
-            conditions = [] if history else ['position=1']
-            args = []
-            if submitter_id:
-                # 队列保留最初提交人；历史提交从审计恢复，不使用会被手动查询改写的轮询执行人。
-                event_attempt = (f"{stored_jsonb('e.details_json')}->>'attempt_id'" if catalog.postgres
-                                 else "json_extract(e.details_json,'$.attempt_id')")
-                conditions.append(f'''COALESCE(
-                    (SELECT q.actor_id FROM walmart_submit_queue q WHERE q.attempt_id=ranked.attempt_id),
-                    (SELECT e.actor_id FROM walmart_listing_events e
-                     WHERE e.batch_id=ranked.batch_id AND {event_attempt}=ranked.attempt_id
-                       AND e.action LIKE 'submit%'
-                     ORDER BY e.at,e.id LIMIT 1)
-                )=?''')
-                args.append(submitter_id)
-            if store_id:
-                conditions.append('store_id=?'); args.append(store_id)
-            if q.strip():
-                # Literal search: '_' and '%' in SKUs must not become wildcards.
-                needle = q.strip().lower().replace('!', '!!').replace('%', '!%').replace('_', '!_')
-                columns = ('platform_sku','source_sku','title','feed_id','batch_id','store_name','brand')
-                conditions.append('(' + ' OR '.join(f"lower({c}) LIKE ? ESCAPE '!'" for c in columns) + ')')
-                args.extend(['%' + needle + '%'] * len(columns))
-            relation = ' FROM ranked WHERE ' + (' AND '.join(conditions) if conditions else '1=1')
-            counts = {key: 0 for key in LABELS}
-            # 刊登按来源主商品分组。同店同账号的变体和历史重试只贡献一个 SPU。
-            # 缺少父商品标识的旧行按 SKU 独立计数，避免把无关商品归为一组。
-            summary_sql = prefix + '''
-                , numbered_products AS (
-                    SELECT status, ROW_NUMBER() OVER (
-                        PARTITION BY store_id, partner_id, NULLIF(listing_id, ''),
-                            CASE WHEN NULLIF(listing_id, '') IS NULL THEN platform_sku END
-                        ORDER BY created_at DESC, attempt_id DESC, platform_sku
-                    ) AS product_row
-                ''' + relation + ''')
-                SELECT status, count(*) AS n,
-                       sum(CASE WHEN product_row = 1 THEN 1 ELSE 0 END) AS products
-                FROM numbered_products GROUP BY status'''
-            spu_count = 0
-            for row in db.execute(summary_sql, args):
-                counts[row['status']] = row['n']
-                spu_count += row['products']
+            from .review_queries import review_page_sql
+            sql, args = review_page_sql(catalog.postgres, LABELS, store_id=store_id,
+                submitter_id=submitter_id, query=q, history=history, status=status,
+                page=page, page_size=page_size)
+            records = db.execute(sql, args).fetchall()
+            # The summary remains available even when a filter/page has no items.
+            counts = {key: records[0]['count_' + key] for key in LABELS}
+            spu_count = records[0]['spu_count']
             total = counts[status] if status else sum(counts.values())
-            if status:
-                relation += ' AND status=?'; args.append(status)
-            rows = db.execute(prefix + 'SELECT *' + relation +
-                ' ORDER BY created_at DESC,attempt_id DESC,platform_sku LIMIT ? OFFSET ?',
-                (*args,page_size,(page-1)*page_size)).fetchall()
+            rows = []
+            for record in records:
+                if record['attempt_id'] is None:
+                    continue
+                row = dict(record)
+                for key in LABELS:
+                    row.pop('count_' + key)
+                row.pop('spu_count')
+                rows.append(row)
             stores = [dict(row) for row in db.execute('''SELECT DISTINCT s.id,s.name FROM listing_stores s
                 JOIN walmart_listing_attempts a ON a.store_id=s.id ORDER BY s.name''')]
             return dict(items=[public_row(row) for row in rows], total=total, page=page,
