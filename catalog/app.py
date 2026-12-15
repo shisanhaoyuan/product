@@ -64,6 +64,9 @@ def create_app(database=None):
         catalog._closing=False
         from .listing_submit_queue import serve as serve_submit_queue
         tasks=[asyncio.create_task(serve_submit_queue(app))]
+        from .sales_ranking import serve as serve_sales_ranking
+        app.state.sales_ranking_stopping=False
+        tasks.append(asyncio.create_task(serve_sales_ranking(app)))
         if os.environ.get('CATALOG_LISTING_RESULT_WORKER','1')=='1':
             tasks.append(asyncio.create_task(serve(app)))
         tasks.append(asyncio.create_task(serve_generation(app)))
@@ -72,6 +75,7 @@ def create_app(database=None):
         try:
             yield
         finally:
+            app.state.sales_ranking_stopping=True
             for task in tasks:
                 task.cancel()
             for task in tasks:
@@ -113,6 +117,8 @@ def create_app(database=None):
     app.include_router(publishing_routes(catalog))
     from .store_items import store_item_routes
     app.include_router(store_item_routes(catalog))
+    from .sales_ranking import routes as sales_ranking_routes
+    app.include_router(sales_ranking_routes(catalog))
     from .walmart_review import review_routes
     app.include_router(review_routes(catalog))
     app.include_router(public_media_routes(catalog,storage))

@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 
 def initialize(db):
     """每家店的销量和退货独立刷新；任务标识保护跨进程重试和换绑。"""
+    from .sales_ranking import initialize as initialize_monthly_sales
+    initialize_monthly_sales(db)
     db.execute("""CREATE TABLE IF NOT EXISTS walmart_store_rankings(
         store_id INTEGER NOT NULL REFERENCES listing_stores(id),metric TEXT NOT NULL,
         partner TEXT NOT NULL,revision INTEGER NOT NULL,job TEXT NOT NULL,state TEXT NOT NULL,
