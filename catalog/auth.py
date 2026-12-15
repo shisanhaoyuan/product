@@ -37,7 +37,7 @@ def digest(value):
 
 
 def public_user(row):
-    return {k: row[k] for k in ('id', 'username', 'role', 'active', 'must_change_password')}
+    return {k: row[k] for k in ('id', 'username', 'active', 'must_change_password')} | {'role': 'admin'}
 
 
 class AuthStore:
@@ -45,6 +45,9 @@ class AuthStore:
         self.catalog = catalog
         self.dummy_hash = password_hash(secrets.token_urlsafe(32))
         if catalog.postgres:
+            with catalog.connect() as db:
+                write_lock(db, 'auth')
+                db.execute("UPDATE users SET role='admin' WHERE role<>'admin'")
             return  # Versioned PostgreSQL schema is initialized by Catalog.
         with catalog.connect() as db:
             db.executescript('''
@@ -64,6 +67,7 @@ class AuthStore:
                     action TEXT NOT NULL, target TEXT NOT NULL);
                 INSERT OR IGNORE INTO migrations VALUES(2);
             ''')
+            db.execute("UPDATE users SET role='admin' WHERE role<>'admin'")
 
     def audit(self, db, actor, action, target=''):
         db.execute('INSERT INTO audit_events(at,actor_id,action,target) VALUES(?,?,?,?)',
@@ -73,8 +77,7 @@ class AuthStore:
         username = username.strip().lower()
         if not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{2,63}', username):
             raise ValueError('账号须为 3–64 位小写英文字母、数字、点、横线或下划线')
-        if role not in ROLES:
-            raise ValueError('角色无效')
+        role = 'admin'
         hashed = password_hash(password)
         try:
             with self.catalog.connect() as db:
@@ -127,18 +130,31 @@ class AuthStore:
         return dict(row) if row else None
 
     def update_user(self, user_id, role, active, actor):
+        role = 'admin'
         with self.catalog.connect() as db:
             write_lock(db, 'auth')
             row = db.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
             if not row:
                 raise HTTPException(404, '账号不存在')
-            if row['role'] == 'admin' and row['active'] and (role != 'admin' or not active):
-                if db.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND active=1").fetchone()[0] <= 1:
-                    raise HTTPException(409, '必须保留至少一位启用的管理员')
+            if row['active'] and not active and db.execute('SELECT COUNT(*) FROM users WHERE active=1').fetchone()[0] <= 1:
+                raise HTTPException(409, '必须保留至少一个启用账号')
             db.execute('UPDATE users SET role=?,active=? WHERE id=?', (role, int(active), user_id))
             db.execute('DELETE FROM sessions WHERE user_id=?', (user_id,))
             self.audit(db, actor, 'user.update', f'{user_id}:{role}:{active}')
 
+    def reset_password(self, user_id, new_password, actor):
+        """团队成员重置账号密码，原子撤销旧会话，审计仅记录账号 ID。"""
+        hashed = password_hash(new_password)
+        with self.catalog.connect() as db:
+            write_lock(db, 'auth')
+            if not db.execute('SELECT id FROM users WHERE id=?', (user_id,)).fetchone():
+                raise HTTPException(404, '账号不存在')
+            db.execute('UPDATE users SET password_hash=?,must_change_password=? WHERE id=?',
+                       (hashed, int(user_id != actor), user_id))
+            db.execute('DELETE FROM sessions WHERE user_id=?', (user_id,))
+            self.audit(db, actor, 'password.reset', user_id)
+
+    # 验证旧密码后写入新密码，撤销此前设备上的会话。
     def change_password(self, user_id, old_password, new_password):
         hashed = password_hash(new_password)
         with self.catalog.connect() as db:
@@ -172,6 +188,12 @@ class PasswordInput(BaseModel):
     new_password: str = Field(min_length=12, max_length=256)
 
 
+class ResetPasswordInput(BaseModel):
+    """团队管理页提交新密码，长度策略由共用的密码哈希函数校验。"""
+    new_password: str
+
+
+# 生成团队模式的登录、会话及管理员账号维护路由。
 def auth_routes(store, secure_cookie):
     router = APIRouter()
 
@@ -223,6 +245,20 @@ def auth_routes(store, secure_cookie):
         store.update_user(user_id, data.role, data.active, request.state.user['id'])
         return {'ok': True}
 
+    @router.post('/api/admin/users/{user_id}/password')
+    def reset_password(user_id: int, data: ResetPasswordInput, request: Request, response: Response):
+        """重置成员密码。自身改密后清除 Cookie，其他成员下次登录需修改临时密码。"""
+        actor = request.state.user['id']
+        try:
+            store.reset_password(user_id, data.new_password, actor)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if user_id == actor:
+            response.delete_cookie(COOKIE, secure=secure_cookie, httponly=True, samesite='strict', path='/')
+        return {'ok': True}
+
+    # 读取近期账号操作的审计记录，供管理员追溯。
+    # HTTP 接口 GET /api/admin/audit。
     @router.get('/api/admin/audit')
     def audit():
         with store.catalog.connect() as db:

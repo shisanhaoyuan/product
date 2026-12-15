@@ -124,7 +124,7 @@ class Filters(StrictInput, ProductRanges):
     q: str = Field(default='', max_length=300)
     identifiers: str = Field(default='', max_length=6000)
     inventory_status: Literal['', 'out_of_stock', 'in_stock'] = ''
-    listed_store: str = Field(default='', pattern='^([0-9]+)?$')
+    listed_store: str = Field(default='', pattern='^([0-9]+|published|unlisted|no_history)?$')
     price_change: Literal['', 'up', 'down', 'unchanged', 'unknown'] = ''
     shipping_address: str = Field(default='', pattern='^([a-f0-9]{64})?$')
     return_address: str = Field(default='', pattern='^([a-f0-9]{64})?$')
@@ -143,6 +143,8 @@ class Filters(StrictInput, ProductRanges):
     date: str = Field(default='', max_length=32)
     category: str = Field(default='', max_length=300)
     seller_status: Literal['', 'blocked', 'unblocked'] = ''
+    importer: str = Field(default='', max_length=100)
+    import_hour: str = Field(default='', pattern=r'^(\d{4}-\d{2}-\d{2}T\d{2})?$')
     listing_count_min: int | None = Field(default=None, ge=1, le=2147483647)
     listing_count_max: int | None = Field(default=None, ge=1, le=2147483647)
 
@@ -158,6 +160,7 @@ class Filters(StrictInput, ProductRanges):
 
 # 限定预上架选品范围，可按实际商品标识或列表筛选条件选择。
 class SelectionInput(StrictInput):
+    variant_filters: Filters | None = None
     listing_ids: list[str] | None = Field(default=None, min_length=1, max_length=500)
     filters: Filters | None = None
 
@@ -375,16 +378,19 @@ def build_preview(catalog, db, data, exclude_batch=None):
         capture_only = bool(edits.get('changes')) and not edits.get('conflicts') and not edits.get('source_changed') and all(
             c.get('capture_asin') for c in edits['changes'])
         if not is_supplier and edits.get('changed') and not capture_only:
-            errors.append('存在本地手工修改，尚未同步 ERP 或重新核验')
-        reserved = db.execute('SELECT batch_id FROM prelisting_claims WHERE source_key=? AND asin=? AND store_id=?', (*key, data.store_id)).fetchone()
-        if key in seen or (reserved and reserved['batch_id'] != exclude_batch):
-            errors.append(('同来源供应商 SKU' if is_supplier else '同来源 ASIN') + ' 已在本次选择或该目标店铺的未取消批次中'); conflict = True
+            from .listing_legacy_status import LOCAL_EDIT_NOTE
+            warnings.append(LOCAL_EDIT_NOTE)
+        if key in seen:
+            errors.append(('同来源供应商 SKU' if is_supplier else '同来源 ASIN') + ' 在本次选择中重复'); conflict = True
         seen.add(key)
         blocked = matches(d, entries)
         errors += [f"卖家已拉黑：{b['seller']}（{b['reason']}）" for b in blocked]
         if not is_supplier and not (d['fill_complete'] or capture_only and edits.get('source_status', {}).get('fill_complete')):
             errors.append('商品填写尚未核验完整')
-        children = d['variants']
+        from .product_ranges import matching_variants
+        children = matching_variants(d, **(data.filters.model_dump() if data.filters else {}))
+        if d['variants'] and not children:
+            continue
         if data.variant_skus is not None:
             selected = selected_variant_keys(d, data.variant_skus[row['id']])
             if children:
@@ -651,11 +657,18 @@ def prelisting_routes(catalog):
         items=[]
         for row in rows:
             item=json.loads(row['data_json'])
-            raw_variants=item['variants'] or [dict(sku='__parent__',asin=item.get('asin',''),price=item.get('price'),stock=item.get('stock'),attributes={})]
+            from .product_ranges import matching_variants
+            scope = data.filters or data.variant_filters
+            children = matching_variants(item, **(scope.model_dump() if scope else {}))
+            if item['variants'] and not children:
+                continue
+            raw_variants=children or [dict(sku='__parent__',asin=item.get('asin',''),price=item.get('price'),stock=item.get('stock'),attributes={})]
             images=item.get('images') or next((v.get('images',[]) for v in raw_variants if v.get('images')),[])
             fallback_image=images[0] if images else ''
             items.append(dict(listing_id=row['id'],title=item['copy']['title'],source=item['source'],
                 asin=item.get('asin',''),image=images[0] if images else '',
+                currency=((item.get('source_facts') or {}).get('currency') or ('CAD' if item['source']=='GigaB2B_CA' else 'USD'))
+                    if item['source'] in ('GigaB2B','GigaB2B_CA','Saleyee') else ('CAD' if item['source']=='Amazon_CA' else 'USD'),
                 variants=[dict(sku=v['sku'],asin=v.get('asin',''),price=v.get('price'),stock=v.get('stock'),
                     image=(v.get('images') or [fallback_image])[0],attributes=v.get('attributes',{})) for v in raw_variants]))
         return dict(items=items,total=len(items))
@@ -697,7 +710,7 @@ def prelisting_routes(catalog):
             if result['preview_hash'] != data.preview_hash:
                 raise HTTPException(409, '商品、名单或店铺状态已变化，请重新预览')
             if not result['can_create']:
-                raise HTTPException(409, '包含重复或已在未取消批次中的商品，请调整选择')
+                raise HTTPException(409, '本次选择包含重复商品，请调整选择')
             bid, now = uuid.uuid4().hex, datetime.now(timezone.utc).isoformat()
             from .listing_prerequisites import pool_assignment
             for item in result['items']:
@@ -717,7 +730,8 @@ def prelisting_routes(catalog):
                        (bid, str(data.request_key), request_hash, 'draft', now, now, actor(request), encoded(settings), encoded(result)))
             for row, item in zip(rows, result['items']):
                 db.execute('INSERT INTO prelisting_items VALUES(?,?,?,?)', (bid,row['id'],row['digest'],row['data_json']))
-                db.execute('INSERT INTO prelisting_claims VALUES(?,?,?,?)', (seller_key(item['source']),claim_identity(item),data.store_id,bid))
+                db.execute('''INSERT INTO prelisting_claims VALUES(?,?,?,?)
+                    ON CONFLICT(source_key,asin,store_id) DO UPDATE SET batch_id=excluded.batch_id''', (seller_key(item['source']),claim_identity(item),data.store_id,bid))
             event(db, bid, request, 'create', now)
             if data.template_batches:
                 from .listing_templates import create_document
@@ -733,7 +747,7 @@ def prelisting_routes(catalog):
     # 显式错误：422 开始时间不能晚于结束时间。
     @router.get('/api/prelisting/batches')
     def batches(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
-                status:Literal['','draft','confirmed','cancelled','review_failed']='',store_id:int=Query(0,ge=0),
+                status:Literal['','draft','confirmed','cancelled','review_failed','unsubmitted','processing','awaiting_publication','unknown','published']='',store_id:int=Query(0,ge=0),
                 q:str=Query('',max_length=200),trash:bool=False,
                 created_from:AwareDatetime | None=None,created_to:AwareDatetime | None=None):
         if created_from and created_to and created_from>created_to:
@@ -744,20 +758,18 @@ def prelisting_routes(catalog):
             brand_expr=f"{stored_jsonb('b.preview_json')}->>'brand'" if catalog.postgres else "json_extract(b.preview_json,'$.brand')"
             name_expr=f"{stored_jsonb('b.preview_json')}->'store'->>'name'" if catalog.postgres else "json_extract(b.preview_json,'$.store.name')"
             where=['t.batch_id IS NOT NULL' if trash else 't.batch_id IS NULL'];args=[]
-            from .walmart_review import queue_sql
-            prefix=queue_sql(catalog.postgres)
-            failed="(SELECT count(*) FROM ranked r WHERE r.batch_id=b.id AND r.position=1 AND r.status IN ('failed','rejected','unpublished'))"
-            if catalog.postgres:
-                doc_rows=f"jsonb_array_elements({stored_jsonb('d.rows_json')}) AS v(value)"
-                sku="v.value->>'platform_sku'"
-            else:
-                doc_rows='json_each(d.rows_json) AS v'
-                sku="json_extract(v.value,'$.platform_sku')"
-            pending=f"(SELECT count(*) FROM walmart_listing_documents d CROSS JOIN {doc_rows} WHERE d.batch_id=b.id AND NOT EXISTS (SELECT 1 FROM expanded e WHERE e.batch_id=b.id AND e.platform_sku={sku}))"
-            if not trash:
-                where.append(f"(NOT EXISTS (SELECT 1 FROM walmart_listing_attempts a WHERE a.batch_id=b.id) OR {failed}>0 OR {pending}>0)")
+            counters = ('review_failed_count','processing_count','awaiting_publication_count','unknown_count','published_count')
+            failed='COALESCE(o.review_failed_count,0)'
+            total_skus=f"CAST({stored_jsonb('b.preview_json')}->>'variant_count' AS INTEGER)" if catalog.postgres else "CAST(json_extract(b.preview_json,'$.variant_count') AS INTEGER)"
+            pending=f"(CASE WHEN d.batch_id IS NOT NULL THEN COALESCE(p.unsubmitted_count,0) ELSE COALESCE({total_skus},0) END)"
+            outcome_conditions=[]
             # 审核失败按各 SKU 最新尝试统计，同一批次可同时留有未提交与已退回的行。
-            if status=='review_failed':where.append(f'{failed}>0')
+            if status=='review_failed':outcome_conditions.append(f'{failed}>0')
+            elif status=='unsubmitted':outcome_conditions.append(f"b.status<>'cancelled' AND {pending}>0")
+            elif status in ('processing','awaiting_publication','unknown'):
+                outcome_conditions.append(f'COALESCE(o.{status}_count,0)>0')
+            elif status=='published':
+                outcome_conditions.append(f'COALESCE(o.published_count,0)>0 AND {pending}=0 AND {failed}=0 AND COALESCE(o.processing_count,0)=0 AND COALESCE(o.awaiting_publication_count,0)=0 AND COALESCE(o.unknown_count,0)=0')
             elif status:where.append('b.status=?');args.append(status)
             if store_id:where.append(f'{store_expr}=?');args.append(str(store_id))
             for value,operator in ((created_from,'>='),(created_to,'<=')):
@@ -773,14 +785,26 @@ def prelisting_routes(catalog):
                 where.append(f"(lower(b.id) LIKE ? ESCAPE '!' OR lower({brand_expr}) LIKE ? ESCAPE '!' OR lower({name_expr}) LIKE ? ESCAPE '!' OR {product_clause})")
                 literal = q.strip().lower().replace('!', '!!').replace('%', '!%').replace('_', '!_')
                 args.extend(['%' + literal + '%'] * (3 + product_params))
-            relation=' FROM prelisting_batches b LEFT JOIN prelisting_batch_trash t ON b.id=t.batch_id WHERE '+' AND '.join(where)
-            total=db.execute(prefix+'SELECT count(*)'+relation,args).fetchone()[0]
-            rows = db.execute(prefix+f'SELECT b.*,t.deleted_at,{failed} AS review_failed_count,{pending} AS unsubmitted_count'+relation+' ORDER BY b.created_at DESC,b.id LIMIT ? OFFSET ?', (*args,page_size,(page-1)*page_size)).fetchall()
+            from .prelisting_queries import batch_status_sql
+            candidates='SELECT b.id FROM prelisting_batches b LEFT JOIN prelisting_batch_trash t ON b.id=t.batch_id WHERE '+' AND '.join(where)
+            prefix=batch_status_sql(catalog.postgres,candidates)
+            relation=(' FROM candidates c JOIN prelisting_batches b ON b.id=c.id'
+                ' LEFT JOIN prelisting_batch_trash t ON b.id=t.batch_id'
+                ' LEFT JOIN batch_outcomes o ON o.batch_id=b.id'
+                ' LEFT JOIN walmart_listing_documents d ON d.batch_id=b.id'
+                ' LEFT JOIN pending_counts p ON p.batch_id=b.id WHERE '+(' AND '.join(outcome_conditions) or '1=1'))
+            counts_sql=','.join(f'COALESCE(o.{key},0) AS {key}' for key in counters)
+            # Count and paginate the lightweight batch rows together; fetch full previews only for this page.
+            page_sql=f'SELECT b.id,t.deleted_at,{counts_sql},{pending} AS unsubmitted_count,COUNT(*) OVER () AS match_total'+relation+' ORDER BY b.created_at DESC,b.id LIMIT ? OFFSET ?'
+            rows=db.execute(prefix+'SELECT b.*,page_rows.* FROM ('+page_sql+') page_rows JOIN prelisting_batches b ON b.id=page_rows.id ORDER BY b.created_at DESC,b.id',(*args,page_size,(page-1)*page_size)).fetchall()
+            total=rows[0]['match_total'] if rows else 0
+            if not rows and page>1:
+                total=db.execute(prefix+'SELECT count(*)'+relation,args).fetchone()[0]
             items=[]
             for r in rows:
                 p=json.loads(r['preview_json'])
                 items.append(dict(id=r['id'],status=r['status'],created_at=r['created_at'],deleted_at=r['deleted_at'],store=p['store']['name'],
-                                  brand=p['brand'],multiplier=p['multiplier'],total=p['total'],ready_count=p['ready_count'],variant_count=p['variant_count'],review_failed_count=r['review_failed_count'],unsubmitted_count=r['unsubmitted_count']))
+                                  brand=p['brand'],multiplier=p['multiplier'],total=p['total'],ready_count=p['ready_count'],variant_count=p['variant_count'],**{key:r[key] for key in counters},unsubmitted_count=r['unsubmitted_count']))
             return dict(items=items,total=total,page=page,page_size=page_size)
 
     # 批次列表一次读取本页每批最新任务，只返回进度计数，避免轮询下载 SKU 资料和模型报告。

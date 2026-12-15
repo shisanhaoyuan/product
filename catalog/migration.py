@@ -10,15 +10,16 @@ from .database import write_lock
 from .object_storage import save_metadata
 from .projection import rebuild
 
-TABLES = ('products','listings','variants','snapshots','imports','users','sessions',
+TABLES = ('products','listings','variants','snapshots','imports','listing_import_attribution','users','sessions',
           'auth_attempts','audit_events','seller_blacklist','seller_blacklist_events',
           'product_edits','product_edit_events','listing_stores','platform_skus','prelisting_batches',
           'prelisting_items','prelisting_claims','prelisting_events','image_objects','source_captures','giga_patrol_runs','giga_patrol_items','giga_patrol_evidence','giga_patrol_actions',
           'walmart_accounts','walmart_offer_changes','walmart_binding_previews','walmart_account_events',
           'walmart_listing_documents','walmart_listing_metadata','walmart_listing_attempts',
-          'walmart_listing_claims','walmart_listing_events','walmart_listing_polls','listing_generation_jobs',
+          'walmart_listing_claims','walmart_initial_inventory','walmart_listing_events','walmart_listing_polls','listing_generation_jobs',
           'listing_store_preparation','listing_real_identifiers','listing_preparation_rounds',
-          'listing_vision_cache','listing_result_tasks','listing_preparation_blockers','listing_image_evidence','listing_identifier_events','listing_identifier_imports','prelisting_batch_trash','amazon_import_jobs','amazon_import_items','amazon_import_execution')
+          'listing_vision_cache','listing_result_tasks','listing_preparation_blockers','listing_image_evidence','listing_identifier_events','listing_identifier_imports','prelisting_batch_trash','amazon_import_jobs','amazon_import_items','amazon_import_execution',
+          'monthly_sales_jobs','monthly_sales_items')
 
 
 def migrate_sqlite(source, target, storage):

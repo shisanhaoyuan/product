@@ -1,15 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
-import { useAuth } from '../composables/useAuth';
 import { prelistingApi } from '../api/prelisting';
 import type { ListingStore } from '../api/types';
 import { errorMessage } from '../utils/display';
 import AppIcon from '../components/AppIcon.vue';
 import StoreManagementNav from '../components/StoreManagementNav.vue';
-const { auth } = useAuth();
-const canEdit = computed(
-  () => !auth.enabled || ['admin', 'editor'].includes(auth.user?.role || ''),
-);
+// 所有已登录成员都可以维护刊登店铺。
+const canEdit = computed(() => true);
 const stores = ref<ListingStore[]>([]),
   name = ref(''),
   alias = ref(''),

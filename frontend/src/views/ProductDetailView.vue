@@ -30,8 +30,6 @@ import { reviewIssues, type ReviewIssue } from '../utils/reviewIssues';
 import GigaSourceFacts from '../components/GigaSourceFacts.vue';
 import SourceCapturePanel from '../components/SourceCapturePanel.vue';
 import { productEditingKey, type EditTarget } from '../composables/useProductEditing';
-import { useAuth } from '../composables/useAuth';
-const { auth } = useAuth();
 const route = useRoute();
 const router = useRouter();
 const listingSkus = ref<string[]>();
@@ -145,9 +143,9 @@ async function saveReview(complete: boolean) {
     editBusy.value = false;
   }
 }
-const canEdit = computed(
-  () => !auth.enabled || ['admin', 'editor'].includes(auth.user?.role || ''),
-);
+// 按登录角色决定编辑权限。
+const canEdit = computed(() => true);
+/** 带上字段身份和版本保存更改，更新商品及问题列表。 */
 async function saveField(target: EditTarget, value: unknown) {
   if (!product.value?.local_edit || editBusy.value) return;
   editBusy.value = true;

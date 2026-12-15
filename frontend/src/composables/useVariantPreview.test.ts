@@ -17,6 +17,42 @@ afterEach(() => {
 });
 
 describe('product search variant previews', () => {
+  it('releases previous-page data and cannot restore it from a late response', async () => {
+    const pending: { resolve: (value: ProductDetail) => void; signal: AbortSignal }[] = [];
+    vi.spyOn(catalogApi, 'product').mockImplementation((_id, signal) => new Promise(resolve => {
+      pending.push({ resolve, signal: signal! });
+    }));
+    const variants = preview();
+    const old = variants.toggle('parent');
+    variants.clear();
+    expect(pending[0]!.signal.aborted).toBe(true);
+    expect(variants.state('parent').expanded).toBe(false);
+    const current = variants.toggle('parent');
+    pending[0]!.resolve(detail('old'));
+    await old;
+    expect(variants.state('parent').loading).toBe(true);
+    expect(variants.state('parent').variants).toBeUndefined();
+    // Finishing the old request must not remove the newer request's controller.
+    variants.clear();
+    expect(pending[1]!.signal.aborted).toBe(true);
+    pending[1]!.resolve(detail('new'));
+    await current;
+    expect(variants.state('parent').variants).toBeUndefined();
+  });
+
+  it('releases completed previews on page changes and scope disposal', async () => {
+    vi.spyOn(catalogApi, 'product').mockResolvedValue(detail('child'));
+    const variants = preview();
+    await variants.toggle('parent');
+    variants.clear();
+    expect(variants.state('parent').variants).toBeUndefined();
+    await variants.toggle('parent');
+    expect(catalogApi.product).toHaveBeenCalledTimes(2);
+    scopes[0]!.stop();
+    expect(variants.state('parent').variants).toBeUndefined();
+    await variants.toggle('after-disposal');
+    expect(catalogApi.product).toHaveBeenCalledTimes(2);
+  });
   it('loads only on expansion and reuses children after collapse and reopening', async () => {
     const fetch = vi.spyOn(catalogApi, 'product').mockResolvedValue(detail('child'));
     const variants = preview();

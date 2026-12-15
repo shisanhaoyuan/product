@@ -5,7 +5,7 @@ import sqlite3
 import threading
 import weakref
 from contextlib import contextmanager, nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from .models import ImportBundle
 from .giga_presentation import summary as giga_summary
@@ -63,6 +63,8 @@ class Catalog:
                 initialize_product_ranges(db, True)
                 from .amazon_import import initialize as initialize_amazon_import
                 initialize_amazon_import(db)
+                from .import_sources import initialize as initialize_import_sources
+                initialize_import_sources(db, True)
             return
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -97,6 +99,11 @@ class Catalog:
                 CREATE TABLE IF NOT EXISTS imports(
                     id INTEGER PRIMARY KEY, at TEXT NOT NULL, namespace TEXT NOT NULL,
                     label TEXT NOT NULL, digest TEXT NOT NULL, result_json TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS listing_import_attribution(
+                    listing_id TEXT NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
+                    actor_key TEXT NOT NULL, actor_id INTEGER, actor_name TEXT NOT NULL DEFAULT '', imported_at TEXT NOT NULL,
+                    PRIMARY KEY(listing_id,actor_key));
+                CREATE INDEX IF NOT EXISTS listing_imported_at ON listing_import_attribution(imported_at);
             """)
 
             from .supplier_schema import initialize as initialize_suppliers
@@ -126,6 +133,8 @@ class Catalog:
             initialize_product_ranges(db)
             from .amazon_import import initialize as initialize_amazon_import
             initialize_amazon_import(db)
+            from .import_sources import initialize as initialize_import_sources
+            initialize_import_sources(db)
 
     def pool(self):
         from psycopg_pool import ConnectionPool
@@ -188,12 +197,35 @@ class Catalog:
                 write_lock(db)
             from .import_history import context_data, previous_result
             context = context_data(bundle.import_context, actor_id)
+            imported_at = datetime.now(timezone.utc).isoformat()
+            actor_name = ''
+            if actor_id is not None:
+                users_exist = (db.execute("SELECT to_regclass('public.users')").fetchone()[0]
+                               if self.postgres else db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").fetchone())
+                if users_exist:
+                    user = db.execute('SELECT username FROM users WHERE id=?', (actor_id,)).fetchone()
+                    actor_name = user['username'] if user else ''
+
+            def record_importer(listing_id):
+                actor_key = str(actor_id) if actor_id is not None else 'local'
+                db.execute('''INSERT INTO listing_import_attribution(listing_id,actor_key,actor_id,actor_name,imported_at)
+                    VALUES(?,?,?,?,?) ON CONFLICT(listing_id,actor_key) DO UPDATE SET actor_id=excluded.actor_id,
+                    actor_name=excluded.actor_name,imported_at=excluded.imported_at''',
+                    (listing_id, actor_key, actor_id, actor_name, imported_at))
             bundle_digest = hashlib.sha256(encoded(bundle.model_dump()).encode()).hexdigest()
             if context:
                 previous = previous_result(db, self.postgres, context, bundle_digest)
                 if previous is not None:
+                    for item in bundle.listings:
+                        lid = hashlib.sha256(f"{bundle.namespace}:{item.external_id}".encode()).hexdigest()[:24]
+                        if db.execute('SELECT 1 FROM listings WHERE id=?', (lid,)).fetchone():
+                            record_importer(lid)
                     return previous
             for item in bundle.listings:
+                from .import_sources import canonical_source
+                source = canonical_source(bundle.namespace, item.source)
+                if source != item.source:
+                    item = item.model_copy(update={'source': source})
                 if item.external_id in seen:
                     raise ValueError("同一次导入存在重复 external_id")
                 seen.add(item.external_id)
@@ -215,11 +247,13 @@ class Catalog:
                             raise ValueError(f"子 SKU 身份冲突：{variant['sku']}；不能更换或清空已确认的 ASIN")
                     if old["digest"] == digest:
                         result["unchanged"] += 1
+                        record_importer(lid)
                         continue
                     if datetime.fromisoformat(item.observed_at) < datetime.fromisoformat(old["observed_at"]) or (
                         rank[item.evidence_kind] < rank[old["evidence_kind"]]
                     ):
                         result["older_skipped"] += 1
+                        record_importer(lid)
                         continue
                     if datetime.fromisoformat(item.observed_at) == datetime.fromisoformat(old["observed_at"]):
                         raise ValueError(f"同一采集时间内容冲突：{item.external_id}；请使用真实的新采集时间")
@@ -244,6 +278,7 @@ class Catalog:
                 result["snapshots_added"] += cur.rowcount
                 result["updated" if old else "created"] += 1
                 self.refresh(db, lid)
+                record_importer(lid)
             db.execute("INSERT INTO imports(at,namespace,label,digest,result_json) VALUES(?,?,?,?,?)",
                        (datetime.now(timezone.utc).isoformat(),bundle.namespace,bundle.label,
                         bundle_digest,encoded(result | ({'_context': context} if context else {}))))
@@ -290,7 +325,7 @@ class Catalog:
             return counts
 
     def filter_sql(self, q="", store="", brand="", status="", date="", category="", seller_status="",
-                   listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None):
+                   listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, importer="", import_hour=""):
         clauses, args = ["1=1"], []
         from .product_filters import normalize_multi
         groups = json.loads(normalize_multi(multi) or '{}')
@@ -311,8 +346,9 @@ class Catalog:
             args.extend(parameters)
         if listed_store:
             from .product_filters import store_clause
-            clauses.append(store_clause(self.postgres))
-            args.append(str(listed_store))
+            clauses.append(store_clause(self.postgres, listed_store))
+            if listed_store not in {'published', 'unlisted', 'no_history'}:
+                args.append(str(listed_store))
         if price_change in {'up', 'down', 'unchanged', 'unknown'}:
             from .product_filters import price_clause
             clauses.append(price_clause(price_change, self.postgres))
@@ -329,6 +365,17 @@ class Catalog:
                 clauses.append(f"{key}=?"); args.append(value)
         if date:
             clauses.append("substr(uploaded_at,1,10)=?"); args.append(date)
+        if importer or import_hour:
+            importer_conditions = ['ia.listing_id=listings.id']
+            if importer:
+                importer_conditions.append('lower(ia.actor_name)=?')
+                args.append(importer.strip().casefold())
+            if import_hour:
+                hour_start = datetime.fromisoformat(import_hour + ':00:00+08:00').astimezone(timezone.utc)
+                hour_end = hour_start.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+                importer_conditions.extend(('ia.imported_at>=?', 'ia.imported_at<?'))
+                args.extend((hour_start.isoformat(), hour_end.isoformat()))
+            clauses.append('EXISTS (SELECT 1 FROM listing_import_attribution ia WHERE ' + ' AND '.join(importer_conditions) + ')')
         if status in {"complete","review","saved","unconfirmed","reopened","snapshot"}:
             clauses.append({"complete":"complete=1","review":"complete=0","saved":"saved=1",
                 "unconfirmed":"saved=0","reopened":"evidence_kind='persisted_readback'",
@@ -369,30 +416,63 @@ class Catalog:
                 where += ' AND 0=1'
         return where, args
 
-    def selection_sql(self, *, deduplicate=False, **filters):
+    # 列表与按筛选条件选商品复用这里的选择逻辑，去重应发生在分页之前。
+    # 根据筛选范围生成商品选择查询，在分页之前按需去重。
+    def selection_sql(self, *, deduplicate=False, keys_only=False, **filters):
         where, args = self.filter_sql(**filters)
-        query = f"SELECT listings.* FROM current_listings AS listings WHERE {where}"
+        columns = "listings.id,listings.uploaded_at" if keys_only else "listings.*"
+        query = f"SELECT {columns} FROM current_listings AS listings WHERE {where}"
         if deduplicate:
             # Select a matching template before pagination, retaining every source record.
             query = f"""SELECT * FROM (
-                SELECT listings.*, ROW_NUMBER() OVER (
+                SELECT {columns}, ROW_NUMBER() OVER (
                     PARTITION BY products.source,COALESCE(NULLIF(products.asin,''),listings.id)
                     ORDER BY listings.uploaded_at DESC,listings.id) AS asin_position
                 FROM current_listings AS listings JOIN products ON products.id=listings.product_id
                 WHERE {where}) AS grouped_listings WHERE asin_position=1"""
         return query, args
 
+    # 在同一筛选条件下取总数与当前页摘要，并补上展示所需的商品关联。
     def find(self, q="", store="", brand="", status="", date="", page=1, page_size=24, category="", seller_status="", deduplicate=False,
-             listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None):
-        query, args = self.selection_sql(q=q,store=store,brand=brand,status=status,date=date,
+             listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, sort="", importer="", import_hour=""):
+        query, args = self.selection_sql(keys_only=True,q=q,store=store,brand=brand,status=status,date=date,
                                          category=category,seller_status=seller_status,deduplicate=deduplicate,
-                                         listing_count_min=listing_count_min,listing_count_max=listing_count_max,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,stock_min=stock_min,stock_max=stock_max,price_min=price_min,price_max=price_max)
+                                         listing_count_min=listing_count_min,listing_count_max=listing_count_max,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,stock_min=stock_min,stock_max=stock_max,price_min=price_min,price_max=price_max,importer=importer,import_hour=import_hour)
         with self.connect() as db:
             read_snapshot(db)
-            total = db.execute(f"SELECT COUNT(*) FROM ({query}) AS listings",args).fetchone()[0]
-            rows = db.execute(f"SELECT id,data_json,{self.category_sql} AS category FROM ({query}) AS listings ORDER BY uploaded_at DESC,id LIMIT ? OFFSET ?",
-                              [*args,page_size,(page-1)*page_size]).fetchall()
-            asins = list({json.loads(row['data_json'])['asin'] for row in rows} - {''})
+            order = 'listings.uploaded_at DESC, listings.id'
+            prefix, joins, count_column = '', '', ''
+            if sort in ('template_stores_desc', 'published_stores_desc'):
+                # 无 ASIN 的档案独立排序，同一来源主商品的其他模板参与全库计数。
+                prefix = """WITH product_keys AS (
+                    SELECT l.id, CASE WHEN COALESCE(p.asin,'')='' THEN 'listing:' || l.id
+                           ELSE 'product:' || l.product_id END AS group_key
+                    FROM listings l LEFT JOIN products p ON p.id=l.product_id
+                )"""
+                if sort == 'published_stores_desc':
+                    from .product_filters import published_listing_stores
+                    store_rows = published_listing_stores(self.postgres)
+                else:
+                    store_rows = "SELECT id AS listing_id, NULLIF(TRIM(store),'') AS store_id FROM listings"
+                prefix += f""", coverage AS (
+                    SELECT k.group_key, COUNT(DISTINCT s.store_id) AS n FROM ({store_rows}) s
+                    JOIN product_keys k ON k.id=s.listing_id GROUP BY k.group_key
+                ) """
+                joins = ' JOIN product_keys k ON k.id=listings.id LEFT JOIN coverage c ON c.group_key=k.group_key'
+                count_column = ', COALESCE(c.n,0) AS ranked_store_count'
+                order = 'ranked_store_count DESC, ' + order
+            # 对轻量的 ID 分页并同时计数，取到本页后才加载大的档案 JSON。
+            page_query = (f"SELECT listings.id,listings.uploaded_at,COUNT(*) OVER () AS total{count_column} "
+                          f"FROM ({query}) AS listings{joins} ORDER BY {order} LIMIT ? OFFSET ?")
+            page_order = ('page_rows.ranked_store_count DESC, ' if count_column else '') + 'page_rows.uploaded_at DESC,page_rows.id'
+            rows = db.execute(f"{prefix}SELECT page_rows.*,listings.data_json,{self.category_sql} AS category "
+                              f"FROM ({page_query}) AS page_rows JOIN current_listings AS listings ON listings.id=page_rows.id "
+                              f"ORDER BY {page_order}", [*args,page_size,(page-1)*page_size]).fetchall()
+            total = rows[0]['total'] if rows else 0
+            if not rows and page > 1:
+                total = db.execute(f"SELECT COUNT(*) FROM ({query}) AS matches",args).fetchone()[0]
+            documents = [json.loads(row['data_json']) for row in rows]
+            asins = list({doc['asin'] for doc in documents} - {''})
             coverage = {}
             if asins:
                 placeholders = ','.join('?' for _ in asins)
@@ -404,22 +484,34 @@ class Catalog:
             store_history=histories(db,[r['id'] for r in rows])
             from .product_thumbnails import page_image_evidence, thumbnail_urls
             evidence = page_image_evidence(db, [r['id'] for r in rows])
+            import_history = {}
+            if rows:
+                placeholders = ','.join('?' for _ in rows)
+                for item in db.execute(f"SELECT listing_id,actor_name,imported_at FROM listing_import_attribution WHERE listing_id IN ({placeholders}) ORDER BY actor_name", [row['id'] for row in rows]):
+                    import_history.setdefault(item['listing_id'], []).append(
+                        dict(importer=item['actor_name'] or '本机/未知', imported_at=item['imported_at']))
             entries = active_entries(db)
             items=[]
-            for r in rows:
-                d=json.loads(r["data_json"])
+            for r, d in zip(rows, documents):
                 covers = thumbnail_urls(d, evidence[r['id']])
-                prices=[v.get('price') for v in d['variants']] if d['variants'] else [d['price']]
+                from .product_ranges import matching_variants
+                children = matching_variants(d, price_min=price_min, price_max=price_max,
+                    stock_min=stock_min, stock_max=stock_max, inventory_status=inventory_status, multi=multi)
+                prices=[v.get('price') for v in children] if d['variants'] else [d['price']]
                 prices=[p for p in prices if p not in (None,'')]
                 review = d.get('manual_review') or {}
                 items.append({k:d[k] for k in ('asin','sku','source','source_url','seller','store','brand',
                     'template','creator','uploaded_at','observed_at','evidence_kind','save_succeeded',
                     'fill_complete','readback_verified','local_edit')} | dict(manual_review=d.get('manual_review'),id=r['id'],title=d['copy']['title'],
+                    import_history=import_history.get(r['id'],[]),
                     image=covers[0] if covers else '', image_fallbacks=covers[1:],
                     saleyee_summary={k:d.get('source_facts',{}).get(k) for k in ('inventory','shipping','landed','warnings')} if d['source']=='Saleyee' else None,
                     giga_summary=giga_summary(d.get('source_facts')) if d['source'] in ('GigaB2B', 'GigaB2B_CA') else None,
-                    variant_count=len(d['variants']),prices=prices,currency=(d.get('source_facts',{}).get('currency') or '') if d['source'] in ('GigaB2B','GigaB2B_CA','Saleyee') else ('CAD' if d['source']=='Amazon_CA' else 'USD'),issue_count=0 if review.get('valid') and review.get('complete') else len(d['issues']),category=r['category'],seller_blacklist=matches(d, entries),
+                    variant_count=len(children),
+                    **({'matching_variant_skus': [v['sku'] for v in children]} if d['variants'] and (price_min is not None or price_max is not None) else {}),
+                    prices=prices,currency=(d.get('source_facts',{}).get('currency') or '') if d['source'] in ('GigaB2B','GigaB2B_CA','Saleyee') else ('CAD' if d['source']=='Amazon_CA' else 'USD'),issue_count=0 if review.get('valid') and review.get('complete') else len(d['issues']),category=r['category'],seller_blacklist=matches(d, entries),
                     listing_count=sum(s['count'] for s in coverage.get((d['source'], d['asin']), [])) or 1,
+                    **({'ranked_store_count': r['ranked_store_count']} if count_column else {}),
                     store_history=store_history[r['id']],listing_stores=coverage.get((d['source'], d['asin']), [dict(store=d['store'],count=1)])))
             return dict(items=items,total=total,page=page,page_size=page_size)
 

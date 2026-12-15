@@ -4,6 +4,7 @@ import re
 
 from .database import stored_jsonb
 
+
 def normalize_multi(value):
     if not value:
         return ''
@@ -21,7 +22,7 @@ def normalize_multi(value):
         for v in values:
             if key in {'shipping_address', 'return_address'} and not re.fullmatch('[a-f0-9]{64}', v):
                 raise ValueError('地址筛选值无效')
-            if key=='listed_store' and not re.fullmatch('[0-9]+', v):
+            if key=='listed_store' and v not in {'published', 'unlisted', 'no_history'} and not re.fullmatch('[0-9]+', v):
                 raise ValueError('上架店铺筛选值无效')
             enums = {'price_change': {'up','down','unchanged','unknown'}, 'seller_status': {'blocked','unblocked'}, 'inventory_status': {'out_of_stock', 'in_stock'}}
             if key in enums and v not in enums[key]:
@@ -37,7 +38,7 @@ def json_text(column, *path, postgres=False):
     return f"CAST(json_extract({column},'$.{'.'.join(path)}') AS TEXT)"
 
 
-def store_clause(postgres):
+def published_listing_stores(postgres):
     """Only the current SKU claim's API-confirmed publication counts as listed.
 
     A feed ID/SUCCESS ingestion or a draft alone is not publication. Keep row,
@@ -51,8 +52,7 @@ def store_clause(postgres):
         outcomes = 'json_each(a.results_json) AS outcome'
     def field(column, name):
         return json_text(column, name, postgres=postgres)
-    return f'''EXISTS (
-        SELECT 1 FROM listings related
+    return f'''SELECT related.id AS listing_id, related.product_id, a.store_id FROM listings related
         JOIN prelisting_items i ON i.listing_id=related.id
         JOIN walmart_listing_attempts a ON a.batch_id=i.batch_id
         JOIN walmart_listing_claims claim ON claim.attempt_id=a.id
@@ -61,13 +61,26 @@ def store_clause(postgres):
             AND account.partner_id=a.partner_id
         CROSS JOIN {rows}
         CROSS JOIN {outcomes}
-        WHERE related.product_id=listings.product_id AND CAST(a.store_id AS TEXT)=?
-            AND a.feed_id<>''
+        WHERE a.feed_id<>''
             AND {field('submitted.value', 'listing_id')}=related.id
             AND {field('submitted.value', 'platform_sku')}=claim.platform_sku
             AND outcome.key=claim.platform_sku
             AND {field('outcome.value', 'status')}='published'
-            AND {field('outcome.value', 'published_status')}='PUBLISHED')'''
+            AND {field('outcome.value', 'published_status')}='PUBLISHED'
+        '''
+
+
+def store_clause(postgres, scope=''):
+    """按同一来源主商品查已发布店铺，供列表、导出和批量选择共用。"""
+    if scope == 'no_history':
+        return """NOT EXISTS (SELECT 1 FROM listings related
+            JOIN prelisting_items item ON item.listing_id=related.id
+            WHERE related.product_id=listings.product_id)"""
+    match = "covered.product_id=listings.product_id"
+    if scope not in {'published', 'unlisted', 'no_history'}:
+        match += ' AND CAST(covered.store_id AS TEXT)=?'
+    exists = f'EXISTS (SELECT 1 FROM ({published_listing_stores(postgres)}) covered WHERE {match})'
+    return ('NOT ' if scope == 'unlisted' else '') + exists
 
 
 def price_clause(direction, postgres):

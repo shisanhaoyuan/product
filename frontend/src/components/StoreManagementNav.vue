@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { useAuth } from '../composables/useAuth';
+// 汇集店铺管理相关入口及商品编码管理操作，切换具体管理页面交给路由。
 import AppIcon from './AppIcon.vue';
 import { ref } from 'vue';
 import ListingPreparationSettings from './ListingPreparationSettings.vue';
-const { auth } = useAuth();
 const codePoolOpen = ref(false);
 </script>
 <template>
@@ -12,14 +11,12 @@ const codePoolOpen = ref(false);
       <AppIcon name="Store" />店铺资料
     </RouterLink>
     <RouterLink
-      v-if="!auth.enabled || auth.user?.role === 'admin'"
       to="/walmart-accounts"
       active-class="selected"
     >
       <AppIcon name="ShieldCheck" />沃尔玛绑定
     </RouterLink>
     <button
-      v-if="!auth.enabled || auth.user?.role === 'admin'"
       class="btn"
       @click="codePoolOpen = true"
     >

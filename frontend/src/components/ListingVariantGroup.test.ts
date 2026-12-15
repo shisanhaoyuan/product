@@ -4,6 +4,8 @@ import { describe, expect, it } from 'vitest';
 import ListingVariantGroup from './ListingVariantGroup.vue';
 import ListingSchemaField from './ListingSchemaField.vue';
 import { reviewVariantValue } from '../utils/listingVariants';
+import { listingVariantPrices, priceOnlyGroup } from '../utils/listingVariantPrices';
+import type { ListingDocument } from '../api/publishing';
 import type { ListingRow, ListingVariantGroup as Group } from '../api/publishing';
 
 const group: Group = {
@@ -77,6 +79,53 @@ const props = {
 };
 
 describe('variant review table', () => {
+  // 未选属性、规格缺失或整组只读都不能隐藏价格；用不同价格验证逐行关联。
+  it('always shows each SKU price without selected axes, including locked and missing-price rows', async () => {
+    const data = structuredClone(rows);
+    data.forEach(row => { row.visible.variantAttributeNames = []; });
+    data[0].orderable.price = 52;
+    data[1].orderable.price = 0;
+    const doc = {
+      rows: data, currency: 'CAD', store: {},
+      basis: { multiplier: '2', items: [{ listing_id: 'parent', source: 'Amazon_CA', variants: [
+        { platform_sku: 'blue', original: null, source_price: null, price: null },
+        { platform_sku: 'red', original: '25', source_price: '20', price: '50.99' },
+      ] }] },
+    } as unknown as ListingDocument;
+    const prices = listingVariantPrices(doc);
+    expect(prices.red).toMatchObject({ sourcePrice: 'CAD 25.00', calculatedPrice: 'CAD 50.99', listingPrice: 'CAD 52.00' });
+    expect(prices.blue).toMatchObject({ sourcePrice: '未采集', listingPrice: 'CAD 0.00' });
+    const html = await renderToString(createSSRApp(ListingVariantGroup, {
+      ...props, rows: data, group: { ...group, locked: true }, prices,
+      disabled: true, editableSkus: [], specs: {},
+    }));
+    const table = html.slice(html.indexOf('<table'), html.indexOf('</table>'));
+    for (const value of ['亚马逊价格', '倍率计算价', '当前上架价', 'CAD 25.00', 'CAD 50.99', 'CAD 52.00', '未采集', 'CAD 0.00'])
+      expect(table).toContain(value);
+    expect(table).not.toContain('variant-edit-cell');
+    // 人工核价使用当前确认结果，未保存售价修改也立即展示。
+    doc.source_price_reviews = { red: { at: '', actor_id: null, original_price: '30', multiplier: '3', price: 90.99 } };
+    data[0].orderable.price = 95;
+    expect(listingVariantPrices(doc).red).toMatchObject({
+      sourcePrice: 'CAD 30.00', calculatedPrice: 'CAD 90.99', listingPrice: 'CAD 95.00', multiplier: '3',
+    });
+  });
+
+  it('shows all current product rows without a group and never creates grouping controls', async () => {
+    const fallback = priceOnlyGroup([...rows, { ...rows[0]!, listing_id: 'other', platform_sku: 'other' }], 'parent');
+    const html = await renderToString(createSSRApp(ListingVariantGroup, {
+      ...props, group: fallback, pricesOnly: true,
+    }));
+    expect(fallback.skus).toEqual(['red', 'blue']);
+    expect(html).toContain('ASIN B000000001');
+    expect(html).toContain('ASIN B000000002');
+    expect(html).toContain('倍率计算价');
+    expect(html).not.toContain('用哪些属性区分规格');
+    expect(html).not.toContain('primary-picker');
+    expect(html).not.toContain('variant-edit-cell');
+    expect(priceOnlyGroup([rows[0]!], 'parent').members).toHaveLength(1);
+  });
+
   it('renders only the actual color dimension, without fixed finish/size columns', async () => {
     const html = await renderToString(createSSRApp(ListingVariantGroup, props));
     const table = html.slice(html.indexOf('<table'), html.indexOf('</table>'));

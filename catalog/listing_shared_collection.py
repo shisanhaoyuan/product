@@ -62,7 +62,8 @@ def plan_amazon_sources(db, basis, statuses, price_reviews):
                 targets.append(dict(platform_sku=sku, listing_id=lid, sku=variant.get('capture_sku') or '',
                                     asin=asin, marketplace=market))
             else:
-                collection = dict(state='catalog', method='catalog', asin=asin, facts=facts,
+                clean_facts = {key: value for key, value in facts.items() if key != 'capture_checks'}
+                collection = dict(state='catalog', method='catalog', asin=asin, facts=clean_facts,
                                   image_collection=gallery, capture_id=quote.get('capture_id'),
                                   message=('缺少可定位的 ASIN，请核对该商品的来源资料' if needs_capture
                                            else '使用商品库已保存的同 SKU 资料'))

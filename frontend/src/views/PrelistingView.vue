@@ -4,7 +4,6 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { prelistingApi, type BatchSkuProgress } from '../api/prelisting';
 import type { BatchPage, PrelistingBatch, ListingStore } from '../api/types';
-import { useAuth } from '../composables/useAuth';
 import { errorMessage } from '../utils/display';
 import PrelistingPreview from '../components/PrelistingPreview.vue';
 import BatchReviewIssues from '../components/BatchReviewIssues.vue';
@@ -24,11 +23,8 @@ import {
 } from '../utils/batchPreparation';
 import type { BatchPreparationResult } from '../utils/batchPreparation';
 const route = useRoute();
-const { auth } = useAuth();
-// 按当前角色控制预上架编辑。
-const canEdit = computed(
-  () => !auth.enabled || ['admin', 'editor'].includes(auth.user?.role || ''),
-);
+// 所有已登录成员都拥有完整操作权限。
+const canEdit = computed(() => true);
 const data = ref<BatchPage>(),
   batch = ref<PrelistingBatch>(),
   loading = ref(false),
@@ -244,13 +240,16 @@ const needsMixedSku = computed(
   () => batch.value?.status === 'draft' && batch.value.preview.sku_rule === 'my_store_random6_v1',
 );
 let controller: AbortController | undefined;
+const previewOpen = ref(false);
 const pageProgress = ref<Record<string, BatchSkuProgress>>();
 const progressUnavailable = ref(false);
 let progressTimer: ReturnType<typeof setTimeout> | undefined;
+let progressRequest: AbortSignal | undefined;
 
 /** 仅轮询当前可见批次的计数；沿用列表请求的取消信号，翻页后丢弃旧响应。 */
 async function pollPageProgress(ids: string[], signal: AbortSignal) {
-  if (!ids.length || signal.aborted) return;
+  if (!ids.length || signal.aborted || trash.value || document.hidden || progressRequest === signal) return;
+  progressRequest = signal;
   try {
     const result = await prelistingApi.generationProgress(ids, signal);
     if (signal.aborted) return;
@@ -259,11 +258,21 @@ async function pollPageProgress(ids: string[], signal: AbortSignal) {
   } catch {
     if (!signal.aborted) progressUnavailable.value = true;
   } finally {
-    if (!signal.aborted && !trash.value) {
-      // 分散多台设备同时打开列表的查询；网络暂时不可用时放慢重试。
-      const delay = (progressUnavailable.value ? 9000 : 4500) + Math.random() * 1000;
+    if (progressRequest === signal) progressRequest = undefined;
+    if (!signal.aborted && !trash.value && !document.hidden) {
+      // 活跃任务及时更新；空闲列表降低频率，后台标签不持续占用数据库。
+      const active = bulkRunning.value || Object.values(pageProgress.value || {}).some(
+        row => row.generation && ['awaiting_sources', 'queued', 'running'].includes(row.generation.state),
+      );
+      const delay = (progressUnavailable.value ? 15000 : active ? 4500 : 30000) + Math.random() * 1000;
       progressTimer = setTimeout(() => void pollPageProgress(ids, signal), delay);
     }
+  }
+}
+function resumePageProgress() {
+  clearTimeout(progressTimer);
+  if (!document.hidden && !loading.value && !route.params.id && controller) {
+    void pollPageProgress(data.value?.items.map(item => item.id) || [], controller.signal);
   }
 }
 /** 按当前筛选、时间范围及页码读取预上架列表。 */
@@ -276,6 +285,7 @@ async function load() {
   controller = current;
   loading.value = true;
   error.value = '';
+  previewOpen.value = false;
   batch.value = undefined;
   message.value = '';
   selected.value = [];
@@ -355,6 +365,7 @@ watch(query, /* 合并连续输入的搜索请求。 */ () => {
 });
 // 打开页面后获取目标店铺列表。
 onMounted(async () => {
+  document.addEventListener('visibilitychange', resumePageProgress);
   try {
     stores.value = await prelistingApi.stores();
   } catch (e) {
@@ -363,6 +374,7 @@ onMounted(async () => {
 });
 // 离开时取消批量准备、轮询及列表请求。
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', resumePageProgress);
   live = false;
   preparationController?.abort();
   clearTimeout(preparationTimer);
@@ -393,6 +405,11 @@ onBeforeUnmount(() => {
       label="批次状态"
       :options="[
         { value: '', label: '全部状态' },
+        { value: 'unsubmitted', label: '尚有未提交商品' },
+        { value: 'processing', label: '排队 / 平台处理中' },
+        { value: 'awaiting_publication', label: '已接收待发布 / 库存待核验' },
+        { value: 'unknown', label: '结果待确认' },
+        { value: 'published', label: '全部已发布' },
         { value: 'draft', label: '上架准备中' },
         { value: 'confirmed', label: '已确认' },
         { value: 'cancelled', label: '已取消' },
@@ -473,9 +490,9 @@ onBeforeUnmount(() => {
         :key="batch.id"
         :bid="batch.id"
       />
-      <details class="listing-original-preview">
+      <details class="listing-original-preview" @toggle="previewOpen = ($event.currentTarget as HTMLDetailsElement).open">
         <summary>查看创建批次时的来源预览</summary>
-        <PrelistingPreview :preview="batch.preview" />
+        <PrelistingPreview v-if="previewOpen" :preview="batch.preview" />
       </details>
       <div v-if="canEdit && !batch.deleted_at" class="plan-footer">
         <button class="btn" :disabled="busy || bulkRunning" @click="confirmBulk([batch.id])">
@@ -592,7 +609,7 @@ onBeforeUnmount(() => {
             <th>倍率</th>
             <th>批次商品数量</th>
             <th>SKU 本地校验</th>
-            <th>本地准备状态</th>
+            <th>提交 / 平台处理状态</th>
             <th v-if="!trash">生成进度</th>
             <th></th>
           </tr>
@@ -624,10 +641,16 @@ onBeforeUnmount(() => {
               <small v-if="progressUnavailable" class="sku-check-status">校验进度暂未更新</small>
             </td>
             <td>
-              <strong v-if="row.review_failed_count" style="color: #b84a49"
-                >审核失败 · {{ row.review_failed_count }} 个 SKU</strong
-              ><span v-else>{{ labels[row.status] }}</span
-              ><small v-if="row.unsubmitted_count"> · {{ row.unsubmitted_count }} 个尚未提交</small>
+              <div class="batch-platform-status">
+                <span v-if="row.status === 'cancelled'">已取消</span>
+                <strong v-if="row.review_failed_count" style="color: #b84a49">审核失败 · {{ row.review_failed_count }} 个 SKU</strong>
+                <span v-if="row.processing_count">排队 / 平台处理中 · {{ row.processing_count }} 个 SKU</span>
+                <span v-if="row.awaiting_publication_count">待发布 / 库存待核验 · {{ row.awaiting_publication_count }} 个 SKU</span>
+                <span v-if="row.unknown_count">结果待确认 · {{ row.unknown_count }} 个 SKU</span>
+                <span v-if="row.published_count" style="color: #287954">已发布 · {{ row.published_count }} 个 SKU</span>
+                <span v-if="row.unsubmitted_count">尚未提交 · {{ row.unsubmitted_count }} 个 SKU</span>
+                <span v-if="row.status !== 'cancelled' && !row.review_failed_count && !row.processing_count && !row.awaiting_publication_count && !row.unknown_count && !row.published_count && !row.unsubmitted_count">{{ labels[row.status] }}</span>
+              </div>
             </td>
             <td v-if="!trash" class="batch-progress">
               <BatchGenerationProgressCell :progress="pageProgress?.[row.id]?.generation ?? undefined" :count="row.variant_count"
@@ -678,6 +701,7 @@ onBeforeUnmount(() => {
   </dialog>
 </template>
 <style scoped>
+.batch-platform-status { display: grid; gap: 5px; line-height: 1.5; }
 .review-progress { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; color: #486071; font-size: 14px; }
 .review-progress progress { width: 96px; height: 6px; accent-color: #26836b; }
 .stock-fill { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; grid-column: 1 / -1; padding: 14px; background: #f0f6f6; border: 1px solid #d4e5e3; border-radius: 9px; }

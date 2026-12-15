@@ -928,3 +928,45 @@ def test_fill_missing_stock_from_review(publishing, existing, quantity):
     diagnostics = final['validation']['rows']
     assert all(e['path'] != 'target_stock' for r in diagnostics.values() for e in r['errors'])
     assert not diagnostics[rows[0]['platform_sku']]['valid'] and not remote.posts
+
+
+@pytest.mark.parametrize('previous_state', ['queued', 'sending', 'processing', 'published'])
+def test_new_batch_updates_same_store_skus_and_latest_claim(publishing, previous_state):
+    from catalog.listing_submit_queue import tick
+    import time
+    c, catalog, fake, settings, first_batch, base, remote = publishing
+    first_doc = ready(publishing)
+    first = send(publishing, first_doc)
+    skus = [r['platform_sku'] for r in first_doc['rows']]
+    with catalog.connect() as db:
+        outcomes = {sku: dict(status=previous_state, errors=[]) for sku in skus}
+        db.execute('UPDATE walmart_listing_attempts SET state=?,results_json=? WHERE id=?',
+                   (previous_state, encoded(outcomes), first['id']))
+        db.execute('UPDATE walmart_submit_queue SET blocked_until=?', (int(time.time()) + 900,))
+    second_batch, _ = create(c, plan(c) | {'multiplier': '1.3'})
+    second_base = f"/api/prelisting/batches/{second_batch['id']}/walmart"
+    assert c.post(second_base+'/prepare').status_code == 200
+    env = c, catalog, fake, settings, second_batch, second_base, remote
+    second_doc = ready(env)
+    assert [r['platform_sku'] for r in second_doc['rows']] == skus
+    request = submission(second_doc)
+    response = c.post(second_base+'/submit', json=request)
+    assert response.status_code == 200, response.text
+    second = response.json()
+    assert second['state'] == 'queued'
+    assert c.post(second_base+'/submit', json=request).json()['id'] == second['id']
+    with catalog.connect() as db:
+        claims = db.execute('SELECT batch_id,attempt_id FROM walmart_listing_claims').fetchall()
+        assert all(r['batch_id']==second_batch['id'] and r['attempt_id']==second['id'] for r in claims)
+        # Complete the preceding send and expire the normal store cooldown.
+        db.execute("UPDATE walmart_listing_attempts SET state='processing' WHERE id=?", (first['id'],))
+        db.execute('UPDATE walmart_submit_queue SET blocked_until=0')
+    tick(c.app)
+    assert len(remote.posts) == 2
+    new_rows = remote.feeds['feed-2']['MPItem']
+    assert [row['Orderable']['sku'] for row in new_rows] == skus
+    assert new_rows[0]['Orderable']['price'] != remote.feeds['feed-1']['MPItem'][0]['Orderable']['price']
+    remote.stock.clear()
+    response = c.post(base+f"/attempts/{first['id']}/refresh")
+    assert response.status_code == 200, response.text
+    assert not remote.stock  # Old batch result cannot reapply its inventory.

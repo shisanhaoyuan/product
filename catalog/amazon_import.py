@@ -150,8 +150,8 @@ def public_job(db,jid,uid):
 
 def active_actor(db,uid):
     if uid:
-        user=db.execute('SELECT active,role FROM users WHERE id=?',(uid,)).fetchone()
-        if not user or not user['active'] or user['role'] not in ('admin','editor'):
+        user=db.execute('SELECT active FROM users WHERE id=?',(uid,)).fetchone()
+        if not user or not user['active']:
             raise HTTPException(403,'账号已停用或不再拥有采集权限')
 
 
@@ -277,7 +277,7 @@ def run_fallback(catalog):
         row=dict(row)
         if row['actor_id']:
             user=db.execute('SELECT active,role FROM users WHERE id=?',(row['actor_id'],)).fetchone()
-            if not user or not user['active'] or user['role'] not in ('admin','editor'):
+            if not user or not user['active']:
                 pause_job(db,owned(db,row['job_id'],row['actor_id']),'执行账号已停用或失去采集权限')
                 return True
         db.execute("UPDATE amazon_import_items SET state='fallback_running',lease_until=?,message=? WHERE job_id=? AND root_asin=? AND asin=?",

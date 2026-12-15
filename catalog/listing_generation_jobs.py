@@ -85,6 +85,10 @@ def schedule_job(catalog, publisher, jid, ai):
 
 # 恢复超时任务的状态，并按运营与入队顺序尝试派发可运行批次。
 def dispatch_queued(catalog, publisher):
+    from .listing_retry_takeover import stop_automatic_repairs
+    with catalog.connect() as db:
+        write_lock(db)
+        stop_automatic_repairs(db)
     if not ListingAISettings().configured:
         return
     with catalog.connect() as db:
@@ -207,6 +211,9 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         from .listing_prerequisites import allocate_document_identifiers
         allocate_document_identifiers(db,stored,actor_id)
         stored = document(db,bid)
+        # 先持久化默认库存，再冻结任务版本；后续 AI 仍必须保留这个明确目标。
+        from .listing_stock import initialize_missing_stock
+        stored = initialize_missing_stock(db, stored, actor_id)
         basis = unchanged_sources(db,stored)
         _,bound = binding(db,basis['store']['id'])
         schemas = {r['product_type']: cache_value(db,bound,'spec',stored['version'],r['product_type'])
@@ -270,11 +277,12 @@ def auto_start(catalog, publisher, bid, actor_id=None):
 # 核对草稿版本、店铺绑定和来源快照，使旧生成结果不能覆盖人工变更。
 def checked_context(db, job, check_sources=True):
     active = db.execute('SELECT state FROM listing_generation_jobs WHERE id=?', (job['id'],)).fetchone()
-    if not active or active['state'] not in ('queued','running','awaiting_sources'):
+    if (not active or active['state'] not in ('queued','running','awaiting_sources')
+            or db.execute('SELECT 1 FROM listing_result_tasks WHERE repair_job_id=? LIMIT 1', (job['id'],)).fetchone()):
         raise ListingAIError('生成任务已停止，旧任务不会继续覆盖资料')
     if job.get('actor_id') is not None:
         actor=db.execute('SELECT role,active,must_change_password FROM users WHERE id=?',(job['actor_id'],)).fetchone()
-        if not actor or not actor['active'] or actor['must_change_password'] or actor['role'] not in ('admin','editor'):
+        if not actor or not actor['active'] or actor['must_change_password']:
             raise ListingAIError('生成操作者权限已失效，已停止写入；保存资料保留')
     batch(db,job['batch_id'])
     _,bound = binding(db,job['store_id'],job['partner_id'])
@@ -493,7 +501,17 @@ def run_job(catalog, publisher, jid, ai):
                         facts,collection=supplement_facts(catalog,sources[item['listing_id']],item,variant,ai)
                     entry['collection']=collection
                     if collection.get('state')=='conflict':
-                        blockers.append(dict(path='',message=collection['message'],source_digest=item['source_digest']))
+                        from .listing_source_evidence import blocking_source_conflict
+                        if blocking_source_conflict(item, collection):
+                            blockers.append(dict(path='',message=collection['message'],source_digest=item['source_digest']))
+                        else:
+                            fields = [path.removeprefix('.content.attributes.')
+                                      for path in collection.get('conflicts', [])]
+                            collection = collection | dict(
+                                state='warning',
+                                message=('补采属性与商品库当前资料不同' + ('：' + '、'.join(fields[:10]) if fields else '')
+                                         + '；已按当前商品库同 SKU 资料继续填充，最终校验仍检查草稿必填项'))
+                            entry['collection'] = collection
                     row_progress('collecting',f'正在采集并保存 {sku} 的图片')
                     from .source_images import collect_images, localize_row, recover_imported_images
                     urls=[updated['visible'].get('mainImageUrl',''),

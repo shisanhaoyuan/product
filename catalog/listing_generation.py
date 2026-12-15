@@ -10,11 +10,11 @@ from pathlib import Path
 from jsonschema import Draft7Validator
 
 from .listing_ai_client import ListingAIError
-from .listing_titles import branded_title, source_brands, normalize_copy_brand, brand_errors
+from .listing_titles import branded_title, source_title, source_brands, normalize_copy_brand, brand_errors
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, length_fallback, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v28-product-dimensions'
+RULES_VERSION = 'listing-generation-v29-amazon-subtitle'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
 BLOCKED = re.compile(r'prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
@@ -288,7 +288,8 @@ def source_copy(key, schema, facts, brand):
     old_brand = facts.get('source_brand', '')
     # 拆分并清理来源文案后按顺序去重，再供目标规格作候选。
     def clean(value):
-        value = plain(value)
+        from .listing_copy_safety import copy_text
+        value = copy_text(value)
         if old_brand and brand:
             # 将来源复制文案中的旧品牌替换为目标品牌原文。
             value = re.sub(r'(?<!\w)'+re.escape(old_brand)+r'(?!\w)',lambda _:brand,value,flags=re.I)
@@ -297,7 +298,9 @@ def source_copy(key, schema, facts, brand):
             r'\b(?:Amazon|ASIN|SKU|UPC|EAN|GTIN|manufacturer|warranty|shipping|delivery|discount|price|reviews)\b',v,re.I)))
     refs = ['content.copy']
     if key == 'productName':
-        value = branded_title(clean(original.get('title', '')),brand,facts.get('source_brands',[]) + [old_brand])
+        value = source_title({'title':clean(original.get('title', '')),
+                              'subtitle':clean(original.get('subtitle', ''))},
+                             brand,facts.get('source_brands',[]) + [old_brand])
     elif key == 'keyFeatures':
         value = list(dict.fromkeys(clean(v) for v in original.get('features', []) if isinstance(v,str)))
         value = [v for v in value if v]
@@ -307,8 +310,9 @@ def source_copy(key, schema, facts, brand):
             parts = []  # Features already have their own field; never duplicate them here.
             attrs = facts.get('content.attributes') or facts.get('detail.attributes') or {}
             if isinstance(attrs,dict):
-                specifications = list(dict.fromkeys(clean(f'{k}: {v}') for k,v in attrs.items()
-                    if isinstance(v,(str,int,float)) and not empty(v)))
+                from .listing_copy_safety import compact_specifications
+                specifications = compact_specifications([clean(f'{k}: {v}') for k,v in attrs.items()
+                    if isinstance(v,(str,int,float)) and not empty(v)])
                 specifications = [v for v in specifications if v]
                 if specifications:
                     parts.append('Product Information:\n'+'\n'.join(specifications))
@@ -434,13 +438,17 @@ def mapped_value(key, schema, facts):
             return v, [ref]
     attrs = facts.get('content.attributes') or facts.get('detail.attributes') or {}
     from .listing_variants import source_value
-    v = source_value({'attributes': attrs}, key, schema)
+    v = source_value({'attributes': attrs, 'copy': facts.get('content.copy') or {}}, key, schema)
     if v is not None:
         return v, ['content.attributes' if 'content.attributes' in facts else 'detail.attributes']
     dimensions = {'assembledProductLength':'assembledLength', 'assembledProductWidth':'assembledWidth',
                   'assembledProductHeight':'assembledHeight', 'assembledProductDepth':'assembledWidth',
                   'assembledProductWeight':'assembledWeight'}
     if key in dimensions:
+        from .listing_source_attributes import physical_measurement
+        measured = physical_measurement(attrs, key, schema.get('properties', {}).get('unit', {}).get('enum', []))
+        if measured is not None and candidate_value(schema, measured) is not None:
+            return measured, ['content.attributes' if 'content.attributes' in facts else 'detail.attributes']
         field = dimensions[key]; weight = field.endswith('Weight')
         unit_key = 'detail.assembledWeightUnit' if weight else 'detail.assembledLengthUnit'
         units = schema.get('properties', {}).get('unit', {}).get('enum', [])
@@ -466,15 +474,86 @@ def mapped_value(key, schema, facts):
     return None, []
 
 
+# 组装后重量作为商品本体重量的统一依据，重量单位按目标字段明确转换。
+def synchronize_shipping_weight(row, spec, provenance):
+    """Keep Orderable.ShippingWeight numerically equal to Visible.assembledProductWeight."""
+    visible_props = spec.get('visible', {}).get('properties', {})
+    orderable_props = spec.get('orderable', {}).get('properties', {})
+    assembled_shape = visible_props.get('assembledProductWeight')
+    shipping_shape = orderable_props.get('ShippingWeight')
+    assembled = row.get('visible', {}).get('assembledProductWeight')
+    if not assembled_shape or not shipping_shape or not isinstance(assembled, dict):
+        return
+    if candidate_value(assembled_shape, assembled) is None:
+        return
+    measure = assembled.get('measure')
+    source_unit = assembled.get('unit')
+    if measure is None or source_unit is None:
+        return
+
+    target_value = None
+    if shipping_shape.get('type') == 'object':
+        properties = shipping_shape.get('properties', {})
+        unit_options = properties.get('unit', {}).get('enum', [])
+        candidates = [source_unit] if source_unit in unit_options else unit_options
+        for target_unit in candidates:
+            converted_measure = converted(measure, source_unit, target_unit, weight=True)
+            candidate = {'measure': converted_measure, 'unit': target_unit}
+            if converted_measure is not None and candidate_value(shipping_shape, candidate) is not None:
+                target_value = candidate
+                break
+    elif shipping_shape.get('type') == 'number':
+        converted_measure = converted(measure, source_unit, 'lb', weight=True)
+        if converted_measure is not None:
+            step = shipping_shape.get('multipleOf')
+            if step:
+                increment = Decimal(str(step))
+                converted_measure = float((Decimal(str(converted_measure)) / increment).quantize(Decimal('1')) * increment)
+            if candidate_value(shipping_shape, converted_measure) is not None:
+                target_value = converted_measure
+    if target_value is None:
+        return
+    previous = row.get('orderable', {}).get('ShippingWeight')
+    if previous == target_value:
+        return
+    row['orderable']['ShippingWeight'] = target_value
+    provenance['orderable.ShippingWeight'] = dict(kind='user_rule', value=target_value,
+        previous_value=previous, refs=['visible.assembledProductWeight'],
+        reason='用户规则：运输重量与组装后重量保持一致；按沃尔玛运输重量字段单位确定换算')
+
+
 # 除字段值外还维护其来源，后续修复可以据此判断哪些字段允许调整。
 # 逐轮填充当前 SKU 的规格字段，记录采用的来源、估算及遗留问题。
 def fill_row(row, schema, facts, ai, provenance):
     reviewed_original = copy.deepcopy(row)
     row = copy.deepcopy(row)
+    if (isinstance(row['visible'].get('color'), str) and '**' in row['visible']['color']
+            and not row.get('variant_manual') and 'color' not in row.get('variant_reviewed_fields', [])):
+        color_shape = sections(schema, row['product_type'])['visible'].get('properties', {}).get('color', {})
+        base_color, refs = mapped_value('color', color_shape, facts) if color_shape else (None, [])
+        if base_color is not None:
+            row['visible']['color'] = base_color
+            provenance['visible.color'] = dict(kind='source', value=base_color,
+                previous_value=reviewed_original['visible']['color'], refs=refs,
+                reason='修复旧草稿：恢复本 SKU 的原始颜色，变体规格另存，不混入商品属性')
     compose_description = (empty(row['visible'].get('shortDescription'))
         and empty((facts.get('content.copy') or {}).get('description'))
         and empty(facts.get('detail.description')))
     spec = sections(schema, row['product_type'])
+    copy_data = facts.get('content.copy') or {}
+    subtitle = plain(copy_data.get('subtitle', '')).strip()
+    current_title = row['visible'].get('productName', '')
+    source_only_title = branded_title(plain(copy_data.get('title', '')), row['visible'].get('brand', ''),
+                                     facts.get('source_brands', []) + [facts.get('source_brand', '')])
+    if (subtitle and source_only_title and norm(current_title) == norm(source_only_title)
+            and subtitle.casefold() not in current_title.casefold()):
+        combined = source_title(copy_data, row['visible'].get('brand', ''),
+                                facts.get('source_brands', []) + [facts.get('source_brand', '')])
+        if combined != current_title:
+            row['visible']['productName'] = combined
+            provenance['visible.productName'] = dict(kind='source', value=combined,
+                previous_value=current_title, refs=['content.copy.title', 'content.copy.subtitle'],
+                reason='将同一亚马逊商品页的主标题和副标题合并，按目标品牌及 199 字符限制整理')
     from .listing_schema_cleanup import cleanup
     provenance.update(cleanup(row, schema))
     if '_ca' in schema:
@@ -535,6 +614,8 @@ def fill_row(row, schema, facts, ai, provenance):
                 v, refs = mapped_value(key, props[key], facts) if empty(current) else (None, [])
                 kind = 'source'
                 reason = '来源映射／确定单位换算'
+                if section == 'visible' and key == 'color' and v is None:
+                    continue
                 if v is None and section == 'visible':
                     v,refs = source_copy(key,props[key],facts,row['visible'].get('brand',''))
                 if v is None:
@@ -663,6 +744,7 @@ def fill_row(row, schema, facts, ai, provenance):
                 empty(row.get(p['path'].split('.')[0], {}).get(p['path'].split('.')[-1]))]
     from .listing_variants import preserve_manual
     preserve_manual(row,reviewed_original)
+    synchronize_shipping_weight(row, spec, provenance)
     for key in reviewed_original.get('variant_reviewed_fields',[]):
         provenance['visible.'+key]=dict(kind='manual',value=row['visible'].get(key),refs=[],reason='保留人工复验的变体参数')
     # Run after every AI/source-copy step so later prose generation cannot reintroduce a brand.

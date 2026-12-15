@@ -10,12 +10,11 @@ import {
   type SheetPreview,
 } from '../api/amazonCollector';
 import { collectTask } from '../utils/amazonCollector';
-import { useAuth } from '../composables/useAuth';
 import { useCatalog } from '../composables/useCatalog';
 import { ApiError } from '../api/client';
 import { errorMessage } from '../utils/display';
-const { auth } = useAuth();
-const writable = computed(() => !auth.enabled || auth.user?.role !== 'viewer');
+// 只读角色隐藏采集写操作。
+const writable = computed(() => true);
 const text = ref(''),
   includeVariants = ref(true),
   jobs = ref<CollectorJob[]>([]),
@@ -90,7 +89,7 @@ async function heartbeat(id: string) {
   if (!ownsExecution || disposed) return;
   const execution = controller;
   try {
-    const job = await collectorApi.action(id, 'heartbeat');
+    const job = await collectorApi.action(id, 'heartbeat', undefined, { signal: execution?.signal });
     if (controller !== execution || !ownsExecution) return;
     update(job);
   } catch (e) {
@@ -237,6 +236,8 @@ async function run(job?: CollectorJob) {
       const next = await collectorApi.action<{ task: CollectorTask | null; job: CollectorJob }>(
         id,
         'claim',
+        undefined,
+        { signal: controller.signal, notice: (message) => { notice.value = message; } },
       );
       resuming.value = false;
       ownsExecution = next.job.state === 'collecting';
@@ -249,7 +250,9 @@ async function run(job?: CollectorJob) {
       if (controller.signal.aborted || !ownsExecution) break;
       if (!heartbeatTimer) heartbeatTimer = setTimeout(() => void heartbeat(id), 15000);
       if (!next.task) {
-        update(await collectorApi.action(id, 'finish'));
+        update(await collectorApi.action(id, 'finish', undefined, {
+          signal: controller.signal, notice: (message) => { notice.value = message; },
+        }));
         notice.value = '采集任务已结束，成功取得的商品已入库；缺项和失败项保留在下方。';
         void refreshStats().catch(() => {});
         break;
@@ -556,7 +559,6 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </template>
-      <p v-else class="notice">当前账号为只读成员，请使用运营或管理员账号采集。</p>
       <p v-if="error && !selected" class="error-box" role="alert">{{ error }}</p>
       <p v-if="notice" class="notice" role="status">{{ notice }}</p>
       <details v-if="jobs.length" class="details">

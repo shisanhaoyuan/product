@@ -5,7 +5,8 @@ import SaleyeeQuickFacts from '../components/SaleyeeQuickFacts.vue';
 import GigaQuickFacts from '../components/GigaQuickFacts.vue';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { catalogApi } from '../api/client';
+import { catalogApi, request } from '../api/client';
+import { useAuth, type User } from '../composables/useAuth';
 import type { ProductPage, PrelistingSelection, ListingStore } from '../api/types';
 import { prelistingApi } from '../api/prelisting';
 import { useCatalog } from '../composables/useCatalog';
@@ -24,12 +25,10 @@ import StatusBadge from '../components/StatusBadge.vue';
 import PrelistingComposer from '../components/PrelistingComposer.vue';
 import { parseBatchIdentifiers, productSearch } from '../utils/batchSearch';
 import { filterGroups, selectedValues } from '../utils/filterSelection';
-import { useAuth } from '../composables/useAuth';
-const { auth } = useAuth();
 const variants = useVariantPreview();
-const canEdit = computed(
-  () => !auth.enabled || ['admin', 'editor'].includes(auth.user?.role || ''),
-);
+const rangeFilter = ref<InstanceType<typeof ProductRangeFilter>>();
+// 所有已登录成员都拥有完整商品编辑权限。
+const canEdit = computed(() => true);
 const selected = ref(new Set<string>()),
   allFiltered = ref(false),
   composer = ref(false);
@@ -49,6 +48,46 @@ const detailPath = (id: string) => currentSource.value.detail + id;
 const data = ref<ProductPage>();
 const listingStores = ref<ListingStore[]>([]);
 const storeFilterError = ref('');
+const statsError = ref('');
+const { auth } = useAuth();
+const importMembers = ref<User[]>([]);
+const importerError = ref('');
+let loadingImportMembers = false;
+let importMemberTimer: ReturnType<typeof setInterval> | undefined;
+// 账号来自团队管理接口，停用成员仍可用于查询其历史导入。
+const importerOptions = computed(() => [
+  { value: '', label: '全部导入人员' },
+  ...importMembers.value.map(member => ({
+    value: member.username,
+    label: member.username + (member.active ? '' : '（已停用）'),
+  })),
+  ...(!importMembers.value.some(member => member.username === filterValue('importer')) && filterValue('importer')
+    ? [{ value: filterValue('importer'), label: filterValue('importer') + '（历史筛选）' }]
+    : []),
+]);
+/** 与团队成员列表同步。刷新失败时保留上次选项并显示原因。 */
+async function loadImportMembers() {
+  if (!auth.enabled || document.hidden || loadingImportMembers) return;
+  loadingImportMembers = true;
+  try {
+    importMembers.value = await request<User[]>('/api/admin/users');
+    importerError.value = '';
+  } catch (reason) {
+    importerError.value = errorMessage(reason);
+  } finally {
+    loadingImportMembers = false;
+  }
+}
+onMounted(() => {
+  void loadImportMembers();
+  importMemberTimer = setInterval(loadImportMembers, 15000);
+  document.addEventListener('visibilitychange', loadImportMembers);
+});
+onBeforeUnmount(() => {
+  clearInterval(importMemberTimer);
+  document.removeEventListener('visibilitychange', loadImportMembers);
+});
+// 加载已绑定的刊登店铺供列表筛选。
 onMounted(async () => {
   try {
     listingStores.value = await prelistingApi.stores();
@@ -74,6 +113,7 @@ const filters = computed(() => {
   const params = new URLSearchParams();
   for (const key of [
     'q',
+    'sort',
     'identifiers',
     'store',
     'listed_store',
@@ -88,6 +128,8 @@ const filters = computed(() => {
     'brand',
     'status',
     'date',
+    'importer',
+    'import_hour',
     'category',
     'seller_status',
     'listing_count_min',
@@ -104,6 +146,12 @@ const filters = computed(() => {
   params.set('page_size', String(pageSize.value));
   return params;
 });
+const sortOptions = computed(() => [
+  { value: '', label: '按上传时间排序' },
+  ...(!isWarehouse.value ? [{ value: 'template_stores_desc', label: '模板覆盖店铺数 ↓' }] : []),
+  { value: 'published_stores_desc', label: '沃尔玛已发布店铺数 ↓' },
+]);
+const rankedLabel = computed(() => sortOptions.value.find(option => option.value === filters.value.get('sort'))?.label.replace(' ↓', '') || '');
 const categoryOptions = computed(() => {
   const currentCategory = filters.value.get('category') || '';
   const categories = stats.value?.categories || [];
@@ -126,22 +174,18 @@ const rangeValues = computed(() => ({
   price_max: filters.value.get('price_max') || '',
 }));
 function changeRanges(values: typeof rangeValues.value) {
-  clearTimeout(searchTimer);
-  const query = Object.fromEntries(filters.value);
-  for (const [key, value] of Object.entries(values)) {
-    if (value) query[key] = value;
-    else delete query[key];
-  }
-  delete query.page;
-  return router.push({ path: libraryPath.value, query });
+  return submitSearch(false, values);
 }
 const storeOptions = computed(() => [
   { value: '', label: '全部来源店铺' },
   ...(stats.value?.stores.map((item) => ({ value: item.store, label: item.store })) || []),
 ]);
 const listedStoreOptions = computed(() => [
-  { value: '', label: '全部上架店铺' },
-  ...listingStores.value.map((store) => ({
+  { value: '', label: '全部发布 / 处理记录' },
+  { value: 'published', label: 'API 确认已发布（任意店铺）' },
+  { value: 'unlisted', label: '暂无 API 确认已发布（含已处理）' },
+  { value: 'no_history', label: '没有任何店铺处理记录' },
+  ...listingStores.value.map(/* 以刊登店铺 ID 作为筛选值并显示真实店名。 */ (store) => ({
     value: String(store.id),
     label:
       store.name + (store.marketplace_name !== store.name ? ' · ' + store.marketplace_name : ''),
@@ -168,6 +212,7 @@ const selectionFilters = computed(() => {
   const values = new URLSearchParams(filters.value);
   values.delete('page');
   values.delete('page_size');
+  values.delete('sort');
   values.set('deduplicate', 'true');
   return Object.fromEntries(values);
 });
@@ -212,7 +257,7 @@ function togglePage() {
 function openComposer() {
   composerSelection.value = allFiltered.value
     ? { filters: { ...selectionFilters.value } }
-    : { listing_ids: [...selected.value] };
+    : { listing_ids: [...selected.value], variant_filters: { ...selectionFilters.value } };
   composerCount.value = selectedCount.value;
   composer.value = true;
 }
@@ -341,7 +386,8 @@ function changeFilter(key: string, value: string) {
   delete query.page;
   return router.push({ path: libraryPath.value, query });
 }
-async function submitSearch() {
+async function submitSearch(refresh = false, ranges = rangeFilter.value?.read()) {
+  if (ranges === null) return;
   clearTimeout(searchTimer);
   const value = productSearch(search.value);
   if (value.error) {
@@ -353,6 +399,10 @@ async function submitSearch() {
     return;
   }
   const query = Object.fromEntries(filters.value);
+  for (const [key, bound] of Object.entries(ranges || {})) {
+    if (bound) query[key] = bound;
+    else delete query[key];
+  }
   delete query.q;
   delete query.identifiers;
   if (value.q) query.q = value.q;
@@ -360,7 +410,8 @@ async function submitSearch() {
   delete query.page;
   const destination = { path: libraryPath.value, query };
   if (router.resolve(destination).fullPath === route.fullPath) {
-    if (error.value) await load();
+    // 手动查询即使条件未改变也重新读取，避免按钮看起来没有响应。
+    if (refresh || error.value) await load();
     return;
   }
   await router.push(destination);
@@ -421,8 +472,21 @@ function changePageSize(event: Event) {
   query.page_size = String(value);
   void router.push({ path: libraryPath.value, query });
 }
+// 全库统计只随来源刷新；关键词、筛选和翻页独立请求列表。
+watch(source, async (_, __, onCleanup) => {
+  let current = true;
+  onCleanup(() => { current = false; });
+  statsError.value = '';
+  try {
+    await refreshStats();
+  } catch (reason) {
+    if (current) statsError.value = errorMessage(reason);
+  }
+}, { immediate: true });
+/** 按当前路由加载商品页，并取消旧请求以免其覆盖新结果。 */
 async function load() {
   controller?.abort();
+  variants.clear();
   const request = new AbortController();
   controller = request;
   clearTimeout(searchTimer);
@@ -438,8 +502,6 @@ async function load() {
   data.value = undefined;
   error.value = '';
   try {
-    await refreshStats();
-    if (request.signal.aborted) return;
     const params = new URLSearchParams(filters.value);
     params.set('deduplicate', 'true');
     const result = await catalogApi.products(params.toString(), request.signal);
@@ -538,7 +600,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
-    <form class="filter-bar" id="filters" @submit.prevent="submitSearch">
+    <form class="filter-bar" id="filters" @submit.prevent="submitSearch(true)">
       <div class="search-wrap">
         <span><AppIcon name="Search" /></span
         ><input
@@ -628,12 +690,12 @@ onBeforeUnmount(() => {
         @update:model-value="changeMultiFilter('brand', $event)"
       />
       <FilterSelect
-        label="上架店铺（含预上架记录）"
+        label="已上架记录 / 店铺"
         multiple
         :model-value="filterValue('listed_store')"
         :options="listedStoreOptions"
         searchable
-        search-placeholder="搜索上架店铺"
+        search-placeholder="搜索上架状态或店铺"
         @update:model-value="changeMultiFilter('listed_store', $event)"
       />
       <FilterSelect
@@ -656,23 +718,48 @@ onBeforeUnmount(() => {
         :options="dateOptions"
         @update:model-value="changeMultiFilter('date', $event)"
       />
+      <FilterSelect
+        label="导入人员"
+        searchable
+        :model-value="filterValue('importer')"
+        :options="importerOptions"
+        @toggle="($event.target as HTMLDetailsElement).open && loadImportMembers()"
+        @update:model-value="changeFilter('importer', $event)"
+      />
+      <label class="import-hour-filter">导入时间（北京时间）
+        <input class="filter" type="datetime-local" step="3600" aria-label="按小时筛选导入时间"
+          :value="filterValue('import_hour') ? filterValue('import_hour') + ':00' : ''" @change="changeFilter('import_hour', ($event.target as HTMLInputElement).value.slice(0, 13))" />
+      </label>
       <ListingCountFilter
         v-if="!isWarehouse"
         :minimum="filters.get('listing_count_min') || ''"
         :maximum="filters.get('listing_count_max') || ''"
         @change="changeListingCount"
       />
-      <button
-        class="btn ghost small"
-        id="reset"
-        type="button"
-        title="重置筛选"
-        aria-label="重置筛选"
-        @click="router.push(libraryPath)"
-      >
-        <AppIcon name="RotateCcw" />
-      </button>
+      <FilterSelect
+        label="商品排序"
+        :model-value="filters.get('sort') || ''"
+        :options="sortOptions"
+        @update:model-value="changeFilter('sort', $event)"
+      />
+      <div class="filter-query-actions">
+        <button type="submit" class="btn primary" :disabled="loading" aria-label="查询商品">
+          <AppIcon name="Search" />{{ loading ? '查询中…' : '查询' }}
+        </button>
+        <button
+          class="btn ghost small"
+          id="reset"
+          type="button"
+          title="重置筛选"
+          aria-label="重置筛选"
+          @click="rangeFilter?.resetDraft(); router.push(libraryPath)"
+        >
+          <AppIcon name="RotateCcw" />
+        </button>
+      </div>
       <ProductRangeFilter
+        :key="libraryPath"
+        ref="rangeFilter"
         :values="rangeValues"
         :currency="['GigaB2B_CA','Amazon_CA'].includes(source) ? 'CAD' : 'USD'"
         @change="changeRanges"
@@ -684,16 +771,18 @@ onBeforeUnmount(() => {
           ? '价格按预计总额筛选，价格区间有交集即可。'
           : source === 'Saleyee'
             ? '价格按采购价筛选。'
-            : '价格按当前售价筛选；库存和价格须由同一子变体满足。'
+            : '价格按当前售价筛选；价格区间、子变体和预上架选品仅保留符合范围的子项；库存和价格须由同一子变体满足。'
       }}未知值不按 0 计算。
     </p>
+    <p v-if="statsError" class="error-box">商品统计加载失败：{{ statsError }}</p>
     <p v-if="storeFilterError" class="error-box">上架店铺列表加载失败：{{ storeFilterError }}</p>
+    <p v-if="importerError" class="error-box">团队成员列表加载失败：{{ importerError }}</p>
     <p
       v-if="filterValue('listed_store') || filterValue('price_change') || filters.get('multi')"
       class="batch-search-hint"
     >
       同一筛选项可多选，匹配任一选中值即可；不同筛选项需同时满足。上架店铺仅匹配沃尔玛 API
-      最近一次回读确认为已发布的商品，不含预上架、审核中或失败记录。 价格比较最近两次同
+      最近一次回读确认为已发布的商品；“暂无 API 确认已发布”仍包含预上架、审核中或失败的商品；“没有任何店铺处理记录”排除曾加入预上架批次的商品（含取消、回收站批次）。 价格比较最近两次同
       SKU、同币种的来源单价（不含运费、倍率）；云仓使用同步或巡查记录，亚马逊使用来源采集记录。
       多变体只要有一个涨价或降价即可命中；全部可比较且相同才算未变化。
     </p>
@@ -740,14 +829,14 @@ onBeforeUnmount(() => {
       <span id="result-count"
         ><template v-if="!loading && data"
           >共 <strong>{{ data.total }}</strong> 个商品 <span class="dot-separator">·</span>
-          {{ filters.size > 1 ? '已应用筛选' : '按上传时间排序' }}</template
+          {{ rankedLabel ? rankedLabel + '从多到少' : (filters.size > 1 ? '已应用筛选' : '按上传时间排序') }}</template
         ><template v-else>正在读取商品…</template></span
       ><span class="data-note"
         ><i></i
         >{{
           isWarehouse
             ? '按供应商账号与 SKU 独立建档'
-            : '按 ASIN 去重 · 上架次数按亚马逊店铺模板统计'
+            : '按 ASIN 去重 · 来源记录数包含直接采集，不代表沃尔玛发布次数'
         }}</span
       >
     </div>
@@ -769,7 +858,7 @@ onBeforeUnmount(() => {
               @change="toggleProduct(product.id)"
             />选择</label
           >
-          <ProductCard :product="product">
+          <ProductCard :product="product" :ranked-label="rankedLabel">
             <template v-if="product.variant_count" #variants>
               <div class="product-card-variants">
                 <button
@@ -801,7 +890,8 @@ onBeforeUnmount(() => {
             <tr>
               <th v-if="canEdit">选择</th>
               <th>商品</th>
-              <th v-if="!isWarehouse">上架次数 / 店铺</th>
+              <th v-if="rankedLabel" aria-sort="descending">{{ rankedLabel }}</th>
+              <th v-if="!isWarehouse">来源记录 / 店铺</th>
               <th>{{ isWarehouse ? '供应商 SKU' : 'ASIN / SKU' }}</th>
               <th>店铺 / 品牌</th>
               <th>来源 / 卖家</th>
@@ -849,6 +939,7 @@ onBeforeUnmount(() => {
                     <span>{{ product.variant_count }}</span>
                   </button>
                 </td>
+                <td v-if="rankedLabel">{{ product.ranked_store_count }} 家</td>
                 <td v-if="!isWarehouse" class="listing-coverage-cell">
                   <ListingCoverage :product="product" />
                 </td>
@@ -867,6 +958,9 @@ onBeforeUnmount(() => {
                   {{ product.source }}<br /><span class="muted">{{
                     product.seller || '卖家未采集'
                   }}</span>
+                  <div v-for="entry in product.import_history || []" :key="entry.importer" class="muted">
+                    导入 {{ entry.importer }} · {{ new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(entry.imported_at)) }}
+                  </div>
                   <div v-if="product.seller_blacklist.length" class="seller-risk-label">
                     卖家已拉黑 · {{ product.seller_blacklist.length }} 位
                   </div>
@@ -902,7 +996,7 @@ onBeforeUnmount(() => {
                 v-show="variants.state(product.id).expanded"
                 class="product-variants-row"
               >
-                <td :colspan="7 + Number(canEdit) + Number(!isWarehouse)">
+                <td :colspan="7 + Number(canEdit) + Number(!isWarehouse) + Number(!!rankedLabel)">
                   <ProductVariantsPreview
                     :id="'table-variants-' + product.id"
                     :product="product"
@@ -919,7 +1013,7 @@ onBeforeUnmount(() => {
     <div v-else class="empty">
       没有找到对应商品
       <p>试试其他 ASIN、SKU，或重置筛选条件。</p>
-      <button class="btn small" @click="router.push(libraryPath)">重置筛选</button>
+      <button class="btn small" @click="rangeFilter?.resetDraft(); router.push(libraryPath)">重置筛选</button>
     </div>
   </section>
   <FloatingDock label="商品库分页" storage-key="catalog-pagination-position">
@@ -965,6 +1059,12 @@ onBeforeUnmount(() => {
   </div>
 </template>
 <style scoped>
+.filter-query-actions {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-shrink: 0;
+}
 .product-pagination-dock {
   display: flex;
   align-items: center;

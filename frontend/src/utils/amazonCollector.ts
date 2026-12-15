@@ -35,7 +35,7 @@ export async function collectTask(
     if (signal.aborted || stage === lastStage) return;
     lastStage = stage;
     void collectorApi
-      .action<CollectorJob>(id, 'progress', { ...task, stage })
+      .action<CollectorJob>(id, 'progress', { ...task, stage }, { signal: browser.signal })
       .then((job) => {
         if (!signal.aborted) update(job);
       })
@@ -48,7 +48,7 @@ export async function collectTask(
   });
   async function fallback(reveal: () => void) {
     try {
-      const queued = await collectorApi.action(id, 'fallback', task);
+      const queued = await collectorApi.action(id, 'fallback', task, { signal: browser.signal, notice });
       if (browser.signal.aborted) return;
       update(queued);
       while (!browser.signal.aborted) {
@@ -103,7 +103,7 @@ export async function collectTask(
     const browserDone = page.then((result) => {
       if (signal.aborted || browser.signal.aborted) throw new Error('采集已暂停');
       progress('processing');
-      return collectorApi.action<CollectorJob>(id, 'page', { ...task, ...result });
+      return collectorApi.action<CollectorJob>(id, 'page', { ...task, ...result }, { signal: browser.signal, notice });
     });
     const result = await Promise.race([browserDone, fallbackDone]);
     update(result);
@@ -111,7 +111,7 @@ export async function collectTask(
     if (signal.aborted) throw e;
     if (e instanceof ApiError) throw e; // May already have been saved; pause and inspect durable state.
     if (/安装|连接|更新|重新加载/.test(errorMessage(e))) throw e;
-    update(await collectorApi.action(id, 'fail', { ...task, message: errorMessage(e) }));
+    update(await collectorApi.action(id, 'fail', { ...task, message: errorMessage(e) }, { signal, notice }));
   } finally {
     browser.abort();
     signal.removeEventListener('abort', cancel);

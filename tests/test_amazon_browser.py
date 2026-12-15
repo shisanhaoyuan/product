@@ -331,3 +331,35 @@ def test_canada_runner_keeps_delivery_profile_separate(runner):
     assert ca['CATALOG_AMAZON_MARKET']=='CA'
     assert ca['CATALOG_AMAZON_BROWSER_PROFILE']==us['CATALOG_AMAZON_BROWSER_PROFILE']+'-ca'
     assert us.get('CATALOG_AMAZON_MARKET','US')=='US'
+
+
+def test_checkbox_checkpoint_uses_shared_flow_and_keeps_identity_checks(monkeypatch):
+    from types import SimpleNamespace
+    from catalog import amazon_browser_worker as worker
+    p = SimpleNamespace(url='https://www.amazon.com/checkpoint/continue')
+    report = {'attempts': 0}
+    calls = []
+    def recover(page, asin, report):
+        calls.append(asin)
+        page.url = 'https://www.amazon.com/dp/' + asin
+    monkeypatch.setattr(worker, 'handle_continue_checkpoint', recover)
+    monkeypatch.setattr(worker, 'continue_gate', lambda p: None)
+    monkeypatch.setattr(worker, 'verify_page', lambda p, a: calls.append('identity:' + a))
+    worker.verify_or_try(SimpleNamespace(page=p), ASIN, report,
+                         lambda *a, **k: pytest.fail('must not call generic solver'), lambda p: False)
+    assert calls[0] == ASIN and 'identity:' + ASIN in calls
+    assert report['attempts'] == 1 and report['product_verified'] and report['challenge_cleared']
+
+
+def test_checkbox_checkpoint_stops_without_generic_retry_when_button_stays_disabled(monkeypatch):
+    from types import SimpleNamespace
+    from catalog import amazon_browser_worker as worker
+    p = SimpleNamespace(url='https://www.amazon.com/checkpoint/continue')
+    report = {'attempts': 0}
+    def stopped(*args):
+        raise worker.CaptureStopped('verification_required')
+    monkeypatch.setattr(worker, 'handle_continue_checkpoint', stopped)
+    with pytest.raises(worker.CaptureStopped, match='verification_required'):
+        worker.verify_or_try(SimpleNamespace(page=p), ASIN, report,
+                             lambda *a, **k: pytest.fail('must not retry generic solver'), lambda p: True)
+    assert report['attempts'] == 1 and not report['product_verified']

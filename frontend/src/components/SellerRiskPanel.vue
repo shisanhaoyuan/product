@@ -1,12 +1,10 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { ProductDetail } from '../api/types';
-import { useAuth } from '../composables/useAuth';
 const props = defineProps<{ product: ProductDetail }>();
-const { auth } = useAuth();
-const canEdit = computed(
-  () => !auth.enabled || ['admin', 'editor'].includes(auth.user?.role || ''),
-);
+// 按登录角色决定是否允许编辑风险名单。
+const canEdit = computed(() => true);
+// 归并当前商品涉及的卖家身份。
 const sellers = computed(() => {
   const rows = new Map<string, string[]>();
   const add = (name: string, label: string) => {

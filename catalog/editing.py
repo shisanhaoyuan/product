@@ -22,7 +22,7 @@ LOCKED_FIELDS = {
 SIMPLE = {'brand', 'seller', 'price', 'stock', 'msrp', 'ean', 'images'}
 CHILD_SIMPLE = {'seller', 'price', 'stock', 'ean', 'images', 'product_id_type',
                 'swatch_attribute', 'swatch_image', 'shipping_weight'}
-COPY = {'copy.title', 'copy.description', 'copy.features'}
+COPY = {'copy.title', 'copy.subtitle', 'copy.description', 'copy.features'}
 MIRRORS = {'brand': 'Brand Name', 'price': 'dc_price', 'stock': 'dc_initListingQuantity',
            'msrp': 'MSRP', 'ean': 'dc_productId'}
 
@@ -95,6 +95,25 @@ def local_product(raw, changes_json, revision, updated, edited_source, source_di
                     conflicts.append(change['variant_sku'] or '主商品')
                     continue
             target, key = value_at(data, change)
+            if change.get('capture_asin'):
+                from .source_prices import PRICE_KEYS, PRICE_ALIASES, newer_import_price
+                if newer_import_price(item, data, change):
+                    # 仅跳过旧报价覆盖，图片、卖家和人工编辑仍保留各自的来源。
+                    if (change['field'] == 'price' and data['evidence_kind'] == 'source_only'
+                            or change['field'] == 'source_facts' and key in PRICE_KEYS
+                            or change['field'] in ('fields', 'attributes') and key.casefold() in PRICE_ALIASES):
+                        continue
+                    if change['field'] in ('fields', 'attributes') and key == 'dynamic_attributes' and isinstance(change['value'], dict):
+                        value = dict(change['value'])
+                        original = target.get(key) or {}
+                        for name in list(value):
+                            if name.casefold() in PRICE_ALIASES:
+                                if name in original:
+                                    value[name] = original[name]
+                                else:
+                                    value.pop(name)
+                        target[key] = value
+                        continue
             target[key] = change['value']
             if change['field'] == 'seller':
                 target['seller_origin'] = 'parent' if change.get('inherited_parent_seller') else 'direct'

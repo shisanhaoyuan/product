@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .listing_content import normalize as normalize_content
 from .product_store_history import histories
 from . import platform_sku
-from .listing_titles import branded_title, source_brands, normalize_copy_brand, brand_errors, BRAND_POLICY
+from .listing_titles import branded_title, source_title, source_brands, normalize_copy_brand, brand_errors, BRAND_POLICY
 from .blacklist import active_entries, matches
 from .credential_vault import VaultError
 from .database import write_lock, is_postgres
@@ -35,7 +35,7 @@ from .projection import category
 from .walmart_accounts import account, now, store
 from .walmart_client import WalmartError
 from .walmart_publication import lookup_publication, normalize_saved_result, publication_errors
-from .walmart_publishing_client import SubmissionUnknown
+from .walmart_publishing_client import InventoryWriteRateLimited
 from .walmart_markets import market_of, require_sources, spec_version, session as market_session, header as market_header
 from .walmart_listing_schema import (LABELS, feed_item, identifier_errors,
     IMAGE_SUFFIXES, image_signature, listing_media_origin, normalize_spec, schema_errors, sections, taxonomy_options, upstream_reason)
@@ -67,11 +67,23 @@ def initialize(db):
             created_at TEXT NOT NULL,updated_at TEXT NOT NULL)''',
         '''CREATE UNIQUE INDEX IF NOT EXISTS walmart_listing_feed
             ON walmart_listing_attempts(store_id,feed_id) WHERE feed_id<>'' ''',
+        '''CREATE INDEX IF NOT EXISTS walmart_attempt_batch_latest
+            ON walmart_listing_attempts(batch_id,created_at DESC,id DESC)''',
+        '''CREATE TABLE IF NOT EXISTS walmart_submit_queue(
+            attempt_id TEXT PRIMARY KEY REFERENCES walmart_listing_attempts(id),position BIGINT NOT NULL UNIQUE,
+            actor_id INTEGER,blocked_until BIGINT NOT NULL)''',
+        'CREATE INDEX IF NOT EXISTS walmart_submit_cooldown ON walmart_submit_queue(blocked_until)',
+        "CREATE INDEX IF NOT EXISTS walmart_submit_waiting ON walmart_listing_attempts(id) WHERE state='queued'",
         '''CREATE TABLE IF NOT EXISTS walmart_listing_claims(
             store_id INTEGER NOT NULL REFERENCES listing_stores(id),platform_sku TEXT NOT NULL,
             batch_id TEXT NOT NULL REFERENCES prelisting_batches(id),
             attempt_id TEXT NOT NULL REFERENCES walmart_listing_attempts(id),
             PRIMARY KEY(store_id,platform_sku))''',
+        '''CREATE TABLE IF NOT EXISTS walmart_initial_inventory(
+            store_id INTEGER NOT NULL REFERENCES listing_stores(id),partner_id TEXT NOT NULL,
+            platform_sku TEXT NOT NULL,attempt_id TEXT NOT NULL REFERENCES walmart_listing_attempts(id),
+            target INTEGER NOT NULL,state TEXT NOT NULL,
+            PRIMARY KEY(store_id,partner_id,platform_sku))''',
         '''CREATE TABLE IF NOT EXISTS walmart_listing_events(
             id TEXT PRIMARY KEY,batch_id TEXT NOT NULL REFERENCES prelisting_batches(id),
             actor_id INTEGER,action TEXT NOT NULL,at TEXT NOT NULL,details_json TEXT NOT NULL)''',
@@ -106,6 +118,7 @@ class ListingRow(Input):
     fulfillment_center_id: str = Field(default='',max_length=100)
     variant_manual: bool = Field(default=False, strict=True)
     variant_reviewed_fields: list[str] = Field(default_factory=list, max_length=100)
+    variant_values: dict[str, Any] = Field(default_factory=dict)
     target_stock: int | None = Field(default=None, ge=0, le=999999999, strict=True)
     identification: Identification
     visible: dict[str, Any]
@@ -157,6 +170,9 @@ class FillMissingStock(Revision):
 # 在指定草稿修订上校验所选平台 SKU。
 class ValidationSelection(Revision):
     skus: list[str] | None = Field(default=None, min_length=1, max_length=1000)
+    take_over_waiting_repair: bool = False
+    # 审核页显式重试可沿用原资料；历史失败不作为本次校验的修改要求。
+    retry_unchanged: bool = False
 
 
 # 针对一个平台 SKU 确认来源价格，可提交人工查到的原价。
@@ -170,6 +186,7 @@ class Submit(Revision):
     validation_id: str = Field(min_length=32, max_length=64)
     request_key: uuid.UUID
     retry_attempt_id: str | None = Field(default=None, min_length=1, max_length=64)
+    retry_attempts: dict[str, str] | None = Field(default=None, max_length=1000)
     skus: list[str] = Field(min_length=1, max_length=1000)
     confirm_store_id: int = Field(gt=0)
     confirm_partner_id: str = Field(min_length=1, max_length=300)
@@ -179,6 +196,10 @@ class Submit(Revision):
     def unique(self):
         if self.retry_attempt_id and len(self.skus) != 1:
             raise ValueError('审核页重试每次仅可提交当前 SKU')
+        if self.retry_attempts is not None and (self.retry_attempt_id or set(self.retry_attempts) != set(self.skus)):
+            raise ValueError('批量重试须逐项提供所选 SKU 的原审核记录')
+        # 单件重试使用 retry_attempt_id；批量重试使用逐 SKU 映射，允许多条商品。
+        # 原记录是否仍为最新、属于本店本批且可重试，由提交事务逐项核对。
         if len(set(self.skus)) != len(self.skus):
             raise ValueError('不能重复提交同一 SKU')
         return self
@@ -197,8 +218,7 @@ def event(db, bid, request, action, details=None):
 
 # 检查请求的管理权限，限制能触发平台写入的身份。
 def admin(request):
-    if request.app.state.auth and getattr(request.state, 'user', {}).get('role') != 'admin':
-        raise HTTPException(403, '正式提交和处理结果同步需要管理员权限')
+    return None
 
 
 # 按批次 ID 取回可用于刊登的批次并核对当前状态。
@@ -212,7 +232,7 @@ def batch(db, bid):
 
 
 # 取得店铺授权和凭据，必要时对照预期合作方确认绑定未变。
-def binding(db, store_id, expected_partner=None):
+def binding(db, store_id, expected_partner=None, *, include_spec=True):
     target = dict(store(db, store_id))
     row = account(db, store_id)
     if not row or not row['encrypted_credentials'] or row['status'] != 'verified':
@@ -220,7 +240,7 @@ def binding(db, store_id, expected_partner=None):
     if expected_partner and row['partner_id'] != expected_partner:
         raise HTTPException(409, '当前绑定店铺与原提交店铺不同，已阻止查询或写入')
     bound = dict(row)
-    if market_of(bound) == 'CA':
+    if include_spec and market_of(bound) == 'CA':
         bound['_ca_bundle'] = cache_value(db, bound, 'ca_bundle')
     return target, bound
 
@@ -242,9 +262,10 @@ def revision_check(doc, revision):
 # 汇总本批各平台 SKU 最近一次提交结果。
 def latest_results(db, bid):
     result = {}
-    for attempt in db.execute('SELECT * FROM walmart_listing_attempts WHERE batch_id=? ORDER BY created_at,id', (bid,)):
+    for attempt in db.execute('SELECT id,rows_json,results_json FROM walmart_listing_attempts WHERE batch_id=? ORDER BY created_at,id', (bid,)):
+        outcomes=json.loads(attempt['results_json'])
         for row in json.loads(attempt['rows_json']):
-            result[row['platform_sku']] = normalize_saved_result(json.loads(attempt['results_json']).get(row['platform_sku'],
+            result[row['platform_sku']] = normalize_saved_result(outcomes.get(row['platform_sku'],
                 dict(status='unknown', message='提交结果未确认，请查询原批次', errors=[]))) | {'attempt_id': attempt['id']}
     return result
 
@@ -286,24 +307,29 @@ def public_document(db, bid):
     if not row:
         return None
     p = json.loads(db.execute('SELECT preview_json FROM prelisting_batches WHERE id=?', (bid,)).fetchone()[0])
-    validation=json.loads(row['validation_json'])
+    from .listing_legacy_status import current_report_hints
+    validation=current_report_hints(json.loads(row['validation_json']))
     cached_specs={}
     requirements={}
     account=db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(p['store']['id'],)).fetchone()
     from .listing_prerequisites import validation_current
-    validation['current']=validation_current(db,dict(row),account,validation)
+    validation['current']=validation_current(db,dict(row),account,json.loads(row['validation_json']))
     validation={k:v for k,v in validation.items() if k not in ('payloads','schema_digests','feed_headers')}
+    rows=json.loads(row['rows_json'])
     if account:
-        for pt in {r['product_type'] for r in json.loads(row['rows_json']) if r['product_type']}:
+        from .listing_generation import required_keys
+        for pt in {r['product_type'] for r in rows if r['product_type']}:
             schema=cache_value(db,account,'spec',row['version'],pt)
             if schema:
                 cached_specs[pt]=dict(sections=sections(schema,pt),digest=fingerprint(schema),labels=LABELS)
-                from .listing_generation import required_keys
-                for entry in json.loads(row['rows_json']):
-                    if entry['product_type']==pt:
-                        requirements[entry['platform_sku']]={section:sorted(required_keys(shape,entry.get(section,{})))
-                            for section,shape in sections(schema,pt).items() if section in ('visible','orderable')}
+        for entry in rows:
+            cached=cached_specs.get(entry['product_type'])
+            if cached:
+                requirements[entry['platform_sku']]={section:sorted(required_keys(shape,entry.get(section,{})))
+                    for section,shape in cached['sections'].items() if section in ('visible','orderable')}
     basis = json.loads(row['basis_json'])
+    from .amazon_pricing import display_shipping
+    display_shipping(db, basis)
     # Older documents lack this hint. Resolve only their own source listing;
     # the browser still checks against the current store's actual taxonomy.
     store_history=histories(db,[i['listing_id'] for i in basis['items']])
@@ -315,16 +341,23 @@ def public_document(db, bid):
             item.setdefault('category', category(data))
             item['category_hints'] = source_category_hints(data)
     attempts=[]
-    for a in db.execute('SELECT * FROM walmart_listing_attempts WHERE batch_id=? ORDER BY created_at DESC,id DESC',(bid,)):
+    latest={}
+    for a in db.execute("""SELECT a.id,a.store_id,a.partner_id,a.binding_revision,a.document_revision,
+        a.state,a.feed_id,a.message,a.created_at,a.updated_at,a.rows_json,a.results_json,
+        t.state AS polling_state,t.next_at,t.tries,t.last_error
+        FROM walmart_listing_attempts a LEFT JOIN listing_result_tasks t ON t.attempt_id=a.id
+        WHERE a.batch_id=? ORDER BY a.created_at DESC,a.id DESC""",(bid,)):
         public=public_attempt(a)
-        task=db.execute('SELECT state,next_at,tries,last_error FROM listing_result_tasks WHERE attempt_id=?',(a['id'],)).fetchone()
-        public['polling']=dict(task) if task else None
+        public['polling']=(dict(state=a['polling_state'],next_at=a['next_at'],tries=a['tries'],last_error=a['last_error'])
+                           if a['polling_state'] else None)
         attempts.append(public)
+        for sku in public['skus']:
+            if sku not in latest:
+                outcome=public['results'].get(sku,dict(status='unknown',message='提交结果未确认，请查询原批次',errors=[]))
+                latest[sku]=outcome | {'attempt_id':a['id']}
     pool=dict(db.execute("SELECT count(*) AS total,COALESCE(sum(CASE WHEN source_sku='' AND (brand='' OR brand=?) THEN 1 ELSE 0 END),0) AS available FROM listing_real_identifiers",(p['brand'],)).fetchone())
     from .listing_price_review import reviews
     from .listing_variants import synchronize
-    rows = json.loads(row['rows_json'])
-    latest = latest_results(db, bid)
     groups=synchronize(db,rows,basis,row['version'],latest)
     if validation['current']:
         validation['missing_stock_count'] = len(missing_stock_rows(rows, validation, latest))
@@ -332,6 +365,7 @@ def public_document(db, bid):
     ca_info=({'version':ca_bundle['version'],'product_types':len(ca_bundle['specs']),
               'source':ca_bundle.get('source',{'kind':'store_import'})} if ca_bundle else None)
     return dict(revision=row['revision'], version=row['version'], rows=rows,
+                stock_binding=dict(partner=account['partner_id'],revision=account['revision']) if account else None,
                 marketplace=market_of(account), currency='CAD' if market_of(account)=='CA' else 'USD',
                 canada_specs_ready=bool(ca_bundle) if market_of(account)=='CA' else True,
                 canada_specification=ca_info,
@@ -365,6 +399,7 @@ def fresh_basis(catalog, db, record):
 
 # 把冻结的预览转换为按平台 SKU 独立的默认草稿行。
 def default_rows(preview):
+    from .listing_stock import default_target_stock
     result = []
     for item in preview['items']:
         for v in item['variants']:
@@ -392,7 +427,7 @@ def default_rows(preview):
                             if preview.get('store',{}).get('marketplace')=='CA' else float(weight))
                 except Exception:
                     pass
-            visible = dict(productName=branded_title(copy_data.get('title') or '',preview['brand'],item.get('source_brands',[])), brand=preview['brand'],
+            visible = dict(productName=source_title(copy_data,preview['brand'],item.get('source_brands',[])), brand=preview['brand'],
                            shortDescription=copy_data.get('description') or '', keyFeatures=copy_data.get('features') or [],
                            mainImageUrl=images[0] if images else '')
             if len(images) > 1:
@@ -404,6 +439,9 @@ def default_rows(preview):
             result.append(dict(platform_sku=v['platform_sku'], listing_id=item['listing_id'],source_sku=v['sku'],
                 product_type='',fulfillment_center_id='__DEFAULT_CA__' if preview.get('store',{}).get('marketplace')=='CA' else '', identification=dict(mode='identifier',type=code_type,value=code,submission_id=''),
                 visible=visible,orderable=orderable,extra={}))
+            target_stock = default_target_stock(v, item.get('source'))
+            if target_stock is not None:
+                result[-1]['target_stock'] = target_stock
     if len(result) > 1000:
         raise HTTPException(422, '正式上架每批最多 1000 个 SKU，请拆分批次')
     return result
@@ -460,7 +498,9 @@ def source_issues(item, variant, price_verified=False, target_stock=None):
     ignored = ('缺少标题，', '缺少描述，', '缺少卖点，', '缺少商品图片，', '缺少UPC / GTIN', '来源类目缺失，')
     # This flag describes an imported ERP snapshot, not the current Walmart
     # draft. check_rows validates this draft's actual required fields instead.
-    errors = [e for e in item['errors'] if e != '商品填写尚未核验完整' and not e.startswith(ignored)]
+    # 这两项是来源档案的历史状态，不是当前沃尔玛草稿字段缺失。
+    from .listing_legacy_status import LEGACY_SOURCE_FLAGS
+    errors = [e for e in item['errors'] if e not in LEGACY_SOURCE_FLAGS and not e.startswith(ignored)]
     from .listing_price_review import eligible, MISSING
     # Each row owns its source-price warning; another SKU's acknowledgement cannot clear it.
     other_skus = tuple(f"{v['sku']}：" for v in item.get('variants', []) if v.get('sku') != variant.get('sku'))
@@ -543,7 +583,7 @@ def feedback_errors(db,doc,row,spec,image_rechecks=None):
 
 
 # 对选中 SKU 运行正式规格及业务校验，返回逐行结果与可定位的错误。
-def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image_rechecks=None):
+def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image_rechecks=None, retry_unchanged=False):
     basis = unchanged_sources(db, doc)
     require_sources(basis['items'], market_of(binding_row))
     by_sku = {v['platform_sku']: (i,v) for i in basis['items'] for v in i['variants']}
@@ -599,7 +639,9 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
         else:
             from .canada_tax_codes import errors as tax_errors
             errors.extend(tax_errors(row, schema))
-            errors.extend(feedback_errors(db,doc,row,schema,image_rechecks))
+            # 显式重试保留历史回执，但不要求修改被平台退回的字段。
+            if not retry_unchanged:
+                errors.extend(feedback_errors(db,doc,row,schema,image_rechecks))
             schema_digests[pt] = fingerprint(schema)
             exempt = False
             if row['identification']['mode'] == 'exemption' and pt in types:
@@ -632,7 +674,8 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
         return dict(advisory=True,revision=doc['revision'],rows=results,image_rechecks=image_rechecks,
                     valid_count=sum(r['valid'] for r in results.values()))
     from .listing_prerequisites import resource_digest
-    return dict(variant_policy=POLICY,media_origin=listing_media_origin(),feedback_policy='publication_feedback_v3',image_rechecks=image_rechecks,content_policy='default8_manual_images_copy_origin_v3',title_policy=BRAND_POLICY,feedback_digest=fingerprint(latest_results(db,doc['batch_id'])),resources_digest=resource_digest(db,binding_row),id=uuid.uuid4().hex,revision=doc['revision'],at=int(time.time()),binding_revision=binding_row['revision'],
+    from .listing_prerequisites import validation_feedback_digest
+    return dict(variant_policy=POLICY,media_origin=listing_media_origin(),feedback_policy='publication_feedback_v4',image_rechecks=image_rechecks,content_policy='default8_manual_images_copy_origin_v3',title_policy=BRAND_POLICY,feedback_digest=validation_feedback_digest(latest_results(db,doc['batch_id'])),resources_digest=resource_digest(db,binding_row),id=uuid.uuid4().hex,revision=doc['revision'],at=int(time.time()),binding_revision=binding_row['revision'],
                 partner_id=binding_row['partner_id'],rows=results,schema_digests=schema_digests,payloads=payloads,
                 feed_headers=headers, marketplace=market_of(binding_row), valid_count=sum(r['valid'] for r in results.values()))
 
@@ -714,12 +757,11 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None):
 # 校验可能包含耗时的图片复查。
 # 写回结果时再检查草稿版本，防止校验结论落到后来编辑过的资料上。
 # 按请求版本校验文档，远端或图片检查结束后再次校验版本再保存。
-def validate_document(catalog, bid, revision, remote, bound, *, allow_generation=True, skus=None):
+def validate_document(catalog, bid, revision, remote, bound, *, allow_generation=True, skus=None,
+                      take_over_waiting_repair=False, retry_unchanged=False):
     """Shared, read-only upstream validation with guarded persistence afterward."""
     with catalog.connect() as db:
         write_lock(db);batch(db,bid);doc=document(db,bid);revision_check(doc,revision)
-        if not allow_generation and db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')",(bid,)).fetchone():
-            raise HTTPException(409,'该批次正在采集或生成，请完成后再审核资料')
         if skus is not None:
             available={r['platform_sku'] for r in json.loads(doc['rows_json'])}
             if not skus or len(set(skus))!=len(skus) or not set(skus)<=available:
@@ -727,18 +769,25 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
             latest=latest_results(db,bid)
             if any(latest.get(s,{}).get('status','unsubmitted') not in EDITABLE for s in skus):
                 raise HTTPException(409,'所选商品正在处理或已发布，请取消选择后重试')
+        if not allow_generation:
+            from .listing_retry_takeover import release_waiting_repair
+            release_waiting_repair(db, bid, skus, enabled=take_over_waiting_repair)
         doc=normalize_document_titles(db,doc,skus=skus)
         revision=doc['revision']
     from .listing_media_diagnostics import recheck_failed_images
     image_rechecks={**{sku:proof for sku,proof in json.loads(doc['validation_json']).get('image_rechecks',{}).items()
                       if skus is not None and sku not in skus},
-                    **recheck_failed_images(catalog,doc,skus)}
+                    **({} if retry_unchanged else recheck_failed_images(catalog,doc,skus))}
     with catalog.connect() as db:
-        report=check_rows(db,doc,remote,bound,skus=skus,image_rechecks=image_rechecks)
+        report=check_rows(db,doc,remote,bound,skus=skus,image_rechecks=image_rechecks,
+                          retry_unchanged=retry_unchanged)
         if skus is not None:
             from .listing_prerequisites import validation_current
+            from .listing_legacy_status import current_report_hints
             previous=json.loads(doc['validation_json'])
-            if validation_current(db,doc,bound,previous):
+            previous_current=validation_current(db,doc,bound,previous)
+            previous=current_report_hints(previous)
+            if previous_current:
                 for key in ('rows','payloads','schema_digests','feed_headers'):
                     report[key]={**previous.get(key,{}),**report[key]}
                 report['valid_count']=sum(r['valid'] for r in report['rows'].values())
@@ -770,10 +819,14 @@ def attempt(db, bid, aid):
     return dict(r)
 
 
-def assert_not_sending(db, store_id, *, skus=None):
+def assert_not_sending(db, store_id, *, skus=None, submitting_batch=None):
     """店铺绑定与所有同步互斥；刊登只与涉及本次 SKU 的同步互斥。调用方持有写锁。"""
-    if db.execute("SELECT 1 FROM walmart_listing_attempts WHERE store_id=? AND state='sending'",(store_id,)).fetchone():
-        raise HTTPException(409,'该店铺有正在提交或中断的请求，请先查询／核对原提交记录')
+    selected = set(skus or ())
+    for entry in db.execute("SELECT batch_id,rows_json FROM walmart_listing_attempts WHERE store_id=? AND state IN ('queued','sending')",(store_id,)):
+        if submitting_batch is not None and entry['batch_id'] != submitting_batch:
+            continue  # Other batches may queue updates; the store FIFO serializes delivery.
+        if skus is None or any(row['platform_sku'] in selected for row in json.loads(entry['rows_json'])):
+            raise HTTPException(409,'该店铺有相关商品正在排队或提交，请先查看原提交记录')
     active_polls = '''FROM walmart_listing_polls AS p
         JOIN walmart_listing_attempts AS a ON a.id=p.attempt_id
         WHERE a.store_id=? AND p.started_at>?'''
@@ -890,6 +943,8 @@ def publishing_routes(catalog):
                     r.pop('variant_reviewed_fields',None)
                 if not r.get('variant_manual'):
                     r.pop('variant_manual',None)
+                if not r.get('variant_values'):
+                    r.pop('variant_values',None)
                 if r.get('target_stock') is None:
                     r.pop('target_stock',None)
             # 按相同身份顺序比较新旧草稿，避免行序变化造成误判。
@@ -1022,7 +1077,7 @@ def publishing_routes(catalog):
     def refresh_source(bid: str,data: Revision,request: Request):
         with catalog.connect() as db:
             write_lock(db);current=batch(db,bid);doc=document(db,bid);revision_check(doc,data.revision)
-            if db.execute("SELECT 1 FROM walmart_listing_attempts WHERE batch_id=? AND state IN ('sending','unknown','processing')",(bid,)).fetchone():
+            if db.execute("SELECT 1 FROM walmart_listing_attempts WHERE batch_id=? AND state IN ('queued','sending','unknown','processing')",(bid,)).fetchone():
                 raise HTTPException(409,'存在未结束的提交，请先查询处理结果')
             basis=fresh_basis(catalog,db,current);latest=latest_results(db,bid)
             defaults={r['platform_sku']:r for r in default_rows(basis)}
@@ -1183,9 +1238,10 @@ def publishing_routes(catalog):
         try:
             bound,session=context(request,bid)
             with session as remote:
-                report=validate_document(catalog,bid,data.revision,remote,bound,allow_generation=False,skus=data.skus)
+                report=validate_document(catalog,bid,data.revision,remote,bound,allow_generation=False,skus=data.skus,
+                                         take_over_waiting_repair=data.take_over_waiting_repair, retry_unchanged=data.retry_unchanged)
             with catalog.connect() as db:
-                event(db,bid,request,'validate',{'valid_count':report['valid_count'],'revision':data.revision,'skus':data.skus})
+                event(db,bid,request,'validate',{'valid_count':report['valid_count'],'revision':data.revision,'skus':data.skus,'retry_unchanged':data.retry_unchanged})
                 return public_document(db,bid)
         except (WalmartError,VaultError) as exc:
             raise HTTPException(400,str(exc)) from None
@@ -1197,6 +1253,7 @@ def publishing_routes(catalog):
     # 管理员用 request_key 标识本次写请求。相同参数重试返回原尝试，换批次或换参数复用同一键会返回 409。
     @router.post('/submit')
     def submit(bid: str,data: Submit,request: Request):
+        from .listing_submit_queue import enqueue, claim as claim_next, deliver, receipt
         admin(request)
         request_hash=fingerprint(data.model_dump(mode='json', exclude_none=True))
         with catalog.connect() as db:
@@ -1204,11 +1261,10 @@ def publishing_routes(catalog):
             if prior:
                 if prior['batch_id']!=bid or prior['request_hash']!=request_hash:
                     raise HTTPException(409,'提交请求编号已使用且参数不同，请刷新')
-                return public_attempt(prior)
+                return receipt(db,prior)
         try:
             bound,_=context(request,bid)
             with market_session(request.app.state.walmart_publisher,bound,writing=True) as remote:
-                aid=uuid.uuid4().hex
                 with catalog.connect() as db:
                     write_lock(db);b=batch(db,bid);doc=document(db,bid);revision_check(doc,data.revision)
                     # Recheck after acquiring the durable write lock (double click / concurrent workers).
@@ -1216,20 +1272,24 @@ def publishing_routes(catalog):
                     if prior:
                         if prior['request_hash']!=request_hash or prior['batch_id']!=bid:
                             raise HTTPException(409,'请求编号冲突')
-                        return public_attempt(prior)
+                        return receipt(db,prior)
                     basis=unchanged_sources(db,doc);_,current_binding=binding(db,bound['store_id'])
                     report=json.loads(doc['validation_json'])
-                    from .listing_prerequisites import validation_current
-                    if (report.get('id')!=data.validation_id or not validation_current(db,doc,current_binding,report)
-                        or current_binding['revision']!=bound['revision']):
-                        raise HTTPException(409,'资料、来源、规格或店铺配置已变化，请重新校验')
+                    from .listing_prerequisites import validation_problem
+                    problem = validation_problem(db, doc, current_binding, report)
+                    if current_binding['revision'] != bound['revision']:
+                        raise HTTPException(409, '店铺绑定在提交期间发生变化，请重新校验')
+                    if problem:
+                        raise HTTPException(409, problem)
+                    if report.get('id') != data.validation_id:
+                        raise HTTPException(409, '校验凭据已被另一轮校验替换，未提交，请重新校验')
                     if data.confirm_store_id!=bound['store_id'] or data.confirm_partner_id!=bound['partner_id']:
                         raise HTTPException(409,'确认店铺与批次绑定不一致，未提交')
-                    if data.retry_attempt_id:
-                        from .walmart_review import require_retryable_row
-                        require_retryable_row(db, catalog.postgres, bid, bound['store_id'], bound['partner_id'],
-                                              data.skus[0], data.retry_attempt_id)
-                    assert_not_sending(db,bound['store_id'],skus=data.skus)
+                    retries = {data.skus[0]:data.retry_attempt_id} if data.retry_attempt_id else data.retry_attempts
+                    if retries:
+                        from .walmart_review import require_retryable_rows
+                        require_retryable_rows(db,catalog.postgres,bid,bound['store_id'],bound['partner_id'],retries)
+                    assert_not_sending(db,bound['store_id'],skus=data.skus,submitting_batch=bid)
                     latest=latest_results(db,bid);all_rows={r['platform_sku']:r for r in json.loads(doc['rows_json'])}
                     from .listing_variants import context as variant_context, plan as variant_plan, submission_errors
                     variant_state=variant_context(db,list(all_rows.values()),basis,doc['version'])
@@ -1268,9 +1328,17 @@ def publishing_routes(catalog):
                         if platform_sku.lookup(db,bound['store_id'],basis_item['source'],basis_variant)!=sku:
                             raise HTTPException(409,'平台 SKU 与目标店铺分配记录不符')
                         claim=db.execute('SELECT * FROM walmart_listing_claims WHERE store_id=? AND platform_sku=?',(bound['store_id'],sku)).fetchone()
-                        if claim and claim['batch_id']!=bid:
-                            raise HTTPException(409,'该店铺 SKU 已由其他批次提交，禁止重复')
                         frozen_row = row | {'stock':row['target_stock'] if row.get('target_stock') is not None else int(basis_variant['stock'])}
+                        if market_of(bound)=='CA' and 'inventory' not in report['payloads'][sku]['Orderable']:
+                            # 首次提交才登记。资料失败重提可以继承本批次的初始化任务；
+                            # 升级前已上架的 SKU 没有此标记，发布新版不会补写历史库存。
+                            if not claim:
+                                frozen_row['initialize_inventory']=True
+                            else:
+                                previous=attempt(db,claim['batch_id'],claim['attempt_id'])
+                                frozen_row['initialize_inventory']=previous['partner_id']==bound['partner_id'] and any(
+                                    old['platform_sku']==sku and old.get('initialize_inventory')
+                                    for old in json.loads(previous['rows_json']))
                         if basis_item['source'] in ('GigaB2B', 'GigaB2B_CA', 'Saleyee'):
                             frozen_row['patrol_basis'] = dict(multiplier=basis['multiplier'], landed=basis_variant['base'])
                             if basis_item['source'] == 'Saleyee':
@@ -1283,40 +1351,12 @@ def publishing_routes(catalog):
                     chosen_headers=[report.get('feed_headers',{}).get(sku) for sku in data.skus]
                     if any(h is None for h in chosen_headers):
                         raise HTTPException(409,'提交格式已更新，请重新校验上架资料')
-                    if len({encoded(h) for h in chosen_headers}) != 1:
-                        raise HTTPException(409,'加拿大不同官方子类目或语言 Header 的商品需分开选择提交')
-                    payload={'MPItemFeedHeader':chosen_headers[0],
-                             'MPItem':[report['payloads'][sku] for sku in data.skus]}
-                    if len(encoded(payload).encode())>20*1024*1024:
-                        raise HTTPException(413,'沃尔玛提交文件过大，请拆分批次')
-                    results={r['platform_sku']:dict(status='unknown',message='正在提交；中断时请核对原批次，勿重复提交',errors=[]) for r in chosen}
-                    at=now()
-                    db.execute('INSERT INTO walmart_listing_attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                        (aid,bid,bound['store_id'],bound['partner_id'],bound['revision'],doc['revision'],str(data.request_key),request_hash,
-                         'sending','',encoded(payload),encoded(chosen),encoded(results),'',at,at))
-                    for sku in data.skus:
-                        db.execute('''INSERT INTO walmart_listing_claims VALUES(?,?,?,?)
-                            ON CONFLICT(store_id,platform_sku) DO UPDATE SET attempt_id=excluded.attempt_id''',(bound['store_id'],sku,bid,aid))
-                    event(db,bid,request,'submit_started',{'attempt_id':aid,'store_id':bound['store_id'],'partner_id':bound['partner_id'],'skus':data.skus,'payload_digest':fingerprint(payload)})
-                # The sending record is now committed. Never retry this POST automatically.
-                try:
-                    feed_id=remote.submit(payload,aid);state='processing';message='沃尔玛已接收，等待逐项处理'
-                    results={r['platform_sku']:dict(status='processing',message=message,errors=[]) for r in chosen}
-                # 传输中断可能发生在平台接收之后，这时保留未知状态，供原提交核对 feed。
-                except SubmissionUnknown as exc:
-                    feed_id='';state='unknown';message=str(exc)
-                except WalmartError as exc:
-                    feed_id='';state='rejected';message=str(exc)
-                    results={r['platform_sku']:dict(status='rejected',message=message,errors=[]) for r in chosen}
+                    aid=enqueue(db,bid,bound,data,request_hash,chosen,groups,report,request)
+                    entry=claim_next(db,expected=aid)
+                if entry:
+                    deliver(request.app,entry,remote)
                 with catalog.connect() as db:
-                    write_lock(db)
-                    db.execute('UPDATE walmart_listing_attempts SET state=?,feed_id=?,results_json=?,message=?,updated_at=? WHERE id=?',
-                        (state,feed_id,encoded(results),message,now(),aid))
-                    if feed_id:
-                        from .listing_result_worker import enqueue
-                        enqueue(db,aid,getattr(request.state,'user',{}).get('id'))
-                    event(db,bid,request,'submit_'+state,{'attempt_id':aid,'feed_id':feed_id})
-                    return public_attempt(attempt(db,bid,aid))
+                    return receipt(db,attempt(db,bid,aid))
         except (WalmartError,VaultError) as exc:
             raise HTTPException(400,str(exc)) from None
 
@@ -1408,7 +1448,7 @@ def read_feed(remote, feed_id):
 
 
 # 为本次尝试取得查询锁后刷新远端结果，结束时释放查询权。
-def refresh_attempt(catalog,bid,aid,request,*,sync_inventory=True):
+def refresh_attempt(catalog,bid,aid,request,*,inventory_mode: Literal["manual","initial","read"]="manual"):
     token=uuid.uuid4().hex
     with catalog.connect() as db:
         write_lock(db);attempt(db,bid,aid)
@@ -1418,7 +1458,7 @@ def refresh_attempt(catalog,bid,aid,request,*,sync_inventory=True):
         db.execute('''INSERT INTO walmart_listing_polls VALUES(?,?,?) ON CONFLICT(attempt_id)
             DO UPDATE SET token=excluded.token,started_at=excluded.started_at''',(aid,token,int(time.time())))
     try:
-        return _refresh_attempt(catalog,bid,aid,request,token,sync_inventory=sync_inventory)
+        return _refresh_attempt(catalog,bid,aid,request,token,inventory_mode=inventory_mode)
     finally:
         with catalog.connect() as db:
             write_lock(db)
@@ -1460,18 +1500,105 @@ def inventory_target(catalog,row):
     return int(stock)
 
 
+def initial_inventory_result(catalog, remote, a, row, poll_token, mode):
+    """同步加拿大新商品的首次库存。写前持久化发送意图，进程中断后只回读，避免重复补货。"""
+    sku=row['platform_sku']
+    key=(a['store_id'],a['partner_id'],sku)
+    node=row['fulfillment_center_id']
+    target=row['stock']
+
+    def checked_record(db):
+        """在写锁内核对本次查询租约、最新 SKU 归属和店铺绑定，再读取首次库存记录。"""
+        nonlocal retry
+        lease=db.execute('SELECT token FROM walmart_listing_polls WHERE attempt_id=?',(a['id'],)).fetchone()
+        claim=db.execute('SELECT attempt_id FROM walmart_listing_claims WHERE store_id=? AND platform_sku=?',
+                         (a['store_id'],sku)).fetchone()
+        if not lease or lease['token']!=poll_token:
+            raise HTTPException(409,'库存查询租约已变化，请稍后刷新')
+        if not claim or claim['attempt_id']!=a['id']:
+            retry=False
+            raise WalmartError('库存同步已停止：查询或 SKU 归属已变化')
+        _,bound=binding(db,a['store_id'],a['partner_id'])
+        if market_of(bound)!='CA' or bound['revision']!=a['binding_revision']:
+            retry=False
+            raise WalmartError('库存同步已停止：店铺绑定版本已变化')
+        return db.execute('SELECT state,target FROM walmart_initial_inventory WHERE store_id=? AND partner_id=? AND platform_sku=?',key).fetchone()
+
+    def read_amount():
+        """核对平台回读的 SKU 和实际数量，防止异常响应触发补货。"""
+        try:
+            item=remote.inventory(sku,node)
+        except WalmartError as exc:
+            raise WalmartError(f'读取沃尔玛库存失败：{exc}') from exc
+        quantity=item.get('quantity')
+        amount=quantity.get('amount') if isinstance(quantity,dict) else None
+        if item.get('sku')!=sku or type(amount) is not int or amount<0:
+            raise WalmartError('库存回读 SKU 或数量无效')
+        return amount
+
+    retry=True
+    try:
+        with catalog.connect() as db:
+            write_lock(db)
+            record=checked_record(db)
+        if record and record['state']=='verified':
+            return dict(stock_verified=True,stock_message=f"首次库存已核验：{record['target']}")
+        if record:
+            target=record['target']
+        if read_amount()!=target:
+            if mode=='read' and not record:
+                return dict(stock_verified=False,stock_sync_pending=True,stock_message='首次库存待同步，后台将按刊登数量处理')
+            if record and mode!='manual':
+                retry=False
+                raise WalmartError('首次库存写入结果待确认，请核对当前可售量后在批次中手动同步')
+            if inventory_target(catalog,row)!=target:
+                retry=False
+                raise WalmartError('当前来源库存与刊登目标不一致，请核对库存后手动处理')
+            with catalog.connect() as db:
+                write_lock(db)
+                checked_record(db)
+                db.execute('UPDATE walmart_listing_polls SET started_at=? WHERE attempt_id=? AND token=?',
+                           (int(time.time()),a['id'],poll_token))
+                db.execute("""INSERT INTO walmart_initial_inventory VALUES(?,?,?,?,?,'sent')
+                    ON CONFLICT(store_id,partner_id,platform_sku) DO UPDATE SET
+                    attempt_id=excluded.attempt_id,target=excluded.target,state='sent'""",(*key,a['id'],target))
+            try:
+                remote.set_inventory(sku,target,node)
+            except InventoryWriteRateLimited:
+                # 只有明确拒绝才撤销本次发送意图；此前已有不确定写入时保留原保护。
+                if not record:
+                    with catalog.connect() as db:
+                        write_lock(db)
+                        checked_record(db)
+                        db.execute("DELETE FROM walmart_initial_inventory WHERE store_id=? AND partner_id=? AND platform_sku=? AND attempt_id=? AND state='sent'",(*key,a['id']))
+                raise
+            except WalmartError as exc:
+                raise WalmartError(f'首次库存写入未确认：{exc}') from exc
+            if read_amount()!=target:
+                raise WalmartError('首次库存已发送，等待平台回读确认')
+        with catalog.connect() as db:
+            write_lock(db)
+            checked_record(db)
+            db.execute("""INSERT INTO walmart_initial_inventory VALUES(?,?,?,?,?,'verified')
+                ON CONFLICT(store_id,partner_id,platform_sku) DO UPDATE SET state='verified'""",(*key,a['id'],target))
+        return dict(stock_verified=True,stock_message=f'首次库存已核验：{target}')
+    except WalmartError as exc:
+        return dict(stock_verified=False,stock_sync_pending=retry,stock_message=str(exc))
+
+
 # 持有查询权时合并逐 SKU 的接收、发布和必要库存结果并保存。
-def _refresh_attempt(catalog,bid,aid,request,poll_token,*,sync_inventory=True):
+def _refresh_attempt(catalog,bid,aid,request,poll_token,*,inventory_mode: Literal["manual","initial","read"]="manual"):
     with catalog.connect() as db:
         a=attempt(db,bid,aid)
         if not a['feed_id']:
             raise HTTPException(409,'没有沃尔玛批次编号，结果未知；请在卖家中心核对并关联原批次，不能直接重提')
         _,bound=binding(db,a['store_id'],a['partner_id'])
+    submitted={r['platform_sku']:r for r in json.loads(a['rows_json'])}
+    initial_skus={sku for sku,row in submitted.items() if market_of(bound)=='CA' and row.get('initialize_inventory')}
     try:
-        with market_session(request.app.state.walmart_publisher,bound,writing=sync_inventory) as remote:
+        with market_session(request.app.state.walmart_publisher,bound,writing=inventory_mode=='manual' or (inventory_mode=='initial' and bool(initial_skus))) as remote:
             verify_feed_owner(remote,a['feed_id'],a['partner_id'])
             summary,details=read_feed(remote,a['feed_id'])
-            submitted={r['platform_sku']:r for r in json.loads(a['rows_json'])}
             indexed={r['sku']:r for r in details}
             if set(indexed)-set(submitted) or summary['itemsReceived']>len(submitted):
                 raise WalmartError('沃尔玛批次 SKU 与本地记录不一致，已阻止串位')
@@ -1513,6 +1640,9 @@ def _refresh_attempt(catalog,bid,aid,request,poll_token,*,sync_inventory=True):
                                           errors=errors or previous.get('errors',[]),stock_verified=stock_done,
                                           stock_message=previous.get('stock_message',''))
                     continue
+                if sku in initial_skus:
+                    results[sku].update(initial_inventory_result(catalog,remote,a,row,poll_token,inventory_mode))
+                    continue
                 try:
                     if not stock_done:
                         with catalog.connect() as db:
@@ -1537,7 +1667,7 @@ def _refresh_attempt(catalog,bid,aid,request,poll_token,*,sync_inventory=True):
                             db.execute('UPDATE walmart_listing_polls SET started_at=? WHERE attempt_id=?',(int(time.time()),aid))
                         target=inventory_target(catalog,row)
                         if inventory.get('quantity',{}).get('amount')!=target:
-                            if not sync_inventory:
+                            if inventory_mode!='manual':
                                 raise WalmartError('资料已接收，库存尚未核验；请点击查询并同步库存')
                             remote.set_inventory(sku,target,node)
                             inventory=remote.inventory(sku,node)

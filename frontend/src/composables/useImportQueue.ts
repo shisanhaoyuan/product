@@ -4,8 +4,6 @@ import type { ImportContext, ImportResult } from '../api/types';
 import { errorMessage } from '../utils/display';
 import {
   MAX_IMPORT_BYTES,
-  MAX_QUEUE_BYTES,
-  MAX_QUEUE_FILES,
   parseImport,
   type ImportFile,
 } from '../utils/importFiles';
@@ -18,7 +16,7 @@ export interface QueueEntry {
   count: number;
   state: ImportState;
   message: string;
-  raw?: string;
+  file?: File;
   digest?: string;
   result?: ImportResult;
   context?: ImportContext;
@@ -53,17 +51,12 @@ export function useImportQueue() {
     notice.value = '';
     let ignored = 0,
       duplicate = 0;
-    let bytes = entries.value.reduce((sum, entry) => sum + (entry.raw ? entry.bytes : 0), 0);
     const hashes = new Set(entries.value.map((entry) => entry.digest).filter(Boolean));
     try {
       for (const { file, path } of files) {
         if (!/\.json$/i.test(file.name)) {
           ignored++;
           continue;
-        }
-        if (entries.value.length >= MAX_QUEUE_FILES) {
-          error.value = '队列最多容纳 500 个 JSON 文件，请清空或分批导入。';
-          break;
         }
         const entry: QueueEntry = {
           id: ++nextId,
@@ -74,9 +67,8 @@ export function useImportQueue() {
           message: '',
         };
         try {
-          if (file.size > MAX_IMPORT_BYTES) throw new Error('文件超过 20 MB，未导入。');
-          if (bytes + file.size > MAX_QUEUE_BYTES)
-            throw new Error('队列内容超过 100 MB，请分批导入。');
+          if (file.size > MAX_IMPORT_BYTES)
+            throw new Error(`文件超过 100 MB，未导入。浏览器读取大小 ${(file.size / 1024 / 1024).toFixed(2)} MiB（${file.size.toLocaleString()} 字节），上限 ${MAX_IMPORT_BYTES.toLocaleString()} 字节。`);
           const raw = await file.text();
           const digest = Array.from(
             new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw))),
@@ -86,10 +78,10 @@ export function useImportQueue() {
             duplicate++;
             continue;
           }
-          const parsed = parseImport(raw);
-          Object.assign(entry, parsed, { digest });
+          const { count } = parseImport(raw);
+          // 只保留文件引用，避免整个队列的 JSON 文本同时驻留内存。
+          Object.assign(entry, { count, digest, file });
           hashes.add(digest);
-          bytes += file.size;
         } catch (reason) {
           entry.state = 'invalid';
           entry.message = errorMessage(reason);
@@ -133,8 +125,11 @@ export function useImportQueue() {
         entry.state = 'importing';
         entry.message = '';
         try {
-          entry.result = await catalogApi.importJson(entry.raw!, token, entry.context);
+          if (!entry.file) throw new Error('文件引用已失效，请重新选择文件。');
+          const { raw } = parseImport(await entry.file.text());
+          entry.result = await catalogApi.importJson(raw, token, entry.context);
           entry.state = 'success';
+          delete entry.file;
         } catch (reason) {
           entry.state = 'failed';
           entry.message = errorMessage(reason);

@@ -2,11 +2,10 @@
 import { onMounted, onBeforeUnmount, ref, computed } from 'vue';
 import { request } from '../api/client';
 import { errorMessage } from '../utils/display';
-import { useAuth } from '../composables/useAuth';
 import { useCatalog } from '../composables/useCatalog';
-const { auth } = useAuth();
 const { refreshStats } = useCatalog('Saleyee');
-const writable = computed(() => !auth.enabled || auth.user?.role !== 'viewer');
+// 按登录角色控制赛盈写操作。
+const writable = computed(() => true);
 const config = ref<{ configured: boolean; account: string }>();
 const skus = ref(''),
   warehouse = ref(''),

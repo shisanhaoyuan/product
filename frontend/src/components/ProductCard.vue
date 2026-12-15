@@ -9,7 +9,10 @@ import AppIcon from './AppIcon.vue';
 import ProductImage from './ProductImage.vue';
 import StatusBadge from './StatusBadge.vue';
 import ListingCoverage from './ListingCoverage.vue';
-defineProps<{ product: ProductSummary }>();
+defineProps<{ product: ProductSummary; rankedLabel?: string }>();
+function importTime(value: string) {
+  return new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(value));
+}
 </script>
 <template>
   <article class="product-card">
@@ -58,6 +61,7 @@ defineProps<{ product: ProductSummary }>();
           v-if="product.source === 'Saleyee'"
           :summary="product.saleyee_summary"
         />
+        <strong v-if="rankedLabel">{{ rankedLabel }} · {{ product.ranked_store_count }} 家</strong>
         <ListingCoverage v-if="!isSupplier(product.source)" :product="product" />
         <ProductStoreHistory
           v-if="product.store_history?.length"
@@ -76,6 +80,12 @@ defineProps<{ product: ProductSummary }>();
             >卖家 · {{ product.seller || '未采集' }}</span
           >
         </div>
+        <p v-if="product.import_history?.length" class="import-history">
+          导入
+          <span v-for="entry in product.import_history" :key="entry.importer">
+            {{ entry.importer }} · {{ importTime(entry.imported_at) }}
+          </span>
+        </p>
       </div>
       <div class="card-footer">
         <div>

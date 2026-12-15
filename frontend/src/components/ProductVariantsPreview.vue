@@ -9,7 +9,7 @@ import ProductImage from './ProductImage.vue';
 const props = defineProps<{ product: ProductSummary; state: VariantPreviewState }>();
 defineEmits<{ retry: [] }>();
 const variants = computed(() =>
-  (props.state.variants ?? []).map((variant) => ({
+  (props.state.variants ?? []).filter(variant => props.product.matching_variant_skus === undefined || props.product.matching_variant_skus.includes(variant.sku)).map((variant) => ({
     ...variant,
     previewAttributes: previewVariantAttributes(variant.attributes),
   })),
@@ -27,9 +27,9 @@ const variants = computed(() =>
       <span>子变体加载失败：{{ state.error }}</span>
       <button class="btn small" @click="$emit('retry')">重新加载</button>
     </div>
-    <template v-else-if="state.variants?.length">
+    <template v-else-if="variants.length">
       <header class="variant-preview-heading">
-        <strong>子变体 · {{ state.variants.length }}</strong>
+        <strong>子变体 · {{ variants.length }}</strong>
         <span>图片 / SKU / 规格 / 售价 / 库存</span>
       </header>
       <ul class="variant-preview-list">

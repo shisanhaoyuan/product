@@ -19,7 +19,7 @@ import {
   type GenerationJob,
 } from '../api/publishing';
 import { ApiError, catalogApi as api } from '../api/client';
-import { useAuth } from '../composables/useAuth';
+import { reviewApi } from '../api/review';
 import { errorMessage, plain, money as formatMoney } from '../utils/display';
 import { listingSourceImages } from '../utils/listingSourceImages';
 import { listingAsins, listingIdentityLabel } from '../utils/listingIdentity';
@@ -37,6 +37,10 @@ import CanadaTaxCodeField from './CanadaTaxCodeField.vue';
 import ListingStatusNotices from './ListingStatusNotices.vue';
 import ProductImage from './ProductImage.vue';
 import ListingProductDetails from './ListingProductDetails.vue';
+import ListingCardSource from './ListingCardSource.vue';
+import { listingCardSource } from '../utils/listingCardSource';
+import { listingVariantPrices, priceOnlyGroup } from '../utils/listingVariantPrices';
+import { assertTargetStockPreserved } from '../utils/listingStock';
 import ProductStoreHistory from './ProductStoreHistory.vue';
 import ListingImagePicker from './ListingImagePicker.vue';
 import ListingImageDiagnostics from './ListingImageDiagnostics.vue';
@@ -94,13 +98,9 @@ async function importCanadaSpecs(event: Event) {
   input.value = '';
 }
 const route = useRoute();
-const { auth } = useAuth();
-// 核对当前角色的草稿编辑权限。
-const canEdit = computed(
-  () => !auth.enabled || ['admin', 'editor'].includes(auth.user?.role || ''),
-);
-// 核对当前角色的平台提交权限。
-const canSubmit = computed(() => !auth.enabled || auth.user?.role === 'admin');
+// 所有已登录成员都拥有完整草稿编辑权限。
+const canEdit = computed(() => true);
+const canSubmit = computed(() => true);
 const doc = ref<ListingDocument | null>(null),
   busy = ref(false),
   saving = ref(false),
@@ -116,6 +116,15 @@ const taxonomy = ref<ProductType[]>([]),
 const specs = ref<Record<string, ListingSpec>>({});
 const reviewSelection = ref<string[]>([]);
 const validationStage = ref('');
+// 批量校验只报告失败项，不擅自切换当前正在编辑的 SKU。
+const validationFailureSku = ref('');
+const canShowValidationFailure = computed(() => !!validationFailureSku.value &&
+  !busy.value && !dirty.value && validationFailureSku.value !== activeSku.value &&
+  doc.value?.validation.rows?.[validationFailureSku.value]?.valid === false);
+/** 仅在用户明确点击后定位未通过商品，避免把另一 SKU 的空库存误认为当前值被清空。 */
+function showValidationFailure() {
+  if (canShowValidationFailure.value) activeSku.value = validationFailureSku.value;
+}
 const selected = ref<string[]>([]),
   confirmDialog = ref<HTMLDialogElement>();
 const optionalQuery = ref('');
@@ -261,16 +270,25 @@ function pauseOnConflict(cause: unknown) {
 }
 let saveTimer: ReturnType<typeof setTimeout> | undefined, saveFlight: Promise<void> | undefined;
 let live = true;
+const readLifetime = new AbortController();
 let sourceCollection: AbortController | undefined;
 /** 序列化编辑状态用于比较是否有待保存变更。 */
-const serialized = () =>
-  doc.value ? JSON.stringify({ version: doc.value.version, rows: doc.value.rows }) : '';
+const serialized = computed(() =>
+  doc.value ? JSON.stringify({ version: doc.value.version, rows: doc.value.rows }) : '');
 // 判断草稿是否有未保存编辑。
-const dirty = computed(() => !!doc.value && serialized() !== saved.value);
+const dirty = computed(() => !!doc.value && serialized.value !== saved.value);
 // 用平台 SKU 选取当前草稿行。
 const current = computed(() => doc.value?.rows.find(/* 按活动平台 SKU 取得编辑行。 */ (r) => r.platform_sku === activeSku.value));
 // 建立来源商品及变体身份的 ASIN 对照。
 const asins = computed(() => doc.value ? listingAsins(doc.value.rows, doc.value.basis) : {});
+// 来源档案按 ID 建索引，切换分页或编辑价格时为每张卡片关联自己的子商品。
+const sourceCards = computed(() => {
+  const items = new Map(doc.value?.basis.items.map(item => [item.listing_id, item]));
+  return Object.fromEntries((doc.value?.rows || []).map(row => [row.platform_sku,
+    listingCardSource(row, items.get(row.listing_id), doc.value?.currency || 'USD',
+      doc.value?.source_price_reviews?.[row.platform_sku]?.original_price),
+  ]));
+});
 /** 用当前行的平台 SKU 和可确认 ASIN 生成身份标签。 */
 const identityLabel = (row: ListingRow) => listingIdentityLabel(row.platform_sku, asins.value);
 watch(/* 监听当前行商品类型。 */ () => current.value?.product_type, /* 类目改变时收起旧规格的可选项。 */ () => (activeOptional.value = new Set()));
@@ -399,7 +417,7 @@ async function pollGeneration() {
   if (!live || draftConflict.value) return;
   const sequence = ++generationRequest;
   try {
-    const status = await publishingApi.generation(props.bid);
+    const status = await publishingApi.generation(props.bid, readLifetime.signal);
     if (!live || sequence !== generationRequest) return;
     const wasRunning = generating.value;
     generation.value = status.job;
@@ -484,11 +502,15 @@ const source = computed(() =>
 );
 // 定位本 SKU 所在的变体组。
 const variantGroup = computed(() => doc.value?.variant_groups?.find(/* 按父商品定位本行所属变体组。 */ (g) => g.listing_id === current.value?.listing_id));
+// 价格展示独立于分组是否生成及属性是否勾选；未生成分组时也展示当前商品的所有 SKU。
+const displayedVariantGroup = computed(() => variantGroup.value || priceOnlyGroup(doc.value?.rows || [], current.value?.listing_id || ''));
+const variantPrices = computed(() => doc.value ? listingVariantPrices(doc.value) : {});
 // 问题侧栏与完整表单共用组级编辑和逐行版本保存逻辑。
 const groupEditorProps = computed(() => ({
   rows: doc.value!.rows, activeSku: activeSku.value, specs: specs.value, asins: asins.value,
   labels: doc.value!.labels, disabled: busy.value || generating.value || allocatingCodes.value || !canEdit.value,
   editableSkus: eligible.value.map(row => row.platform_sku),
+  prices: variantPrices.value,
 }));
 const groupEvents = { refresh: refreshVariantFields, select: (sku: string) => { activeSku.value = sku; },
   axes: setVariantAxes, primary: setPrimaryVariant, value: setVariantValue };
@@ -528,6 +550,24 @@ function setTargetStock(event: Event) {
   if (!current.value || locked.value) return;
   const value = (event.target as HTMLInputElement).value;
   current.value.target_stock = value === '' ? null : Number(value);
+}
+const batchStockQuantity = ref<number | string>(10);
+const missingSelectedStock = computed(() => (doc.value?.rows || []).filter(row =>
+  reviewSkus.value.includes(row.platform_sku) && eligibleSkus.value.has(row.platform_sku) && row.target_stock == null));
+/** 一次补齐当前勾选的空库存并保存，手填零或其他数量都不覆盖。 */
+async function fillSelectedStock() {
+  if (busy.value || saving.value || generating.value || !missingSelectedStock.value.length) return;
+  const quantity = Number(batchStockQuantity.value);
+  if (batchStockQuantity.value === '' || !Number.isInteger(quantity) || quantity < 0 || quantity > 999999999) {
+    error.value = '请输入 0 到 999999999 之间的整数库存';
+    return;
+  }
+  await run(async () => {
+    const rows = [...missingSelectedStock.value];
+    for (const row of rows) row.target_stock = quantity;
+    await save();
+    message.value = `已为选中的 ${rows.length} 个 SKU 保存目标库存 ${quantity}，请再点击“校验选中”。`;
+  });
 }
 // 匹配当前行的来源子商品。
 const sourceVariant = computed(() =>
@@ -715,13 +755,15 @@ const eligible = computed(
       return !s || ['failed', 'rejected', 'unpublished'].includes(s);
     }) || [],
 );
+const eligibleSkus = computed(() => new Set(eligible.value.map(row => row.platform_sku)));
 // 从勾选中保留仍有资格复核的 SKU。
-const reviewSkus = computed(() => reviewSelection.value.filter(/* 从勾选中剔除当前不再可审核的 SKU。 */ sku => eligible.value.some(/* 核对该 SKU 仍属于可审核集合。 */ r => r.platform_sku === sku)));
+const reviewSkus = computed(() => reviewSelection.value.filter(/* 从勾选中剔除当前不再可审核的 SKU。 */ sku => eligibleSkus.value.has(sku)));
+const reviewSkuSet = computed(() => new Set(reviewSkus.value));
 // 取当前可见且可复核的 SKU。
-const visibleReviewSkus = computed(() => rowsToShow.value.filter(/* 仅保留当前可见且可审核的草稿行。 */ r => eligible.value.some(/* 按精确平台 SKU 对照审核资格。 */ e => e.platform_sku === r.platform_sku)).map(/* 提取当前页可审核的平台 SKU。 */ r => r.platform_sku));
+const visibleReviewSkus = computed(() => rowsToShow.value.filter(/* 仅保留当前可见且可审核的草稿行。 */ r => eligibleSkus.value.has(r.platform_sku)).map(/* 提取当前页可审核的平台 SKU。 */ r => r.platform_sku));
 /** 更新本次准备校验的 SKU 选择。 */
 function selectReview(skus: string[], event: Event) {
-  const allowed = skus.filter(/* 只联动具备审核资格的成员。 */ sku => eligible.value.some(/* 用平台 SKU 对应到可审核行。 */ r => r.platform_sku === sku));
+  const allowed = skus.filter(/* 只联动具备审核资格的成员。 */ sku => eligibleSkus.value.has(sku));
   reviewSelection.value = (event.target as HTMLInputElement).checked
     ? [...new Set([...reviewSkus.value, ...allowed])]
     : reviewSkus.value.filter(/* 取消勾选时仅移除本次操作涉及的行。 */ sku => !allowed.includes(sku));
@@ -758,6 +800,36 @@ const rowsToShow = computed(() =>
 );
 // 把可见行归回各自来源父商品。
 const productGroups = computed(() => listingProductGroups(doc.value?.rows || [], rowsToShow.value));
+// 每页仅挂载当前的卡片和结果行；筛选、整组勾选仍使用完整集合。
+const pageSize = 50;
+const skuPage = ref(1);
+const resultPage = ref(1);
+const skuPages = computed(() => Math.max(1, Math.ceil(rowsToShow.value.length / pageSize)));
+const resultPages = computed(() => Math.max(1, Math.ceil((doc.value?.rows.length || 0) / pageSize)));
+const visibleGroups = computed(() => {
+  const start = (skuPage.value - 1) * pageSize;
+  let offset = 0;
+  return productGroups.value.flatMap(group => {
+    const from = offset;
+    offset += group.rows.length;
+    if (offset <= start || from >= start + pageSize) return [];
+    return [{ ...group, pageRows: group.rows.slice(Math.max(0, start - from), start + pageSize - from) }];
+  });
+});
+const resultRows = computed(() => doc.value?.rows.slice((resultPage.value - 1) * pageSize, resultPage.value * pageSize) || []);
+watch(statusFilter, () => { skuPage.value = 1; });
+watch(skuPages, pages => { skuPage.value = Math.min(skuPage.value, pages); });
+watch(resultPages, pages => { resultPage.value = Math.min(resultPage.value, pages); });
+watch(activeSku, sku => {
+  let offset = 0;
+  for (const group of productGroups.value) {
+    const index = group.rows.findIndex(row => row.platform_sku === sku);
+    if (index >= 0) { skuPage.value = Math.floor((offset + index) / pageSize) + 1; break; }
+    offset += group.rows.length;
+  }
+  const resultIndex = doc.value?.rows.findIndex(row => row.platform_sku === sku) ?? -1;
+  if (resultIndex >= 0) resultPage.value = Math.floor(resultIndex / pageSize) + 1;
+});
 // 按来源商品 ID 去重计数。
 const productCount = computed(() => new Set(doc.value?.rows.map(/* 按来源父商品 ID 进行去重。 */ (row) => row.listing_id)).size);
 const collapsedProducts = ref<string[]>([]);
@@ -808,9 +880,10 @@ async function run(work: /* 由 run 托管的异步操作签名。 */ () => Prom
 }
 /** 读取本批草稿、规格和生成状态，恢复当前编辑视图。 */
 async function load(background = false) {
+  if (!live) return;
   const original = doc.value;
   try {
-    const value = await publishingApi.read(props.bid);
+    const value = await publishingApi.read(props.bid, readLifetime.signal);
     if (background && (draftConflict.value || dirty.value || saving.value || original !== doc.value)) return;
     if (live && value) install(value);
   } catch (cause) {
@@ -853,6 +926,7 @@ async function prepare() {
 }
 /** 取得店铺类目、发货节点等编辑元数据。 */
 async function loadMetadata() {
+  if (!live) return;
   const values = await Promise.allSettled([
     publishingApi.taxonomy(props.bid),
     publishingApi.nodes(props.bid),
@@ -895,7 +969,8 @@ async function save() {
     try {
       const value = await publishingApi.save(props.bid, input);
       if (!live || !doc.value) return;
-      if (serialized() === before) install(value);
+      assertTargetStockPreserved(input.rows, value.rows);
+      if (serialized.value === before) install(value);
       else {
         const localRows = doc.value.rows,
           localVersion = doc.value.version;
@@ -925,7 +1000,7 @@ function queueSave() {
       });
     }, 1000);
 }
-watch(/* 监听可持久化草稿内容发生的实际变化。 */ () => serialized(), queueSave);
+watch(/* 监听可持久化草稿内容发生的实际变化。 */ () => serialized.value, queueSave);
 /** 按当前行与字段路径筛出对应校验错误。 */
 function fieldIssues(key: string, section = 'Visible') {
   return issues.value
@@ -940,7 +1015,7 @@ function fieldIssues(key: string, section = 'Visible') {
 /** 将单字段修改写入草稿并触发后续保存或校验反馈。 */
 function update(section: 'visible' | 'orderable', key: string, value: unknown) {
   if (!current.value) return;
-  if (section === 'visible' && variantGroup.value && (reviewedVariantAttributes.includes(key) || variantGroup.value.axes.includes(key) || (current.value.visible.variantAttributeNames as string[] || []).includes(key))) {
+  if (section === 'visible' && key !== 'color' && variantGroup.value && (reviewedVariantAttributes.includes(key) || variantGroup.value.axes.includes(key) || (current.value.visible.variantAttributeNames as string[] || []).includes(key))) {
     setVariantValue(current.value.platform_sku,key,value);
     return;
   }
@@ -973,7 +1048,7 @@ const reviewGroup = computed(() => !!variantGroup.value && !!props.reviewTarget 
 
 /** 为当前行选中的商品类型加载正式规格。 */
 async function getSpec() {
-  if (!current.value?.product_type) return;
+  if (!live || !current.value?.product_type) return;
   const pt = current.value.product_type;
   const value = await publishingApi.spec(props.bid, JSON.parse(JSON.stringify(current.value)));
   if (!live) return;
@@ -1004,6 +1079,7 @@ async function validate() {
   if (!reviewSkus.value.length) { message.value = '请先勾选需要校验的商品'; return; }
   const targets = [...reviewSkus.value];
   await run(/* 先保存并读取选中行对应的规格，再按草稿版本校验。 */ async () => {
+    validationFailureSku.value = '';
     selected.value = [];
     validationStage.value = '正在保存并加载店铺规格…';
     await save();
@@ -1017,7 +1093,10 @@ async function validate() {
       specs.value[type] = await publishingApi.spec(props.bid, JSON.parse(JSON.stringify(row)));
     }
     validationStage.value = '正在校验选中商品并复查相关图片…';
-    install(await publishingApi.validate(props.bid, doc.value.revision, targets));
+    const stockSnapshot = doc.value.rows.map(row => ({ ...row }));
+    const checked = await publishingApi.validate(props.bid, doc.value.revision, targets);
+    assertTargetStockPreserved(stockSnapshot, checked.rows);
+    install(checked);
     const groups = doc.value.variant_groups || [];
     selected.value = completeGroupCandidates(
       validSkus.value.filter(/* 只把本次勾选且可提交的 SKU 加入提交范围。 */ sku => targets.includes(sku)),
@@ -1029,9 +1108,10 @@ async function validate() {
     message.value = `本次校验 ${targets.length} 个 SKU，通过 ${passed} 个。`;
     if (failed.length) {
       const first = failed[0]!;
-      activeSku.value = first;
+      validationFailureSku.value = first;
       const issue = doc.value.validation.rows?.[first]?.errors[0];
       message.value += ` ${first}：${issue?.message || '请查看该商品的校验明细'}。`;
+      if (first !== activeSku.value) message.value += ' 当前仍显示原商品，可点击“查看未通过商品”定位。';
     }
     if (passed && !validationCurrent.value) {
       message.value += ' 校验结果已过期，请重新校验选中商品。';
@@ -1091,22 +1171,60 @@ async function submit() {
     message.value = '已记录提交请求，请查看沃尔玛逐项处理结果';
   });
 }
-// 回执按提交尝试刷新。
-// 同一草稿多次重试会产生多条尝试记录，应按各自的 feed 查询。
-/** 逐个刷新指定或全部已有 feed 的提交尝试并汇总失败原因。 */
+const stockSync = ref<{ total: number; done: number; verified: number; unchanged: number; skipped: number; pending: number; failed: number;
+  issues: { label: string; reason: string }[] }>();
+
+/** 将本次平台回执并入当前页面，仅更新该次提交拥有的 SKU，保留编辑中的草稿。 */
+function applyReceipt(receipt: Attempt) {
+  if (!live || !doc.value) return;
+  const attempt = doc.value.attempts.find(item => item.id === receipt.id);
+  if (attempt) Object.assign(attempt, receipt);
+  for (const [sku, result] of Object.entries(receipt.results)) {
+    if (doc.value.results[sku]?.attempt_id === receipt.id)
+      doc.value.results[sku] = { ...result, attempt_id: receipt.id };
+  }
+}
+
+/** 每个本批平台 SKU 都查实时商品和库存；逐项展示结果并允许部分失败。 */
+async function syncBatchStock() {
+  await run(async () => {
+    if (dirty.value) await save();
+    const snapshot = doc.value;
+    if (!snapshot?.stock_binding || dirty.value) throw new Error('请先保存库存目标并确认店铺绑定');
+    const skus = [...new Set(snapshot.rows.map(row => row.platform_sku))];
+    stockSync.value = { total: skus.length, done: 0, verified: 0, unchanged: 0, skipped: 0, pending: 0, failed: 0, issues: [] };
+    const report = stockSync.value;
+    for (const sku of skus) {
+      if (!live) return;
+      try {
+        const result = await publishingApi.syncStock(props.bid, snapshot, sku);
+        report[result.status]++;
+        if (result.status === 'pending' || result.status === 'skipped')
+          report.issues.push({ label: sku, reason: result.message });
+      } catch (cause) {
+        report.failed++;
+        report.issues.push({ label: sku, reason: errorMessage(cause) });
+      }
+      report.done++;
+    }
+  });
+}
+
+/** 整批查看结果使用只读接口，单个 Feed 的“查询并同步库存”保留显式写入。 */
 async function refreshResults(a?: Attempt) {
-  await run(/* 按指定尝试或已有 feed 的尝试刷新平台结果。 */ async () => {
+  await run(async () => {
     if (!doc.value) return;
-    const targets = a ? [a] : doc.value.attempts.filter(/* 只查询已经取得 feed ID 的尝试。 */ (x) => x.feed_id);
+    const targets = a ? [a] : doc.value.attempts.filter(item => item.feed_id);
     const errors: string[] = [];
     for (const attempt of targets) {
+      if (!live) return;
       try {
-        await publishingApi.refresh(props.bid, attempt.id);
-      } catch (e) {
-        errors.push(errorMessage(e));
+        applyReceipt(a ? await publishingApi.refresh(props.bid, attempt.id) : await reviewApi.refresh(attempt.id));
+      } catch (cause) {
+        errors.push(errorMessage(cause));
       }
     }
-    await load();
+    await load(true);
     tab.value = 'results';
     if (errors.length) throw new Error(errors.join('；'));
     void pollResults();
@@ -1179,13 +1297,14 @@ onMounted(async () => {
   const target = props.reviewTarget;
   if (target) {
     await run(async () => {
-      const fresh = await publishingApi.read(props.bid);
+      const fresh = await publishingApi.read(props.bid, readLifetime.signal);
       if (!live) return;
       if (!fresh?.rows.some(row => row.platform_sku === target.sku)) throw new Error('该 SKU 已移出批次，请重新审核。');
       activeSku.value = target.sku;
       install(fresh);
       openedRevision = fresh.revision;
       await pollGeneration();
+      if (!live) return;
       if (!generating.value && canEdit.value) {
         if (current.value?.product_type && !specs.value[current.value.product_type]) await getSpec();
         if (!reviewField.value && !reviewGroup.value) await loadMetadata();
@@ -1197,17 +1316,24 @@ onMounted(async () => {
   }
   await run(/* 依据路由选中子项，恢复准备数据和必要轮询。 */ async () => {
     await load();
+    if (!live) return;
     if (
       typeof route.query.sku === 'string' &&
       doc.value?.rows.some(/* 核实路由指定的 SKU 确实属于当前草稿。 */ (r) => r.platform_sku === route.query.sku)
     ) {
       activeSku.value = route.query.sku;
-      if (route.query.view === 'results') tab.value = 'results';
+      if (route.query.view === 'results') {
+        await nextTick();
+        tab.value = 'results';
+      }
     }
     await pollGeneration();
+    if (!live) return;
     if (doc.value && canEdit.value) {
       if (!generating.value) {
-        install(await publishingApi.prepare(props.bid));
+        const prepared = await publishingApi.prepare(props.bid);
+        if (!live) return;
+        install(prepared);
         if (
           doc.value.rows.some(
             // 检测采用标识码模式但仍缺编码的行。
@@ -1253,6 +1379,7 @@ onBeforeRouteUpdate(saveBeforeNavigation);
 // 离开时取消来源采集并清理保存、生成和结果轮询。
 onBeforeUnmount(() => {
   live = false;
+  readLifetime.abort();
   sourceCollection?.abort();
   clearTimeout(saveTimer);
   clearTimeout(generationTimer);
@@ -1271,10 +1398,25 @@ onBeforeUnmount(() => {
           已复用历史模板并替换目标品牌；本批次资料独立保存，修改不会影响原店铺。请核对本店发货仓与编码后重新校验。
         </p>
       </div>
+      <button v-if="doc && canSubmit" type="button" class="btn primary"
+        :disabled="busy || saving || generating || !doc.stock_binding || !doc.rows.length" @click="syncBatchStock"
+        title="逐个核对本批全部 SKU，将沃尔玛实际库存调整到已保存的目标数量">
+        一键同步本批次库存
+      </button>
       <span v-if="doc" class="listing-save-state">{{
         saving ? '正在保存…' : dirty ? '有未保存修改' : '资料已保存'
       }}</span>
     </header>
+    <section v-if="!reviewTarget && stockSync" class="notice notice-space" aria-label="批次库存同步结果">
+      <p role="status">{{ stockSync.done === stockSync.total ? '本轮库存同步结束' : '正在同步库存' }} · 已处理
+        {{ stockSync.done }} / {{ stockSync.total }} 个 SKU · 调整已核验 {{ stockSync.verified }} · 库存已一致 {{ stockSync.unchanged }}
+        · 已跳过 {{ stockSync.skipped }} · 待确认 {{ stockSync.pending }} · 失败 {{ stockSync.failed }}</p>
+      <progress aria-label="库存同步进度" style="accent-color: #18834f" :value="stockSync.done" :max="stockSync.total" />
+      <details v-if="stockSync.issues.length">
+        <summary>查看 {{ stockSync.issues.length }} 条待处理记录</summary>
+        <ul><li v-for="issue in stockSync.issues" :key="issue.label">{{ issue.label }} · {{ issue.reason }}</li></ul>
+      </details>
+    </section>
     <div v-if="!reviewTarget && doc?.marketplace === 'CA'" class="notice notice-space">
       <strong>加拿大站刊登 · CAD</strong>
       <p>
@@ -1309,7 +1451,9 @@ onBeforeUnmount(() => {
     <p v-else-if="error" class="error-box" role="alert">
       {{ error }} <button v-if="dirty" class="btn small" @click="run(save)">重试保存</button>
     </p>
-    <p v-if="message" class="notice notice-space" role="status">{{ message }}</p>
+    <p v-if="message" class="notice notice-space" role="status">{{ message }}
+      <button v-if="canShowValidationFailure" type="button" class="btn small" @click="showValidationFailure">查看未通过商品</button>
+    </p>
     <p v-if="reviewTarget && !doc" role="status">{{ busy ? '读取商品资料…' : '商品资料暂不可用' }}</p>
     <div v-else-if="!doc" class="listing-start">
       <h3>补齐沃尔玛要求的信息，再正式上架</h3>
@@ -1585,17 +1729,31 @@ onBeforeUnmount(() => {
             <option value="failed">处理异常</option>
           </select>
           <label class="listing-review-selection"><input type="checkbox" aria-label="全选当前筛选商品进行校验"
-            :checked="visibleReviewSkus.length > 0 && visibleReviewSkus.every(/* 可见范围非空且全部可复核项已选中时显示全选。 */ s => reviewSkus.includes(s))"
-            :indeterminate="visibleReviewSkus.some(/* 可见范围内既有已选又有未选项时显示半选。 */ s => reviewSkus.includes(s)) && !visibleReviewSkus.every(s => reviewSkus.includes(s))"
+            :checked="visibleReviewSkus.length > 0 && visibleReviewSkus.every(/* 可见范围非空且全部可复核项已选中时显示全选。 */ s => reviewSkuSet.has(s))"
+            :indeterminate="visibleReviewSkus.some(/* 可见范围内既有已选又有未选项时显示半选。 */ s => reviewSkuSet.has(s)) && !visibleReviewSkus.every(s => reviewSkuSet.has(s))"
             :disabled="busy || generating || !canEdit || !visibleReviewSkus.length" @change="selectReview(visibleReviewSkus, $event)" />
             全选当前筛选 · 待校验已选 {{ reviewSkus.length }} 个
           </label>
           <p class="listing-group-hint">同一框内为同一商品的子变体；不同商品独立分组提交。</p>
-          <section v-for="group in productGroups" :key="group.listingId" class="listing-product-group">
+          <form class="listing-stock-fill" aria-label="批量补填目标库存" @submit.prevent="fillSelectedStock">
+            <strong>批量补填库存</strong>
+            <p v-if="!eligibleSkus.size" class="muted">本批没有可编辑的 SKU。已发布商品请使用“一键同步本批次库存”。</p>
+            <p v-else-if="!reviewSkus.length" class="muted">请先勾选待校验商品。</p>
+            <p v-else-if="!missingSelectedStock.length" class="muted">已选 {{ reviewSkus.length }} 个 SKU 均已填写目标库存，无需补填。</p>
+            <p v-else class="muted">已选 {{ reviewSkus.length }} 个，缺库存 {{ missingSelectedStock.length }} 个。仅补空值，保留已填写数量。</p>
+            <label>每个 SKU 库存 <input v-model="batchStockQuantity" type="number" min="0" max="999999999" step="1" required :disabled="busy || saving || generating || !missingSelectedStock.length" /></label>
+            <button type="submit" class="btn primary" :disabled="busy || saving || generating || !missingSelectedStock.length">补填并保存库存（{{ missingSelectedStock.length }}）</button>
+          </form>
+          <nav v-if="skuPages > 1" class="actions" aria-label="商品分组分页">
+              <button type="button" class="btn small" :disabled="skuPage <= 1" @click="skuPage--">上一页</button>
+              <span>{{ skuPage }} / {{ skuPages }}</span>
+              <button type="button" class="btn small" :disabled="skuPage >= skuPages" @click="skuPage++">下一页</button>
+            </nav>
+          <section v-for="group in visibleGroups" :key="group.listingId" class="listing-product-group">
             <label class="listing-review-selection"><input type="checkbox" :aria-label="'选择商品 ' + group.index + ' 进行校验'"
-              :checked="group.rows.some(/* 只要求本家族中具备复核资格的成员全部勾选。 */ r => reviewSkus.includes(r.platform_sku)) && group.rows.filter(r => eligible.some(e => e.platform_sku === r.platform_sku)).every(r => reviewSkus.includes(r.platform_sku))"
-              :indeterminate="group.rows.some(/* 当前组仍有可复核而未勾选的成员时显示半选。 */ r => reviewSkus.includes(r.platform_sku)) && group.rows.some(r => eligible.some(e => e.platform_sku === r.platform_sku) && !reviewSkus.includes(r.platform_sku))"
-              :disabled="busy || generating || !canEdit || !group.rows.some(/* 组内没有可审核的 SKU 时禁用组勾选。 */ r => eligible.some(e => e.platform_sku === r.platform_sku))"
+              :checked="group.rows.some(/* 只要求本家族中具备复核资格的成员全部勾选。 */ r => reviewSkuSet.has(r.platform_sku)) && group.rows.filter(r => eligibleSkus.has(r.platform_sku)).every(r => reviewSkuSet.has(r.platform_sku))"
+              :indeterminate="group.rows.some(/* 当前组仍有可复核而未勾选的成员时显示半选。 */ r => reviewSkuSet.has(r.platform_sku)) && group.rows.some(r => eligibleSkus.has(r.platform_sku) && !reviewSkuSet.has(r.platform_sku))"
+              :disabled="busy || generating || !canEdit || !group.rows.some(/* 组内没有可审核的 SKU 时禁用组勾选。 */ r => eligibleSkus.has(r.platform_sku))"
               @change="selectReview(group.rows.map(/* 按组内平台 SKU 应用本次选择。 */ r => r.platform_sku), $event)" />选择本组校验</label>
             <button
               type="button"
@@ -1607,9 +1765,9 @@ onBeforeUnmount(() => {
               <span>{{ group.total > 1 ? `${group.total} 个子变体` : '单规格商品' }} · {{ collapsedProducts.includes(group.listingId) ? '展开' : '收起' }}</span>
             </button>
             <p v-if="group.rows.length !== group.total" class="listing-group-hint">当前筛选显示 {{ group.rows.length }} / {{ group.total }} 个 SKU</p>
-            <div v-show="!collapsedProducts.includes(group.listingId)">
+            <div v-if="!collapsedProducts.includes(group.listingId)">
           <div
-            v-for="row in group.rows"
+            v-for="row in group.pageRows"
             :key="row.platform_sku"
             class="listing-sku-card"
             :class="{ active: row.platform_sku === activeSku }"
@@ -1617,10 +1775,10 @@ onBeforeUnmount(() => {
           >
             <label class="listing-review-selection" @click.stop><input type="checkbox"
               :aria-label="'选择校验 ' + identityLabel(row)"
-              :checked="reviewSkus.includes(row.platform_sku)"
-              :disabled="busy || generating || !canEdit || !eligible.some(/* 处理中或无权限参与复核的行禁选。 */ r => r.platform_sku === row.platform_sku)"
+              :checked="reviewSkuSet.has(row.platform_sku)"
+              :disabled="busy || generating || !canEdit || !eligibleSkus.has(row.platform_sku)"
               @change="selectReview([row.platform_sku], $event)" />
-              {{ eligible.some(/* 按当前行是否可复核展示提示文字。 */ r => r.platform_sku === row.platform_sku) ? '选择校验' : '处理中或已提交' }}
+              {{ eligibleSkus.has(row.platform_sku) ? '选择校验' : '处理中或已提交' }}
             </label>
             <button
               type="button"
@@ -1650,7 +1808,7 @@ onBeforeUnmount(() => {
                   >{{
                     doc.results[row.platform_sku]
                       ? (statusLabels[doc.results[row.platform_sku].status] || '待确认') +
-                        (filledPendingSkus.has(row.platform_sku) ? ' · 填写完整待校验' : eligible.some(/* 只显示当前版本中属于该 SKU 的实际校验结果。 */ r => r.platform_sku === row.platform_sku) && validationCurrent && doc.validation.rows?.[row.platform_sku] && !doc.validation.rows[row.platform_sku].diagnostic_only
+                        (filledPendingSkus.has(row.platform_sku) ? ' · 填写完整待校验' : eligibleSkus.has(row.platform_sku) && validationCurrent && doc.validation.rows?.[row.platform_sku] && !doc.validation.rows[row.platform_sku].diagnostic_only
                           ? (doc.validation.rows[row.platform_sku].valid ? ' · 本次校验通过' : ' · 本次校验未通过') : '')
                       : filledPendingSkus.has(row.platform_sku) ? '填写完整待校验'
                       : doc.validation.rows?.[row.platform_sku]?.valid === false
@@ -1672,6 +1830,7 @@ onBeforeUnmount(() => {
             >
               查看商品档案
             </button>
+            <ListingCardSource v-if="sourceCards[row.platform_sku]" :details="sourceCards[row.platform_sku]!" :listing-id="row.listing_id" />
           </div>
             </div>
           </section>
@@ -1693,7 +1852,7 @@ onBeforeUnmount(() => {
             <div class="listing-price-overview">
               <strong>{{ money(String(current.orderable.price ?? '')) }}</strong
               >
-              <label class="listing-stock-input" data-listing-path="target_stock">目标库存
+              <label class="listing-stock-input" data-listing-path="target_stock" :title="'仅修改当前 SKU：' + current.platform_sku">目标库存
                 <input type="number" min="0" max="999999999" step="1" aria-label="目标库存"
                   :value="current.target_stock ?? sourceVariant?.stock ?? ''"
                   :disabled="locked || busy" @input="setTargetStock" />
@@ -1705,13 +1864,17 @@ onBeforeUnmount(() => {
             <strong>此 SKU 有 {{ issues.length }} 项需要处理</strong>
             <p class="muted" role="status">{{ dirty || saving ? '正在保存并更新缺项，其他提示继续保留…' : '缺项随填写自动更新；提交前仍需最终校验。' }}</p>
             <div v-for="(issue, index) in issues.slice(0, 3)" :key="index" class="listing-issue-row">
-              <button @click="jump(issue)">{{ issue.message }} <span>定位 →</span></button>
+              <button v-if="issue.path" @click="jump(issue)">{{ issue.message }} <span>定位 →</span></button>
+              <a v-else-if="source" :href="'#' + sourceInfo(source.source).detail + source.listing_id" target="_blank" rel="noopener">{{ issue.message }} <span>查看商品库记录 ↗</span></a>
+              <span v-else>{{ issue.message }}（来源状态提示，无对应填写字段）</span>
               <button v-if="canVerifySourceIssue(issue) && !locked" class="source-price-verify" :disabled="busy || saving" @click="verifySourcePrice()">{{ hasSellingPrice ? '已验证' : '填写价格' }}</button>
             </div>
             <details v-if="issues.length > 3">
               <summary>展开其余 {{ issues.length - 3 }} 项</summary>
               <div v-for="(issue, index) in issues.slice(3)" :key="index" class="listing-issue-row">
-                <button @click="jump(issue)">{{ issue.message }} <span>定位 →</span></button>
+                <button v-if="issue.path" @click="jump(issue)">{{ issue.message }} <span>定位 →</span></button>
+              <a v-else-if="source" :href="'#' + sourceInfo(source.source).detail + source.listing_id" target="_blank" rel="noopener">{{ issue.message }} <span>查看商品库记录 ↗</span></a>
+              <span v-else>{{ issue.message }}（来源状态提示，无对应填写字段）</span>
                 <button v-if="canVerifySourceIssue(issue) && !locked" class="source-price-verify" :disabled="busy || saving" @click="verifySourcePrice()">{{ hasSellingPrice ? '已验证' : '填写价格' }}</button>
               </div>
             </details>
@@ -1823,7 +1986,7 @@ onBeforeUnmount(() => {
                 >
               </div>
             </div>
-            <ListingVariantGroup v-if="variantGroup" v-bind="groupEditorProps" :group="variantGroup" v-on="groupEvents" />
+            <ListingVariantGroup v-bind="groupEditorProps" :group="displayedVariantGroup" :prices-only="!variantGroup" v-on="groupEvents" />
             <div class="listing-field" data-listing-path="fulfillment_center_id">
               <label class="listing-field-label"
                 ><span><i class="listing-required">*</i>沃尔玛发货仓</span
@@ -1981,7 +2144,7 @@ onBeforeUnmount(() => {
               <input type="number" min="0" max="999999999" step="1"
                 :value="current.target_stock ?? sourceVariant?.stock ?? ''"
                 :disabled="locked || busy" @input="setTargetStock" />
-              <small class="muted">填写非负整数，0 表示暂无库存。保存后按此数量提交；来源库存记录不变。</small>
+              <small class="muted">仅修改当前 SKU {{ current.platform_sku }}。填写非负整数，0 表示暂无库存；勾选多个商品校验不会把此数量复制给其他 SKU。</small>
             </label>
             <ListingPriceRecovery
               v-if="needsSourcePrice"
@@ -2295,7 +2458,7 @@ onBeforeUnmount(() => {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="row in doc.rows" :key="row.platform_sku">
+                <tr v-for="row in resultRows" :key="row.platform_sku">
                   <td>
                     <template v-if="asins[row.platform_sku]">ASIN {{ asins[row.platform_sku] }}<br /></template><strong>{{ row.platform_sku }}</strong>
                   </td>
@@ -2336,6 +2499,11 @@ onBeforeUnmount(() => {
                 </tr>
               </tbody>
             </table>
+            <nav v-if="resultPages > 1" class="actions" aria-label="处理结果分页">
+              <button type="button" class="btn small" :disabled="resultPage <= 1" @click="resultPage--">上一页</button>
+              <span>{{ resultPage }} / {{ resultPages }}</span>
+              <button type="button" class="btn small" :disabled="resultPage >= resultPages" @click="resultPage++">下一页</button>
+            </nav>
             <article v-for="a in doc.attempts" :key="a.id" class="listing-attempt">
               <div>
                 <strong>{{ a.feed_id ? '沃尔玛批次 ' + a.feed_id : '待确认提交 ' + a.id }}</strong>
@@ -2411,6 +2579,7 @@ onBeforeUnmount(() => {
           <template v-else>
             <span v-if="error" class="seller-risk-label">{{ error }}</span>
             <span v-if="message">{{ message }}</span>
+            <button v-if="canShowValidationFailure" type="button" class="btn small" @click="showValidationFailure">查看未通过商品</button>
           </template>
         </div>
         <div class="listing-selection">
@@ -2562,6 +2731,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.listing-stock-fill { display: grid; gap: 10px; margin: 12px 0; padding: 12px; border: 1px solid #cbdbe7; border-radius: 10px; background: #f1f6fa; }
+.listing-stock-fill p { margin: 0; font-size: 12px; line-height: 1.6; }
+.listing-stock-fill label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.listing-stock-fill input { width: 100px; padding: 8px 10px; border: 1px solid #cbdbe7; border-radius: 8px; background: white; }
 .focused-field { padding: 18px; }
 .review-editing .listing-workspace { display: block; border: 0; border-radius: 0; }
 .review-actions { position: sticky; bottom: 0; z-index: 3; background: white; padding: 12px 16px; border-top: 1px solid var(--line); display: flex; gap: 10px; align-items: center; justify-content: flex-end; }

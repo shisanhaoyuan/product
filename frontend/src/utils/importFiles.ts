@@ -1,6 +1,4 @@
-export const MAX_IMPORT_BYTES = 20 * 1024 * 1024;
-export const MAX_QUEUE_BYTES = 100 * 1024 * 1024;
-export const MAX_QUEUE_FILES = 500;
+export const MAX_IMPORT_BYTES = 100 * 1024 * 1024;
 
 export interface ImportFile {
   file: File;
@@ -40,8 +38,6 @@ export async function droppedFiles(data: DataTransfer): Promise<ImportFile[]> {
     const path = prefix + entry.name;
     if (entry.isFile) {
       if (!/\.json$/i.test(entry.name)) return;
-      if (files.length >= MAX_QUEUE_FILES)
-        throw new Error('一次最多选择 500 个 JSON 文件，请分批选择。');
       const file = await new Promise<File>((resolve, reject) => entry.file(resolve, reject));
       files.push({ file, path });
     } else if (entry.isDirectory) {
@@ -85,6 +81,5 @@ export function parseImport(raw: string): { raw: string; count: number } {
     );
   }
   if (!value.listings.length) throw new Error('listings 中没有商品。');
-  if (value.listings.length > 5000) throw new Error('单文件最多包含 5000 个商品模板。');
   return { raw: clean, count: value.listings.length };
 }

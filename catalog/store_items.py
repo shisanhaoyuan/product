@@ -6,19 +6,30 @@ from threading import Lock
 from time import monotonic
 from urllib.parse import urlsplit
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from . import store_orders, store_page_cache, store_performance
 from .credential_vault import decrypt, VaultError
 from .database import write_lock
 from .giga_presentation import number
 from .walmart_accounts import now
 from .walmart_client import WalmartError
-from .walmart_publishing import binding, normalize_nodes
+from .walmart_publishing import admin, assert_not_sending, binding, inventory_target, normalize_nodes
+
+
+class BatchStockRow(BaseModel):
+    """按已保存批次、绑定版本和平台 SKU 核对库存；目标数量由服务端读取。"""
+    sku: str = Field(min_length=1, max_length=200)
+    revision: int = Field(ge=1)
+    partner: str = Field(min_length=1, max_length=300)
+    binding_revision: int = Field(ge=1)
+    request_id: UUID
 
 
 class Change(BaseModel):
@@ -52,6 +63,8 @@ class Change(BaseModel):
 
 
 def initialize(db):
+    store_performance.initialize(db)
+    store_page_cache.initialize(db)
     db.execute("""CREATE TABLE IF NOT EXISTS walmart_offer_changes(
         id TEXT PRIMARY KEY,store_id INTEGER NOT NULL REFERENCES listing_stores(id),
         partner TEXT NOT NULL,sku TEXT NOT NULL,kind TEXT NOT NULL,node TEXT NOT NULL,
@@ -116,24 +129,151 @@ def catalog_image(raw, item):
 
 
 def attach_images(db, items, store_id, partner):
-    """Only decorate API-returned rows; never expand the list with local items."""
-    missing = {i['sku']: i for i in items if not i['image']}
+    """为平台返回的每一行补充商品图片及可核实的亚马逊子变体链接。"""
+    from .amazon_markets import MARKETS, product_url
+    from .blacklist import seller_key
+    by_sku = {}
+    for item in items:
+        by_sku.setdefault(item['sku'], []).append(item)
+    if not by_sku:
+        return
+    markets = {seller_key(config['source']): market for market, config in MARKETS.items()}
+    identities = {}
+    marks = ','.join('?' for _ in by_sku)
+    # 平台 SKU 是店铺永久预留编号，来源站点取自预留记录，绝不用沃尔玛站点猜域名。
+    for record in db.execute(f"""SELECT p.platform_sku,p.source_key,p.identity_key FROM platform_skus p
+            LEFT JOIN walmart_listing_claims c ON c.store_id=p.store_id AND c.platform_sku=p.platform_sku
+            LEFT JOIN walmart_listing_attempts a ON a.id=c.attempt_id
+            WHERE p.store_id=? AND p.platform_sku IN ({marks}) AND (c.attempt_id IS NULL OR a.partner_id=?)""",
+            (store_id, *by_sku, partner)):
+        market = markets.get(record['source_key'])
+        kind, asin = json.loads(record['identity_key'])
+        if market and kind == 'asin' and re.fullmatch('[A-Z0-9]{10}', asin):
+            identities[record['platform_sku']] = (market, asin)
+
+    attach_submitted_details(db, by_sku, store_id, partner, markets, identities)
+    attach_legacy_us_sources(db, by_sku, store_id, partner, identities)
+    missing = {}
+    for sku, (market, asin) in identities.items():
+        for row in by_sku[sku]:
+            row['amazon_url'] = product_url(asin, market)
+            if not row.get('image'):
+                missing.setdefault((MARKETS[market]['source'], asin), []).append(row)
+    attach_source_images(db, missing)
+
+
+def attach_legacy_us_sources(db, by_sku, store_id, partner, identities):
+    """从数字酋长的店铺商品和变体记录恢复旧编码；缺少该商品时只沿用已证实的品牌规则。"""
+    from .database import is_postgres, stored_jsonb
+
+    candidates = {}
+    for sku in by_sku.keys() - identities.keys():
+        match = re.fullmatch(r'(.+)-([A-Z0-9]{8})', sku)
+        if match:
+            candidates[sku] = (match[1], 'B0' + match[2])
+    if not candidates:
+        return
+    store = db.execute("""SELECT s.name,s.marketplace_name FROM walmart_accounts a
+        JOIN listing_stores s ON s.id=a.store_id
+        WHERE a.store_id=? AND a.partner_id=? AND a.marketplace='US'""", (store_id, partner)).fetchone()
+    if not store:
+        return
+    # 已有新系统的来源登记或历史提交时，以其归属为准，避免从旧编码推断出另一来源。
+    marks = ','.join('?' for _ in candidates)
+    for row in db.execute(f"""SELECT platform_sku FROM platform_skus WHERE store_id=? AND platform_sku IN ({marks})
+        UNION SELECT platform_sku FROM walmart_listing_claims WHERE store_id=? AND platform_sku IN ({marks})""",
+            (store_id, *candidates, store_id, *candidates)):
+        candidates.pop(row['platform_sku'], None)
+    if not candidates:
+        return
+    brands = sorted({brand for brand, _ in candidates.values()})
+    marks = ','.join('?' for _ in brands)
+    parent_sku = (stored_jsonb('l.data_json') + "->>'platform_sku'" if is_postgres(db)
+                  else "json_extract(l.data_json,'$.platform_sku')")
+    # 先在导入记录中精确匹配平台 SKU。父商品和子变体各自使用其 ASIN，冲突时留空。
+    scope = f"""l.store IN (?,?) AND l.namespace='digitemperor' AND p.source='Amazon'
+                AND l.brand IN ({marks})"""
+    store_names = (store['name'], store['marketplace_name'])
+    params = (*store_names, *brands)
+    records = db.execute(f"""SELECT l.brand,{parent_sku} AS sku,p.asin
+        FROM listings l JOIN products p ON p.id=l.product_id WHERE {scope}
+        UNION ALL SELECT l.brand,v.sku,v.asin FROM variants v JOIN listings l ON v.listing_id=l.id
+        JOIN products p ON p.id=l.product_id WHERE {scope}""", (*params, *params))
+    exact = {}
+    verified_brands = set()
+    for row in records:
+        brand, sku, asin = row['brand'], row['sku'], row['asin']
+        if sku in candidates:
+            exact.setdefault(sku, set()).add(asin)
+        if re.fullmatch(r'B0[A-Z0-9]{8}', asin or '') and sku == f'{brand}-{asin[2:]}':
+            verified_brands.add(brand)
+    for sku, (brand, decoded) in candidates.items():
+        if sku in exact:
+            if len(exact[sku]) == 1:
+                asin = next(iter(exact[sku]))
+                if re.fullmatch(r'[A-Z0-9]{10}', asin or ''):
+                    identities[sku] = ('US', asin)
+        elif brand in verified_brands:
+            identities[sku] = ('US', decoded)
+        elif brand == 'Growlume' and 'MYZ-L-21' in store_names:
+            # 该美店的旧导出已证实此编码。即使部署未导入旧档，也要求订单商品名与品牌相符。
+            if any((row.get('name') or '').startswith(brand + ' ') for row in by_sku[sku]):
+                identities[sku] = ('US', decoded)
+
+
+def attach_submitted_details(db, by_sku, store_id, partner, markets, identities):
+    """按该账号的有效提交记录匹配来源子项及商品图，每份批次快照只解析一次。"""
+    from .blacklist import seller_key
+    marks = ','.join('?' for _ in by_sku)
+    claims = {}
+    for row in db.execute(f"""SELECT c.platform_sku,c.attempt_id FROM walmart_listing_claims c
+                JOIN walmart_listing_attempts a ON a.id=c.attempt_id AND a.store_id=c.store_id
+                WHERE c.store_id=? AND a.partner_id=? AND c.platform_sku IN ({marks})""", (store_id, partner, *by_sku)):
+        claims.setdefault(row['attempt_id'], set()).add(row['platform_sku'])
+    if not claims:
+        return
+    attempts = ','.join('?' for _ in claims)
+    records = db.execute(f"""SELECT a.id,a.rows_json,d.basis_json FROM walmart_listing_attempts a
+            LEFT JOIN walmart_listing_documents d ON d.batch_id=a.batch_id WHERE a.id IN ({attempts})""", tuple(claims))
+    for record in records:
+        submitted = {r['platform_sku']: r for r in json.loads(record['rows_json']) if r['platform_sku'] in claims[record['id']]}
+        basis = json.loads(record['basis_json'] or '{}')
+        variants = {(p['listing_id'], v['platform_sku'], v['sku']): (p, v)
+                    for p in basis.get('items', []) for v in p['variants'] if v.get('platform_sku') in submitted}
+        for sku, row in submitted.items():
+            source, variant = variants.get((row['listing_id'], sku, row['source_sku']), ({}, {}))
+            market = markets.get(seller_key(source.get('source')))
+            asin = variant.get('asin') or ''
+            submitted_image = image_url((row.get('visible') or {}).get('mainImageUrl'))
+            images = (variant.get('content') or {}).get('images') or []
+            source_image = next((url for url in map(image_url, images) if url), '')
+            if market and re.fullmatch('[A-Z0-9]{10}', asin):
+                identities[sku] = (market, asin)
+            for item in by_sku[sku]:
+                if not item.get('image') and (submitted_image or source_image):
+                    item.update(image=submitted_image or source_image, image_source='submitted' if submitted_image else 'source')
+
+def attach_source_images(db, missing):
+    """平台与提交快照都缺图时，按同一来源站和子 ASIN 批量读取变体图库。"""
     if not missing:
         return
-    marks = ','.join('?' for _ in missing)
-    records = db.execute(f"""SELECT c.platform_sku,a.rows_json FROM walmart_listing_claims c
-        JOIN walmart_listing_attempts a ON a.id=c.attempt_id AND a.store_id=c.store_id AND a.batch_id=c.batch_id
-        WHERE c.store_id=? AND a.partner_id=? AND c.platform_sku IN ({marks})""",
-        (store_id, partner, *missing))
-    for record in records:
-        row = missing[record['platform_sku']]
-        matches = [r for r in json.loads(record['rows_json']) if r.get('platform_sku') == row['sku']]
-        if len(matches) == 1:
-            url = image_url((matches[0].get('visible') or {}).get('mainImageUrl'))
-            if url:
-                row.update(image=url, image_source='submitted')
+    asins = sorted({asin for _, asin in missing})
+    marks = ','.join('?' for _ in asins)
+    for variant in db.execute(f"""SELECT p.source,v.asin,v.data_json FROM variants v
+            JOIN listings l ON l.id=v.listing_id JOIN products p ON p.id=l.product_id
+            WHERE v.asin IN ({marks}) ORDER BY l.observed_at DESC,l.id""", asins):
+        rows = missing.get((variant['source'], variant['asin']))
+        if rows:
+            urls = json.loads(variant['data_json']).get('images') or []
+            image = next((url for url in map(image_url, urls) if url), '')
+            if image:
+                for row in rows:
+                    if not row.get('image'):
+                        row.update(image=image, image_source='source')
+                del missing[(variant['source'], variant['asin'])]
 
 
+# 将平台单商品记录整理为页面所需的价格、状态和身份。
 def item_info(row):
     if not isinstance(row, dict) or not isinstance(row.get('sku'), str) or not row['sku']:
         raise WalmartError('沃尔玛返回的商品缺少 SKU')
@@ -188,6 +328,8 @@ def check_node(remote, node):
 
 def finish(db, key, status, message):
     db.execute('UPDATE walmart_offer_changes SET status=?,message=? WHERE id=?', (status, message, key))
+    if status in ('verified', 'pending'):
+        db.execute("DELETE FROM walmart_store_pages WHERE kind='items' AND store_id=(SELECT store_id FROM walmart_offer_changes WHERE id=?)", (key,))
     return dict(status=status, message=message)
 
 
@@ -197,9 +339,10 @@ def store_item_routes(catalog):
     image_lock = Lock()
 
     @contextmanager
-    def session(request, sid):
-        with catalog.connect() as db:
-            _, bound = binding(db, sid)
+    def session(request, sid, *, bound=None):
+        if bound is None:
+            with catalog.connect() as db:
+                _, bound = binding(db, sid)
         try:
             with request.app.state.walmart_publisher.session(
                     decrypt(sid, bound['encrypted_credentials'], bound['marketplace']), bound['partner_id'],
@@ -217,8 +360,13 @@ def store_item_routes(catalog):
 
     @router.get('/{sid}')
     def fetch(sid: int, request: Request, cursor: str = Query('*', min_length=1, max_length=8192),
-              sku: str = Query('', max_length=200)):
-        with session(request, sid) as (remote, bound):
+              sku: str = Query('', max_length=200), refresh: bool = False,
+              page_key: str = Query('', max_length=64)):
+        def read(db, bound):
+            with session(request, sid, bound=bound) as (remote, _):
+                return fetch_page(db, bound, remote)
+
+        def fetch_page(db, bound, remote):
             raw = remote.items(cursor, sku)
             rows = raw.get('ItemResponse')
             if not isinstance(rows, list):
@@ -228,11 +376,44 @@ def store_item_routes(catalog):
                 raise WalmartError('沃尔玛分页或 SKU 响应异常')
             if sku:
                 items = [item for item in items if item['sku'] == sku]
-            with catalog.connect() as db:
-                attach_images(db, items, sid, bound['partner_id'])
-            return dict(items=items, cursor=raw.get('nextCursor') or '', total=raw.get('totalItems'),
+            attach_images(db, items, sid, bound['partner_id'])
+            return dict(items=items, next_page_key=uuid4().hex, cursor=raw.get('nextCursor') or '', total=raw.get('totalItems'),
                         partner=bound['partner_id'], revision=bound['revision'],
                         marketplace=bound['marketplace'], currency='CAD' if bound['marketplace']=='CA' else 'USD')
+
+        # 美站滚动游标有时保持相同；每个已读页另发本地键，避免后一页误命中前页。
+        if cursor != '*' and not page_key:
+            with session(request, sid) as (remote, bound), catalog.connect() as db:
+                return fetch_page(db, bound, remote)
+        return store_page_cache.cached_page(catalog, sid, 'items', [sku, cursor, page_key], refresh, read)
+
+    @router.get('/{sid}/orders')
+    def orders(sid: int, request: Request, channel: Literal['SellerFulfilled', 'WFSFulfilled', '3PLFulfilled'],
+               days: int = Query(7, ge=1, le=30), sku: str = Query('', max_length=200),
+               as_of: datetime | None = None, cursor: str = Query('', max_length=8192), refresh: bool = False):
+        """读取当前绑定店铺的订单，不在数据库中保存买家资料；翻页沿用首次查询的截止时间。"""
+        if as_of and as_of.tzinfo is None:
+            raise HTTPException(422, '订单查询时间须包含时区')
+        end = as_of.astimezone(timezone.utc) if as_of else datetime.now(timezone.utc)
+        def read(db, bound):
+            with session(request, sid, bound=bound) as (remote, _):
+                if remote.marketplace == 'CA' and channel == '3PLFulfilled':
+                    raise HTTPException(422, '加拿大站仅支持自发货和 WFS 订单')
+                page = store_orders.order_page(remote, bound, channel, days, end, sku.strip(), cursor)
+                attach_images(db, [line for order in page['items'] for line in order['lines']], sid, bound['partner_id'])
+                return page
+
+        return store_page_cache.cached_page(catalog, sid, 'orders',
+            [channel, days, sku.strip(), end.isoformat() if as_of else '', cursor], refresh, read)
+
+    @router.get('/{sid}/ranking')
+    def ranking(sid: int, request: Request, background: BackgroundTasks,
+                metric: Literal['sales', 'returns', 'refunds'], direction: Literal['desc', 'asc'] = 'desc',
+                page: int = Query(1, ge=1, le=10_000_000), sku: str = Query('', max_length=200),
+                refresh: bool = False, retry_failed: bool = False):
+        """读取指定店铺的近 30 天 SKU 排行；首次查询或手动刷新时后台更新。"""
+        return store_performance.ranking(catalog, session, request, background, sid, metric,
+                                         direction, page, sku, refresh, retry_failed)
 
     @router.get('/{sid}/nodes')
     def nodes(sid: int, request: Request):
@@ -318,69 +499,140 @@ def store_item_routes(catalog):
 
     @router.post('/{sid}/changes')
     def change(sid: int, data: Change, request: Request):
+        with session(request, sid) as (remote, bound):
+            return execute_change(sid, data, request, remote, bound)
+
+    def execute_change(sid, data, request, remote, bound, *, before_write=None, lookup=exact_item):
+        """共用单 SKU 写入、并发保护、未知回执处理及库存回读。"""
         key, payload = str(data.request_id), data.model_dump_json()
         actor = getattr(request.state, 'user', {}).get('id', 0)
-        with session(request, sid) as (remote, bound):
-            if data.partner != bound['partner_id'] or data.revision != bound['revision']:
-                raise HTTPException(409, '店铺绑定有变化，请重新加载商品')
+        if data.partner != bound['partner_id'] or data.revision != bound['revision']:
+            raise HTTPException(409, '店铺绑定有变化，请重新加载商品')
+        with catalog.connect() as db:
+            write_lock(db)
+            prior = db.execute('SELECT * FROM walmart_offer_changes WHERE id=?', (key,)).fetchone()
+            if prior:
+                if prior['store_id'] != sid or prior['payload'] != payload:
+                    raise HTTPException(409, '操作编号已用于其他请求')
+                return dict(status=prior['status'], message=prior['message'])
+            automatic = db.execute("SELECT 1 FROM giga_patrol_actions WHERE store_id=? AND platform_sku=? "
+                                   "AND status IN ('pending','sending','queued')", (sid, data.sku)).fetchone()
+            if automatic:
+                raise HTTPException(409, '巡查更新正在执行或待确认，请先核对巡查明细')
+            # Record intent before sending so a disconnected browser cannot replay the write.
+            pending = db.execute("""SELECT 1 FROM walmart_offer_changes WHERE store_id=? AND partner=?
+                AND sku=? AND status='pending' AND (kind='retire' OR ?='retire' OR (kind=? AND node=?))""",
+                (sid, data.partner, data.sku, data.kind, data.kind, data.node)).fetchone()
+            if pending:
+                raise HTTPException(409, '已有待确认的修改，请先在操作记录中核对')
+            db.execute('INSERT INTO walmart_offer_changes VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                       (key, sid, data.partner, data.sku, data.kind, data.node, actor, now(), payload,
+                        'pending', data.target, '等待沃尔玛结果，请回读核对'))
+        sent = False
+        try:
+            remote.require_scope({'price':'price','stock':'inventory','retire':'item'}[data.kind])
+            if data.kind == 'stock':
+                check_node(remote, data.node)
             with catalog.connect() as db:
                 write_lock(db)
-                prior = db.execute('SELECT * FROM walmart_offer_changes WHERE id=?', (key,)).fetchone()
-                if prior:
-                    if prior['store_id'] != sid or prior['payload'] != payload:
-                        raise HTTPException(409, '操作编号已用于其他请求')
-                    return dict(status=prior['status'], message=prior['message'])
-                automatic = db.execute("SELECT 1 FROM giga_patrol_actions WHERE store_id=? AND platform_sku=? "
-                                       "AND status IN ('pending','sending','queued')", (sid, data.sku)).fetchone()
-                if automatic:
-                    raise HTTPException(409, '巡查更新正在执行或待确认，请先核对巡查明细')
-                # Record intent before sending so a disconnected browser cannot replay the write.
-                pending = db.execute("""SELECT 1 FROM walmart_offer_changes WHERE store_id=? AND partner=?
-                    AND sku=? AND status='pending' AND (kind='retire' OR ?='retire' OR (kind=? AND node=?))""",
-                    (sid, data.partner, data.sku, data.kind, data.kind, data.node)).fetchone()
-                if pending:
-                    raise HTTPException(409, '已有待确认的修改，请先在操作记录中核对')
-                db.execute('INSERT INTO walmart_offer_changes VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-                           (key, sid, data.partner, data.sku, data.kind, data.node, actor, now(), payload,
-                            'pending', data.target, '等待沃尔玛结果，请回读核对'))
-            sent = False
-            try:
-                remote.require_scope({'price':'price','stock':'inventory','retire':'item'}[data.kind])
-                if data.kind == 'stock':
-                    check_node(remote, data.node)
-                with catalog.connect() as db:
-                    write_lock(db)
-                    _, current = binding(db, sid, data.partner)
-                    if current['revision'] != data.revision:
-                        raise HTTPException(409, '绑定发生变化，请刷新页面')
-                    item = exact_item(remote, data.sku)
-                    current_value = observed(remote, item, data.kind, data.node)
-                    if equivalent(data.kind, current_value, data.target):
-                        return finish(db, key, 'verified', '沃尔玛当前值已达到目标')
-                    if item['lifecycle'] == 'RETIRED' or not equivalent(data.kind, current_value, data.expected):
-                        raise HTTPException(409, '商品状态或原值已变化，请刷新后重新确认')
-                    sent = True
-                    if data.kind == 'price':
-                        remote.set_price(data.sku, Decimal(data.target))
-                    elif data.kind == 'stock':
-                        remote.set_inventory(data.sku, int(data.target), data.node)
-                    else:
-                        ack = remote.retire(data.sku)
-                        if ack.get('sku') != data.sku:
-                            raise WalmartError('下架回执 SKU 不匹配')
-                value = observed(remote, exact_item(remote, data.sku), data.kind, data.node)
-                with catalog.connect() as db:
-                    if equivalent(data.kind, value, data.target):
-                        return finish(db, key, 'verified', '沃尔玛回读已确认')
-                    return finish(db, key, 'pending', '已提交，沃尔玛尚未显示目标值')
-            except Exception as exc:
-                message = (str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
-                           if isinstance(exc, WalmartError) else '操作异常，请刷新并核对沃尔玛结果')
-                with catalog.connect() as db:
-                    if sent:
-                        return finish(db, key, 'pending', '请求已发送，结果待核对。' + message)
-                    finish(db, key, 'failed', message)
-                if isinstance(exc, (HTTPException, WalmartError)):
-                    raise
-                raise HTTPException(502, message) from None
+                _, current = binding(db, sid, data.partner)
+                if current['revision'] != data.revision:
+                    raise HTTPException(409, '绑定发生变化，请刷新页面')
+                if before_write:
+                    before_write(db)
+                item = lookup(remote, data.sku)
+                current_value = observed(remote, item, data.kind, data.node)
+                if equivalent(data.kind, current_value, data.target):
+                    return finish(db, key, 'verified', '沃尔玛当前值已达到目标')
+                if item['lifecycle'] == 'RETIRED' or not equivalent(data.kind, current_value, data.expected):
+                    raise HTTPException(409, '商品状态或原值已变化，请刷新后重新确认')
+                sent = True
+                if data.kind == 'price':
+                    remote.set_price(data.sku, Decimal(data.target))
+                elif data.kind == 'stock':
+                    remote.set_inventory(data.sku, int(data.target), data.node)
+                else:
+                    ack = remote.retire(data.sku)
+                    if ack.get('sku') != data.sku:
+                        raise WalmartError('下架回执 SKU 不匹配')
+            value = observed(remote, lookup(remote, data.sku), data.kind, data.node)
+            with catalog.connect() as db:
+                if equivalent(data.kind, value, data.target):
+                    return finish(db, key, 'verified', '沃尔玛回读已确认')
+                return finish(db, key, 'pending', '已提交，沃尔玛尚未显示目标值')
+        except Exception as exc:
+            message = (str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+                       if isinstance(exc, WalmartError) else '操作异常，请刷新并核对沃尔玛结果')
+            with catalog.connect() as db:
+                if sent:
+                    return finish(db, key, 'pending', '请求已发送，结果待核对。' + message)
+                finish(db, key, 'failed', message)
+            if isinstance(exc, (HTTPException, WalmartError)):
+                raise
+            raise HTTPException(502, message) from None
+    @router.post('/{sid}/batch-stock/{bid}')
+    def sync_batch_sku(sid: int, bid: str, data: BatchStockRow, request: Request):
+        """显式整批调库存：逐行匹配沃尔玛当前店铺商品，历史 Feed 和核验状态不参与筛选。"""
+        admin(request)
+
+        def membership(db):
+            record=db.execute("""SELECT b.status,b.settings_json,d.revision,d.rows_json FROM prelisting_batches b
+                JOIN walmart_listing_documents d ON d.batch_id=b.id WHERE b.id=?""",(bid,)).fetchone()
+            if not record or record['status']=='cancelled' or record['revision']!=data.revision:
+                raise HTTPException(409,'批次已取消、资料已变化或不存在，请刷新批次')
+            if json.loads(record['settings_json'])['store_id']!=sid:
+                raise HTTPException(409,'批次与目标店铺不一致')
+            rows=[row for row in json.loads(record['rows_json']) if row['platform_sku']==data.sku]
+            if len(rows)!=1:
+                raise HTTPException(409,'批次中没有唯一匹配的平台 SKU')
+            claim=db.execute("""SELECT c.batch_id,a.partner_id FROM walmart_listing_claims c
+                JOIN walmart_listing_attempts a ON a.id=c.attempt_id
+                WHERE c.store_id=? AND c.platform_sku=?""",(sid,data.sku)).fetchone()
+            if claim and (claim['batch_id']!=bid or claim['partner_id']!=data.partner):
+                raise HTTPException(409,'SKU 已归属其他批次或店铺绑定')
+            return rows[0]
+
+        def live_offer(remote, sku):
+            raw=remote.items('*',sku)
+            rows=raw.get('ItemResponse')
+            if not isinstance(rows,list):
+                raise WalmartError('沃尔玛商品列表响应异常')
+            matches=[item_info(row) for row in rows if isinstance(row,dict) and row.get('sku')==sku]
+            if len(matches)>1:
+                raise WalmartError('沃尔玛返回重复 SKU')
+            return matches[0] if matches else None
+
+        def writable_offer(remote, sku):
+            item=live_offer(remote,sku)
+            if not item or item['lifecycle'].upper()=='RETIRED':
+                raise WalmartError('沃尔玛商品已移除或下架')
+            return item
+
+        with session(request,sid) as (remote,bound):
+            if bound['partner_id']!=data.partner or bound['revision']!=data.binding_revision:
+                raise HTTPException(409,'店铺绑定已变化，请刷新批次')
+            with catalog.connect() as db:
+                row=membership(db)
+            item=live_offer(remote,data.sku)
+            if not item or item['lifecycle'].upper()=='RETIRED':
+                return dict(status='skipped',message='沃尔玛当前店铺未返回该 SKU' if not item else '沃尔玛商品已下架')
+            target=inventory_target(catalog,row)
+            node=row['fulfillment_center_id']
+            if not node:
+                raise HTTPException(409,'该 SKU 未设置库存节点')
+            expected=stock_value(remote,data.sku,node)
+            if str(target)==expected:
+                return dict(status='unchanged',message=f'平台库存与目标一致：{target}')
+            change=Change(request_id=data.request_id,partner=data.partner,revision=data.binding_revision,sku=data.sku,
+                          kind='stock',node=node,target=str(target),expected=expected)
+
+            def guard(db):
+                """写入前复核归属与并行任务，避免使用已失效的目标库存。"""
+                latest=membership(db)
+                assert_not_sending(db,sid,skus=[data.sku])
+                if inventory_target(catalog,latest)!=target:
+                    raise HTTPException(409,'该 SKU 目标库存已变化，请重新同步')
+
+            return execute_change(sid,change,request,remote,bound,before_write=guard,lookup=writable_offer)
+
     return router

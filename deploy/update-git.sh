@@ -3,6 +3,30 @@
 # The function is parsed before Git changes this file on disk.
 set -Eeuo pipefail
 
+wait_for_health() {
+  local origin=$1 backup_dir=$2 timeout=${3:-300}
+  local started=$SECONDS next_notice=30 state
+  while (( SECONDS - started < timeout )); do
+    state=$(systemctl show jiwu --property=ActiveState --value)
+    case "$state" in
+      failed|inactive|deactivating)
+        printf '服务已退出启动流程，状态：%s。\n' "$state" >&2
+        return 1
+        ;;
+    esac
+    if curl --fail --silent --show-error --max-time 3 -H "Host: ${origin#https://}" http://127.0.0.1:8765/api/health > "$backup_dir/health.json" 2> "$backup_dir/health-error.txt"; then
+      if systemctl is-active --quiet jiwu; then return 0; fi
+    fi
+    if (( SECONDS - started >= next_notice )); then
+      printf '等待服务就绪（含启动迁移）：已等待 %s 秒，最多 %s 秒。\n' "$((SECONDS - started))" "$timeout"
+      next_notice=$((SECONDS - started + 30))
+    fi
+    sleep 1
+  done
+  printf '服务在 %s 秒内未通过健康检查。\n' "$timeout" >&2
+  return 1
+}
+
 main() {
   if [[ ${1:-} == --help ]]; then
     printf '%s\n' 'Usage: sudo bash /www/wwwroot/jiwu/deploy/update-git.sh' \
@@ -83,16 +107,11 @@ PY
   chgrp -R jiwu catalog web browser-helper .venv
   chmod -R g+rX catalog web browser-helper .venv
   systemctl start jiwu
-  local healthy=0
-  for attempt in {1..20}; do
-    if curl --fail --silent --show-error --max-time 3 -H "Host: ${origin#https://}" http://127.0.0.1:8765/api/health > "$backup_dir/health.json" 2>/dev/null; then
-      healthy=1
-      break
-    fi
-    sleep 1
-  done
-  if [[ $healthy != 1 ]] || ! systemctl is-active --quiet jiwu; then
-    printf '%s\n' '服务健康检查失败。' >&2
+  if ! wait_for_health "$origin" "$backup_dir"; then
+    printf '%s\n' '服务健康检查失败，以下为最近启动日志：' >&2
+    journalctl -u jiwu -n 80 --no-pager -o short-iso > "$backup_dir/startup-journal.txt" 2>&1 || true
+    cat "$backup_dir/startup-journal.txt" >&2
+    if [[ -s "$backup_dir/health-error.txt" ]]; then cat "$backup_dir/health-error.txt" >&2; fi
     exit 1
   fi
   # Keep an already-installed weekly task current; do not enable it implicitly.

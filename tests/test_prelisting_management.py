@@ -33,7 +33,8 @@ def test_status_store_brand_search_and_filtered_pagination(local):
     assert [item['id'] for item in result['items']]==[first['id']]
     result=client.get('/api/prelisting/batches',params={'store_id':other['id']}).json()
     assert [item['id'] for item in result['items']]==[draft['id']]
-    assert client.get('/api/prelisting/batches?status=published').status_code==422
+    assert client.get('/api/prelisting/batches?status=published').json()['total']==0
+    assert client.get('/api/prelisting/batches?status=invalid').status_code==422
 
 
 def test_creation_time_filters_use_instants_include_boundaries_and_paginate(local):

@@ -9,12 +9,17 @@ import type {
   PrelistingSelectionItem,
   TemplateOptions,
 } from '../api/types';
-import { errorMessage } from '../utils/display';
+import { errorMessage, money } from '../utils/display';
 import { collectMissingPrices } from '../utils/sourceCollection';
 import { previewVariantAttributes } from '../utils/variantPreview';
 import PrelistingPreview from './PrelistingPreview.vue';
 import AppIcon from './AppIcon.vue';
 import FilterSelect from './FilterSelect.vue';
+function selectionPrice(item: PrelistingSelectionItem, price: string | null) {
+  const currency = item.currency || (['Amazon_CA', 'GigaB2B_CA'].includes(item.source) ? 'CAD' : 'USD');
+  const formatted = money(price, currency);
+  return formatted === '—' ? '未获取' : formatted;
+}
 const props = defineProps<{ selection: PrelistingSelection; count: number; source?: string }>();
 const emit = defineEmits<{ close: []; created: [id: string] }>();
 const dialog = ref<HTMLDialogElement>();
@@ -29,6 +34,19 @@ const busy = ref(false),
 const templates = ref<TemplateOptions['items']>([]);
 const selectedTemplates = ref<Record<string, string>>({});
 const templatesLoading = ref(false);
+const reusableTemplates = computed(() => templates.value.filter(item => item.options.length));
+const selectedTemplateCount = computed(() => reusableTemplates.value.filter(item =>
+  item.options.some(option => option.batch_id === selectedTemplates.value[item.listing_id]),
+).length);
+function reuseAllTemplates() {
+  if (busy.value || templatesLoading.value) return;
+  selectedTemplates.value = Object.fromEntries(reusableTemplates.value.map(item => [
+    item.listing_id,
+    item.options.find(option => option.batch_id === selectedTemplates.value[item.listing_id])?.batch_id
+      || item.options[0]!.batch_id,
+  ]));
+}
+
 const selectionItems = ref<PrelistingSelectionItem[]>([]);
 const selectedVariants = ref<Record<string, string[]>>({});
 const selectionLoading = ref(false);
@@ -177,7 +195,7 @@ onMounted(async () => {
       prelistingApi.selection(
         props.selection.filters
           ? { filters: props.selection.filters }
-          : { listing_ids: props.selection.listing_ids },
+          : { listing_ids: props.selection.listing_ids, variant_filters: props.selection.variant_filters },
       ),
     ]);
     stores.value = availableStores;
@@ -201,7 +219,7 @@ onBeforeUnmount(() => {
   controller?.abort();
   templateController?.abort();
 });
-async function calculate() {
+async function calculate(collectPrices = false) {
   if (busy.value) return;
   busy.value = true;
   error.value = '';
@@ -220,9 +238,9 @@ async function calculate() {
   try {
     const signal = controller.signal;
     let result = await prelistingApi.preview(input, signal);
-    const collected = await collectMissingPrices(result, signal, (message) => {
+    const collected = collectPrices ? await collectMissingPrices(result, signal, /* 展示预上架前补采价格的当前进度。 */ (message) => {
       collectionProgress.value = message;
-    });
+    }) : { attempted: 0, errors: [] };
     if (collected.attempted) result = await prelistingApi.preview(input, signal);
     signal.throwIfAborted();
     preview.value = result;
@@ -373,6 +391,9 @@ async function create() {
                 />
                 <span
                   ><b>{{ variant.asin || variant.sku }}</b>
+                  <small class="variant-selection-price">
+                    商品库价格 · {{ selectionPrice(item, variant.price) }}
+                  </small>
                   <small v-if="variant.sku === '__parent__'">单体商品</small>
                   <small v-else-if="previewVariantAttributes(variant.attributes).length">
                     <template
@@ -387,11 +408,15 @@ async function create() {
         </div>
         <p v-if="selectedCount === 0" class="seller-risk-label">请至少选择一个 SKU 上架。</p>
       </section>
+      <div v-if="preview?.items.some(item => item.variants.some(variant => variant.capture_required))" class="notice">
+        部分商品缺少可用原价，已保留预览。可先核对商品库资料，再手动补采缺价商品。
+        <button class="btn small" :disabled="busy || !valid" @click="calculate(true)">补采缺失原价并重新预览</button>
+      </div>
       <p v-if="collectionProgress" class="notice" role="status">{{ collectionProgress }}</p>
       <button v-if="collectionProgress" class="btn small" @click="controller?.abort()">
         取消采集
       </button>
-      <form id="prelisting-settings" class="plan-form composer-form" @submit.prevent="calculate">
+      <form id="prelisting-settings" class="plan-form composer-form" @submit.prevent="calculate(false)">
         <div class="composer-store-field">
           <span>上架店铺</span>
           <FilterSelect
@@ -424,8 +449,21 @@ async function create() {
             :disabled="busy"
         /></label>
       </form>
+      <p v-if="storeId" class="muted">同一商品可再次创建上架批次；同店铺沿用原平台 SKU，提交后更新该 SKU 的商品资料，按店铺队列依次发送。</p>
       <section v-if="storeId" class="template-reuse" aria-label="复用已填写模板">
-        <h3>复用已填写模板</h3>
+        <div class="template-reuse-heading">
+          <div>
+            <h3>复用已填写模板</h3>
+            <span v-if="!templatesLoading" class="muted">已选择 {{ selectedTemplateCount }} / {{ reusableTemplates.length }} 件可复用商品</span>
+          </div>
+          <div class="template-reuse-actions">
+            <button type="button" class="btn small" :disabled="busy || templatesLoading || !reusableTemplates.length || selectedTemplateCount === reusableTemplates.length" @click="reuseAllTemplates">
+              一键复用模板
+            </button>
+            <button v-if="selectedTemplateCount" type="button" class="btn ghost small" :disabled="busy || templatesLoading" @click="selectedTemplates = {}">取消全部复用</button>
+          </div>
+        </div>
+        <p v-if="reusableTemplates.length" class="muted">一键为未选择的商品选用最近更新的可用模板，保留已手动选择的模板；没有模板的商品按原流程新建。</p>
         <p class="muted">
           保留类目、属性、图片和文案，自动替换本店品牌。倍率为空时沿用所选模板；售价按本次倍率计算，平台
           SKU、编码与发货仓按目标店铺处理，提交前需重新校验。
@@ -435,7 +473,7 @@ async function create() {
           所选商品暂无覆盖对应子 SKU 的已填写模板，可按原流程新建。
         </p>
         <label
-          v-for="item in templates.filter((item) => item.options.length)"
+          v-for="item in reusableTemplates"
           :key="item.listing_id"
           class="template-reuse-item"
         >
@@ -466,7 +504,7 @@ async function create() {
           <span>{{
             ['GigaB2B', 'GigaB2B_CA'].includes(source || '') || source === 'Saleyee'
               ? '供应商按供应商 SKU 独立计价 · 保留两位小数'
-              : '按当前 SKU／ASIN 计价 · 保留两位小数 · 缺少原价自动采集'
+              : '按当前 SKU／ASIN 使用库内原价计价 · 缺价时手动补采'
           }}</span>
         </p>
         <button
@@ -492,6 +530,22 @@ async function create() {
   </dialog>
 </template>
 <style scoped>
+.template-reuse-heading,
+.template-reuse-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.template-reuse-heading .muted { font-size: 12px; }
+
+.variant-selection-price {
+  color: var(--accent, #2563eb);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
 .composer-form {
   align-items: start;
 }

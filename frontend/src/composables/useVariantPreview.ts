@@ -14,6 +14,12 @@ export function useVariantPreview() {
   const states = reactive(new Map<string, VariantPreviewState>());
   const controllers = new Map<string, AbortController>();
   const closed: VariantPreviewState = { expanded: false, loading: false, error: '' };
+  let disposed = false;
+  function clear() {
+    controllers.forEach(controller => controller.abort());
+    controllers.clear();
+    states.clear();
+  }
   const state = (id: string) => states.get(id) ?? closed;
 
   async function load(id: string) {
@@ -30,11 +36,12 @@ export function useVariantPreview() {
       if (!controller.signal.aborted) current.error = errorMessage(error);
     } finally {
       current.loading = false;
-      controllers.delete(id);
+      if (controllers.get(id) === controller) controllers.delete(id);
     }
   }
 
   async function toggle(id: string) {
+    if (disposed) return;
     if (!states.has(id)) states.set(id, { ...closed });
     const current = states.get(id)!;
     current.expanded = !current.expanded;
@@ -42,9 +49,9 @@ export function useVariantPreview() {
   }
 
   onScopeDispose(() => {
-    controllers.forEach((controller) => controller.abort());
-    controllers.clear();
+    disposed = true;
+    clear();
   });
 
-  return { state, toggle, retry: load };
+  return { state, toggle, retry: load, clear };
 }

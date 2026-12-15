@@ -33,6 +33,7 @@ from .concurrency import AdmissionMiddleware, RequestGate, busy_response, settin
 from starlette.concurrency import run_in_threadpool
 
 ROOT=Path(__file__).resolve().parent.parent
+IMPORT_MAX_BYTES = 100 * 1024 * 1024
 
 
 def create_app(database=None):
@@ -61,7 +62,11 @@ def create_app(database=None):
         previous_tokens=limiter.total_tokens
         limiter.total_tokens=setting('CATALOG_HTTP_THREADS',32,minimum=16,maximum=128)
         catalog._closing=False
-        tasks=[]
+        from .listing_submit_queue import serve as serve_submit_queue
+        tasks=[asyncio.create_task(serve_submit_queue(app))]
+        from .sales_ranking import serve as serve_sales_ranking
+        app.state.sales_ranking_stopping=False
+        tasks.append(asyncio.create_task(serve_sales_ranking(app)))
         if os.environ.get('CATALOG_LISTING_RESULT_WORKER','1')=='1':
             tasks.append(asyncio.create_task(serve(app)))
         tasks.append(asyncio.create_task(serve_generation(app)))
@@ -70,6 +75,7 @@ def create_app(database=None):
         try:
             yield
         finally:
+            app.state.sales_ranking_stopping=True
             for task in tasks:
                 task.cancel()
             for task in tasks:
@@ -111,6 +117,8 @@ def create_app(database=None):
     app.include_router(publishing_routes(catalog))
     from .store_items import store_item_routes
     app.include_router(store_item_routes(catalog))
+    from .sales_ranking import routes as sales_ranking_routes
+    app.include_router(sales_ranking_routes(catalog))
     from .walmart_review import review_routes
     app.include_router(review_routes(catalog))
     app.include_router(public_media_routes(catalog,storage))
@@ -121,6 +129,8 @@ def create_app(database=None):
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
+        if request.url.path.startswith('/api/admin/users/') and request.url.path.endswith('/password'):
+            return JSONResponse({'detail': '密码格式不正确，请输入文本密码'}, status_code=422)
         if request.url.path.startswith('/api/prelisting/') and '/walmart' in request.url.path:
             # Do not echo arbitrary payloads (including non-finite numbers) in errors.
             return JSONResponse({'detail':'刊登资料格式不正确，请检查商品编码、SKU、数值及资料版本'},status_code=422)
@@ -128,7 +138,7 @@ def create_app(database=None):
 
     @app.exception_handler(DatabaseBusy)
     async def database_busy(request,exc):
-        return busy_response()
+        return busy_response('database')
 
     @app.middleware('http')
     async def guard(request:Request, call_next):
@@ -145,16 +155,12 @@ def create_app(database=None):
             try:
                 user=await anyio.to_thread.run_sync(auth.session,request.cookies.get(COOKIE),limiter=auth_limiter)
             except DatabaseBusy:
-                return busy_response()
+                return busy_response('database', not_started=True)
             if not user:
                 return Response('请先登录',status_code=401,headers={'Cache-Control':'no-store'})
             request.state.user=user
             if user['must_change_password'] and path not in {'/api/auth/password','/api/auth/logout'}:
                 return Response('首次登录请先修改密码',status_code=403)
-            if path.startswith(('/api/admin/', '/api/walmart/')) and user['role'] != 'admin':
-                return Response('需要管理员权限',status_code=403)
-            if writing and (path == '/api/imports' or path.startswith(('/api/seller-blacklist', '/api/prelisting', '/api/listing-stores', '/api/products/', '/api/integrations/', '/api/store-items'))) and user['role'] not in {'admin','editor'}:
-                return Response('只读成员不能修改商品库数据',status_code=403)
             if writing and not secrets.compare_digest(request.headers.get('x-csrf-token',''),user['csrf_token']):
                 return Response('登录校验已过期，请刷新后重试',status_code=403)
         if writing:
@@ -168,7 +174,8 @@ def create_app(database=None):
                 return Response('不允许跨站写入',status_code=403)
             length=request.headers.get('content-length')
             try:
-                limit_mb=150 if path.rstrip('/')=='/api/integrations/amazon-collector/spreadsheet' else 20
+                limit_mb=(150 if path.rstrip('/')=='/api/integrations/amazon-collector/spreadsheet'
+                          else IMPORT_MAX_BYTES // (1024*1024) if path.rstrip('/')=='/api/imports' else 20)
                 if length and (int(length)<0 or int(length)>limit_mb*1024*1024):
                     return Response(f'请求不能超过 {limit_mb} MB',status_code=413)
             except ValueError:
@@ -245,8 +252,8 @@ def create_app(database=None):
             raise HTTPException(422, str(exc)) from None
 
     @app.get('/api/products')
-    def products(q:str='',store:str='',brand:str='',status:str='',date:str='',page:int=Query(1,ge=1),page_size:int=Query(50,ge=1,le=500),category:str='',seller_status:str=Query('',pattern='^(blocked|unblocked)?$'),deduplicate:bool=False,counts:dict=Depends(listing_counts),ranges:dict=Depends(product_ranges),source:Literal['', 'Amazon', 'Amazon_CA', 'GigaB2B', 'GigaB2B_CA', 'Saleyee']='',inventory_status:Literal['', 'out_of_stock', 'in_stock']='',identifiers:str=Depends(batch_identifiers),listed_store:str=Query('',pattern='^([0-9]+)?$'),price_change:Literal['', 'up', 'down', 'unchanged', 'unknown']='',multi:str=Depends(multi_filters),shipping_address:str=Query('',pattern='^([a-f0-9]{64})?$'),return_address:str=Query('',pattern='^([a-f0-9]{64})?$')):
-        return catalog.find(q,store,brand,status,date,page,page_size,category=category,seller_status=seller_status,deduplicate=deduplicate,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,**counts,**ranges)
+    def products(q:str='',store:str='',brand:str='',status:str='',date:str='',page:int=Query(1,ge=1),page_size:int=Query(50,ge=1,le=500),category:str='',seller_status:str=Query('',pattern='^(blocked|unblocked)?$'),deduplicate:bool=False,counts:dict=Depends(listing_counts),ranges:dict=Depends(product_ranges),source:Literal['', 'Amazon', 'Amazon_CA', 'GigaB2B', 'GigaB2B_CA', 'Saleyee']='',inventory_status:Literal['', 'out_of_stock', 'in_stock']='',identifiers:str=Depends(batch_identifiers),listed_store:str=Query('',pattern='^([0-9]+|published|unlisted|no_history)?$'),price_change:Literal['', 'up', 'down', 'unchanged', 'unknown']='',multi:str=Depends(multi_filters),shipping_address:str=Query('',pattern='^([a-f0-9]{64})?$'),return_address:str=Query('',pattern='^([a-f0-9]{64})?$'),sort:Literal['','template_stores_desc','published_stores_desc']='',importer:str=Query('',max_length=100),import_hour:str=Query('',pattern='^(\\d{4}-\\d{2}-\\d{2}T\\d{2})?$')):
+        return catalog.find(q,store,brand,status,date,page,page_size,category=category,seller_status=seller_status,deduplicate=deduplicate,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,sort=sort,importer=importer,import_hour=import_hour,**counts,**ranges)
 
     @app.get('/api/products/{listing_id}')
     def detail(listing_id:str):
@@ -273,7 +280,7 @@ def create_app(database=None):
             raise HTTPException(415,'需要 application/json')
         raw=bytearray()
         async for chunk in request.stream():
-            if len(raw)+len(chunk)>20*1024*1024:raise HTTPException(413,'导入文件不能超过 20 MB')
+            if len(raw)+len(chunk)>IMPORT_MAX_BYTES:raise HTTPException(413,'导入文件不能超过 100 MB')
             raw.extend(chunk)
         try:
             def process():
@@ -293,19 +300,21 @@ def create_app(database=None):
                         headers={'Content-Disposition':'attachment; filename="catalog-backup.json"'})
 
     @app.get('/api/export.csv')
-    def export_csv(q:str='',store:str='',brand:str='',status:str='',date:str='',category:str='',seller_status:str=Query('',pattern='^(blocked|unblocked)?$'),counts:dict=Depends(listing_counts),ranges:dict=Depends(product_ranges),source:Literal['', 'Amazon', 'Amazon_CA', 'GigaB2B', 'GigaB2B_CA', 'Saleyee']='',inventory_status:Literal['', 'out_of_stock', 'in_stock']='',identifiers:str=Depends(batch_identifiers),listed_store:str=Query('',pattern='^([0-9]+)?$'),price_change:Literal['', 'up', 'down', 'unchanged', 'unknown']='',multi:str=Depends(multi_filters),shipping_address:str=Query('',pattern='^([a-f0-9]{64})?$'),return_address:str=Query('',pattern='^([a-f0-9]{64})?$')):
+    def export_csv(q:str='',store:str='',brand:str='',status:str='',date:str='',category:str='',seller_status:str=Query('',pattern='^(blocked|unblocked)?$'),counts:dict=Depends(listing_counts),ranges:dict=Depends(product_ranges),source:Literal['', 'Amazon', 'Amazon_CA', 'GigaB2B', 'GigaB2B_CA', 'Saleyee']='',inventory_status:Literal['', 'out_of_stock', 'in_stock']='',identifiers:str=Depends(batch_identifiers),listed_store:str=Query('',pattern='^([0-9]+|published|unlisted|no_history)?$'),price_change:Literal['', 'up', 'down', 'unchanged', 'unknown']='',multi:str=Depends(multi_filters),shipping_address:str=Query('',pattern='^([a-f0-9]{64})?$'),return_address:str=Query('',pattern='^([a-f0-9]{64})?$'),sort:Literal['','template_stores_desc','published_stores_desc']='',importer:str=Query('',max_length=100),import_hour:str=Query('',pattern='^(\\d{4}-\\d{2}-\\d{2}T\\d{2})?$')):
         buffer=io.StringIO();writer=csv.writer(buffer)
-        writer.writerow(['ASIN','商品SKU','平台SKU','店铺','品牌','商品来源','来源链接','商品卖家','标题','子变体数','保存确认','填写完整','证据类型','上传时间','商品类目','卖家黑名单原因'])
+        writer.writerow(['ASIN','商品SKU','平台SKU','店铺','品牌','商品来源','来源链接','商品卖家','标题','子变体数','保存确认','填写完整','证据类型','上传时间','商品类目','导入人员','最近导入时间','卖家黑名单原因'])
         page=1
         def safe(value):
             text='' if value is None else str(value)
             return "'"+text if text.lstrip().startswith(('=','+','-','@')) else text
         while True:
-            found=catalog.find(q,store,brand,status,date,page,100,category=category,seller_status=seller_status,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,**counts,**ranges)
+            found=catalog.find(q,store,brand,status,date,page,100,category=category,seller_status=seller_status,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,sort=sort,importer=importer,import_hour=import_hour,**counts,**ranges)
             for row in found['items']:
                 detail=catalog.get(row['id'])
                 writer.writerow([safe(v) for v in [row['asin'],row['sku'],detail['platform_sku'],row['store'],row['brand'],row['source'],
-                    row['source_url'],row['seller'],row['title'],row['variant_count'],row['save_succeeded'],row['fill_complete'],row['evidence_kind'],row['uploaded_at'],row['category'], '\n'.join(f"{b['seller']}：{b['reason']}" for b in row['seller_blacklist'])]])
+                    row['source_url'],row['seller'],row['title'],row['variant_count'],row['save_succeeded'],row['fill_complete'],row['evidence_kind'],row['uploaded_at'],row['category'],
+                    '、'.join(entry['importer'] for entry in row['import_history']), '、'.join(entry['imported_at'] for entry in row['import_history']),
+                    '\n'.join(f"{b['seller']}：{b['reason']}" for b in row['seller_blacklist'])]])
             if page*100>=found['total']:break
             page+=1
         return Response('\ufeff'+buffer.getvalue(),media_type='text/csv; charset=utf-8',

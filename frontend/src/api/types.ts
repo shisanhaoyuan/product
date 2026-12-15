@@ -114,10 +114,12 @@ export interface SaleyeeSummary {
   warnings: string[];
 }
 export interface ProductSummary extends EvidenceStatus {
+  matching_variant_skus?: string[];
   saleyee_summary?: SaleyeeSummary | null;
   store_history?: StoreHistory[];
   giga_summary?: GigaSummary | null;
   listing_count: number;
+  ranked_store_count?: number;
   listing_stores: { store: string; count: number }[];
   seller_blacklist: SellerBlock[];
   category: string;
@@ -140,6 +142,7 @@ export interface ProductSummary extends EvidenceStatus {
   prices: (string | null)[];
   currency?: string;
   issue_count: number;
+  import_history?: { importer: string; imported_at: string }[];
 }
 export interface ProductDetail extends EvidenceStatus {
   store_history?: StoreHistory[];
@@ -263,6 +266,7 @@ export interface ListingStore {
   sku_code: string | null;
 }
 export interface PrelistingSelectionItem {
+  currency?: string;
   listing_id: string;
   title: string;
   source: string;
@@ -278,6 +282,7 @@ export interface PrelistingSelectionItem {
   }[];
 }
 export interface PrelistingSelection {
+  variant_filters?: Record<string, string>;
   listing_ids?: string[];
   variant_skus?: Record<string, string[]>;
   filters?: Record<string, string>;
@@ -387,6 +392,10 @@ export interface BatchPage {
     id: string;
     status: PrelistingBatch['status'];
     review_failed_count: number;
+    processing_count?: number;
+    awaiting_publication_count?: number;
+    unknown_count?: number;
+    published_count?: number;
     unsubmitted_count: number;
     created_at: string;
     store: string;

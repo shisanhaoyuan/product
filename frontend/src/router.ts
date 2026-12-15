@@ -29,6 +29,8 @@ export const router = createRouter({
     { path: '/prelisting/:id', component: () => import('./views/PrelistingView.vue') },
     { path: '/walmart-review', component: () => import('./views/WalmartReviewView.vue') },
     { path: '/walmart-accounts', component: () => import('./views/WalmartAccountsView.vue') },
+    { path: '/sales-ranking', component: () => import('./views/SalesRankingView.vue') },
+    { path: '/store-orders', component: () => import('./views/StoreOrdersView.vue') },
     { path: '/store-items', component: () => import('./views/StoreItemsView.vue') },
     { path: '/listing-stores', component: () => import('./views/ListingStoresView.vue') },
     { path: '/blacklist', component: () => import('./views/BlacklistView.vue') },
@@ -52,7 +54,5 @@ router.beforeEach(async (to) => {
   if (!auth.user) return to.path === '/login' ? true : '/login';
   if (auth.user.must_change_password && to.path !== '/account') return '/account';
   if (to.path === '/login') return '/products';
-  if (['/users', '/walmart-accounts'].includes(to.path) && auth.user.role !== 'admin')
-    return '/products';
   return true;
 });

@@ -85,6 +85,8 @@ def request_lane(scope):
     # 五名运营并行抓网页时，短小的采集会话续期、领取和释放仍可进入服务端。
     if method == 'POST' and re.fullmatch(r'/api/prelisting/batches/[^/]+/walmart/generation/[^/]+/source-session/(claim|renew|release)', path):
         return 'source_session'
+    if method == 'POST' and re.fullmatch(r'/api/integrations/amazon-collector/jobs/[^/]+/(claim|heartbeat|progress|pause|cancel)', path):
+        return 'source_session'
     if '/images/' in path or path.startswith('/api/listing-media/'):
         return 'images'
     if (method not in ('GET', 'HEAD', 'OPTIONS') or path.startswith('/api/store-items')
@@ -142,9 +144,13 @@ class RequestGate:
 
 
 # 构造统一的繁忙响应，让客户端知道当前请求未获准执行。
-def busy_response():
-    return JSONResponse({'detail': '系统当前请求较多，请稍后重试；上架或改价操作请先核对处理记录，避免重复提交'},
-                        status_code=503, headers={'Retry-After': '3', 'Cache-Control': 'no-store'})
+def busy_response(reason='admission', *, not_started=False):
+    detail = ('数据库当前繁忙，连接或查询等待超时，请稍后核对处理结果'
+              if reason == 'database' else '系统当前请求较多，请稍后重试；上架或改价操作请先核对处理记录，避免重复提交')
+    headers = {'Retry-After': '3', 'Cache-Control': 'no-store'}
+    if not_started:
+        headers['X-Request-Not-Started'] = '1'
+    return JSONResponse({'detail': detail, 'code': f'{reason}_busy'}, status_code=503, headers=headers)
 
 
 class AdmissionMiddleware:
@@ -170,7 +176,7 @@ class AdmissionMiddleware:
         try:
             await context.__aenter__()
         except AdmissionBusy:
-            await busy_response()(scope, receive, send)
+            await busy_response(not_started=True)(scope, receive, send)
             yield False
         else:
             try:

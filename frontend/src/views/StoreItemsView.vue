@@ -14,6 +14,9 @@ interface Store {
   marketplace: 'US' | 'CA';
 }
 interface Item extends StoreItemImage {
+  amazon_url?: string;
+  units?: number;
+  refunded?: number | null;
   name: string;
   gtin: string;
   published: string;
@@ -22,6 +25,9 @@ interface Item extends StoreItemImage {
   currency: string;
 }
 interface Page {
+  as_of?: string;
+  cached_at?: number;
+  next_page_key?: string;
   items: Item[];
   cursor: string;
   total: number | null;
@@ -45,9 +51,8 @@ interface History {
   message: string;
 }
 const { auth } = useAuth();
-const editable = computed(
-  () => !auth.enabled || ['admin', 'editor'].includes(auth.user?.role || ''),
-);
+// 所有已登录成员都可以修改店铺商品。
+const editable = computed(() => true);
 const stores = ref<Store[]>([]),
   sid = ref(''),
   search = ref(''),
@@ -60,6 +65,7 @@ const histories = ref<History[]>([]),
 const busy = ref(false),
   error = ref(''),
   notice = ref('');
+const pageKey = ref('');
 const cursor = ref('*'),
   pages = ref<string[]>([]);
 const dialog = ref<HTMLDialogElement>();
@@ -92,32 +98,78 @@ const post = (data: unknown) => ({
   body: JSON.stringify(data),
 });
 const base = () => `/api/store-items/${sid.value}`;
+const sort = ref('default');
+const metric = computed(() => sort.value.split('-')[0]!);
+const rankProgress = ref('');
+let listRequest: AbortController | undefined;
 let imageRequest: AbortController | undefined;
-onBeforeUnmount(() => imageRequest?.abort());
+const lifetime = new AbortController();
+onBeforeUnmount(() => {
+  lifetime.abort();
+  listRequest?.abort();
+  imageRequest?.abort();
+});
 async function history() {
   histories.value = await request<History[]>(base() + '/history');
 }
-async function load(reset = false) {
-  if (!sid.value || busy.value) return;
+async function load(reset = false, refresh = false) {
+  if (!sid.value || lifetime.signal.aborted) return;
+  listRequest?.abort();
+  const controller = new AbortController();
+  listRequest = controller;
+  const signal = controller.signal;
+  rankProgress.value = '';
   imageRequest?.abort();
   busy.value = true;
   error.value = '';
   selection.value = undefined;
   if (reset) {
     cursor.value = '*';
+    pageKey.value = '';
     pages.value = [];
   }
   try {
     const params = new URLSearchParams({ cursor: cursor.value, sku: search.value.trim() });
-    data.value = await request<Page>(base() + '?' + params);
+    if (sort.value === 'default') {
+      if (refresh) params.set('refresh', 'true');
+      if (pageKey.value) params.set('page_key', pageKey.value);
+      data.value = await request<Page>(base() + '?' + params, { signal });
+    } else {
+      data.value = undefined;
+      rankProgress.value = '正在读取店铺统计…';
+      const query = new URLSearchParams({ metric: metric.value, direction: sort.value.split('-')[1]!,
+        page: cursor.value === '*' ? '1' : cursor.value, sku: search.value.trim() });
+      if (refresh) query.set('refresh', 'true');
+      else if (reset) query.set('retry_failed', 'true');
+      type Ranking = (Page & { state: 'ready' }) | { state: 'loading' | 'failed'; message: string };
+      while (!signal.aborted) {
+        const result = await request<Ranking>(base() + '/ranking?' + query, { signal });
+        if (signal.aborted) return;
+        if (result.state === 'failed') throw new Error(result.message);
+        if (result.state === 'ready') {
+          data.value = result;
+          break;
+        }
+        rankProgress.value = result.message;
+        // 只有用户发起的查询可以重试旧失败，轮询应展示本轮任务的真实结果。
+        query.delete('refresh');
+        query.delete('retry_failed');
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+    }
+    if (signal.aborted || !data.value) return;
     imageRequest = new AbortController();
     void loadStoreItemImages(sid.value, data.value, imageRequest.signal);
-    await history();
+    histories.value = await request<History[]>(base() + '/history', { signal });
   } catch (e) {
+    if (signal.aborted) return;
     data.value = undefined;
     error.value = errorMessage(e);
   } finally {
-    busy.value = false;
+    if (!signal.aborted) {
+      busy.value = false;
+      rankProgress.value = '';
+    }
   }
 }
 async function changeStore() {
@@ -131,6 +183,7 @@ async function changeStore() {
 async function next() {
   if (!data.value?.cursor) return;
   pages.value.push(cursor.value);
+  pageKey.value = data.value.next_page_key || '';
   cursor.value = data.value.cursor;
   await load();
 }
@@ -214,7 +267,7 @@ async function save() {
     busy.value = false;
   }
   await history().catch(() => {});
-  if (!selection.value) await load();
+  if (!selection.value) await load(true, true);
 }
 async function check(h: History) {
   busy.value = true;
@@ -231,12 +284,14 @@ async function check(h: History) {
 }
 onMounted(async () => {
   try {
-    stores.value = await request<Store[]>('/api/store-items');
+    stores.value = await request<Store[]>('/api/store-items', { signal: lifetime.signal });
+    if (lifetime.signal.aborted) return;
     if (stores.value[0]) {
       sid.value = String(stores.value[0].id);
       await load(true);
     }
   } catch (e) {
+    if (lifetime.signal.aborted) return;
     error.value = errorMessage(e);
   }
 });
@@ -246,28 +301,46 @@ onMounted(async () => {
     <div>
       <p class="eyebrow">WALMART / LIVE CATALOG</p>
       <h1>店铺商品管理</h1>
-      <p class="subtitle">实时查询绑定店铺的沃尔玛商品，人工调整售价、分仓库存及下架状态。</p>
+      <p class="subtitle">查看绑定店铺的沃尔玛商品，人工调整售价、分仓库存及下架状态。</p>
     </div>
     <RouterLink to="/listing-stores" class="btn">店铺管理</RouterLink>
   </header>
   <form class="live-filters" @submit.prevent="load(true)">
     <label
-      >选择店铺<select v-model="sid" :disabled="busy" @change="changeStore">
+      >选择店铺<select v-model="sid" :disabled="busy && !rankProgress" @change="changeStore">
         <option value="" disabled>请选择已绑定店铺</option>
         <option v-for="s in stores" :key="s.id" :value="String(s.id)">
           {{ s.name }} · {{ s.marketplace === 'CA' ? '加拿大 CA · CAD' : '美国 US · USD' }}
         </option>
       </select></label
     >
+    <label>排序方式
+      <select v-model="sort" :disabled="busy && !rankProgress" @change="load(true)">
+        <option value="default">平台默认顺序</option>
+        <option value="sales-desc">近 30 天销量 · 从高到低</option>
+        <option value="sales-asc">近 30 天销量 · 从低到高</option>
+        <option value="returns-desc">近 30 天退货 · 从高到低</option>
+        <option value="returns-asc">近 30 天退货 · 从低到高</option>
+        <option value="refunds-desc">近 30 天已退款件数 · 从高到低</option>
+        <option value="refunds-asc">近 30 天已退款件数 · 从低到高</option>
+      </select>
+    </label>
     <label class="sku-search"
       >商品 SKU<input v-model="search" placeholder="输入完整店铺 SKU（如 MY 开头）精确查询" :disabled="busy"
     /></label>
     <button class="btn primary" :disabled="busy || !sid">
-      {{ busy ? '正在查询…' : '查询 / 刷新' }}
+      {{ busy ? '正在查询…' : '查询' }}
     </button>
+    <button type="button" class="btn" :disabled="busy || !sid" @click="load(true, true)">刷新平台数据</button>
   </form>
   <p v-if="!stores.length && !busy" class="notice">
     暂无已绑定并验证的店铺，请先到店铺管理完成绑定。
+  </p>
+  <p v-if="sort === 'default' && data?.cached_at" class="muted">更新于 {{ new Date(data.cached_at * 1000).toLocaleString('zh-CN') }}</p>
+  <p v-if="rankProgress" class="notice" role="status">{{ rankProgress }}…</p>
+  <p v-if="sort !== 'default' && data?.as_of" class="muted">
+    截至 {{ new Date(data.as_of).toLocaleString('zh-CN') }} 的近 30 天 ·
+    {{ metric === 'sales' ? '按下单时间，统计已发货及已送达件数' : '按申请时间，统计退货申请件数，剔除已取消的退货' }}
   </p>
   <p v-if="error" class="error-box" role="alert">{{ error }}</p>
   <p v-if="notice" class="notice" role="status">{{ notice }}</p>
@@ -282,6 +355,8 @@ onMounted(async () => {
           <tr>
             <th class="image-column">图片</th>
             <th>商品 / SKU</th>
+            <th v-if="sort !== 'default'">{{ metric === 'sales' ? '销量（件）' : '申请退货（件）' }}</th>
+            <th v-if="metric === 'returns' || metric === 'refunds'">已退款（件）</th>
             <th>售价</th>
             <th>平台状态</th>
             <th>操作</th>
@@ -320,7 +395,10 @@ onMounted(async () => {
               <strong>{{ item.name || '平台未返回名称' }}</strong
               ><code>{{ item.sku }}</code
               ><small v-if="item.gtin">GTIN {{ item.gtin }}</small>
+              <a v-if="item.amazon_url" :href="item.amazon_url" target="_blank" rel="noopener noreferrer">亚马逊原商品 ↗</a>
             </td>
+            <td v-if="sort !== 'default'">{{ item.units }}</td>
+            <td v-if="metric === 'returns' || metric === 'refunds'">{{ item.refunded ?? '未提供' }}</td>
             <td class="live-price">{{ item.currency }} {{ item.price ?? '未知' }}</td>
             <td>
               <span class="live-status" :class="{ retired: item.lifecycle === 'RETIRED' }">{{

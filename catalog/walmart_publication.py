@@ -1,6 +1,7 @@
 # 分开记录 feed 处理与商品发布结果。
 # 成功接收 feed 后仍需按商品查询发布状态和未发布原因。
 """Publication state is independent of feed ingestion and inventory success."""
+from datetime import datetime, timezone
 from .walmart_listing_schema import upstream_reason
 from .walmart_publishing_client import ItemLookupNotFound
 from .walmart_client import WalmartError
@@ -17,12 +18,20 @@ def publication_errors(value):
     if isinstance(value, str):
         return upstream_reason([{'description': value}]) if value.strip() else []
     if isinstance(value, dict):
+        description = value.get('description') or value.get('message') or value.get('reasonDescription') or ''
+        code = value.get('code') or value.get('reasonCode') or ''
+        found = []
+        if isinstance(description, str) and description.strip():
+            found.extend(upstream_reason([{'code': code, 'description': description}]))
         for key in ('reason', 'reasons', 'error', 'errors'):
             if key in value:
-                return publication_errors(value[key])
-        description = value.get('description') or value.get('message') or ''
-        code = value.get('code') or value.get('reasonCode') or ''
-        if description or code:
+                for child in publication_errors(value[key]):
+                    if code and not child['code']:
+                        child = upstream_reason([{'code': code, 'description': child['original']}])[0]
+                    found.append(child)
+        if found:
+            return list({(e['code'], e['original']): e for e in found}.values())
+        if code:
             return upstream_reason([{'code': code, 'description': description}])
     return []
 
@@ -64,25 +73,46 @@ def matching_item(response, sku, *, listing=False):
 def lookup_publication(remote, sku, feed_errors, previous):
     missing = None
     result = None
+    checks = []
+
+    def evidence(endpoint, item):
+        """只保存已精确匹配 SKU 的发布字段，供用户区分缺失、未解析及接口冲突。"""
+        checks.append(dict(endpoint=endpoint, checked_at=datetime.now(timezone.utc).isoformat(),
+            sku=sku, published_status=item.get('publishedStatus'),
+            reason_present='unpublishedReasons' in item,
+            reasons=item.get('unpublishedReasons')))
+
+    def finish(value):
+        return value | {'publication_checks': checks}
+
     try:
         item = matching_item(remote.item(sku), sku)
+        evidence('item', item)
         result = publication_result(item, feed_errors)
-        if result['status'] != 'unpublished' or (item.get('unpublishedReasons') and
-                publication_errors(item['unpublishedReasons'])):
-            return result
+        # 只有代码而无说明时仍补查列表；代码存在不代表拿到了具体原因。
+        if result['status'] != 'unpublished' or any(
+                error['original'].strip() for error in publication_errors(item.get('unpublishedReasons'))):
+            return finish(result)
     except ItemLookupNotFound as exc:
         missing = exc
+        checks.append(dict(endpoint='item', checked_at=datetime.now(timezone.utc).isoformat(), error=str(exc)))
 
     # Both global endpoints document unpublishedReasons; query the list only
     # when detail is absent or omits its reasons. Never use a sibling's row.
     try:
         item = matching_item(remote.items('', sku=sku), sku, listing=True)
+        evidence('items', item)
         listed = publication_result(item, feed_errors)
         if result is None or listed['published_status'] == result['published_status']:
+            if result is not None:
+                listed['errors'] = list({(e['code'], e['original']): e for e in [*result['errors'], *listed['errors']]}.values())
+                if listed['errors']:
+                    listed['message'] = '沃尔玛确认商品未发布，请查看下方平台返回原因'
             result = listed
         else:
             result['message'] += '。商品列表与详情返回的发布状态不同，请稍后再查询'
     except WalmartError as exc:
+        checks.append(dict(endpoint='items', checked_at=datetime.now(timezone.utc).isoformat(), error=str(exc)))
         if result is None:
             raise WalmartError(f'{missing}；按 SKU 查询商品列表也未核实：{exc}') from None
         result['message'] = '沃尔玛确认商品未发布。补查商品列表时未能核实下架原因：' + str(exc)
@@ -90,7 +120,7 @@ def lookup_publication(remote, sku, feed_errors, previous):
             and previous.get('published_status') == result['published_status']):
         result['errors'] = previous['errors']
         result['message'] = '沃尔玛确认商品仍未发布。以下为本次提交此前返回的原因，本次查询未取得新原因'
-    return result
+    return finish(result)
 
 
 def normalize_saved_result(result):

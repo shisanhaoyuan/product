@@ -28,13 +28,32 @@ def outcome(catalog,aid,status,**extra):
         db.execute('UPDATE walmart_listing_attempts SET results_json=? WHERE id=?',(encoded(results),aid))
 
 
-# 提交进入审核队列，失败后回到可重试状态。
-def test_submission_moves_to_review_failure_returns_retry_moves_back(publishing):
+def test_every_status_counter_reconciles_with_submitted_sku_total(publishing):
+    """状态计数覆盖每个 SKU；状态筛选和分页不能改变顶部统计范围。"""
+    from catalog.walmart_review import LABELS
+    c, catalog, _, _, _, _, _ = publishing
+    attempt = send(publishing, ready(publishing))
+    for state in LABELS:
+        outcome(catalog, attempt['id'], state)
+        all_rows = queue(c, page_size=1)
+        assert set(all_rows['counts']) == set(LABELS)
+        assert all_rows['total'] == sum(all_rows['counts'].values()) == 2
+        assert all_rows['counts'][state] == 2
+        assert len(all_rows['items']) == 1
+        filtered = queue(c, status=state, page_size=1)
+        assert filtered['counts'] == all_rows['counts']
+        assert filtered['total'] == filtered['counts'][state]
+
+
+# 提交、失败重试与发布后均保留批次，并更新各 SKU 的平台状态计数。
+def test_submission_remains_visible_through_review_retry_and_publication(publishing):
     c,catalog,_,_,b,base,remote=publishing
     assert queue(c)['total']==0
     assert c.get('/api/prelisting/batches').json()['total']==1
     doc=ready(publishing);a=send(publishing,doc)
-    assert c.get('/api/prelisting/batches').json()['total']==0
+    assert c.get('/api/prelisting/batches').json()['total']==1
+    processing=c.get('/api/prelisting/batches?status=processing').json()
+    assert processing['total']==1 and processing['items'][0]['processing_count']==2
     rows=queue(c)
     assert rows['total']==2 and rows['counts']['processing']==2
     assert all(r['feed_id']==a['feed_id'] and r['batch_id']==b['id'] for r in rows['items'])
@@ -43,14 +62,17 @@ def test_submission_moves_to_review_failure_returns_retry_moves_back(publishing)
     assert batches['total']==1 and batches['items'][0]['review_failed_count']==2
     doc=ready(publishing);retry=send(publishing,doc)
     assert retry['id']!=a['id']
-    assert c.get('/api/prelisting/batches').json()['total']==0
+    assert c.get('/api/prelisting/batches').json()['total']==1
     assert queue(c,status='failed')['total']==0
     assert queue(c)['total']==2 and queue(c,history=True)['total']==4
     assert all(r['attempt_id']==retry['id'] for r in queue(c)['items'])
     assert queue(c,history=True,status='failed')['total']==2
     outcome(catalog,retry['id'],'published',stock_verified=True)
     assert queue(c,status='published')['total']==2
-    assert c.get('/api/prelisting/batches').json()['total']==0
+    assert c.get('/api/prelisting/batches').json()['total']==1
+    published=c.get('/api/prelisting/batches?status=published').json()
+    assert published['total']==1 and published['items'][0]['published_count']==2
+    assert c.get('/api/prelisting/batches?status=processing').json()['total']==0
 
 
 # 部分提交保留未选任务，未知结果不得标成失败。
@@ -63,6 +85,30 @@ def test_partial_submission_keeps_unsubmitted_work_and_unknown_is_not_failure(pu
     outcome(catalog,a['id'],'unknown')
     assert c.get('/api/prelisting/batches?status=review_failed').json()['total']==0
     assert queue(c,status='unknown')['total']==1
+
+
+def test_batch_status_filters_keep_mixed_rows_and_completed_history(publishing):
+    """混合批次按最新 SKU 回执计数，筛选、搜索及分页不隐藏已提交记录。"""
+    c,catalog,_,_,batch,base,_=publishing
+    doc=ready(publishing)
+    attempt=send(publishing,doc,skus=[doc['rows'][0]['platform_sku']])
+    for state,field,filter_value in [
+        ('queued','processing_count','processing'),
+        ('unknown','unknown_count','unknown'),
+        ('ingested','awaiting_publication_count','awaiting_publication'),
+        ('stock_pending','awaiting_publication_count','awaiting_publication'),
+        ('published','published_count',''),
+    ]:
+        outcome(catalog,attempt['id'],state)
+        response=c.get('/api/prelisting/batches',params={'status':filter_value,'q':batch['id'],'page_size':1})
+        assert response.status_code==200,response.text
+        result=response.json()
+        assert result['total']==1 and result['items'][0][field]==1
+        assert result['items'][0]['unsubmitted_count']==1
+        assert c.get('/api/prelisting/batches?status=unsubmitted').json()['total']==1
+        assert c.get('/api/prelisting/batches?status=published').json()['total']==0
+        beyond=c.get('/api/prelisting/batches',params={'q':batch['id'],'page_size':1,'page':2}).json()
+        assert beyond['total']==1 and not beyond['items']
 
 
 # 审核图按真实提交 SKU 匹配并保留历史。
@@ -336,3 +382,205 @@ def test_retry_keeps_actionable_field_error(publishing):
     result = checked['validation']['rows'][sku]
     assert not result['valid'] and any(issue['path'] == 'visible.productName' for issue in result['errors'])
     assert len(remote.posts) == 1
+
+
+def test_spu_count_groups_variants_across_status_pages_and_retries(publishing):
+    """状态和分页不拆分主商品，搜索结果及历史重试使用相同分组。"""
+    c, catalog, _, _, _, _, _ = publishing
+    assert queue(c)['spu_count'] == 0
+    first = send(publishing, ready(publishing))
+    outcome(catalog, first['id'], 'failed')
+    second = send(publishing, ready(publishing))
+    with catalog.connect() as db:
+        for attempt in (first, second):
+            rows = json.loads(db.execute('SELECT rows_json FROM walmart_listing_attempts WHERE id=?',
+                                         (attempt['id'],)).fetchone()[0])
+            rows[1]['listing_id'] = rows[0]['listing_id']
+            db.execute('UPDATE walmart_listing_attempts SET rows_json=? WHERE id=?',
+                       (encoded(rows), attempt['id']))
+    for params in ({'page_size': 1, 'page': 2}, {'q': rows[1]['platform_sku']}, {'history': True}):
+        assert queue(c, **params)['spu_count'] == 1
+    assert queue(c, history=True)['total'] == 4
+    assert queue(c, q='does_not_exist')['spu_count'] == 0
+
+
+def test_submitter_filter_scopes_counts_spu_search_and_pagination(publishing):
+    """不同提交人的 SKU、SPU 和分页总数使用同一个筛选范围。"""
+    c,catalog,_,_,_,_,_=publishing
+    doc=ready(publishing)
+    first=send(publishing,doc,skus=[doc['rows'][0]['platform_sku']])
+    second=send(publishing,ready(publishing),skus=[doc['rows'][1]['platform_sku']])
+    with catalog.connect() as db:
+        for attempt,actor in [(first,101),(second,202)]:
+            db.execute('UPDATE walmart_submit_queue SET actor_id=? WHERE attempt_id=?',(actor,attempt['id']))
+    outcome(catalog,first['id'],'failed')
+    outcome(catalog,second['id'],'published')
+    mine=queue(c,submitter_id=101,page_size=1)
+    assert mine['total']==1 and mine['spu_count']==1
+    assert mine['counts']['failed']==1 and mine['counts']['published']==0
+    assert mine['items'][0]['attempt_id']==first['id']
+    assert queue(c,submitter_id=202)['items'][0]['attempt_id']==second['id']
+    assert queue(c,submitter_id=101,page_size=1,page=2)['items']==[]
+    assert queue(c,submitter_id=101,status='published')['total']==0
+    assert queue(c,submitter_id=101,q=second['skus'][0])['total']==0
+    assert queue(c,submitter_id=999)['total']==0
+    assert queue(c,submitter_id=0)['total']==2
+    assert c.get('/api/walmart-review?submitter_id=-1').status_code==422
+
+
+def test_submitter_filter_recovers_legacy_actor_without_using_poll_actor(publishing):
+    """历史提交从提交审计恢复归属，后续查询人的身份不能抢占该记录。"""
+    c,catalog,_,_,_,_,_=publishing
+    attempt=send(publishing,ready(publishing))
+    with catalog.connect() as db:
+        db.execute('DELETE FROM walmart_submit_queue WHERE attempt_id=?',(attempt['id'],))
+        db.execute('UPDATE walmart_listing_events SET actor_id=? WHERE details_json LIKE ?',
+                   (101,'%'+attempt['id']+'%'))
+        db.execute('UPDATE listing_result_tasks SET actor_id=? WHERE attempt_id=?',(202,attempt['id']))
+    assert queue(c,submitter_id=101)['total']==2
+    assert queue(c,submitter_id=202)['total']==0
+    with catalog.connect() as db:
+        db.execute('UPDATE walmart_listing_events SET actor_id=NULL WHERE details_json LIKE ?',
+                   ('%'+attempt['id']+'%',))
+    assert queue(c,submitter_id=101)['total']==0
+    assert queue(c)['total']==2
+
+
+def test_submitter_filter_keeps_global_latest_when_other_member_retries(publishing):
+    """先判断最新回执再筛提交人，避免旧失败被误显示为可重试。"""
+    c,catalog,_,_,_,_,_=publishing
+    first=send(publishing,ready(publishing))
+    outcome(catalog,first['id'],'failed')
+    retry=send(publishing,ready(publishing))
+    with catalog.connect() as db:
+        for attempt,actor in [(first,101),(retry,202)]:
+            db.execute('UPDATE walmart_submit_queue SET actor_id=? WHERE attempt_id=?',(actor,attempt['id']))
+    assert queue(c,submitter_id=101)['total']==0
+    historical=queue(c,submitter_id=101,history=True)
+    assert historical['total']==2
+    assert all(not row['is_latest'] and not row['can_retry'] for row in historical['items'])
+    assert queue(c,submitter_id=202)['total']==2
+
+
+@pytest.mark.parametrize('feed_size', [1, 5])
+def test_bulk_retry_accepts_per_sku_attempts_and_queues_small_feeds(publishing, monkeypatch, feed_size):
+    """审核页多 SKU 重试应按映射核对原记录，再按小批设置入队且保持幂等。"""
+    client,catalog,_,_,_,base,remote=publishing
+    original=send(publishing,ready(publishing))
+    outcome(catalog,original['id'],'failed')
+    checked=ready(publishing)
+    monkeypatch.setenv('CATALOG_WALMART_FEED_SIZE', str(feed_size))
+    payload=submission(checked,retry_attempts={sku:original['id'] for sku in original['skus']})
+    response=client.post(base+'/submit',json=payload)
+    assert response.status_code==200,response.text
+    retry=response.json()
+    parts=retry['parts']
+    assert [len(part['skus']) for part in parts]==([1,1] if feed_size==1 else [2])
+    assert {sku for part in parts for sku in part['skus']}==set(original['skus'])
+    assert all(part['state'] in ('processing','queued') for part in parts)
+    calls=len(remote.posts)
+    repeated=client.post(base+'/submit',json=payload)
+    assert repeated.status_code==200 and repeated.json()['id']==retry['id']
+    assert len(remote.posts)==calls
+    # 使用新请求键重放旧审核记录应被拒绝，不能绕过“最新失败尝试”检查。
+    stale=client.post(base+'/submit',json=payload|{'request_key':str(__import__('uuid').uuid4())})
+    assert stale.status_code==409
+    assert len(remote.posts)==calls
+
+
+def test_bulk_retry_requires_complete_mapping_and_supports_different_attempts(publishing):
+    """同批商品可以来自不同原始尝试，但每个 SKU 都必须精确匹配最新失败记录。"""
+    client,catalog,_,_,_,base,remote=publishing
+    original=send(publishing,ready(publishing))
+    first,second=original['skus']
+    outcome(catalog,original['id'],'failed')
+    single=send(publishing,ready(publishing),skus=[first],retry_attempt_id=original['id'])
+    outcome(catalog,single['id'],'failed')
+    checked=ready(publishing)
+    attempts={first:single['id'],second:original['id']}
+    payload=submission(checked,retry_attempts=attempts)
+    calls=len(remote.posts)
+    for changes,expected in [
+        ({'retry_attempts':{first:single['id']}},422),
+        ({'retry_attempts':attempts|{'foreign-sku':original['id']}},422),
+        ({'retry_attempt_id':original['id']},422),
+        ({'retry_attempts':{first:original['id'],second:original['id']}},409),
+    ]:
+        response=client.post(base+'/submit',json=payload|changes)
+        assert response.status_code==expected,response.text
+        assert len(remote.posts)==calls
+    response=client.post(base+'/submit',json=payload)
+    assert response.status_code==200,response.text
+    assert set(response.json()['skus'])=={first,second}
+
+
+def test_retry_validation_survives_nonsemantic_poll_updates(publishing):
+    """轮询只更新展示文字和库存回执时，不应让刚完成的单件重试校验失效。"""
+    client,catalog,_,_,_,base,remote=publishing
+    original=send(publishing,ready(publishing))
+    sku=original['skus'][0]
+    issue=dict(code='EXT_SYSTEM_ERROR_67495100555860',message='沃尔玛临时异常',
+               original='Unexpected error. Please resubmit this item.')
+    outcome(catalog,original['id'],'failed',ingestion_status='DATA_ERROR',errors=[issue])
+    checked=client.post(base+'/validate',json={'revision':client.get(base).json()['revision'],'skus':[sku]}).json()
+    assert checked['validation']['rows'][sku]['valid']
+    # 后台轮询可能刷新消息或库存核验标记，但最新尝试和可重试原因均未改变。
+    outcome(catalog,original['id'],'failed',ingestion_status='DATA_ERROR',errors=[issue],
+            message='结果已再次核对',stock_verified=True,stock_message='库存已核验',
+            publication_checks=[{'endpoint':'item','checked_at':'2026-12-09T04:00:00Z','reasons':[]}])
+    payload=submission(checked,skus=[sku],retry_attempt_id=original['id'])
+    response=client.post(base+'/submit',json=payload)
+    assert response.status_code==200,response.text
+    assert len(remote.posts)==2
+
+
+def test_retry_validation_expires_when_latest_feedback_reason_changes(publishing):
+    """原审核原因或状态改变仍必须重新校验，不能沿用旧的通过结论。"""
+    client,catalog,_,_,_,base,remote=publishing
+    original=send(publishing,ready(publishing))
+    sku=original['skus'][0]
+    first=dict(code='EXT_SYSTEM_ERROR_67495100555860',message='临时异常',
+               original='Unexpected error. Please resubmit this item.')
+    outcome(catalog,original['id'],'failed',ingestion_status='DATA_ERROR',errors=[first])
+    checked=client.post(base+'/validate',json={'revision':client.get(base).json()['revision'],'skus':[sku]}).json()
+    changed=dict(code='REQUIRED',message='商品名无效',original='Invalid productName')
+    outcome(catalog,original['id'],'failed',ingestion_status='DATA_ERROR',errors=[changed])
+    payload=submission(checked,skus=[sku],retry_attempt_id=original['id'])
+    response=client.post(base+'/submit',json=payload)
+    assert response.status_code==409 and '重新校验' in response.json()['detail']
+    assert len(remote.posts)==1
+
+
+def test_replaced_validation_reports_safe_conflict_and_latest_proof_can_submit(publishing):
+    """另一轮校验替换凭据时明确返回未提交，使用新凭据仍只创建一次重试。"""
+    c, catalog, _, _, _, base, remote = publishing
+    original = send(publishing, ready(publishing))
+    outcome(catalog, original['id'], 'failed', ingestion_status='SYSTEM_ERROR')
+    sku = original['skus'][0]
+    data = {'revision': c.get(base).json()['revision'], 'skus': [sku]}
+    old = c.post(base + '/validate', json=data).json()
+    fresh = c.post(base + '/validate', json={'revision': old['revision'], 'skus': [sku]}).json()
+    response = c.post(base + '/submit', json=submission(old, skus=[sku], retry_attempt_id=original['id']))
+    assert response.status_code == 409
+    assert response.json()['detail'] == '校验凭据已被另一轮校验替换，未提交，请重新校验'
+    assert len(remote.posts) == 1
+    response = c.post(base + '/submit', json=submission(fresh, skus=[sku], retry_attempt_id=original['id']))
+    assert response.status_code == 200
+    assert len(remote.posts) == 2
+
+
+def test_feedback_conflict_can_revalidate_but_changed_reason_remains_checked(publishing):
+    """平台新增错误先使旧凭据过期，重新校验不能绕过新增必填项错误。"""
+    c, catalog, _, _, _, base, remote = publishing
+    original = send(publishing, ready(publishing))
+    outcome(catalog, original['id'], 'failed', ingestion_status='SYSTEM_ERROR')
+    sku = original['skus'][0]
+    checked = c.post(base + '/validate', json={'revision': c.get(base).json()['revision'], 'skus': [sku]}).json()
+    outcome(catalog, original['id'], 'failed', ingestion_status='DATA_ERROR',
+            errors=[{'code':'REQUIRED','message':'缺少属性','original':'Missing required manufacturerPartNumber'}])
+    response = c.post(base + '/submit', json=submission(checked, skus=[sku], retry_attempt_id=original['id']))
+    assert response.status_code == 409
+    assert response.json()['detail'] == '审核反馈已更新，未提交，请重新校验'
+    assert len(remote.posts) == 1
+    fresh = c.post(base + '/validate', json={'revision': checked['revision'], 'skus': [sku]}).json()
+    assert not fresh['validation']['rows'][sku]['valid']

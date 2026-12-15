@@ -34,6 +34,7 @@ export interface ListingRow {
   target_stock?: number | null;
   variant_manual?: boolean;
   variant_reviewed_fields?: string[];
+  variant_values?: Record<string, unknown>;
   identification: {
     mode: 'identifier' | 'exemption';
     type: 'GTIN' | 'UPC' | 'EAN' | 'ISBN';
@@ -91,6 +92,10 @@ export interface ListingResult {
   stock_message?: string;
   stock_verified?: boolean;
   published_status?: string;
+  publication_checks?: {
+    endpoint: 'item' | 'items'; checked_at: string; sku?: string;
+    published_status?: string | null; reason_present?: boolean; reasons?: unknown; error?: string;
+  }[];
   errors: { code: string; message: string; original: string }[];
   attempt_id?: string;
 }
@@ -106,6 +111,7 @@ export interface Attempt {
   updated_at: string;
   skus: string[];
   results: Record<string, ListingResult>;
+  parts?: Pick<Attempt, 'id' | 'state' | 'message' | 'feed_id' | 'skus'>[];
   polling?: { state: string; next_at: number; tries: number; last_error: string } | null;
 }
 /** 描述变体维度如何映射到已选类目的正式字段。 */
@@ -142,6 +148,7 @@ export interface ListingVariantGroup {
 }
 /** 单个批次的完整草稿与版本，汇集来源、逐行校验及提交历史。 */
 export interface ListingDocument {
+  stock_binding?: { partner: string; revision: number } | null;
   marketplace?: 'US' | 'CA';
   currency?: 'USD' | 'CAD';
   canada_specs_ready?: boolean;
@@ -283,11 +290,11 @@ export const publishingApi = {
       body('POST', { revision, platform_sku, ...(original_price ? { original_price } : {}) }),
     ),
   /** 读取本批最近的生成任务及 AI 配置状态。GET 请求。 */
-  generation: (bid: string) =>
+  generation: (bid: string, signal?: AbortSignal) =>
     request<{
       job: GenerationJob | null;
       ai: { configured: boolean; model: string; host: string };
-    }>(path(bid) + '/generation'),
+    }>(path(bid) + '/generation', { signal }),
   /** 启动本批资料生成并取得任务记录。POST 请求，返回 GenerationJob。 */
   generate: (bid: string) => request<GenerationJob>(path(bid) + '/generation', body('POST')),
   /** 领取、续期或释放本页的补采执行权；首次领取返回已保存的回执。 */
@@ -307,7 +314,7 @@ export const publishingApi = {
       { method: 'POST', headers: { 'X-Generation-Session': token } },
     ),
   /** 取得当前批次已有草稿，无可用文档时依接口契约处理。GET 请求，返回 ListingDocument | null。 */
-  read: (bid: string) => request<ListingDocument | null>(path(bid)),
+  read: (bid: string, signal?: AbortSignal) => request<ListingDocument | null>(path(bid), { signal }),
   /** 依据预上架计划准备刊登草稿。POST 请求，返回 ListingDocument。 */
   prepare: (bid: string) => request<ListingDocument>(path(bid) + '/prepare', body('POST')),
   /** 上传目标店铺使用的加拿大官方规格文件。POST 请求，返回 ListingDocument。 */
@@ -331,26 +338,35 @@ export const publishingApi = {
   spec: (bid: string, row: ListingRow) =>
     request<ListingSpec>(path(bid) + '/spec', body('POST', row)),
   /** 按草稿版本校验当前选择的 SKU，返回更新后的文档和逐行结论。POST 请求，返回 ListingDocument。 */
-  validate: (bid: string, revision: number, skus?: string[]) =>
-    request<ListingDocument>(path(bid) + '/validate', body('POST', { revision, ...(skus ? { skus } : {}) })),
+  validate: (bid: string, revision: number, skus?: string[], takeOverWaitingRepair = false, retryUnchanged = false) =>
+    request<ListingDocument>(path(bid) + '/validate', body('POST', { revision, ...(skus ? { skus } : {}),
+      ...(takeOverWaitingRepair ? { take_over_waiting_repair: true } : {}),
+      ...(retryUnchanged ? { retry_unchanged: true } : {}) })),
   /** 按本次正式校验定位缺失库存，服务端按版本更新可编辑行。 */
   fillMissingStock: (bid: string, revision: number, validationId: string, quantity: number) =>
     request<{ updated: number; revision: number }>(path(bid) + '/fill-missing-stock',
       body('POST', { revision, validation_id: validationId, quantity })),
   /** 提交本次选择及请求标识，返回可追踪的平台提交尝试。POST 请求，返回 Attempt。 */
-  submit: (bid: string, doc: ListingDocument, skus: string[], key: string, retryAttemptId?: string) =>
+  submit: (bid: string, doc: ListingDocument, skus: string[], key: string, retryAttemptId?: string | Record<string, string>) =>
     request<Attempt>(
       path(bid) + '/submit',
       body('POST', {
         revision: doc.revision,
         validation_id: doc.validation.id,
         request_key: key,
-        ...(retryAttemptId ? { retry_attempt_id: retryAttemptId } : {}),
+        ...(typeof retryAttemptId === 'string' ? { retry_attempt_id: retryAttemptId }
+          : retryAttemptId ? { retry_attempts: retryAttemptId } : {}),
         skus,
         confirm_store_id: doc.store.id,
         confirm_partner_id: doc.validation.partner_id,
       }),
     ),
+  /** 按本批当前保存的目标数量核对平台实际商品并回读库存。 */
+  syncStock: (bid: string, doc: ListingDocument, sku: string) =>
+    request<{ status: 'verified' | 'unchanged' | 'pending' | 'skipped'; message: string }>(
+      `/api/store-items/${doc.store.id}/batch-stock/${encodeURIComponent(bid)}`,
+      body('POST', { sku, revision: doc.revision, partner: doc.stock_binding?.partner,
+        binding_revision: doc.stock_binding?.revision, request_id: crypto.randomUUID() })),
   /** 刷新单个提交尝试对应的 feed 与商品结果。POST 请求，返回 Attempt。 */
   refresh: (bid: string, aid: string) =>
     request<Attempt>(`${path(bid)}/attempts/${encodeURIComponent(aid)}/refresh`, body('POST')),

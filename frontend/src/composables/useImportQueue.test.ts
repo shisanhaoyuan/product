@@ -50,7 +50,7 @@ describe('batch import queue', () => {
     const queue = useImportQueue();
     const send = vi.spyOn(catalogApi, 'importJson').mockResolvedValue(result);
     await queue.addFiles([input('a.json'), input('b.json')]);
-    const raw = queue.entries.value[0]!.raw;
+    const raw = await queue.entries.value[0]!.file!.text();
     await queue.ingest('token');
     expect(send.mock.calls[0]![0]).toBe(raw);
     expect(send.mock.calls[0]![2]!.kind).toBe('files');
@@ -73,7 +73,7 @@ describe('batch import queue', () => {
     const queue = useImportQueue();
     await queue.addFiles([input('same.json', 'sku-a'), input('same.json', 'sku-b')]);
     expect(queue.pending.value).toHaveLength(2);
-    expect(JSON.parse(queue.pending.value[1]!.raw!).listings).toEqual([
+    expect(JSON.parse(await queue.pending.value[1]!.file!.text()).listings).toEqual([
       { sku: 'sku-b', price: '70.99', stock: '0' },
     ]);
   });
@@ -107,6 +107,8 @@ describe('batch import queue', () => {
     expect(send).toHaveBeenCalledTimes(3);
     expect(queue.finished.value).toHaveLength(2);
     expect(queue.failed.value[0]?.message).toBe('SKU conflict');
+    expect(queue.failed.value[0]?.file).toBeInstanceOf(File);
+    expect(queue.finished.value.every(entry => !entry.file)).toBe(true);
     await queue.ingest('token');
     expect(send).toHaveBeenCalledTimes(3);
     await queue.ingest('token', true);
@@ -142,7 +144,7 @@ describe('batch import queue', () => {
     await queue.addFiles([input('b.json')]);
     await queue.ingest('token');
     expect(queue.entries.value).toHaveLength(1);
-    expect(send).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
     finish(result);
     await pending;
     expect(queue.finished.value).toHaveLength(1);

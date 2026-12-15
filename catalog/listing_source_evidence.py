@@ -27,14 +27,31 @@ def amazon_details(html,asin):
     if identity.asins!={asin}:
         raise ListingAIError('补采页面 ASIN 与当前子商品不一致')
     root=Document(html).root
-    title=root.ids('productTitle')
+    # 新版详情表已在 DOM 中，折叠不代表无资料。只解除明确规格区域的隐藏标记，报价仍使用原始可见性规则。
+    def expose_details(node, inside=False):
+        inside = inside or node.attrs.get('id') in {'productDetails_expanderSectionTables', 'productFactsDesktopExpander'}
+        if inside:
+            for key in ('hidden', 'style', 'aria-hidden'):
+                node.attrs.pop(key, None)
+            node.attrs['class'] = ' '.join(c for c in node.attrs.get('class', '').split() if c != 'aok-hidden')
+        for part in node.parts:
+            if hasattr(part, 'attrs'):
+                expose_details(part, inside)
+    expose_details(root)
+    # Exclude Amazon's hidden input, which reuses the productTitle ID.
+    title=[node for node in root.ids('productTitle') if node.tag!='input' and node.text()]
+    subtitles=root.ids('jiwu-subtitle','productSubtitle','subtitle_feature_div')
+    # The live Amazon layout uses this class inside the title section.
+    subtitles.extend(node for section in root.ids('titleSection') for node in section.nodes()
+                     if 'dp-title-differentiators' in node.attrs.get('class','').split())
     features=[n.text() for section in root.ids('feature-bullets','featurebullets_feature_div') for n in section.nodes()
               if n.tag=='li' and n.text()]
     description=root.ids('productDescription')
     attrs={}
     for section in root.ids('productOverview_feature_div','productDetails_techSpec_section_1','productDetails_detailBullets_sections1',
                             'productDetails_techSpec_section_2','productDetails_db_sections',
-                            'technicalSpecifications_section_1','technicalSpecifications_section_2'):
+                            'technicalSpecifications_section_1','technicalSpecifications_section_2',
+                            'productDetails_expanderSectionTables','productFactsDesktopExpander'):
         for tr in (n for n in section.nodes() if n.tag=='tr'):
             labels=[n.text() for n in tr.nodes() if n.tag=='th']
             values=[n.text() for n in tr.nodes() if n.tag=='td']
@@ -53,9 +70,20 @@ def amazon_details(html,asin):
             if isinstance(selected,dict):
                 for key,value in selected.items():
                     if isinstance(value,str) and len(key)<=160 and len(value)<=500:
-                        attrs[key]=value
+                        # 选中的变体属性高于详情表的默认值，统一别名后避免 Color 与 color_name 冲突。
+                        attrs=live_attributes(attrs, {key:value})
         except ValueError:pass
+    subtitle_text = ''
+    for subtitle in subtitles:
+        try:
+            value=json.loads(subtitle.text()) if subtitle.attrs.get('id')=='jiwu-subtitle' else subtitle.text()
+        except ValueError:
+            value=subtitle.text()
+        if isinstance(value,str) and value.strip():
+            subtitle_text=value.strip()
+            break
     return {'content.copy':dict(title=title[0].text() if len(title)==1 else '',
+            subtitle=subtitle_text,
             features=list(dict.fromkeys(features)),description=description[0].text() if len(description)==1 else ''),
             'content.attributes':attrs}
 
@@ -69,7 +97,7 @@ def supplement_facts(catalog,source,item,variant,ai,amazon_details_data=None, *,
         from .listing_shared_collection import has_listing_content
         if has_listing_content(variant.get('content') or {}):
             return facts, dict(state='catalog', message='使用商品库已保存的供应商详情')
-    from .images import HumanVerificationRequired,fetch_amazon_page
+    from .images import HumanVerificationRequired,fetch_amazon_page_with_verification
     try:
         if source['source'] in ('GigaB2B', 'GigaB2B_CA'):
             from .giga import GigaSettings,GigaCanadaSettings,GigaClient,indexed
@@ -101,7 +129,8 @@ def supplement_facts(catalog,source,item,variant,ai,amazon_details_data=None, *,
             from .amazon_markets import source_market
             market=source_market(source['source'])
             collected=amazon_details_data if amazon_details_data is not None else amazon_details(
-                fetch_amazon_page(asin) if market=='US' else fetch_amazon_page(asin,market),asin)
+                fetch_amazon_page_with_verification(asin,market),asin)
+            collected = {key: value for key, value in collected.items() if key != 'capture_checks'}
         else:
             return facts,dict(state='unavailable',message='该来源暂未配置定向补采适配器')
         conflicts=[]
@@ -151,3 +180,18 @@ def supplement_facts(catalog,source,item,variant,ai,amazon_details_data=None, *,
             listing_id=item['listing_id'],source_sku=variant['sku'],asin=variant.get('asin',''))
     except Exception:
         return facts,dict(state='failed',message='该 SKU 来源补采失败，保留已核验来源及现有售价库存')
+
+
+def blocking_source_conflict(source, collection):
+    """Classify source differences that must stop generation rather than only be reported."""
+    if collection.get('state') != 'conflict':
+        return False
+    if str(source.get('source', '')).casefold() not in ('amazon', 'amazon_ca'):
+        return True
+    conflicts = collection.get('conflicts') or []
+    # Catalog facts remain the generation input here. A prior capture's changed
+    # product attributes are shown as a warning; they cannot deadlock filling.
+    return not conflicts or any(
+        not isinstance(path, str) or not path.startswith('.content.attributes.')
+        for path in conflicts
+    )

@@ -2397,8 +2397,12 @@ input[type='checkbox'] {
   accent-color: #5279aa;
 }
 .prelisting-dialog {
+  display: flex;
+  flex-direction: column;
   width: min(760px, calc(100vw - 40px));
   max-height: 88vh;
+  max-height: min(88vh, calc(100dvh - 32px));
+  overflow: hidden;
   padding: 0;
   border: 1px solid var(--line);
   border-radius: 16px;
@@ -2477,12 +2481,18 @@ input[type='checkbox'] {
   padding: 0 16px 16px;
 }
 .plan-footer {
+  position: sticky;
+  bottom: -24px;
+  z-index: 3;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding-top: 20px;
+  margin: 16px -28px -24px;
+  padding: 16px 28px 20px;
+  border-top: 1px solid #edf1f5;
+  background: #fff;
 }
 @media (max-width: 800px) {
   .plan-summary {
@@ -2512,6 +2522,7 @@ input[type='checkbox'] {
   align-items: flex-start;
   justify-content: space-between;
   gap: 20px;
+  flex: 0 0 auto;
   padding: 26px 28px 22px;
   border-bottom: 1px solid #e7edf3;
 }
@@ -2560,6 +2571,11 @@ input[type='checkbox'] {
   opacity: 0.45;
 }
 .composer-body {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   padding: 26px 28px 24px;
 }
 .composer-form {
@@ -2624,6 +2640,9 @@ input[type='checkbox'] {
   font-size: 13px;
 }
 .composer-actions {
+  position: sticky;
+  bottom: -24px;
+  z-index: 2;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -2631,6 +2650,11 @@ input[type='checkbox'] {
   margin-top: 26px;
   padding-top: 20px;
   border-top: 1px solid #edf1f5;
+  padding-bottom: 12px;
+  background: #fff;
+}
+.prelisting-dialog.has-preview .composer-actions {
+  position: static;
 }
 .composer-hint {
   margin: 0;

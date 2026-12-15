@@ -19,6 +19,7 @@ def safe_url(value: str) -> str:
 
 class Copy(BaseModel):
     title: str = ""
+    subtitle: str = ""
     description: str = ""
     features: list[str] = Field(default_factory=list)
 
@@ -137,6 +138,6 @@ class ImportBundle(BaseModel):
     schema_version: Literal[1] = 1
     namespace: str = Field(pattern=r"^[a-zA-Z0-9_.-]{1,80}$")
     label: str = Field(min_length=1, max_length=200)
-    listings: list[Listing] = Field(max_length=5000)
+    listings: list[Listing]
     # Transport metadata only: never changes source evidence or bundle digests.
     import_context: ImportContext | None = Field(default=None, exclude=True)

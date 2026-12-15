@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from catalog.listing_titles import branded_title, source_brands, normalize_copy_brand, brand_errors
+from catalog.listing_titles import branded_title, source_title, source_brands, normalize_copy_brand, brand_errors
 from catalog.prelisting import encoded
 from catalog.walmart_publishing import source_issues
 from catalog.listing_generation import prepare_copy
@@ -29,6 +29,17 @@ from test_walmart_publishing import publishing, ready, send, submission
 def test_brand_prefix_whole_words_preserves_dimensions_and_is_idempotent(title,brand,old,expected):
     assert branded_title(title,brand,old)==expected
     assert branded_title(expected,brand,old)==expected
+
+
+# 亚马逊主标题与副标题合并为刊登标题，保持目标品牌前缀并符合 199 字符上限。
+def test_source_subtitle_is_included_in_listing_title():
+    title=source_title({'title':'ADORNEVE Black Nightstand with Charging Station & Drawers',
+                        'subtitle':'Night Stand for Bedroom,End Table with Hutch & 3 Storage Drawers'},
+                       'Growlume',['ADORNEVE'])
+    assert title.startswith('Growlume Black Nightstand')
+    assert 'Night Stand for Bedroom' in title
+    assert len(title)<=199
+    assert source_title({'title':'Oak Bedside Table','subtitle':'Oak Bedside Table'},'Growlume') == 'Growlume Oak Bedside Table'
 
 
 def test_manual_title_brand_exception_preserves_other_copy():
@@ -107,6 +118,32 @@ def test_edit_save_is_idempotent_and_does_not_reprice(publishing):
     assert saved['rows'][0]['orderable']['msrp']==123.45
     again=c.patch(base,json={k:saved[k] for k in ('revision','version','rows')}).json()
     assert again['revision']==saved['revision'] and again['rows']==saved['rows']
+
+
+def test_long_titles_are_capped_on_save_legacy_validation_and_submission(publishing):
+    """人工保存、旧草稿校验以及最终发送的标题均遵守字符上限。"""
+    c,catalog,_,_,b,base,remote=publishing
+    doc=ready(publishing)
+    long_title='Chair with comfortable cushions and solid wood frame ' * 8
+    doc['rows'][0]['visible']['productName']=long_title
+    response=c.patch(base,json={k:doc[k] for k in ('revision','version','rows')})
+    assert response.status_code==200,response.text
+    saved=response.json()
+    assert len(saved['rows'][0]['visible']['productName'])<=200
+    with catalog.connect() as db:
+        rows=copy.deepcopy(saved['rows'])
+        rows[1]['visible']['productName']=long_title
+        db.execute('UPDATE walmart_listing_documents SET rows_json=? WHERE batch_id=?',(encoded(rows),b['id']))
+    response=c.post(base+'/validate',json={'revision':saved['revision']})
+    assert response.status_code==200,response.text
+    checked=response.json()
+    assert checked['validation']['valid_count']==2,checked['validation']
+    assert all(len(r['visible']['productName'])<=200 for r in checked['rows'])
+    send(publishing,checked)
+    for item in remote.feeds['feed-1']['MPItem']:
+        for visible in item['Visible'].values():
+            assert visible['productName'].startswith('NewBrand ')
+            assert len(visible['productName'])<=200
 
 
 @pytest.mark.parametrize('source', [

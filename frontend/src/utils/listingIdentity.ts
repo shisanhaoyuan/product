@@ -7,16 +7,19 @@ const normalizedAsin = (value: string) => (value || '').trim().toUpperCase();
 // A source SKU label is never needed to join the two editor surfaces.
 export function listingAsins(rows: ListingRow[], basis: PrelistingPreview) {
   const result: Record<string, string> = {};
+  const byListing = new Map<string, Map<string, string>>();
+  for (const item of basis.items) {
+    if (!['Amazon', 'Amazon_CA'].includes(item.source || '')) continue;
+    const bySku = byListing.get(item.listing_id) ?? new Map<string, string>();
+    byListing.set(item.listing_id, bySku);
+    for (const variant of item.variants) {
+      const sku = variant.platform_sku;
+      if (sku) bySku.set(sku, bySku.has(sku) ? '' : normalizedAsin(variant.asin));
+    }
+  }
   for (const row of rows) {
-    const variants = basis.items
-      .filter(
-        (item) =>
-          item.listing_id === row.listing_id && ['Amazon', 'Amazon_CA'].includes(item.source || ''),
-      )
-      .flatMap((item) => item.variants)
-      .filter((variant) => variant.platform_sku === row.platform_sku);
-    if (variants.length === 1 && normalizedAsin(variants[0]!.asin))
-      result[row.platform_sku] = normalizedAsin(variants[0]!.asin);
+    const asin = byListing.get(row.listing_id)?.get(row.platform_sku);
+    if (asin) result[row.platform_sku] = asin;
   }
   return result;
 }

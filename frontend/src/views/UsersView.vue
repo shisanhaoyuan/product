@@ -7,13 +7,54 @@ const { auth } = useAuth();
 const users = ref<User[]>([]),
   username = ref(''),
   password = ref(''),
-  role = ref('viewer'),
   busy = ref(false),
   error = ref('');
-const labels = { admin: '管理员', editor: '编辑员', viewer: '只读成员' };
 const audit = ref<
   { id: number; at: number; username: string | null; action: string; target: string }[]
 >([]);
+const editingPassword = ref<User | null>(null);
+const newPassword = ref('');
+const showNewPassword = ref(false);
+const showCreatePassword = ref(false);
+const notice = ref('');
+
+/** 打开或关闭所选成员的密码编辑区，同时清空上一次输入。 */
+function editPassword(user: User | null) {
+  editingPassword.value = user;
+  newPassword.value = '';
+  showNewPassword.value = false;
+  notice.value = '';
+  error.value = '';
+}
+
+/** 保存新密码并清空明文输入。修改本人密码后进入登录页。 */
+async function resetPassword() {
+  const member = editingPassword.value;
+  if (!member || busy.value) return;
+  busy.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    await request(`/api/admin/users/${member.id}/password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ new_password: newPassword.value }),
+    });
+    editPassword(null);
+    if (member.id === auth.user?.id) {
+      window.location.replace('/#/login');
+      window.location.reload();
+      return;
+    }
+    notice.value = `${member.username} 的密码已重置，下次登录需修改临时密码。`;
+    await load();
+  } catch (reason) {
+    error.value = errorMessage(reason);
+  } finally {
+    busy.value = false;
+  }
+}
+/** 读取团队成员和审计记录，更新管理页。 */
 async function load() {
   [users.value, audit.value] = await Promise.all([
     request<User[]>('/api/admin/users'),
@@ -35,11 +76,12 @@ async function create() {
       body: JSON.stringify({
         username: username.value,
         password: password.value,
-        role: role.value,
+        role: 'admin',
       }),
     });
     username.value = '';
     password.value = '';
+    showCreatePassword.value = false;
     await load();
   } catch (reason) {
     error.value = errorMessage(reason);
@@ -73,9 +115,10 @@ async function update(user: User, nextRole: string, active: boolean) {
     </div>
   </div>
   <p class="subtitle">
-    管理员管理账号与导入，编辑员可以导入，只读成员可查看和导出。所有成员访问整个商品库，暂不按店铺隔离。
+    所有启用账号拥有相同的系统操作权限。这里仅管理账号状态和登录资料。
   </p>
   <p v-if="error" class="error-box" role="alert">{{ error }}</p>
+  <p v-if="notice" class="notice" role="status">{{ notice }}</p>
   <div class="integration-grid">
     <section class="section">
       <div class="section-head"><h2>成员</h2></div>
@@ -84,27 +127,14 @@ async function update(user: User, nextRole: string, active: boolean) {
           <thead>
             <tr>
               <th>账号</th>
-              <th>权限</th>
               <th>状态</th>
               <th>操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="user in users" :key="user.id">
+            <template v-for="user in users" :key="user.id">
+            <tr>
               <td>{{ user.username }}</td>
-              <td>
-                <select
-                  class="filter"
-                  :aria-label="user.username + '的角色'"
-                  :value="user.role"
-                  :disabled="busy || user.id === auth.user?.id"
-                  @change="update(user, ($event.target as HTMLSelectElement).value, !!user.active)"
-                >
-                  <option v-for="(label, value) in labels" :key="value" :value="value">
-                    {{ label }}
-                  </option>
-                </select>
-              </td>
               <td>{{ user.active ? '启用' : '禁用' }}</td>
               <td>
                 <button
@@ -114,8 +144,30 @@ async function update(user: User, nextRole: string, active: boolean) {
                 >
                   {{ user.active ? '禁用' : '启用' }}
                 </button>
+                <button class="btn small" :disabled="busy" :aria-expanded="editingPassword?.id === user.id"
+                  @click="editPassword(editingPassword?.id === user.id ? null : user)">重置密码</button>
               </td>
             </tr>
+            <tr v-if="editingPassword?.id === user.id">
+              <td colspan="3">
+                <form class="password-editor" @submit.prevent="resetPassword">
+                  <label :for="`member-password-${user.id}`">{{ user.username }} 的新密码</label>
+                  <div class="password-input">
+                    <input :id="`member-password-${user.id}`" v-model="newPassword" class="text-input"
+                      :type="showNewPassword ? 'text' : 'password'" required minlength="12" maxlength="256"
+                      autocomplete="new-password" placeholder="12–256 个字符" :disabled="busy" />
+                    <button type="button" class="btn small" :aria-pressed="showNewPassword" :disabled="busy"
+                      @click="showNewPassword = !showNewPassword">{{ showNewPassword ? '隐藏密码' : '显示密码' }}</button>
+                  </div>
+                  <p class="muted">现有密码无法还原显示。保存后该账号所有设备需重新登录。</p>
+                  <div class="password-actions">
+                    <button class="btn primary small" :disabled="busy">保存新密码</button>
+                    <button type="button" class="btn small" :disabled="busy" @click="editPassword(null)">取消</button>
+                  </div>
+                </form>
+              </td>
+            </tr>
+            </template>
           </tbody>
         </table>
       </div>
@@ -137,21 +189,16 @@ async function update(user: User, nextRole: string, active: boolean) {
           >临时密码<input
             v-model="password"
             class="text-input"
-            type="password"
+            :type="showCreatePassword ? 'text' : 'password'"
             minlength="12"
             maxlength="256"
             autocomplete="new-password"
             required
             :disabled="busy"
         /></label>
-        <label
-          >权限<select v-model="role" class="filter" :disabled="busy">
-            <option v-for="(label, value) in labels" :key="value" :value="value">
-              {{ label }}
-            </option>
-          </select></label
-        >
-        <p class="subtitle">新成员首次登录必须修改密码。禁用账号或变更权限会立即撤销其已有登录。</p>
+        <button type="button" class="btn small" :aria-pressed="showCreatePassword" :disabled="busy"
+          @click="showCreatePassword = !showCreatePassword">{{ showCreatePassword ? '隐藏密码' : '显示密码' }}</button>
+        <p class="subtitle">新成员首次登录必须修改密码。禁用账号会立即撤销其已有登录。</p>
         <button class="btn primary" :disabled="busy">添加成员</button>
       </form>
     </section>
@@ -180,3 +227,10 @@ async function update(user: User, nextRole: string, active: boolean) {
     </div>
   </section>
 </template>
+
+<style scoped>
+.password-editor { display: grid; gap: 10px; padding: 12px 0; }
+.password-input, .password-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.password-input input { flex: 1; min-width: 180px; }
+.password-editor p { margin: 0; }
+</style>
