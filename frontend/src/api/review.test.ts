@@ -12,7 +12,7 @@ beforeEach(() => {
   mocks.request.mockReset().mockImplementation(async () => sample());
   vi.useFakeTimers();
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => { reviewApi.invalidate(); vi.useRealTimers(); });
 
 it('reuses matching pages for one minute and isolates returned objects', async () => {
   const query = new URLSearchParams({ page: '1', status: 'queued' });
@@ -67,4 +67,39 @@ it('prevents an old in-flight read from repopulating invalidated pages', async (
   await pending;
   await reviewApi.list(query);
   expect(mocks.request).toHaveBeenCalledTimes(2);
+});
+
+it('evicts old pages by total payload size and skips oversized individual pages', async () => {
+  const large = () => ({ ...sample(), items: [{ message: 'x'.repeat(700_000) }] }) as unknown as ReviewPage;
+  mocks.request.mockImplementation(async () => large());
+  for (let page = 1; page <= 8; page++) await reviewApi.list(new URLSearchParams({ page: String(page) }));
+  await reviewApi.list(new URLSearchParams({ page: '8' }));
+  expect(mocks.request).toHaveBeenCalledTimes(8);
+  await reviewApi.list(new URLSearchParams({ page: '1' }));
+  expect(mocks.request).toHaveBeenCalledTimes(9);
+  mocks.request.mockImplementation(async () => ({ ...sample(), items: [{ message: 'x'.repeat(1_100_000) }] }));
+  const huge = new URLSearchParams({ q: 'huge' });
+  await reviewApi.list(huge);
+  await reviewApi.list(huge);
+  expect(mocks.request).toHaveBeenCalledTimes(11);
+});
+
+it('expires idle cache entries without waiting for another page request', async () => {
+  await reviewApi.list(new URLSearchParams());
+  expect(vi.getTimerCount()).toBe(1);
+  vi.advanceTimersByTime(60_000);
+  expect(vi.getTimerCount()).toBe(0);
+  await reviewApi.list(new URLSearchParams());
+  expect(mocks.request).toHaveBeenCalledTimes(2);
+});
+
+it('keeps recently read pages while limiting cache entry count', async () => {
+  const params = (page: number) => new URLSearchParams({ page: String(page) });
+  for (let i = 1; i <= 12; i++) await reviewApi.list(params(i));
+  await reviewApi.list(params(1));
+  await reviewApi.list(params(13));
+  await reviewApi.list(params(1));
+  expect(mocks.request).toHaveBeenCalledTimes(13);
+  await reviewApi.list(params(2));
+  expect(mocks.request).toHaveBeenCalledTimes(14);
 });

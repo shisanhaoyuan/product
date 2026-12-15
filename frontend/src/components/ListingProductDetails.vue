@@ -34,6 +34,7 @@ const error = ref('');
 const loading = ref(false);
 const tab = ref<'source' | 'listing'>('source');
 let requestId = 0;
+let controller: AbortController | undefined;
 const sourceRecord = computed(() => {
   const value = product.value;
   if (!value || !props.row) return value;
@@ -55,13 +56,15 @@ const title = computed(() =>
   ),
 );
 async function load() {
+  controller?.abort();
+  controller = new AbortController();
   const token = ++requestId;
   const id = props.listingId;
   error.value = '';
   loading.value = true;
   product.value = undefined;
   try {
-    const result = await catalogApi.product(id);
+    const result = await catalogApi.product(id, controller.signal);
     if (token === requestId && id === props.listingId) product.value = result;
   } catch (e) {
     if (token === requestId) error.value = errorMessage(e);
@@ -85,6 +88,7 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
   requestId++;
+  controller?.abort();
 });
 </script>
 <template>

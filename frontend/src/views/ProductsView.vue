@@ -486,6 +486,7 @@ watch(source, async (_, __, onCleanup) => {
 /** 按当前路由加载商品页，并取消旧请求以免其覆盖新结果。 */
 async function load() {
   controller?.abort();
+  variants.clear();
   const request = new AbortController();
   controller = request;
   clearTimeout(searchTimer);

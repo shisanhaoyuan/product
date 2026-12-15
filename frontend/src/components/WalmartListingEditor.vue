@@ -270,6 +270,7 @@ function pauseOnConflict(cause: unknown) {
 }
 let saveTimer: ReturnType<typeof setTimeout> | undefined, saveFlight: Promise<void> | undefined;
 let live = true;
+const readLifetime = new AbortController();
 let sourceCollection: AbortController | undefined;
 /** 序列化编辑状态用于比较是否有待保存变更。 */
 const serialized = computed(() =>
@@ -416,7 +417,7 @@ async function pollGeneration() {
   if (!live || draftConflict.value) return;
   const sequence = ++generationRequest;
   try {
-    const status = await publishingApi.generation(props.bid);
+    const status = await publishingApi.generation(props.bid, readLifetime.signal);
     if (!live || sequence !== generationRequest) return;
     const wasRunning = generating.value;
     generation.value = status.job;
@@ -879,9 +880,10 @@ async function run(work: /* 由 run 托管的异步操作签名。 */ () => Prom
 }
 /** 读取本批草稿、规格和生成状态，恢复当前编辑视图。 */
 async function load(background = false) {
+  if (!live) return;
   const original = doc.value;
   try {
-    const value = await publishingApi.read(props.bid);
+    const value = await publishingApi.read(props.bid, readLifetime.signal);
     if (background && (draftConflict.value || dirty.value || saving.value || original !== doc.value)) return;
     if (live && value) install(value);
   } catch (cause) {
@@ -924,6 +926,7 @@ async function prepare() {
 }
 /** 取得店铺类目、发货节点等编辑元数据。 */
 async function loadMetadata() {
+  if (!live) return;
   const values = await Promise.allSettled([
     publishingApi.taxonomy(props.bid),
     publishingApi.nodes(props.bid),
@@ -1045,7 +1048,7 @@ const reviewGroup = computed(() => !!variantGroup.value && !!props.reviewTarget 
 
 /** 为当前行选中的商品类型加载正式规格。 */
 async function getSpec() {
-  if (!current.value?.product_type) return;
+  if (!live || !current.value?.product_type) return;
   const pt = current.value.product_type;
   const value = await publishingApi.spec(props.bid, JSON.parse(JSON.stringify(current.value)));
   if (!live) return;
@@ -1294,13 +1297,14 @@ onMounted(async () => {
   const target = props.reviewTarget;
   if (target) {
     await run(async () => {
-      const fresh = await publishingApi.read(props.bid);
+      const fresh = await publishingApi.read(props.bid, readLifetime.signal);
       if (!live) return;
       if (!fresh?.rows.some(row => row.platform_sku === target.sku)) throw new Error('该 SKU 已移出批次，请重新审核。');
       activeSku.value = target.sku;
       install(fresh);
       openedRevision = fresh.revision;
       await pollGeneration();
+      if (!live) return;
       if (!generating.value && canEdit.value) {
         if (current.value?.product_type && !specs.value[current.value.product_type]) await getSpec();
         if (!reviewField.value && !reviewGroup.value) await loadMetadata();
@@ -1312,6 +1316,7 @@ onMounted(async () => {
   }
   await run(/* 依据路由选中子项，恢复准备数据和必要轮询。 */ async () => {
     await load();
+    if (!live) return;
     if (
       typeof route.query.sku === 'string' &&
       doc.value?.rows.some(/* 核实路由指定的 SKU 确实属于当前草稿。 */ (r) => r.platform_sku === route.query.sku)
@@ -1323,9 +1328,12 @@ onMounted(async () => {
       }
     }
     await pollGeneration();
+    if (!live) return;
     if (doc.value && canEdit.value) {
       if (!generating.value) {
-        install(await publishingApi.prepare(props.bid));
+        const prepared = await publishingApi.prepare(props.bid);
+        if (!live) return;
+        install(prepared);
         if (
           doc.value.rows.some(
             // 检测采用标识码模式但仍缺编码的行。
@@ -1371,6 +1379,7 @@ onBeforeRouteUpdate(saveBeforeNavigation);
 // 离开时取消来源采集并清理保存、生成和结果轮询。
 onBeforeUnmount(() => {
   live = false;
+  readLifetime.abort();
   sourceCollection?.abort();
   clearTimeout(saveTimer);
   clearTimeout(generationTimer);

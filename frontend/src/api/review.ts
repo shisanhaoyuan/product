@@ -3,13 +3,36 @@ import type { Attempt, ListingResult } from './publishing';
 import { useAuth } from '../composables/useAuth';
 
 // 按登录会话和完整筛选条件复用分页结果，返回副本以隔离详情编辑。
-const pages = new Map<string, { at: number; value: ReviewPage }>();
+const pages = new Map<string, { at: number; json: string }>();
 let cacheSession = '';
 let cacheRevision = 0;
 const cacheTtl = 60_000;
+const cacheByteLimit = 8 * 1024 * 1024;
+const pageByteLimit = 2 * 1024 * 1024;
+let cacheBytes = 0;
+let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+
+function removePage(key: string) {
+  const page = pages.get(key);
+  if (page) cacheBytes -= page.json.length * 2;
+  pages.delete(key);
+}
+function expirePages() {
+  clearTimeout(expiryTimer);
+  for (const [key, page] of pages) if (Date.now() - page.at >= cacheTtl) removePage(key);
+  if (pages.size) {
+    const expires = Math.min(...Array.from(pages.values(), page => page.at + cacheTtl));
+    expiryTimer = setTimeout(expirePages, Math.max(1, expires - Date.now()));
+  }
+}
 
 /** 刷新或提交操作后使全部筛选页失效，避免回到旧页继续显示旧状态。 */
-function invalidate() { pages.clear(); cacheRevision++; }
+function invalidate() {
+  clearTimeout(expiryTimer);
+  pages.clear();
+  cacheBytes = 0;
+  cacheRevision++;
+}
 
 /** 一分钟内重复进入或切换页面优先读缓存，显式刷新始终访问服务端。 */
 async function list(params: URLSearchParams, signal?: AbortSignal, force = false) {
@@ -18,14 +41,27 @@ async function list(params: URLSearchParams, signal?: AbortSignal, force = false
   if (session !== cacheSession) { invalidate(); cacheSession = session; }
   const revision = cacheRevision;
   const key = params.toString();
+  expirePages();
   const cached = pages.get(key);
   signal?.throwIfAborted();
-  if (!force && cached && Date.now() - cached.at < cacheTtl) return structuredClone(cached.value);
+  if (!force && cached) {
+    pages.delete(key);
+    pages.set(key, cached);
+    return JSON.parse(cached.json) as ReviewPage;
+  }
   const result = await request<ReviewPage>(`/api/walmart-review?${params}`, { signal });
   // 已取消或已切换账号的旧请求不得回填缓存。
   if (!signal?.aborted && cacheSession === session && cacheRevision === revision) {
-    if (pages.size >= 40) pages.delete(pages.keys().next().value!);
-    pages.set(key, { at: Date.now(), value: structuredClone(result) });
+    removePage(key);
+    const json = JSON.stringify(result);
+    const bytes = json.length * 2;
+    if (bytes <= pageByteLimit) {
+      while (pages.size && (pages.size >= 12 || cacheBytes + bytes > cacheByteLimit))
+        removePage(pages.keys().next().value!);
+      pages.set(key, { at: Date.now(), json });
+      cacheBytes += bytes;
+    }
+    expirePages();
   }
   return result;
 }

@@ -103,7 +103,9 @@ const metric = computed(() => sort.value.split('-')[0]!);
 const rankProgress = ref('');
 let listRequest: AbortController | undefined;
 let imageRequest: AbortController | undefined;
+const lifetime = new AbortController();
 onBeforeUnmount(() => {
+  lifetime.abort();
   listRequest?.abort();
   imageRequest?.abort();
 });
@@ -111,7 +113,7 @@ async function history() {
   histories.value = await request<History[]>(base() + '/history');
 }
 async function load(reset = false, refresh = false) {
-  if (!sid.value) return;
+  if (!sid.value || lifetime.signal.aborted) return;
   listRequest?.abort();
   const controller = new AbortController();
   listRequest = controller;
@@ -282,12 +284,14 @@ async function check(h: History) {
 }
 onMounted(async () => {
   try {
-    stores.value = await request<Store[]>('/api/store-items');
+    stores.value = await request<Store[]>('/api/store-items', { signal: lifetime.signal });
+    if (lifetime.signal.aborted) return;
     if (stores.value[0]) {
       sid.value = String(stores.value[0].id);
       await load(true);
     }
   } catch (e) {
+    if (lifetime.signal.aborted) return;
     error.value = errorMessage(e);
   }
 });

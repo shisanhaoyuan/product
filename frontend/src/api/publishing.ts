@@ -290,11 +290,11 @@ export const publishingApi = {
       body('POST', { revision, platform_sku, ...(original_price ? { original_price } : {}) }),
     ),
   /** 读取本批最近的生成任务及 AI 配置状态。GET 请求。 */
-  generation: (bid: string) =>
+  generation: (bid: string, signal?: AbortSignal) =>
     request<{
       job: GenerationJob | null;
       ai: { configured: boolean; model: string; host: string };
-    }>(path(bid) + '/generation'),
+    }>(path(bid) + '/generation', { signal }),
   /** 启动本批资料生成并取得任务记录。POST 请求，返回 GenerationJob。 */
   generate: (bid: string) => request<GenerationJob>(path(bid) + '/generation', body('POST')),
   /** 领取、续期或释放本页的补采执行权；首次领取返回已保存的回执。 */
@@ -314,7 +314,7 @@ export const publishingApi = {
       { method: 'POST', headers: { 'X-Generation-Session': token } },
     ),
   /** 取得当前批次已有草稿，无可用文档时依接口契约处理。GET 请求，返回 ListingDocument | null。 */
-  read: (bid: string) => request<ListingDocument | null>(path(bid)),
+  read: (bid: string, signal?: AbortSignal) => request<ListingDocument | null>(path(bid), { signal }),
   /** 依据预上架计划准备刊登草稿。POST 请求，返回 ListingDocument。 */
   prepare: (bid: string) => request<ListingDocument>(path(bid) + '/prepare', body('POST')),
   /** 上传目标店铺使用的加拿大官方规格文件。POST 请求，返回 ListingDocument。 */
