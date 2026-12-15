@@ -71,8 +71,9 @@ def test_category_and_weight_do_not_pollute_distinct_observed_colors():
     assert [r['visible']['color'] for r in rows]==['Grey','Black']
 
 
-@pytest.mark.parametrize('shipping,expected', [('9.99','9.99'),('0.00','0.00'),(None,None),('',None),('-1',None)])
-def test_shipping_passes_to_new_and_old_batch_without_changing_sale_price(local,shipping,expected):
+@pytest.mark.parametrize('shipping,expected,price', [('9.99','9.99','116.99'),('0.00','0.00','102.99'),
+    (None,None,'102.99'),('',None,'102.99'),('-1',None,'102.99')])
+def test_new_prices_include_known_shipping_and_old_snapshots_keep_their_price(local,shipping,expected,price):
     _,catalog=local
     with catalog.connect() as db:
         record=db.execute("SELECT id,data_json FROM listings WHERE external_id='item-0'").fetchone()
@@ -80,7 +81,7 @@ def test_shipping_passes_to_new_and_old_batch_without_changing_sale_price(local,
         capture(db,record['id'],variant['sku'],variant['asin'],shipping=shipping)
         result=price_plan(db,record['id'],product,variant,Decimal('1.4'))
         assert result['shipping_fee']==expected
-        assert result['price']=='102.99'
+        assert result['price']==price
         basis={'items':[{'listing_id':record['id'],'source':'Amazon','asin':product.get('asin'),
                          'variants':[{'sku':variant['sku'],'asin':variant['asin'],'price':'123.45'},
                                      {'sku':'unmatched','asin':'B000000099','price':'54.32'}]}]}

@@ -161,6 +161,7 @@ export interface ListingDocument {
       actor_id: number | null;
       price: number;
       original_price?: string;
+      shipping_fee?: string | null;
       multiplier?: string;
       method?: string;
     }
@@ -213,6 +214,21 @@ export interface ListingSpec {
   labels: Record<string, string>;
 }
 /** 持久化生成任务的状态与逐 SKU 的采集、填充及诊断报告。 */
+export type AIChannel = 'gpt' | 'gemini';
+
+export interface AIModelOption {
+  channel: AIChannel;
+  label: string;
+  model: string;
+  configured: boolean;
+  total_parallel?: number | null;
+}
+
+export interface AIConfiguration {
+  ai: { configured: boolean; model: string; host: string; channel?: string };
+  channels?: AIModelOption[];
+}
+
 export interface GenerationJob {
   id: string;
   revision: number;
@@ -290,15 +306,12 @@ export const publishingApi = {
       path(bid) + '/verify-source-price',
       body('POST', { revision, platform_sku, ...(original_price ? { original_price } : {}) }),
     ),
+  aiModels: (signal?: AbortSignal) => request<AIConfiguration>('/api/prelisting/ai-models', { signal }),
   /** 读取本批最近的生成任务及 AI 配置状态。GET 请求。 */
   generation: (bid: string, signal?: AbortSignal) =>
-    request<{
-      job: GenerationJob | null;
-      ai: { configured: boolean; model: string; host: string; channel?: string };
-      channels?: { channel: 'gpt' | 'gemini'; label: string; model: string; configured: boolean; total_parallel?: number }[];
-    }>(path(bid) + '/generation', { signal }),
+    request<AIConfiguration & { job: GenerationJob | null }>(path(bid) + '/generation', { signal }),
   /** 启动本批资料生成并取得任务记录。POST 请求，返回 GenerationJob。 */
-  generate: (bid: string, channel?: 'gpt' | 'gemini') => request<GenerationJob>(path(bid) + '/generation', body('POST', channel ? { channel } : {})),
+  generate: (bid: string, channel?: AIChannel) => request<GenerationJob>(path(bid) + '/generation', body('POST', channel ? { channel } : {})),
   /** 领取、续期或释放本页的补采执行权；首次领取返回已保存的回执。 */
   sourceSession: (bid: string, jid: string, action: 'claim' | 'renew' | 'release', token: string) =>
     request<{ completed?: Record<string, string>; targets?: GenerationJob['report']['source_targets'] }>(`${path(bid)}/generation/${encodeURIComponent(jid)}/source-session/${action}`,

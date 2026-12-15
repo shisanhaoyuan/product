@@ -8,12 +8,13 @@ import { errorMessage } from '../utils/display';
 import PrelistingPreview from '../components/PrelistingPreview.vue';
 import BatchReviewIssues from '../components/BatchReviewIssues.vue';
 import WalmartListingEditor from '../components/WalmartListingEditor.vue';
+import ListingModelPicker from '../components/ListingModelPicker.vue';
 import FilterSelect from '../components/FilterSelect.vue';
 import BatchGenerationProgressCell from '../components/BatchGenerationProgressCell.vue';
 import AppIcon from '../components/AppIcon.vue';
 import DateTimeRangeFilter from '../components/DateTimeRangeFilter.vue';
 import { dateTimeRangeQuery } from '../utils/dateTimeRange';
-import { publishingApi } from '../api/publishing';
+import { publishingApi, type AIChannel, type AIConfiguration } from '../api/publishing';
 import {
   activeGeneration,
   forEachBatch,
@@ -44,6 +45,22 @@ const stores = ref<ListingStore[]>([]),
 const bulkDialog = ref<HTMLDialogElement>();
 const bulkMode = ref<'delete' | 'restore'>('delete');
 const bulkIds = ref<string[]>([]);
+const aiConfig = ref<AIConfiguration>();
+const bulkChannel = ref<AIChannel>();
+const aiModelsError = ref(false);
+const canBulkGenerate = computed(() => aiConfig.value?.channels?.length
+  ? aiConfig.value.channels.some(option => option.channel === bulkChannel.value && option.configured)
+  : !!aiConfig.value?.ai.configured);
+
+async function loadAIModels(signal?: AbortSignal) {
+  aiModelsError.value = false;
+  try {
+    const configuration = await publishingApi.aiModels(signal);
+    if (live && !signal?.aborted) aiConfig.value = configuration;
+  } catch {
+    if (live && !signal?.aborted) aiModelsError.value = true;
+  }
+}
 // 从本页结果提取可选批次 ID。
 const selectable = computed(() => data.value?.items.map(/* 提取本页可选择的批次 ID。 */ (row) => row.id) || []);
 // 核对本页批次是否全部选中。
@@ -134,7 +151,7 @@ async function pollPreparation() {
 // 批量生成与批量审核从同一勾选集合取数，再按操作模式选择接口。
 /** 将当前勾选批次交给生成或审核流程，保留分批进度。 */
 async function prepareSelected(mode: 'generate' | 'validate') {
-  if (busy.value || bulkRunning.value || !selected.value.length) return;
+  if (busy.value || bulkRunning.value || !selected.value.length || (mode === 'generate' && !canBulkGenerate.value)) return;
   clearTimeout(preparationTimer);
   preparationTimer = undefined;
   preparationController?.abort();
@@ -150,7 +167,7 @@ async function prepareSelected(mode: 'generate' | 'validate') {
   error.value = '';
   message.value = '';
   try {
-    await runBatchPreparation(ids, mode, current.signal, updatePreparation);
+    await runBatchPreparation(ids, mode, current.signal, updatePreparation, mode === 'generate' ? bulkChannel.value : undefined);
   } finally {
     if (live) {
       bulkRunning.value = false;
@@ -294,6 +311,7 @@ async function load() {
       const result = await prelistingApi.batch(route.params.id, current.signal);
       if (!current.signal.aborted) batch.value = result;
     } else {
+      if (!trash.value && !aiConfig.value) void loadAIModels(current.signal);
       const result = await prelistingApi.batches(page.value, current.signal, {
         status: status.value,
         store_id: storeId.value || '0',
@@ -517,14 +535,16 @@ onBeforeUnmount(() => {
           trash ? ' · 恢复后仍为已取消' : ' · 填充、审核和删除共用所选记录'
         }}</span
       >
-      <button
-        v-if="!trash"
-        class="btn batch-generate"
-        :disabled="busy || bulkRunning || !selected.length"
-        @click="prepareSelected('generate')"
-      >
-        AI 批量填充
-      </button>
+      <div v-if="!trash" class="batch-model-actions">
+        <ListingModelPicker v-if="aiConfig?.channels?.length" v-model="bulkChannel" :channels="aiConfig.channels" :disabled="busy || bulkRunning" />
+        <button v-else-if="aiModelsError" type="button" class="btn small" @click="loadAIModels(controller?.signal)">重试加载模型</button>
+        <button
+          type="button"
+          class="btn batch-generate"
+          :disabled="busy || bulkRunning || !selected.length || !canBulkGenerate"
+          @click="prepareSelected('generate')"
+        >AI 批量填充</button>
+      </div>
       <button
         v-if="!trash"
         class="btn batch-validate"
@@ -701,6 +721,12 @@ onBeforeUnmount(() => {
   </dialog>
 </template>
 <style scoped>
+.batch-model-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
 .batch-platform-status { display: grid; gap: 5px; line-height: 1.5; }
 .review-progress { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; color: #486071; font-size: 14px; }
 .review-progress progress { width: 96px; height: 6px; accent-color: #26836b; }

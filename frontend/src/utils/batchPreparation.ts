@@ -1,7 +1,7 @@
 // 批量准备同时管理后端生成任务和本地来源采集。
 // 回执须送回原批次，避免并行批次串用结果。
 import { publishingApi } from '../api/publishing';
-import type { GenerationJob, ListingDocument } from '../api/publishing';
+import type { AIChannel, GenerationJob, ListingDocument } from '../api/publishing';
 import { collectAndResume } from './listingSourceSession';
 import { listingIssuePath } from './reviewIssues';
 import { sourceInfo } from './productSources';
@@ -134,6 +134,7 @@ export async function runBatchPreparation(
   mode: 'generate' | 'validate',
   signal: AbortSignal,
   update: Update,
+  channel?: AIChannel,
 ) {
   let stopped = false;
   let sourcesStopped = false;
@@ -149,14 +150,19 @@ export async function runBatchPreparation(
       message: mode === 'generate' ? '正在加入 AI 生成队列…' : '正在审核刊登资料…',
     });
     try {
-      const status = await publishingApi.generation(id);
+      const status = await publishingApi.generation(id, signal);
       signal.throwIfAborted();
       if (mode === 'generate') {
-        if (!status.ai.configured) throw new Error('尚未配置 AI，请联系管理员');
-        const job =
-          status.job && ['awaiting_sources', 'queued', 'running'].includes(status.job.state)
-            ? status.job
-            : await publishingApi.generate(id);
+        const option = status.channels?.find(item => item.channel === channel);
+        if (status.channels?.length && !channel) throw new Error('请先选择填充模型');
+        if (channel && !option?.configured) throw new Error('所选 AI 模型尚未配置');
+        if (!channel && !status.ai.configured) throw new Error('尚未配置 AI，请联系管理员');
+        const active = status.job && ['awaiting_sources', 'queued', 'running'].includes(status.job.state) ? status.job : null;
+        if (active && channel && (active.report.ai_channel ? active.report.ai_channel !== channel : active.report.model !== option?.model)) {
+          update({ id, state: 'skipped', message: '该批次已有其他模型的任务，结束后可重新填充' });
+          return;
+        }
+        const job = active ?? await publishingApi.generate(id, channel);
         update(generationResult(id, job));
         if (job.state === 'awaiting_sources') sources.push({ id, job });
       } else {

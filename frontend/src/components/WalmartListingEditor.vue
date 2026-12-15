@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 编辑器以批次草稿为单位加载资料，以平台 SKU 追踪每一行的生成、校验和提交结果。
 import ListingGenerationProgress from './ListingGenerationProgress.vue';
+import ListingModelPicker from './ListingModelPicker.vue';
 import CollectorPluginLinks from './CollectorPluginLinks.vue';
 import { sourceInfo } from '../utils/productSources';
 import { collectAndResume, localSourceSession } from '../utils/listingSourceSession';
@@ -17,6 +18,8 @@ import {
   type Issue,
   type Attempt,
   type GenerationJob,
+  type AIChannel,
+  type AIModelOption,
 } from '../api/publishing';
 import { ApiError, catalogApi as api } from '../api/client';
 import { reviewApi } from '../api/review';
@@ -294,11 +297,11 @@ const identityLabel = (row: ListingRow) => listingIdentityLabel(row.platform_sku
 watch(/* 监听当前行商品类型。 */ () => current.value?.product_type, /* 类目改变时收起旧规格的可选项。 */ () => (activeOptional.value = new Set()));
 const generation = ref<GenerationJob | null>(null);
 const aiReady = ref(false);
-const aiChannels = ref<{ channel: 'gpt' | 'gemini'; label: string; model: string; configured: boolean; total_parallel?: number }[]>([]);
-const aiChannel = ref<'gpt' | 'gemini'>();
-function selectAIChannel() {
-  aiReady.value = !!aiChannels.value.find(item => item.channel === aiChannel.value)?.configured;
-}
+const aiChannels = ref<AIModelOption[]>([]);
+const aiChannel = ref<AIChannel>();
+const canStartAI = computed(() => aiChannels.value.length
+  ? aiChannels.value.some(option => option.channel === aiChannel.value && option.configured)
+  : aiReady.value);
 const codePoolOpen = ref(false);
 const allocatingCodes = ref(false);
 let importedCodes = 0;
@@ -340,6 +343,13 @@ const otherSourceSession = computed(() => generation.value?.report.source_busy &
 const awaitingSources = computed(() => generation.value?.state === 'awaiting_sources');
 // 判断任务是否处于执行状态。
 const generating = computed(() => ['awaiting_sources', 'queued', 'running'].includes(generation.value?.state || ''));
+const pickerChannel = computed({
+  get() {
+    const channel = generation.value?.report.ai_channel;
+    return generating.value ? (channel === 'gpt' || channel === 'gemini' ? channel : undefined) : aiChannel.value;
+  },
+  set(value: AIChannel | undefined) { aiChannel.value = value; },
+});
 const activeSourceJob = ref('');
 const localSources = ref(new Set<string>());
 // 统计正在生成、校验或修复的 SKU 数量。
@@ -427,13 +437,7 @@ async function pollGeneration() {
     const wasRunning = generating.value;
     generation.value = status.job;
     aiChannels.value = status.channels || [];
-    const activeChannel = status.job?.report.ai_channel;
-    if (generating.value && (activeChannel === 'gpt' || activeChannel === 'gemini'))
-      aiChannel.value = activeChannel;
-    if (!aiChannel.value && (status.ai.channel === 'gpt' || status.ai.channel === 'gemini'))
-      aiChannel.value = status.ai.channel;
-    if (aiChannel.value && aiChannels.value.length) selectAIChannel();
-    else aiReady.value = status.ai.configured;
+    aiReady.value = status.ai.configured || aiChannels.value.some(option => option.configured);
     // 五位运营可同时查看同一批。只在草稿版本变化或任务结束时重新下载整份商品资料。
     if (!dirty.value && status.job &&
         (!doc.value || ((generating.value || wasRunning) &&
@@ -451,6 +455,7 @@ async function pollGeneration() {
 }
 /** 启动或恢复当前批次的来源采集与 AI 填充，更新行级报告。 */
 async function generate(foregroundFirst = false, readyOnly = false) {
+  if (!awaitingSources.value && !canStartAI.value) return;
   await run(/* 保存草稿后启动生成，等待来源时沿用当前任务。 */ async () => {
     if (!awaitingSources.value) {
       await save();
@@ -940,7 +945,7 @@ async function prepare() {
 }
 /** 新草稿沿用默认通道自动开始生成。有任务记录的批次继续显示该任务。 */
 function canGenerateOnEntry() {
-  return live && canEdit.value && aiReady.value && doc.value?.canada_specs_ready !== false &&
+  return live && canEdit.value && aiReady.value && !aiChannels.value.length && doc.value?.canada_specs_ready !== false &&
     shouldPrepareOnEntry(doc.value, generation.value);
 }
 /** 取得店铺类目、发货节点等编辑元数据。 */
@@ -1523,20 +1528,11 @@ onBeforeUnmount(() => {
                 collectionMessage || (awaitingSources && !otherSourceSession && !collectingSources
                   ? '可继续当前批次，已处理的来源资料会保留。' : generation?.message) ||
                 (aiReady
-                  ? '首次自动使用默认通道生成，之后可手动重新生成'
+                  ? (aiChannels.length ? '选择模型后开始 AI 填充' : '首次自动生成，之后可手动重新生成')
                   : 'AI 未配置，来源资料仍可正常查看和编辑')
               }}
             </p>
             <p class="muted">优先使用当前 SKU 的商品库资料。仅当缺少必要来源信息时补采，然后计算售价、AI 填充并校验。</p>
-            <label v-if="aiChannels.length">
-              生成通道
-              <select v-model="aiChannel" :disabled="busy || saving || generating" @change="selectAIChannel">
-                <option v-for="channel in aiChannels" :key="channel.channel" :value="channel.channel" :disabled="!channel.configured">
-                  {{ channel.label }} · {{ channel.model }}{{ channel.total_parallel ? ' · 最多 ' + channel.total_parallel + ' 并发' : '' }}{{ channel.configured ? '' : '（未配置）' }}
-                </option>
-              </select>
-            </label>
-            <p v-if="aiChannels.length" class="muted">对比时建议用同一商品创建两个独立草稿批次，分别选择模型。已有资料和人工修改会保留。</p>
             <small v-if="generation"
               >本轮模型：{{ generation.report.model }}
               <template v-if="generation.state === 'running' && generation.report.sku_parallel">
@@ -1544,19 +1540,22 @@ onBeforeUnmount(() => {
               </template></small
             >
           </div>
+        </div>
+        <div v-if="canEdit" class="listing-model-actions">
+          <ListingModelPicker v-if="aiChannels.length" v-model="pickerChannel" :channels="aiChannels" :disabled="busy || saving || generating" />
           <button
-            v-if="canEdit"
-            class="btn"
-            :disabled="busy || saving || (generating && !awaitingSources) || otherSourceSession"
+            class="btn primary"
+            :disabled="busy || saving || (generating && !awaitingSources) || otherSourceSession || (!awaitingSources && !canStartAI)"
             @click="generate()"
           >
-            {{ awaitingSources ? '继续补采并生成' : generation ? '重新生成' : '生成刊登资料' }}
+            {{ awaitingSources ? '继续补采并生成' : generation ? '重新生成' : '开始 AI 填充' }}
           </button>
         </div>
         <p v-for="change in generation?.report.source_replacements" :key="change.old_sku">
           {{ change.old_asin }} → {{ change.asin }} · {{ change.merged ? '已合并到批次已有行' : '已按新变体替换' }} · {{ change.platform_sku }}
         </p>
         <ListingGenerationProgress
+          v-if="generation || !aiChannels.length"
           :job="generation"
           :row-count="doc.rows.length"
           :local-sources="activeSourceJob === generation?.id ? localSources : new Set<string>()"
@@ -2139,9 +2138,22 @@ onBeforeUnmount(() => {
                 </p>
               </template>
               <p v-else-if="priceReview?.original_price">
-                人工核对原价 {{ money(priceReview.original_price) }} × 倍率 {{ priceReview.multiplier }} ＝
-                <strong>确认售价 {{ money(priceReview.price) }}</strong>
+                人工核对原价 {{ money(priceReview.original_price) }}
+                <template v-if="priceReview.shipping_fee != null">＋ 运费 {{ money(priceReview.shipping_fee) }}</template>
+                · 倍率 ×{{ priceReview.multiplier }} · <strong>确认售价 {{ money(priceReview.price) }}</strong>
+                <span v-if="priceReview.shipping_fee === null"> · 运费须人工核实</span>
               </p>
+              <template v-else-if="sourceVariant?.price_basis?.startsWith('amazon_')">
+                <p v-if="sourceVariant.price_basis.endsWith('_v1') && sourceVariant.price != null" class="seller-risk-label">
+                  此草稿使用旧计价规则。点击“刷新来源价格库存”按含运费的新规则重算。
+                </p>
+                <p v-else>
+                  商品价 {{ money(sourceVariant.original ?? sourceVariant.source_price) }}
+                  <template v-if="sourceVariant.shipping_fee != null">＋ 运费 {{ money(sourceVariant.shipping_fee) }}</template>
+                  · 倍率 ×{{ doc.basis.multiplier }} · 计算售价 {{ money(sourceVariant.price) }}
+                  <span v-if="sourceVariant.shipping_fee == null"> · 运费须人工核实</span>
+                </p>
+              </template>
               <p v-else>
                 倍率 ×{{ doc.basis.multiplier }} · 已核验计价基准 {{ money(sourceVariant?.base) }} ·
                 计算售价 {{ money(sourceVariant?.price) }}
@@ -2755,6 +2767,13 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.listing-model-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  margin: 8px 0 12px;
+}
 .listing-stock-fill { display: grid; gap: 10px; margin: 12px 0; padding: 12px; border: 1px solid #cbdbe7; border-radius: 10px; background: #f1f6fa; }
 .listing-stock-fill p { margin: 0; font-size: 12px; line-height: 1.6; }
 .listing-stock-fill label { display: flex; align-items: center; gap: 8px; font-size: 13px; }

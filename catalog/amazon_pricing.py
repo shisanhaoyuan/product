@@ -1,10 +1,13 @@
 # 先确定该商品可用的参考价或普通售价，再据此计算预上架价格。
 # 来源价格和目标售价分别保存。
-"""Amazon prelisting uses the captured reference price or verified ordinary offer."""
+"""Amazon prelisting prices the reference price or ordinary offer plus known shipping."""
 from .amazon_markets import source_market, market_config, location_matches
 import json
 import re
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
+
+PRICE_RULE = 'amazon_captured_original_v2'
+ORDINARY_PRICE_RULE = 'amazon_regular_no_reference_v2'
 
 
 # 将来源计价基数乘倍率，向下取整后加 0.99 作为自动售价。
@@ -81,7 +84,7 @@ def price_plan(db, listing_id, product, variant, multiplier):
     sku = variant['sku'] if child else ''
     result = dict(base=None, landed=None, original=None, price=None, source_price=None, shipping_fee=None,
                   currency=config['currency'], error='',
-                  price_basis='amazon_captured_original_v1', capture_required=False,
+                  price_basis=PRICE_RULE, capture_required=False,
                   capture_sku=sku)
     try:
         if not asin or not re.fullmatch('[A-Z0-9]{10}', asin):
@@ -99,8 +102,10 @@ def price_plan(db, listing_id, product, variant, multiplier):
         except (ValueError, InvalidOperation):
             pass
         # 运费是独立来源事实，零运费也必须有明确证据；缺失不能显示为免运费。
+        shipping = None
         try:
-            result['shipping_fee'] = f"{money(facts.get('shipping'), zero=True):.2f}"
+            shipping = money(facts.get('shipping'), zero=True)
+            result['shipping_fee'] = f'{shipping:.2f}'
         except (ValueError, InvalidOperation):
             pass
         # 使用现价作为依据时保留独立的价格来源标识，以便运营区分确有划线价与仅取得当前售价。
@@ -108,17 +113,16 @@ def price_plan(db, listing_id, product, variant, multiplier):
         if facts.get('original_price') in (None, '') and not ordinary:
             raise ValueError('缺少来源采集原价，请采集卖家与报价后重新计算')
         original = money(facts.get('price') if ordinary else facts['original_price'])
-        final = selling_price(original, multiplier)
+        base = original + (shipping or Decimal(0))
+        final = selling_price(base, multiplier)
         money(final)
-        result.update(base=f'{original:.2f}', original=f'{original:.2f}', price=f'{final:.2f}')
+        result.update(base=f'{base:.2f}', original=f'{original:.2f}', price=f'{final:.2f}')
         if ordinary:
-            result.update(original=None, price_basis='amazon_regular_no_reference_v1')
-        # Landed cost is informational; shipping is not added to the pricing base.
-        try:
-            landed = money(facts.get('price')) + money(facts.get('shipping'), zero=True)
+            result.update(original=None, price_basis=ORDINARY_PRICE_RULE)
+        # 展示普通售价的到手价，和按参考价计算的基准分别保留。
+        if shipping is not None and result['source_price'] is not None:
+            landed = money(facts['price']) + shipping
             result['landed'] = f'{landed:.2f}'
-        except (ValueError, InvalidOperation):
-            pass
     except (ValueError, InvalidOperation) as exc:
         result.update(error=str(exc), capture_required=bool(asin and re.fullmatch('[A-Z0-9]{10}', asin)))
     return result

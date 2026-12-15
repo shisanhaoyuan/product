@@ -85,6 +85,10 @@ def public_channels():
     return channels if any(item['configured'] for item in channels) else []
 
 
+def public_configuration():
+    return dict(ai=ListingAISettings().public(), channels=public_channels())
+
+
 def client_for_report(report):
     """Recover the task's chosen provider and model, never the current default."""
     channel = report.get('ai_channel')

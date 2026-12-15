@@ -174,13 +174,36 @@ def test_two_variants_of_one_product_use_their_own_captured_prices(publishing,mo
     # 给两个变体提供不同的实际报价。
     def fetch(asin):
         fetched.append(asin)
-        return page(asin,offer(original='72.89' if asin.endswith('70') else '80.00'))
+        return page(asin,offer(original='72.89', delivery='$9.99 delivery Friday, November 6')
+                    if asin.endswith('70') else offer(original='80.00'))
     monkeypatch.setattr('catalog.images.fetch_amazon_page',fetch)
     doc,status=execute(env)
     assert status['state']=='complete',status
     assert len(fetched)==2
-    assert {r['source_sku']:r['orderable']['price'] for r in doc['rows']}=={'child-70':87.99,'child-71':96.99}
+    assert {r['source_sku']:r['orderable']['price'] for r in doc['rows']}=={'child-70':99.99,'child-71':96.99}
     assert len({r['listing_id'] for r in doc['rows']})==1
+
+
+def test_refresh_source_applies_known_shipping_to_existing_draft(amazon):
+    c, _, _, _, _, base, _ = amazon
+    before = c.get(base).json()
+    row = before['rows'][0]
+    asin = next(v['asin'] for i in before['basis']['items'] for v in i['variants']
+                if v['platform_sku'] == row['platform_sku'])
+    response = c.post(f"/api/products/{row['listing_id']}/source-capture/browser", json={
+        'variant_sku': row['source_sku'], 'source_url': f'https://www.amazon.com/dp/{asin}',
+        'html': page(asin, offer(original='99.99', delivery='$9.99 delivery Friday, November 6')),
+    })
+    assert response.status_code == 200, response.text
+    response = c.post(base+'/refresh-source', json={'revision': before['revision']})
+    assert response.status_code == 200, response.text
+    updated = response.json()
+    variant = next(v for i in updated['basis']['items'] for v in i['variants']
+                   if v['platform_sku'] == row['platform_sku'])
+    assert (variant['original'], variant['shipping_fee'], variant['base'], variant['price']) == (
+        '99.99', '9.99', '109.98', '131.99')
+    assert updated['rows'][0]['orderable']['price'] == 131.99
+    assert not updated['validation']['current']
 
 
 # 人工接管恢复后的采集结果进入定价和生成流程。
@@ -296,7 +319,7 @@ def test_fresh_ordinary_offer_without_reference_fills_price(amazon,monkeypatch):
     doc,status=execute(amazon)
     assert status['state']=='complete',status
     assert all(r['orderable']['price']==172.99 for r in doc['rows'])
-    assert all(v['price_basis']=='amazon_regular_no_reference_v1' and v['original'] is None
+    assert all(v['price_basis']=='amazon_regular_no_reference_v2' and v['original'] is None
                for item in doc['basis']['items'] for v in item['variants'])
 
 

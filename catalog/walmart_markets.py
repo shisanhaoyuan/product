@@ -23,6 +23,8 @@ def spec_version(db, store_id):
     bound = db.execute('SELECT * FROM walmart_accounts WHERE store_id=?', (store_id,)).fetchone()
     if market_of(bound) == 'CA':
         bundle = cache_value(db, bound, 'ca_bundle') or {}
+        if not bundle.get('version'):
+            raise HTTPException(409, '加拿大官方规格未就绪，请重新部署或导入完整 MP_ITEM_INTL 规格')
         return bundle['version']
     return os.environ.get('CATALOG_WALMART_SPEC_VERSION', DEFAULT_VERSION)
 

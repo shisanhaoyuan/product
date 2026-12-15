@@ -16,8 +16,8 @@ from fastapi import APIRouter, HTTPException, Request
 from .operator_dispatch import OperatorExecutor
 from .database import is_postgres, write_lock
 from .concurrency import BoundedExecutor, WorkQueueFull, background_call, setting
-from .walmart_markets import spec_version, session as market_session
-from .listing_ai_client import ListingAIClient, ListingAISettings, ListingAIError, public_channels, client_for_report
+from .walmart_markets import session as market_session
+from .listing_ai_client import ListingAIClient, ListingAISettings, ListingAIError, public_channels, public_configuration, client_for_report
 from .listing_generation import (RULES_VERSION, source_facts, choose_type, fill_row,
                                  validate_generated, summarize_generation_issues)
 from .prelisting import encoded, fingerprint
@@ -28,8 +28,8 @@ from .listing_repair import repair_row, repair_fields, MAX_REPAIR_ROUNDS, prereq
 from .listing_source_evidence import supplement_facts
 from .listing_vision import image_evidence, vision_identity
 from .walmart_listing_schema import normalize_spec, taxonomy_options
-from .walmart_publishing import (batch, binding, document, public_document, fresh_basis,
-    default_rows, normalize_titles, normalize_document_titles, latest_results, EDITABLE, cache_value, cache_put, unchanged_sources, source_issues, check_rows, validate_document)
+from .walmart_publishing import (batch, binding, document, ensure_document,
+    normalize_titles, normalize_document_titles, latest_results, EDITABLE, cache_value, cache_put, unchanged_sources, source_issues, check_rows, validate_document)
 
 POOL = BoundedExecutor(
     max_workers=setting('CATALOG_GENERATION_WORKERS', 10, maximum=20),
@@ -202,7 +202,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         if prior and prior['state'] in ('queued','running','awaiting_sources'):
             previous=json.loads(prior['report_json'])
             channel=getattr(ai.settings,'channel','')
-            if channel and (previous.get('ai_channel')!=channel or previous.get('model')!=ai.settings.model):
+            if channel and (previous.get('ai_channel') not in (None, '', channel) or previous.get('model')!=ai.settings.model):
                 raise HTTPException(409,'当前批次正在使用另一通道生成，请完成后再切换，或新建批次对比')
             return public_job(prior)
         active = db.execute("SELECT COUNT(*) FROM listing_generation_jobs WHERE state IN ('queued','running','awaiting_sources')").fetchone()[0]
@@ -214,11 +214,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
                                 actor_params).fetchone()[0]
         if own_active >= setting('CATALOG_GENERATION_USER_QUEUE_LIMIT', 20, maximum=200):
             raise HTTPException(429, '您的生成任务较多，请等待已有批次完成后再继续', headers={'Retry-After': '10'})
-        doc = public_document(db,bid)
-        if not doc:
-            basis = fresh_basis(catalog,db,current)
-            db.execute('INSERT INTO walmart_listing_documents VALUES(?,?,?,?,?,?,?)',
-                (bid,1,spec_version(db,basis['store']['id']),encoded(default_rows(basis)),encoded(basis),'{}',now()))
+        ensure_document(catalog, db, current)
         from .listing_preparation_source import refresh_amazon
         refresh_amazon(catalog,db,document(db,bid),actor_id)
         stored = normalize_document_titles(db,document(db,bid),clean_schema=False)
@@ -277,9 +273,14 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
     return public_job(row)
 
 
-# 根据设置判断是否自动准备新建批次，并复用已有任务身份。
+# 启用模型选择时只准备草稿。旧单通道配置沿用自动生成。
 def auto_start(catalog, publisher, bid, actor_id=None):
     try:
+        if public_channels():
+            with catalog.connect() as db:
+                write_lock(db)
+                ensure_document(catalog, db, batch(db, bid))
+            return
         settings = ListingAISettings()
         if settings.configured:
             start_job(catalog,publisher,bid,actor_id,ai=ListingAIClient(settings),source_mode='shared')
@@ -749,15 +750,20 @@ def run_job(catalog, publisher, jid, ai):
 
 # 注册本批次生成状态、显式启动和采集交接的接口。
 def generation_routes(catalog, publisher):
-    router = APIRouter(prefix='/api/prelisting/batches/{bid}/walmart/generation')
+    router = APIRouter()
+    generation = APIRouter(prefix='/api/prelisting/batches/{bid}/walmart/generation')
+
+    @router.get('/api/prelisting/ai-models')
+    def models():
+        return public_configuration()
 
     # 返回此批次最近生成任务与 AI 配置摘要，供界面判断应继续采集还是轮询。
     # HTTP 接口 GET /api/prelisting/batches/{bid}/walmart/generation。
-    @router.get('')
+    @generation.get('')
     def read(bid: str):
         with catalog.connect() as db:
             batch(db,bid)
-            return dict(job=public_job(latest(db,bid),db),ai=ListingAISettings().public(),channels=public_channels())
+            return dict(job=public_job(latest(db,bid),db), **public_configuration())
 
     # 为指定批次和操作人创建或恢复生成，返回可轮询的任务状态。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/generation。
@@ -768,7 +774,7 @@ def generation_routes(catalog, publisher):
         model_config = ConfigDict(extra='forbid')
         channel: Literal['gpt', 'gemini'] | None = None
 
-    @router.post('')
+    @generation.post('')
     def start(bid: str,request: Request,data: ChannelSelection | None = None):
         try:
             ai=None
@@ -777,6 +783,8 @@ def generation_routes(catalog, publisher):
                 if not settings.configured:
                     raise ListingAIError('所选 AI 通道未配置，请先完成通道设置')
                 ai=ListingAIClient(settings)
+            elif public_channels():
+                raise ListingAIError('请先选择 AI 模型再开始填充')
             return start_job(catalog,request.app.state.walmart_publisher,bid,
                              getattr(request.state,'user',{}).get('id'),
                              ai=ai,source_mode='shared')
@@ -786,7 +794,7 @@ def generation_routes(catalog, publisher):
     from .listing_shared_collection import SourceReceipts, resume_sources, source_lease, check_source_lease
 
     # 领取、续租和释放本批次的独占采集会话；查看进度不调用此接口。
-    @router.post('/{jid}/source-session/{action}')
+    @generation.post('/{jid}/source-session/{action}')
     def session_action(bid: str, jid: str, action: str, request: Request):
         with catalog.connect() as db:
             write_lock(db)
@@ -796,7 +804,7 @@ def generation_routes(catalog, publisher):
 
     # 用当前批次、任务和逐 SKU 采集回执验证本轮结果，成功后继续排队生成。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/generation/{jid}/sources。
-    @router.post('/{jid}/sources')
+    @generation.post('/{jid}/sources')
     def resume(bid: str, jid: str, data: SourceReceipts, request: Request):
         return resume_sources(catalog,request.app.state.walmart_publisher,bid,jid,data.captures,
                               getattr(request.state,'user',{}).get('id'),token=request.headers.get('X-Generation-Session', ''),deferred=data.deferred)
@@ -804,7 +812,7 @@ def generation_routes(catalog, publisher):
     # 终止尚在等待来源采集的任务并更新状态，已经写好的资料仍可查看。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/generation/{jid}/cancel-sources。
     # 显式错误：409 该采集任务不属于当前批次或操作者；409 任务已进入生成阶段，请刷新查看进度。
-    @router.post('/{jid}/cancel-sources')
+    @generation.post('/{jid}/cancel-sources')
     def cancel_sources(bid: str, jid: str, request: Request):
         with catalog.connect() as db:
             write_lock(db)
@@ -819,4 +827,5 @@ def generation_routes(catalog, publisher):
             db.execute("UPDATE listing_generation_jobs SET state='interrupted',message=?,updated_at=? WHERE id=?",
                        ('本轮采集已停止，可重新采集；商品库已取得的记录保留',int(time.time()),jid))
             return public_job(db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone())
+    router.include_router(generation)
     return router

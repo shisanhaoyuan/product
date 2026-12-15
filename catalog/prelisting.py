@@ -355,7 +355,7 @@ def variant_images(product, variant):
 # 为所有勾选商品组装目标店铺、价格、库存、子变体和问题清单。
 def build_preview(catalog, db, data, exclude_batch=None):
     from .listing_prerequisites import pool_lookup
-    from .amazon_pricing import price_plan as amazon_price
+    from .amazon_pricing import PRICE_RULE as AMAZON_PRICE_RULE, price_plan as amazon_price
     has_pool = bool(db.execute('SELECT 1 FROM listing_real_identifiers LIMIT 1').fetchone())
     store = db.execute('SELECT * FROM listing_stores WHERE id=? AND active=1', (data.store_id,)).fetchone()
     if not store:
@@ -453,7 +453,7 @@ def build_preview(catalog, db, data, exclude_batch=None):
                   execution_enabled=False,
                   price_rule=('giga_regular_landed_v1' if all(i['source'] in ('GigaB2B', 'GigaB2B_CA') for i in items)
                               else 'source_specific_v1' if any(i['source'] in ('GigaB2B', 'GigaB2B_CA', 'Saleyee') for i in items)
-                              else 'amazon_captured_original_v1' if all(i['source'] in ('Amazon', 'Amazon_CA') for i in items)
+                              else AMAZON_PRICE_RULE if all(i['source'] in ('Amazon', 'Amazon_CA') for i in items)
                               else 'source_specific_v1'), sku_rule=platform_sku.RULE)
     from .listing_templates import annotate_preview
     annotate_preview(db, data, result, exclude_batch)

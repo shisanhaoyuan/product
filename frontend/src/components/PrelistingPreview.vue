@@ -77,9 +77,11 @@ function money(value: string | number | null | undefined) {
           item.source === 'Saleyee' ? '采购价（不另加运费）' : '（来源商品单价 ＋ 配送运费）'
         }}× {{ preview.multiplier }}，结果保留两位小数。
       </p>
-      <p v-if="item.variants.some((v) => v.price_basis?.startsWith('amazon_'))" class="subtitle">
-        计算规则：本次来源划线原价（无可用划线原价则用普通售价）×
-        {{ preview.multiplier }}，保留整数部分，小数统一为 .99。
+      <p v-if="item.variants.some((v) => v.price_basis?.startsWith('amazon_') && v.price_basis.endsWith('_v2'))" class="subtitle">
+        （划线原价或普通售价 ＋ 已知运费）× {{ preview.multiplier }}。保留整数部分，尾价为 .99。运费未知时须人工核实。
+      </p>
+      <p v-else-if="item.variants.some((v) => v.price_basis?.startsWith('amazon_'))" class="subtitle">
+        创建批次时的价格按商品价 × {{ preview.multiplier }} 计算。
       </p>
       <div class="table-scroll">
         <table class="data-table">
@@ -155,9 +157,10 @@ function money(value: string | number | null | undefined) {
               <td>{{ money(isSupplier(item.source) ? v.shipping_fee : v.original) }}</td>
               <td>
                 {{ money(v.base)
-                }}<small v-if="v.price_basis === 'amazon_regular_no_reference_v1'" class="muted"
-                  >无可用划线原价 · 采用普通售价</small
+                }}<small v-if="v.price_basis?.startsWith('amazon_regular_no_reference_')" class="muted"
+                  >无可用划线原价 · 采用普通售价计价</small
                 >
+                <small v-if="v.price_basis?.startsWith('amazon_') && v.shipping_fee == null" class="muted">运费须人工核实</small>
               </td>
               <td>
                 <strong>{{ money(v.price) }}</strong>

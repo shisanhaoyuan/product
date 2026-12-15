@@ -79,12 +79,12 @@ def test_latest_capture_original_overrides_erp_and_old_facts(local):
         p=json.loads(row['data_json']);v=p['variants'][0]
         capture(db,row['id'],v['sku'],v['asin'])
         result=price_plan(db,row['id'],p,v,Decimal('1.4'))
-        assert result['base']==result['original']=='72.89'
-        assert result['price']=='102.99' and result['landed']=='71.99'
+        assert result['original']=='72.89' and result['base']=='80.89'
+        assert result['price']=='113.99' and result['landed']=='71.99'
         assert not result['capture_required']
     preview=client.post('/api/prelisting/preview',json=inputs(client,multiplier='1.4')).json()
     item=next(i for i in preview['items'] if i['sku']=='parent-0')
-    assert item['variants'][0]['price']=='102.99'
+    assert item['variants'][0]['price']=='113.99'
 
 
 @pytest.mark.parametrize('changes', [dict(original_price=None),dict(original_price='0'),
@@ -105,7 +105,7 @@ def test_parent_capture_is_shared_only_with_unique_same_asin_child(local):
         row=db.execute("SELECT id,data_json FROM listings WHERE external_id='item-0'").fetchone()
         p=json.loads(row['data_json']);v=p['variants'][0];v['source_facts']={}
         capture(db,row['id'],'',p['asin'])
-        assert price_plan(db,row['id'],p,v,Decimal('1.4'))['price']=='102.99'
+        assert price_plan(db,row['id'],p,v,Decimal('1.4'))['price']=='113.99'
         other=v | {'sku':'other','asin':'B999999999'}
         assert price_plan(db,row['id'],p,other,Decimal('1.4'))['price'] is None
         p['variants'].append(v | {'sku':'duplicate'})
@@ -134,7 +134,7 @@ def test_auto_capture_overlay_does_not_invalidate_previously_complete_listing(lo
     preview=client.post('/api/prelisting/preview',json=inputs(client,multiplier='1.4')).json()
     item=next(i for i in preview['items'] if i['sku']=='parent-0')
     assert item['status']=='ready', item['errors']
-    assert item['variants'][0]['price']=='102.99'
+    assert item['variants'][0]['price']=='113.99'
 
 
 @pytest.mark.parametrize('current', ['85.49', None])
@@ -153,9 +153,9 @@ def test_original_is_multiplier_basis_even_with_discount_or_ambiguous_current(lo
 
 
 @pytest.mark.parametrize('state,scope,expected', [
-    ('not_displayed','main_offer','201.99'),
-    ('not_displayed','sellers_on_amazon_list:1','201.99'),
-    ('ambiguous','main_offer','201.99'),
+    ('not_displayed','main_offer','212.99'),
+    ('not_displayed','sellers_on_amazon_list:1','212.99'),
+    ('ambiguous','main_offer','212.99'),
     ('not_displayed','',None),
 ])
 def test_ordinary_price_when_reference_unusable_and_offer_verified(local,state,scope,expected):
@@ -169,7 +169,7 @@ def test_ordinary_price_when_reference_unusable_and_offer_verified(local,state,s
         assert result['price']==expected
         assert result['original'] is None
         if expected:
-            assert result['price_basis']=='amazon_regular_no_reference_v1'
-            assert result['base']=='143.99'
+            assert result['price_basis']=='amazon_regular_no_reference_v2'
+            assert result['base']=='151.99'
         else:
             assert result['capture_required']

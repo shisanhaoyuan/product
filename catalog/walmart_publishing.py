@@ -447,6 +447,17 @@ def default_rows(preview):
     return result
 
 
+def ensure_document(catalog, db, record):
+    """Create the editable draft from the catalog once, inside the caller's write transaction."""
+    bid = record['id']
+    if db.execute('SELECT 1 FROM walmart_listing_documents WHERE batch_id=?', (bid,)).fetchone():
+        return False
+    basis = fresh_basis(catalog, db, record)
+    db.execute('INSERT INTO walmart_listing_documents VALUES(?,?,?,?,?,?,?)',
+               (bid, 1, spec_version(db, basis['store']['id']), encoded(default_rows(basis)), encoded(basis), '{}', now()))
+    return True
+
+
 # 按店铺绑定、规格版本、类型和有效期读取缓存，兼容加拿大本地规格。
 def cache_value(db, binding_row, kind, version='', pt='', age=86400):
     if market_of(binding_row)=='CA' and kind in ('spec','taxonomy'):
@@ -891,22 +902,14 @@ def publishing_routes(catalog):
     def prepare(bid: str, request: Request):
         with catalog.connect() as db:
             write_lock(db); current=batch(db,bid)
-            existing=public_document(db,bid)
-            if existing:
-                if not db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')",(bid,)).fetchone():
-                    from .listing_prerequisites import allocate_document_identifiers
-                    normalize_document_titles(db,document(db,bid))
-                    allocate_document_identifiers(db,document(db,bid),getattr(request.state,'user',{}).get('id'))
-                    return public_document(db,bid)
-                return existing
-            basis=fresh_basis(catalog,db,current)
-            rows=default_rows(basis)
-            version=spec_version(db,basis['store']['id'])
-            db.execute('INSERT INTO walmart_listing_documents VALUES(?,?,?,?,?,?,?)',
-                (bid,1,version,encoded(rows),encoded(basis),'{}',now()))
-            from .listing_prerequisites import allocate_document_identifiers
-            allocate_document_identifiers(db,document(db,bid),getattr(request.state,'user',{}).get('id'))
-            event(db,bid,request,'prepare')
+            created = ensure_document(catalog, db, current)
+            if created or not db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')",(bid,)).fetchone():
+                from .listing_prerequisites import allocate_document_identifiers
+                if not created:
+                    normalize_document_titles(db, document(db,bid))
+                allocate_document_identifiers(db,document(db,bid),getattr(request.state,'user',{}).get('id'))
+            if created:
+                event(db,bid,request,'prepare')
             return public_document(db,bid)
 
     # 为符合条件的当前草稿行分配真实商品编码，返回更新的草稿。
@@ -1045,18 +1048,23 @@ def publishing_routes(catalog):
                 raise HTTPException(409,'只有缺少来源原价的提醒可以人工确认，其他来源异常请单独处理')
             audit={}
             if data.original_price is not None:
-                from .amazon_pricing import selling_price
+                from .amazon_pricing import display_shipping, selling_price
                 from .prelisting import money
-                from .listing_preparation_source import positive
+                shipping = variant.get('shipping_fee')
+                if 'shipping_fee' not in variant:
+                    source_item = copy.deepcopy(item)
+                    display_shipping(db, {'items': [source_item]})
+                    shipping = next(v['shipping_fee'] for v in source_item['variants'] if v['platform_sku'] == data.platform_sku)
                 try:
                     multiplier=money(basis['multiplier'])
-                    price=money(selling_price(data.original_price,multiplier))
+                    base = data.original_price + (money(shipping, zero=True) if shipping is not None else Decimal(0))
+                    price=money(selling_price(base,multiplier))
                 except ValueError as exc:
-                    raise HTTPException(422,'原价乘倍率后的售价无效：'+str(exc)) from None
+                    raise HTTPException(422,'计入运费并乘倍率后的售价无效：'+str(exc)) from None
                 row['orderable']['price']=float(price)
                 from .listing_prices import fill_msrp
                 fill_msrp(row['orderable'])
-                audit=dict(original_price=str(data.original_price),multiplier=str(multiplier),method='manual_original')
+                audit=dict(original_price=str(data.original_price),shipping_fee=shipping,multiplier=str(multiplier),method='manual_original')
             key=review_key(basis,item,variant,row)
             if not key:
                 raise HTTPException(422,'请先填写并保存有效的上架售价，再点击已验证')

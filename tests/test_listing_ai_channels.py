@@ -48,7 +48,7 @@ def test_recovered_job_uses_saved_channel_and_detects_changed_model(channels, mo
 
 
 @pytest.mark.parametrize('missing_price', [False, True])
-def test_create_batch_with_both_channels_automatically_reuses_catalog(publishing, channels, monkeypatch, missing_price):
+def test_create_batch_prepares_catalog_draft_and_waits_for_model(publishing, channels, monkeypatch, missing_price):
     from catalog.models import ImportBundle
     from test_prelisting import inputs, product
     import catalog.listing_generation_jobs as jobs
@@ -70,9 +70,20 @@ def test_create_batch_with_both_channels_automatically_reuses_catalog(publishing
     path = f"/api/prelisting/batches/{batch['id']}/walmart"
     doc = client.get(path).json()
     assert doc is not None and len(doc['rows']) == 2
-    job = client.get(path+'/generation').json()['job']
-    assert job['report']['ai_channel'] == 'gpt'
-    assert job['report']['model'] == 'gpt-6-astra'
+    assert all(row['visible']['mainImageUrl'] == 'https://example.com/chair.jpg' for row in doc['rows'])
+    assert client.get(path+'/generation').json()['job'] is None
+    assert client.post(path+'/generation', json={}).status_code == 409
+    assert not scheduled
+    config = client.get('/api/prelisting/ai-models')
+    assert config.status_code == 200
+    assert [option['channel'] for option in config.json()['channels']] == ['gpt', 'gemini']
+    assert 'private-key' not in config.text
+
+    result = client.post(path+'/generation', json={'channel': 'gemini'})
+    assert result.status_code == 200, result.text
+    job = result.json()
+    assert job['report']['ai_channel'] == 'gemini'
+    assert job['report']['model'] == 'gemini-4-neon'
     by_source = {row['source_sku']: row['platform_sku'] for row in doc['rows']}
     targets = job['report']['source_targets']
     assert [target['platform_sku'] for target in targets] == ([by_source['child-71']] if missing_price else [])
@@ -80,12 +91,12 @@ def test_create_batch_with_both_channels_automatically_reuses_catalog(publishing
     assert set(reused) == set(by_source.values()) - {target['platform_sku'] for target in targets}
     assert all(row['source_collection']['method'] == 'catalog' for row in reused.values())
     assert job['state'] == ('awaiting_sources' if missing_price else 'queued')
-    assert scheduled == ([] if missing_price else ['gpt'])
+    assert scheduled == ([] if missing_price else ['gemini'])
 
     retry = client.post('/api/prelisting/batches', json=payload)
     assert retry.json()['id'] == batch['id']
     assert client.get(path+'/generation').json()['job']['id'] == job['id']
-    assert scheduled == ([] if missing_price else ['gpt'])
+    assert scheduled == ([] if missing_price else ['gemini'])
 
 
 def test_api_and_queued_dispatch_keep_selected_channel(publishing, channels, monkeypatch):

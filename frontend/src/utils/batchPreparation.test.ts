@@ -86,6 +86,20 @@ it('queues all batches before local capture, reuses an active job, and hands rec
   expect(mock.submit).not.toHaveBeenCalled();
 });
 
+it('starts selected batches with Gemini and skips a batch already running GPT', async () => {
+  const running = job('b', 'running');
+  running.report.ai_channel = 'gpt';
+  mock.generation.mockImplementation(async (id: string) => ({
+    ai: { configured: true },
+    channels: [{ channel: 'gemini', configured: true, model: 'gemini-4-neon' }],
+    job: id === 'b' ? running : null,
+  }));
+  const { results, update } = record();
+  await runBatchPreparation(['a', 'b', 'c'], 'generate', new AbortController().signal, update, 'gemini');
+  expect(mock.generate.mock.calls).toEqual([['a', 'gemini'], ['c', 'gemini']]);
+  expect(results.get('b')?.state).toBe('skipped');
+});
+
 // 两个批次并行，其余等待调度。
 it('limits concurrent batch requests to two while enqueuing the rest', async () => {
   let active = 0,
