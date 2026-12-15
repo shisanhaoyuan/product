@@ -228,6 +228,7 @@ export interface GenerationJob {
     sku_parallel?: number;
     source_targets?: { platform_sku: string; listing_id: string; sku: string; asin: string }[];
     model?: string;
+    ai_channel?: string;
     total?: number;
     validated_at?: number;
     rows: Record<
@@ -294,10 +295,11 @@ export const publishingApi = {
   generation: (bid: string, signal?: AbortSignal) =>
     request<{
       job: GenerationJob | null;
-      ai: { configured: boolean; model: string; host: string };
+      ai: { configured: boolean; model: string; host: string; channel?: string };
+      channels?: { channel: 'gpt' | 'gemini'; label: string; model: string; configured: boolean }[];
     }>(path(bid) + '/generation', { signal }),
   /** 启动本批资料生成并取得任务记录。POST 请求，返回 GenerationJob。 */
-  generate: (bid: string) => request<GenerationJob>(path(bid) + '/generation', body('POST')),
+  generate: (bid: string, channel?: 'gpt' | 'gemini') => request<GenerationJob>(path(bid) + '/generation', body('POST', channel ? { channel } : {})),
   /** 领取、续期或释放本页的补采执行权；首次领取返回已保存的回执。 */
   sourceSession: (bid: string, jid: string, action: 'claim' | 'renew' | 'release', token: string) =>
     request<{ completed?: Record<string, string>; targets?: GenerationJob['report']['source_targets'] }>(`${path(bid)}/generation/${encodeURIComponent(jid)}/source-session/${action}`,

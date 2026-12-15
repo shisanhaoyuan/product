@@ -77,6 +77,9 @@ fi
 for setting in CATALOG_ENVIRONMENT=staging CATALOG_DATABASE_URL=postgresql:///jiwu_stage CATALOG_IMAGE_ROOT="$data/images" CATALOG_PUBLIC_ORIGIN=https://8.153.77.160:8443; do
     grep -Fxq "$setting" "$settings" || { echo '测试服配置与预期不符'; exit 1; }
 done
+if [[ ${JIWU_STAGE_RESTORE_AI_CHANNELS:-0} == 1 ]]; then
+    .venv/bin/python deploy/staging/restore-ai-channels.py
+fi
 stage_cli() { runuser -u jiwu_stage -- .venv/bin/python -m catalog --env-file "$settings" "$@"; }
 stage_cli storage-check
 if [[ ! -e $data/.amazon-seeded ]]; then

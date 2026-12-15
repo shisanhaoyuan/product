@@ -24,7 +24,7 @@ class AIHTTPError(ListingAIError):
 
 
 class ListingAISettings:
-    def __init__(self):
+    def __init__(self, channel=None):
         values = {}
         path = Path(os.environ.get('CATALOG_LISTING_AI_ENV_FILE',
                                    Path(__file__).resolve().parent.parent / '.env.listing-ai'))
@@ -36,8 +36,15 @@ class ListingAISettings:
                 if len(parts) == 1 and parts[0].startswith('CATALOG_LISTING_AI_') and '=' in parts[0]:
                     k, v = parts[0].split('=', 1)
                     values[k] = v
-        def setting(name, default=''):
+        def raw(name, default=''):
             return os.environ.get('CATALOG_LISTING_AI_' + name, values.get('CATALOG_LISTING_AI_' + name, default))
+        staging = os.environ.get('CATALOG_ENVIRONMENT') == 'staging'
+        self.channel = channel if channel is not None else raw('CHANNEL') if staging else ''
+        if self.channel and (not staging or self.channel not in ('gpt', 'gemini')):
+            raise ListingAIError('该 AI 通道不可用')
+        def setting(name, default=''):
+            # Credentials and endpoint never fall back to another channel.
+            return raw(self.channel.upper() + '_' + name, default) if self.channel else raw(name, default)
         self.enabled = setting('ENABLED', '0') == '1'
         primary = setting('KEY')
         try:
@@ -54,7 +61,7 @@ class ListingAISettings:
         from .concurrency import setting as runtime_setting
         self.key_parallel = runtime_setting('CATALOG_AI_KEY_PARALLEL', 2, maximum=4)
         self.base_url = setting('BASE_URL').rstrip('/')
-        self.model = setting('MODEL', 'gpt-6-astra')
+        self.model = setting('MODEL', 'gemini-4-neon' if self.channel == 'gemini' else 'gpt-6-astra')
         self.stream = setting('STREAM', '1') == '1'
         self.vision = setting('VISION', '1') == '1'
         self.supplement = setting('SUPPLEMENT', '1') == '1'
@@ -64,10 +71,34 @@ class ListingAISettings:
                                and not parsed.query and not parsed.fragment)
 
     def public(self):
-        return dict(configured=self.configured, model=self.model,
+        return dict(configured=self.configured, model=self.model, channel=self.channel,
                     key_count=len(self.keys), key_parallel=self.key_parallel,
                     vision=self.vision,
                     host=urlsplit(self.base_url).hostname if self.configured else '')
+
+
+def public_channels():
+    if os.environ.get('CATALOG_ENVIRONMENT') != 'staging':
+        return []
+    return [dict(ListingAISettings(channel).public(), label=label)
+            for channel, label in (('gpt', 'GPT'), ('gemini', 'Gemini'))]
+
+
+def client_for_report(report):
+    """Recover the task's chosen provider and model, never the current default."""
+    channel = report.get('ai_channel')
+    model = report.get('model')
+    if not channel and os.environ.get('CATALOG_ENVIRONMENT') == 'staging':
+        # Pre-channel Gemini tasks may still be awaiting collection at migration.
+        matches = [item for item in public_channels() if item['configured'] and item['model'] == model]
+        if len(matches) == 1:
+            channel = matches[0]['channel']
+    settings = ListingAISettings(channel) if channel else ListingAISettings()
+    if model and settings.model != model:
+        raise ListingAIError('该任务的模型配置已变化，请恢复原通道配置或重新生成')
+    if not settings.configured:
+        raise ListingAIError('该任务的 AI 通道尚未配置，请恢复原通道后继续')
+    return ListingAIClient(settings)
 
 
 class ListingAIClient:

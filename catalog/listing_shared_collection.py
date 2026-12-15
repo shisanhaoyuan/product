@@ -174,8 +174,8 @@ def check_source_changes(db, job, report):
 # 校验全部目标回执后刷新草稿版本并进入排队状态，重传相同回执可复用结果。
 def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=None, schedule=True, token=None, deferred=None):
     from .listing_generation_jobs import checked_context, public_job, schedule_job
-    from .listing_ai_client import ListingAIClient, ListingAIError
-    ai=ai or ListingAIClient()
+    from .listing_ai_client import ListingAIClient, client_for_report, ListingAIError
+    import os
     with catalog.connect() as db:
         write_lock(db)
         row=db.execute('SELECT * FROM listing_generation_jobs WHERE id=? AND batch_id=?',(jid,bid)).fetchone()
@@ -189,6 +189,7 @@ def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=Non
         if token is not None or 'source_lease' in report:
             check_source_lease(report, token)
         try:
+            ai=ai or (client_for_report(report) if report.get('ai_channel') or os.environ.get('CATALOG_ENVIRONMENT')=='staging' else ListingAIClient())
             checked_context(db,dict(row),check_sources=False)
         except ListingAIError as exc:
             raise HTTPException(409,str(exc)) from None
