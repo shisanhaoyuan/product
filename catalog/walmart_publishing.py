@@ -14,6 +14,7 @@ import os
 import re
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Literal
@@ -22,6 +23,7 @@ from fastapi import APIRouter, HTTPException, Request, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from . import walmart_test_drafts
 from .listing_content import normalize as normalize_content
 from .product_store_history import histories
 from . import platform_sku
@@ -245,6 +247,25 @@ def binding(db, store_id, expected_partner=None, *, include_spec=True):
     return target, bound
 
 
+def draft_binding(db, basis_store, expected_partner=None, *, rows=()):
+    """Resolve an optional test identity only for editing and validating drafts."""
+    store_id = basis_store['id']
+    real_account = account(db, store_id)
+    if not walmart_test_drafts.available(real_account):
+        return binding(db, store_id, expected_partner)
+    if expected_partner and expected_partner != walmart_test_drafts.PARTNER:
+        raise HTTPException(409, '店铺绑定已变化，请重新校验')
+    types = {walmart_test_drafts.PRODUCT_TYPE, *(r['product_type'] for r in rows if r['product_type'])}
+    return dict(store(db, store_id)), dict(
+        store_id=store_id, marketplace=basis_store.get('marketplace', 'US'),
+        partner_id=walmart_test_drafts.PARTNER, revision=1, test_only=True, product_types=sorted(types),
+    )
+
+
+def draft_session(publisher, bound):
+    return nullcontext(None) if bound.get('test_only') else market_session(publisher, bound)
+
+
 # 读取当前批次的刊登文档，供保存与校验共用。
 def document(db, bid):
     row = db.execute('SELECT * FROM walmart_listing_documents WHERE batch_id=?', (bid,)).fetchone()
@@ -313,13 +334,15 @@ def public_document(db, bid):
     requirements={}
     account=db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(p['store']['id'],)).fetchone()
     from .listing_prerequisites import validation_current
-    validation['current']=validation_current(db,dict(row),account,json.loads(row['validation_json']))
-    validation={k:v for k,v in validation.items() if k not in ('payloads','schema_digests','feed_headers')}
     rows=json.loads(row['rows_json'])
-    if account:
+    test_only=walmart_test_drafts.available(account)
+    bound=draft_binding(db,p['store'],rows=rows)[1] if test_only else account
+    validation['current']=validation_current(db,dict(row),bound,json.loads(row['validation_json']),allow_test=True)
+    validation={k:v for k,v in validation.items() if k not in ('payloads','schema_digests','feed_headers')}
+    if bound:
         from .listing_generation import required_keys
         for pt in {r['product_type'] for r in rows if r['product_type']}:
-            schema=cache_value(db,account,'spec',row['version'],pt)
+            schema=cache_value(db,bound,'spec',row['version'],pt)
             if schema:
                 cached_specs[pt]=dict(sections=sections(schema,pt),digest=fingerprint(schema),labels=LABELS)
         for entry in rows:
@@ -364,10 +387,10 @@ def public_document(db, bid):
     ca_bundle=cache_value(db,account,'ca_bundle') if market_of(account)=='CA' else None
     ca_info=({'version':ca_bundle['version'],'product_types':len(ca_bundle['specs']),
               'source':ca_bundle.get('source',{'kind':'store_import'})} if ca_bundle else None)
-    return dict(revision=row['revision'], version=row['version'], rows=rows,
-                stock_binding=dict(partner=account['partner_id'],revision=account['revision']) if account else None,
-                marketplace=market_of(account), currency='CAD' if market_of(account)=='CA' else 'USD',
-                canada_specs_ready=bool(ca_bundle) if market_of(account)=='CA' else True,
+    return dict(revision=row['revision'], version=row['version'], rows=rows, test_only=test_only,
+                stock_binding=dict(partner=account['partner_id'],revision=account['revision']) if account and not test_only else None,
+                marketplace=market_of(bound), currency='CAD' if market_of(bound)=='CA' else 'USD',
+                canada_specs_ready=test_only or market_of(account)!='CA' or bool(ca_bundle),
                 canada_specification=ca_info,
                 variant_groups=groups,
                 source_price_reviews=reviews(db,row),
@@ -449,6 +472,15 @@ def default_rows(preview):
 
 # 按店铺绑定、规格版本、类型和有效期读取缓存，兼容加拿大本地规格。
 def cache_value(db, binding_row, kind, version='', pt='', age=86400):
+    if dict(binding_row).get('test_only'):
+        if kind=='taxonomy':
+            return [dict(name=name, group='Local test', category='Local test')
+                    for name in binding_row['product_types']]
+        if kind=='nodes':
+            return [dict(id=walmart_test_drafts.NODE,name='测试仓')]
+        if kind=='spec' and pt:
+            return walmart_test_drafts.specification(pt)
+        return None
     if market_of(binding_row)=='CA' and kind in ('spec','taxonomy'):
         bundle=cache_value(db,binding_row,'ca_bundle') or {}
         if kind=='spec':
@@ -468,6 +500,8 @@ def cache_value(db, binding_row, kind, version='', pt='', age=86400):
 
 # 将取得的平台元数据按绑定及类型更新缓存。
 def cache_put(db, account_row, kind, value, version='', pt=''):
+    if dict(account_row).get('test_only'):
+        return
     db.execute('''INSERT INTO walmart_listing_metadata VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(store_id,partner_id,kind,version,product_type)
         DO UPDATE SET data_json=excluded.data_json,fetched_at=excluded.fetched_at''',
@@ -587,6 +621,7 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
     basis = unchanged_sources(db, doc)
     require_sources(basis['items'], market_of(binding_row))
     by_sku = {v['platform_sku']: (i,v) for i in basis['items'] for v in i['variants']}
+    test_only = binding_row.get('test_only', False)
     results, payloads, schema_digests, headers = {}, {}, {}, {}
     image_rechecks=image_rechecks if image_rechecks is not None else json.loads(doc['validation_json']).get('image_rechecks',{})
     taxonomy = cache_value(db,binding_row,'taxonomy',age=3600)
@@ -612,10 +647,11 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
             elif '库存' in message:
                 issue.update(path='target_stock')
             errors.append(issue)
-        errors.extend(dict(path='identification',message=e) for e in identifier_errors(row['identification']))
-        errors.extend(identifier_ownership_errors(db,doc,row,item))
-        if row['fulfillment_center_id'] not in {n['id'] for n in nodes}:
-            errors.append(dict(path='fulfillment_center_id',message='请选择该沃尔玛店铺实际启用的发货仓'))
+        if not test_only:
+            errors.extend(dict(path='identification',message=e) for e in identifier_errors(row['identification']))
+            errors.extend(identifier_ownership_errors(db,doc,row,item))
+            if row['fulfillment_center_id'] not in {n['id'] for n in nodes}:
+                errors.append(dict(path='fulfillment_center_id',message='请选择该沃尔玛店铺实际启用的发货仓'))
         source=db.execute('SELECT data_json FROM current_listings WHERE id=?',(row['listing_id'],)).fetchone()
         errors.extend(brand_errors(row['visible'],basis['brand'],source_brands(json.loads(source[0])) if source else []))
         for field,urls in (('mainImageUrl',[row['visible'].get('mainImageUrl')]),
@@ -636,6 +672,10 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
             errors.append(dict(path='product_type',message='请选择当前沃尔玛实际存在的商品类型'))
         if schema is None:
             errors.append(dict(path='product_type',message='请加载该类目的最新官方规格'))
+        elif test_only:
+            schema_digests[pt] = fingerprint(schema)
+            entry = dict(Orderable=row['orderable'], Visible={pt: row['visible']})
+            errors.extend(schema_errors(schema,entry,doc['version']))
         else:
             from .canada_tax_codes import errors as tax_errors
             errors.extend(tax_errors(row, schema))
@@ -671,11 +711,11 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
         results[sku] = dict(valid=not errors,errors=errors)
     if preview:
         # Editing feedback has no validation ID, payloads or authorization to submit.
-        return dict(advisory=True,revision=doc['revision'],rows=results,image_rechecks=image_rechecks,
+        return dict(advisory=True,test_only=test_only,revision=doc['revision'],rows=results,image_rechecks=image_rechecks,
                     valid_count=sum(r['valid'] for r in results.values()))
     from .listing_prerequisites import resource_digest
     from .listing_prerequisites import validation_feedback_digest
-    return dict(variant_policy=POLICY,media_origin=listing_media_origin(),feedback_policy='publication_feedback_v4',image_rechecks=image_rechecks,content_policy='default8_manual_images_copy_origin_v3',title_policy=BRAND_POLICY,feedback_digest=validation_feedback_digest(latest_results(db,doc['batch_id'])),resources_digest=resource_digest(db,binding_row),id=uuid.uuid4().hex,revision=doc['revision'],at=int(time.time()),binding_revision=binding_row['revision'],
+    return dict(test_only=test_only,variant_policy=POLICY,media_origin=listing_media_origin(),feedback_policy='publication_feedback_v4',image_rechecks=image_rechecks,content_policy='default8_manual_images_copy_origin_v3',title_policy=BRAND_POLICY,feedback_digest=validation_feedback_digest(latest_results(db,doc['batch_id'])),resources_digest=resource_digest(db,binding_row),id=uuid.uuid4().hex,revision=doc['revision'],at=int(time.time()),binding_revision=binding_row['revision'],
                 partner_id=binding_row['partner_id'],rows=results,schema_digests=schema_digests,payloads=payloads,
                 feed_headers=headers, marketplace=market_of(binding_row), valid_count=sum(r['valid'] for r in results.values()))
 
@@ -775,9 +815,10 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
         doc=normalize_document_titles(db,doc,skus=skus)
         revision=doc['revision']
     from .listing_media_diagnostics import recheck_failed_images
+    test_only=bound.get('test_only', False)
     image_rechecks={**{sku:proof for sku,proof in json.loads(doc['validation_json']).get('image_rechecks',{}).items()
                       if skus is not None and sku not in skus},
-                    **({} if retry_unchanged else recheck_failed_images(catalog,doc,skus))}
+                    **({} if retry_unchanged or test_only else recheck_failed_images(catalog,doc,skus))}
     with catalog.connect() as db:
         report=check_rows(db,doc,remote,bound,skus=skus,image_rechecks=image_rechecks,
                           retry_unchanged=retry_unchanged)
@@ -785,7 +826,7 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
             from .listing_prerequisites import validation_current
             from .listing_legacy_status import current_report_hints
             previous=json.loads(doc['validation_json'])
-            previous_current=validation_current(db,doc,bound,previous)
+            previous_current=validation_current(db,doc,bound,previous,allow_test=True)
             previous=current_report_hints(previous)
             if previous_current:
                 for key in ('rows','payloads','schema_digests','feed_headers'):
@@ -802,7 +843,11 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
         if not allow_generation and db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')",(bid,)).fetchone():
             raise HTTPException(409,'审核期间已开始生成资料，请生成完成后重新审核')
         unchanged_sources(db,current)
-        _,live=binding(db,bound['store_id'],bound['partner_id'])
+        if test_only:
+            basis_store=json.loads(current['basis_json'])['store']
+            _,live=draft_binding(db,basis_store,bound['partner_id'],rows=json.loads(current['rows_json']))
+        else:
+            _,live=binding(db,bound['store_id'],bound['partner_id'])
         from .listing_prerequisites import resource_digest
         if live['revision']!=bound['revision'] or resource_digest(db,live)!=report['resources_digest']:
             raise HTTPException(409,'店铺绑定或生成前提变化，请重新校验')
@@ -984,7 +1029,7 @@ def publishing_routes(catalog):
                 # call or external exemption lookup is needed for field feedback.
                 edited=document(db,bid)
                 try:
-                    _, bound=binding(db,basis_store['id'])
+                    _, bound=draft_binding(db,basis_store,rows=rows)
                     feedback=check_rows(db,edited,None,bound,preview=True,
                         image_rechecks=json.loads(doc['validation_json']).get('image_rechecks',{}))
                 except (HTTPException,WalmartError,VaultError) as exc:
@@ -1007,11 +1052,14 @@ def publishing_routes(catalog):
             revision_check(doc, data.revision)
             if db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')", (bid,)).fetchone():
                 raise HTTPException(409, '该批次正在采集或生成，请完成后再填充库存')
-            store_id = json.loads(doc['basis_json'])['store']['id']
-            report = json.loads(doc['validation_json'])
-            if report.get('id') != data.validation_id or not validation_current(db, doc, account(db, store_id), report):
-                raise HTTPException(409, '批次审核结果已变化，请重新审核后再填充库存')
+            basis_store = json.loads(doc['basis_json'])['store']
+            bound = account(db, basis_store['id'])
             rows = json.loads(doc['rows_json'])
+            if walmart_test_drafts.available(bound):
+                _, bound = draft_binding(db, basis_store, rows=rows)
+            report = json.loads(doc['validation_json'])
+            if report.get('id') != data.validation_id or not validation_current(db, doc, bound, report, allow_test=True):
+                raise HTTPException(409, '批次审核结果已变化，请重新审核后再填充库存')
             eligible = missing_stock_rows(rows, report, latest_results(db, bid))
             for row in eligible:
                 row['target_stock'] = data.quantity
@@ -1097,11 +1145,15 @@ def publishing_routes(catalog):
             return public_document(db,bid)
 
     # 为当前批次解析发布客户端及授权绑定，按需比对预期合作方。
-    def context(request,bid,expected_partner=None):
+    def context(request,bid,expected_partner=None,*,draft=False):
         with catalog.connect() as db:
             b=batch(db,bid);p=json.loads(b['preview_json'])
-            _,bound=binding(db,p['store']['id'],expected_partner)
-        return bound,market_session(request.app.state.walmart_publisher,bound)
+            if draft:
+                saved=db.execute('SELECT rows_json FROM walmart_listing_documents WHERE batch_id=?',(bid,)).fetchone()
+                _,bound=draft_binding(db,p['store'],expected_partner,rows=json.loads(saved[0]) if saved else ())
+            else:
+                _,bound=binding(db,p['store']['id'],expected_partner)
+        return bound,draft_session(request.app.state.walmart_publisher,bound)
 
     # 读取上传的加拿大类目规格，限制大小并交给店铺绑定保存流程。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/canada/specifications。
@@ -1164,7 +1216,7 @@ def publishing_routes(catalog):
     @router.post('/taxonomy')
     def taxonomy(bid: str,request: Request):
         try:
-            bound,session=context(request,bid)
+            bound,session=context(request,bid,draft=True)
             with catalog.connect() as db:
                 value=cache_value(db,bound,'taxonomy',age=3600)
             if value is None:
@@ -1186,7 +1238,7 @@ def publishing_routes(catalog):
     @router.post('/spec')
     def spec(bid: str,data: ListingRow,request: Request):
         try:
-            bound,session=context(request,bid)
+            bound,session=context(request,bid,draft=True)
             with catalog.connect() as db:
                 doc=document(db,bid)
                 if data.platform_sku not in {r['platform_sku'] for r in json.loads(doc['rows_json'])}:
@@ -1213,7 +1265,7 @@ def publishing_routes(catalog):
     @router.post('/nodes')
     def nodes(bid: str,request: Request):
         try:
-            bound,session=context(request,bid)
+            bound,session=context(request,bid,draft=True)
             with catalog.connect() as db:
                 value=cache_value(db,bound,'nodes',age=3600)
             if value is None:
@@ -1236,7 +1288,7 @@ def publishing_routes(catalog):
     @router.post('/validate')
     def validate(bid: str,data: ValidationSelection,request: Request):
         try:
-            bound,session=context(request,bid)
+            bound,session=context(request,bid,draft=True)
             with session as remote:
                 report=validate_document(catalog,bid,data.revision,remote,bound,allow_generation=False,skus=data.skus,
                                          take_over_waiting_repair=data.take_over_waiting_repair, retry_unchanged=data.retry_unchanged)

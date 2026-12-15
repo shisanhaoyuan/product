@@ -16,7 +16,7 @@ from fastapi import APIRouter, HTTPException, Request
 from .operator_dispatch import OperatorExecutor
 from .database import is_postgres, write_lock
 from .concurrency import BoundedExecutor, WorkQueueFull, background_call, setting
-from .walmart_markets import spec_version, session as market_session
+from .walmart_markets import spec_version
 from .listing_ai_client import ListingAIClient, ListingAISettings, ListingAIError
 from .listing_generation import (RULES_VERSION, source_facts, choose_type, fill_row,
                                  validate_generated, summarize_generation_issues)
@@ -28,7 +28,7 @@ from .listing_repair import repair_row, repair_fields, MAX_REPAIR_ROUNDS, prereq
 from .listing_source_evidence import supplement_facts
 from .listing_vision import image_evidence, vision_identity
 from .walmart_listing_schema import normalize_spec, taxonomy_options
-from .walmart_publishing import (batch, binding, document, public_document, fresh_basis,
+from .walmart_publishing import (batch, draft_binding, draft_session, document, public_document, fresh_basis,
     default_rows, normalize_titles, normalize_document_titles, latest_results, EDITABLE, cache_value, cache_put, unchanged_sources, source_issues, check_rows, validate_document)
 
 POOL = BoundedExecutor(
@@ -148,7 +148,10 @@ def public_job(row, db=None):
     if db is not None:
         stored=document(db,row['batch_id'])
         bound=db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(row['store_id'],)).fetchone()
-        current=validation_current(db,stored,bound,json.loads(stored['validation_json']))
+        from .walmart_test_drafts import available
+        if available(bound):
+            _,bound=draft_binding(db,json.loads(stored['basis_json'])['store'],rows=json.loads(stored['rows_json']))
+        current=validation_current(db,stored,bound,json.loads(stored['validation_json']),allow_test=True)
         report['readiness_current']=current
         if not current:
             for entry in report.get('rows',{}).values():
@@ -185,8 +188,8 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
     with catalog.connect() as db:
         write_lock(db)
         current = batch(db,bid)
-        _,current_bound=binding(db,json.loads(current['preview_json'])['store']['id'])
-        if current_bound['marketplace']=='CA' and not current_bound.get('_ca_bundle'):
+        _,current_bound=draft_binding(db,json.loads(current['preview_json'])['store'])
+        if current_bound['marketplace']=='CA' and not current_bound.get('test_only') and not current_bound.get('_ca_bundle'):
             raise HTTPException(409,'加拿大官方规格未就绪，请重新部署或导入完整 MP_ITEM_INTL 规格')
         prior = latest(db,bid,recover=True)
         if prior and prior['state'] in ('queued','running','awaiting_sources'):
@@ -215,7 +218,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         from .listing_stock import initialize_missing_stock
         stored = initialize_missing_stock(db, stored, actor_id)
         basis = unchanged_sources(db,stored)
-        _,bound = binding(db,basis['store']['id'])
+        _,bound = draft_binding(db,basis['store'],rows=json.loads(stored['rows_json']))
         schemas = {r['product_type']: cache_value(db,bound,'spec',stored['version'],r['product_type'])
                    for r in json.loads(stored['rows_json']) if r['product_type']}
         schema_digests = {pt:fingerprint(s) for pt,s in schemas.items() if s}
@@ -227,7 +230,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         from .listing_price_review import reviews
         targets, catalog_rows = plan_amazon_sources(db, basis, latest_results(db,bid), reviews(db,stored))
         if (not targets and prior and prior['state']=='complete' and prior['input_hash']==identity
-                and validation_current(db,stored,bound,json.loads(stored['validation_json']))
+                and validation_current(db,stored,bound,json.loads(stored['validation_json']),allow_test=True)
                 and all(r['state'] in ('complete','skipped') for r in json.loads(prior['report_json'])['rows'].values())):
             return public_job(prior)
         previous_fields = {}
@@ -285,10 +288,11 @@ def checked_context(db, job, check_sources=True):
         if not actor or not actor['active'] or actor['must_change_password']:
             raise ListingAIError('生成操作者权限已失效，已停止写入；保存资料保留')
     batch(db,job['batch_id'])
-    _,bound = binding(db,job['store_id'],job['partner_id'])
+    stored = document(db,job['batch_id'])
+    _,bound = draft_binding(db,json.loads(stored['basis_json'])['store'],job['partner_id'],
+                           rows=json.loads(stored['rows_json']))
     if bound['revision'] != job['binding_revision']:
         raise ListingAIError('店铺绑定已改变，已停止生成')
-    stored = document(db,job['batch_id'])
     if stored['revision'] != job['revision']:
         raise ListingAIError('资料已被其他操作修改，已停止覆盖；请重新生成缺项')
     if check_sources:
@@ -432,7 +436,7 @@ def run_job(catalog, publisher, jid, ai):
             checked_context(db,job)
             sources={i['listing_id']:json.loads(db.execute('SELECT data_json FROM current_listings WHERE id=?',
                 (i['listing_id'],)).fetchone()[0]) for i in basis['items']}
-        with market_session(publisher,bound) as upstream:
+        with draft_session(publisher,bound) as upstream:
             remote=SerializedRemote(upstream)
             if types is None:
                 types=taxonomy_options(remote.taxonomy())
@@ -569,7 +573,7 @@ def run_job(catalog, publisher, jid, ai):
                     expected_identity=copy.deepcopy(updated['identification'])
                     if not updated['fulfillment_center_id'] and len(nodes)==1:
                         updated['fulfillment_center_id']=nodes[0]['id']
-                        provenance['fulfillment_center_id']=dict(kind='user_rule',value=nodes[0]['id'],refs=[],reason='绑定店铺唯一启用发货仓')
+                        provenance['fulfillment_center_id']=dict(kind='user_rule',value=nodes[0]['id'],refs=[],reason='本地测试仓' if bound.get('test_only') else '绑定店铺唯一启用发货仓')
                     with metadata_lock:
                         with job_lock, catalog.connect() as db:
                             schema=cache_value(db,bound,'spec',stored['version'],pt)
@@ -721,7 +725,7 @@ def run_job(catalog, publisher, jid, ai):
                 report['validation_id']=validation['id'];report['validated_at']=validation['at']
                 count=sum(e.get('preparation_state')=='ready' for e in report['rows'].values())
                 db.execute("UPDATE listing_generation_jobs SET state='complete',input_hash=?,report_json=?,message=?,updated_at=? WHERE id=?",
-                    (identity,encoded(report),f'生成及校验结束：{count} 个 SKU 可提交，其余已进入异常队列',int(time.time()),jid))
+                    (identity,encoded(report),f'测试生成及校验结束：{count} 个 SKU 通过本地校验' if bound.get('test_only') else f'生成及校验结束：{count} 个 SKU 可提交，其余已进入异常队列',int(time.time()),jid))
                 db.execute('INSERT INTO walmart_listing_events VALUES(?,?,?,?,?,?)',
                     (uuid.uuid4().hex,job['batch_id'],job['actor_id'],'generate',now(),encoded({'job_id':jid,'rules':RULES_VERSION})))
     except Exception as exc:

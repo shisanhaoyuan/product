@@ -140,7 +140,12 @@ def validation_feedback_digest(latest):
 # 对照当前文档及前置资源判断已有校验能否继续用于提交。
 # 除草稿版本外，还比较店铺绑定、资源摘要、平台最新反馈和各项规则版本。
 # 运营在旧页面看到的通过结果只有在这些依赖仍一致时才能用于提交。
-def validation_problem(db, doc, bound, report):
+def validation_problem(db, doc, bound, report, *, allow_test=False):
+    if report.get('test_only'):
+        from .walmart_test_drafts import available
+        if not allow_test or not available(None) or not bound or not dict(bound).get('test_only'):
+            return '测试校验不能用于实际上架，请绑定店铺后重新校验'
+    test_only=bool(report.get('test_only'))
     from .listing_legacy_status import has_legacy_issues
     if has_legacy_issues(report):
         return '历史来源状态已更新，请按当前草稿重新校验'
@@ -148,7 +153,7 @@ def validation_problem(db, doc, bound, report):
     from .listing_titles import BRAND_POLICY
     from .walmart_listing_schema import listing_media_origin
     if (not report or report.get('media_origin')!=listing_media_origin() or report.get('variant_policy')!=POLICY or report.get('feedback_policy')!='publication_feedback_v4' or report.get('content_policy')!='default8_manual_images_copy_origin_v3' or report.get('title_policy')!=BRAND_POLICY or report.get('revision')!=doc['revision']
-            or not bound or bound['status']!='verified' or not bound['encrypted_credentials']
+            or not bound or (not test_only and (dict(bound).get('status')!='verified' or not dict(bound).get('encrypted_credentials')))
             or report.get('binding_revision')!=bound['revision'] or report.get('partner_id')!=bound['partner_id']
             or report.get('resources_digest')!=resource_digest(db,bound)):
         return '商品资料、店铺设置或校验规则已变化，请重新校验'
@@ -166,9 +171,9 @@ def validation_problem(db, doc, bound, report):
     return ''
 
 
-def validation_current(db, doc, bound, report):
+def validation_current(db, doc, bound, report, *, allow_test=False):
     """沿用同一套失效判定，界面与提交端不会各自判断。"""
-    return not validation_problem(db, doc, bound, report)
+    return not validation_problem(db, doc, bound, report, allow_test=allow_test)
 
 
 def pool_lookup(db, source_system, source_sku, brand):
@@ -256,6 +261,8 @@ def allocate_document_identifiers(db, doc, actor_id=None):
 
 def apply_prerequisites(catalog, bound, row, item, nodes, remote, audit, guard):
     """Only this deterministic layer may allocate real codes; never the model."""
+    if bound.get('test_only'):
+        return
     with catalog.connect() as db:
         settings=preparation_settings(db,bound)
     node=settings.get('fulfillment_center_id')

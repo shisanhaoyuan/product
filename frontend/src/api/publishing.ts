@@ -148,6 +148,7 @@ export interface ListingVariantGroup {
 }
 /** 单个批次的完整草稿与版本，汇集来源、逐行校验及提交历史。 */
 export interface ListingDocument {
+  test_only?: boolean;
   stock_binding?: { partner: string; revision: number } | null;
   marketplace?: 'US' | 'CA';
   currency?: 'USD' | 'CAD';

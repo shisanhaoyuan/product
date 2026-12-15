@@ -21,7 +21,8 @@ def spec_version(db, store_id):
     from .walmart_publishing import cache_value
     from .walmart_listing_schema import DEFAULT_VERSION
     bound = db.execute('SELECT * FROM walmart_accounts WHERE store_id=?', (store_id,)).fetchone()
-    if market_of(bound) == 'CA':
+    from .walmart_test_drafts import available
+    if not available(bound) and market_of(bound) == 'CA':
         bundle = cache_value(db, bound, 'ca_bundle') or {}
         return bundle['version']
     return os.environ.get('CATALOG_WALMART_SPEC_VERSION', DEFAULT_VERSION)

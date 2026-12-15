@@ -100,7 +100,7 @@ async function importCanadaSpecs(event: Event) {
 const route = useRoute();
 // 所有已登录成员都拥有完整草稿编辑权限。
 const canEdit = computed(() => true);
-const canSubmit = computed(() => true);
+const canSubmit = computed(() => !!doc.value && !doc.value.test_only);
 const doc = ref<ListingDocument | null>(null),
   busy = ref(false),
   saving = ref(false),
@@ -374,7 +374,10 @@ function preparationLabel(sku: string) {
   const entry = generation.value?.report.rows[sku];
   if (entry?.preparation_state === 'ready' && (!validationCurrent.value || generationStale.value))
     return '需重新校验';
-  return preparationLabels[entry?.preparation_state || ''] || '等待处理';
+  const state = entry?.preparation_state || '';
+  if (doc.value?.test_only && state === 'ready') return '本地校验通过';
+  if (doc.value?.test_only && state === 'validating') return '本地测试校验';
+  return preparationLabels[state] || '等待处理';
 }
 // 统计已准备就绪的商品行。
 const readyCount = computed(() =>
@@ -938,7 +941,7 @@ async function loadMetadata() {
   if (
     canEdit.value &&
     doc.value &&
-    !props.reviewTarget && applyListingDefaults(
+    !props.reviewTarget && !doc.value.test_only && applyListingDefaults(
       doc.value,
       types.status === 'fulfilled' ? types.value.items : [],
       warehouses.status === 'fulfilled' ? warehouses.value.items : [],
@@ -1115,7 +1118,7 @@ async function validate() {
     }
     if (passed && !validationCurrent.value) {
       message.value += ' 校验结果已过期，请重新校验选中商品。';
-    } else if (passed > selected.value.length) {
+    } else if (canSubmit.value && passed > selected.value.length) {
       const blocked = targets.filter(/* 识别已通过单项校验但受变体提交条件限制的行。 */ sku => doc.value?.validation.rows?.[sku]?.valid && !selected.value.includes(sku));
       const affected = groups.filter(/* 定位受阻 SKU 所在家族。 */ group => group.skus.some(/* 检查组内是否含本次受阻的成员。 */ sku => blocked.includes(sku)));
       if (affected.some(/* 识别需等待平台处理的变体组。 */ group => group.submission_mode === 'pending'))
@@ -1123,7 +1126,10 @@ async function validate() {
       if (affected.some(/* 区分须按组提交和支持独立处理的情形。 */ group => group.submission_mode !== 'pending' && group.submission_mode !== 'individual'))
         message.value += ' 首次上架变体组，请勾选同组全部可编辑 SKU 并一起校验。';
     }
-    if (selected.value.length) message.value += ` 已选中 ${selected.value.length} 个 SKU 可提交。`;
+    if (doc.value.test_only) {
+      selected.value = [];
+      message.value += ' 本次为本地测试校验，未核验真实店铺仓库、编码授权和平台图片下载。';
+    } else if (selected.value.length) message.value += ` 已选中 ${selected.value.length} 个 SKU 可提交。`;
     const recovered = targets.filter(/* 统计本轮图片复查已通过的子项。 */ sku => doc.value?.validation.image_rechecks?.[sku]?.ok).length;
     if (recovered) message.value += `；${recovered} 个商品的图片下载复查通过，旧下载错误不再阻断重试，历史退回记录保留`;
   });
@@ -1393,7 +1399,7 @@ onBeforeUnmount(() => {
       <div>
         <p class="eyebrow">WALMART {{ doc?.marketplace || 'US' }} · {{ doc?.currency || 'USD' }}</p>
         <h2>商品刊登资料</h2>
-        <p>系统自动整理同 SKU 来源资料；检查生成结果，校验后提交到本批次指定店铺。</p>
+        <p v-if="!doc?.test_only">系统自动整理同 SKU 来源资料；检查生成结果，校验后提交到本批次指定店铺。</p>
         <p v-if="reusedTemplate" class="muted">
           已复用历史模板并替换目标品牌；本批次资料独立保存，修改不会影响原店铺。请核对本店发货仓与编码后重新校验。
         </p>
@@ -1407,6 +1413,11 @@ onBeforeUnmount(() => {
         saving ? '正在保存…' : dirty ? '有未保存修改' : '资料已保存'
       }}</span>
     </header>
+    <div v-if="doc?.test_only" class="notice notice-space" role="status">
+      <strong>测试服 · 无需绑定店铺</strong>
+      <p>可以保存、生成和校验资料。当前使用通用本地测试规格，模型调用使用测试服配置。
+        本地校验仅用于检查生成内容，不代表通过沃尔玛审核；绑定真实店铺后需按官方规格重新校验。</p>
+    </div>
     <section v-if="!reviewTarget && stockSync" class="notice notice-space" aria-label="批次库存同步结果">
       <p role="status">{{ stockSync.done === stockSync.total ? '本轮库存同步结束' : '正在同步库存' }} · 已处理
         {{ stockSync.done }} / {{ stockSync.total }} 个 SKU · 调整已核验 {{ stockSync.verified }} · 库存已一致 {{ stockSync.unchanged }}
@@ -1417,7 +1428,7 @@ onBeforeUnmount(() => {
         <ul><li v-for="issue in stockSync.issues" :key="issue.label">{{ issue.label }} · {{ issue.reason }}</li></ul>
       </details>
     </section>
-    <div v-if="!reviewTarget && doc?.marketplace === 'CA'" class="notice notice-space">
+    <div v-if="!reviewTarget && !doc?.test_only && doc?.marketplace === 'CA'" class="notice notice-space">
       <strong>加拿大站刊登 · CAD</strong>
       <p>
         系统自动加载加拿大 MP_ITEM_INTL 官方规格，按加拿大类目自动填充并校验。目前支持英文资料与默认库存。
@@ -1547,7 +1558,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="preparation-summary">
           <span
-            >可提交 <strong>{{ readyCount }}</strong></span
+            >{{ doc.test_only ? '本地校验通过' : '可提交' }} <strong>{{ readyCount }}</strong></span
           ><span
             >前提待补足
             <strong>{{
@@ -2582,7 +2593,7 @@ onBeforeUnmount(() => {
             <button v-if="canShowValidationFailure" type="button" class="btn small" @click="showValidationFailure">查看未通过商品</button>
           </template>
         </div>
-        <div class="listing-selection">
+        <div v-if="canSubmit" class="listing-selection">
           <label
             ><input
               type="checkbox"

@@ -255,6 +255,7 @@ export interface SellerBlockPage {
 }
 
 export interface ListingStore {
+  test_unbound?: boolean;
   marketplace?: 'US' | 'CA';
   currency?: 'USD' | 'CAD';
   default_brand?: string;

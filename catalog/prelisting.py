@@ -360,12 +360,15 @@ def build_preview(catalog, db, data, exclude_batch=None):
     store = db.execute('SELECT * FROM listing_stores WHERE id=? AND active=1', (data.store_id,)).fetchone()
     if not store:
         raise HTTPException(409, '目标店铺不存在或已停用')
-    bound = db.execute('SELECT marketplace,encrypted_credentials FROM walmart_accounts WHERE store_id=?', (data.store_id,)).fetchone()
+    bound = db.execute('SELECT marketplace,status,encrypted_credentials FROM walmart_accounts WHERE store_id=?', (data.store_id,)).fetchone()
     from .walmart_markets import market_of, require_sources
     marketplace = market_of(bound)
     if not store['sku_code']:
         raise HTTPException(409, '请先在店铺管理中设置该店铺唯一的两位 SKU 编码')
     rows = selected_rows(catalog, db, data)
+    from .walmart_test_drafts import available
+    if available(bound) and rows:
+        marketplace = 'CA' if json.loads(rows[0]['data_json'])['source'] in ('Amazon_CA', 'GigaB2B_CA') else 'US'
     entries = active_entries(db)
     items, seen, seen_variants, conflict = [], set(), set(), False
     for row in rows:
@@ -586,10 +589,11 @@ def prelisting_routes(catalog):
     def stores():
         with catalog.connect() as db:
             from .listing_prerequisites import preparation_settings
+            from .walmart_test_drafts import available
             result=[]
             for r in db.execute('SELECT * FROM listing_stores ORDER BY lower(name)'):
                 bound=db.execute("SELECT * FROM walmart_accounts WHERE store_id=? AND encrypted_credentials<>''",(r['id'],)).fetchone()
-                result.append(dict(r) | {'marketplace':dict(bound).get('marketplace','US') if bound else 'US',
+                result.append(dict(r) | {'test_unbound':available(bound), 'marketplace':dict(bound).get('marketplace','US') if bound else 'US',
                     'default_brand':preparation_settings(db,bound).get('default_brand','') if bound else ''})
             return result
 

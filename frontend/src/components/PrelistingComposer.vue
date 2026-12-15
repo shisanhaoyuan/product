@@ -55,8 +55,8 @@ const storeOptions = computed(() =>
     .filter(
       (store) =>
         store.active &&
-        (store.marketplace || 'US') ===
-          (['GigaB2B_CA', 'Amazon_CA'].includes(props.source || '') ? 'CA' : 'US'),
+        (store.test_unbound || (store.marketplace || 'US') ===
+          (['GigaB2B_CA', 'Amazon_CA'].includes(props.source || '') ? 'CA' : 'US')),
     )
     .map((store) => ({
       value: String(store.id),
