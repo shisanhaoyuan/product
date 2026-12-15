@@ -280,10 +280,9 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
 # 根据设置判断是否自动准备新建批次，并复用已有任务身份。
 def auto_start(catalog, publisher, bid, actor_id=None):
     try:
-        if public_channels():
-            return  # Let users choose the model before the first run when channels are configured.
-        if ListingAISettings().configured:
-            start_job(catalog,publisher,bid,actor_id,source_mode='shared')
+        settings = ListingAISettings()
+        if settings.configured:
+            start_job(catalog,publisher,bid,actor_id,ai=ListingAIClient(settings),source_mode='shared')
     except (ValueError, HTTPException):
         # Unbound stores remain valid draft batches. The editor explains the prerequisite.
         return

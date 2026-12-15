@@ -47,6 +47,47 @@ def test_recovered_job_uses_saved_channel_and_detects_changed_model(channels, mo
         client_for_report(report)
 
 
+@pytest.mark.parametrize('missing_price', [False, True])
+def test_create_batch_with_both_channels_automatically_reuses_catalog(publishing, channels, monkeypatch, missing_price):
+    from catalog.models import ImportBundle
+    from test_prelisting import inputs, product
+    import catalog.listing_generation_jobs as jobs
+
+    client, catalog, _, _, _, _, _ = publishing
+    goods = [product(70), product(71)]
+    for item in goods:
+        child = item.variants[0]
+        child.copy.title = 'Wood chair'
+        child.copy.features = ['Solid wood frame']
+        child.images = ['https://example.com/chair.jpg']
+    if missing_price:
+        goods[1].variants[0].source_facts.pop('original_price')
+    catalog.ingest(ImportBundle(namespace='auto-prepare', label='test', listings=goods))
+    scheduled = []
+    monkeypatch.setattr(jobs, 'schedule_job', lambda c, p, jid, ai: scheduled.append(ai.settings.channel) or True)
+
+    batch, payload = create(client, inputs(client, filters={'source': 'Amazon'}))
+    path = f"/api/prelisting/batches/{batch['id']}/walmart"
+    doc = client.get(path).json()
+    assert doc is not None and len(doc['rows']) == 2
+    job = client.get(path+'/generation').json()['job']
+    assert job['report']['ai_channel'] == 'gpt'
+    assert job['report']['model'] == 'gpt-6-astra'
+    by_source = {row['source_sku']: row['platform_sku'] for row in doc['rows']}
+    targets = job['report']['source_targets']
+    assert [target['platform_sku'] for target in targets] == ([by_source['child-71']] if missing_price else [])
+    reused = job['report']['rows']
+    assert set(reused) == set(by_source.values()) - {target['platform_sku'] for target in targets}
+    assert all(row['source_collection']['method'] == 'catalog' for row in reused.values())
+    assert job['state'] == ('awaiting_sources' if missing_price else 'queued')
+    assert scheduled == ([] if missing_price else ['gpt'])
+
+    retry = client.post('/api/prelisting/batches', json=payload)
+    assert retry.json()['id'] == batch['id']
+    assert client.get(path+'/generation').json()['job']['id'] == job['id']
+    assert scheduled == ([] if missing_price else ['gpt'])
+
+
 def test_api_and_queued_dispatch_keep_selected_channel(publishing, channels, monkeypatch):
     import catalog.listing_generation_jobs as jobs
     client, catalog, _, _, batch, _, _ = publishing

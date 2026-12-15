@@ -435,8 +435,9 @@ async function pollGeneration() {
     if (aiChannel.value && aiChannels.value.length) selectAIChannel();
     else aiReady.value = status.ai.configured;
     // 五位运营可同时查看同一批。只在草稿版本变化或任务结束时重新下载整份商品资料。
-    if (!dirty.value && (generating.value || wasRunning) &&
-        (status.job?.revision !== doc.value?.revision || (wasRunning && !generating.value))) await load(true);
+    if (!dirty.value && status.job &&
+        (!doc.value || ((generating.value || wasRunning) &&
+          (status.job.revision !== doc.value.revision || (wasRunning && !generating.value))))) await load(true);
     if (wasRunning && !generating.value && canEdit.value && !draftConflict.value && !dirty.value) await loadMetadata();
   } catch (cause) {
     pauseOnConflict(cause);
@@ -926,15 +927,21 @@ async function recoverDraft() {
 /** 请求按冻结来源准备当前刊登稿，并载入结果。 */
 async function prepare() {
   await run(/* 准备或恢复草稿并读取当前生成任务。 */ async () => {
-    install(await publishingApi.prepare(props.bid));
+    const prepared = await publishingApi.prepare(props.bid, readLifetime.signal);
+    if (!live) return;
+    install(prepared);
     await pollGeneration();
     if (!generating.value) {
       await loadMetadata();
       if (current.value?.product_type) await getSpec();
     }
   });
-  await pollGeneration();
-  if (canEdit.value && aiReady.value && !aiChannels.value.length && doc.value?.canada_specs_ready !== false && shouldPrepareOnEntry(doc.value, generation.value)) await generate();
+  if (canGenerateOnEntry()) await generate();
+}
+/** 新草稿沿用默认通道自动开始生成。有任务记录的批次继续显示该任务。 */
+function canGenerateOnEntry() {
+  return live && canEdit.value && aiReady.value && doc.value?.canada_specs_ready !== false &&
+    shouldPrepareOnEntry(doc.value, generation.value);
 }
 /** 取得店铺类目、发货节点等编辑元数据。 */
 async function loadMetadata() {
@@ -1365,16 +1372,12 @@ onMounted(async () => {
     )
   )
     void pollResults();
-  if (
-    live &&
-    doc.value &&
-    canEdit.value &&
-    aiReady.value && !aiChannels.value.length &&
-    doc.value.canada_specs_ready !== false &&
-    shouldPrepareOnEntry(doc.value, generation.value) &&
-    claimAutomaticCollection('listing', [props.bid, generation.value?.id || 'first'])
-  )
-    void generate();
+  // 兼容升级期间创建但还没有刊登草稿的批次。
+  if (live && !error.value && !doc.value && !generation.value && canEdit.value && aiReady.value) {
+    await prepare();
+  } else if (canGenerateOnEntry() && claimAutomaticCollection('listing', [props.bid, 'first'])) {
+    await generate();
+  }
 });
 /** 在离开编辑页前处理尚未保存的草稿，避免页面切换丢失输入。 */
 async function saveBeforeNavigation() {
@@ -1520,7 +1523,7 @@ onBeforeUnmount(() => {
                 collectionMessage || (awaitingSources && !otherSourceSession && !collectingSources
                   ? '可继续当前批次，已处理的来源资料会保留。' : generation?.message) ||
                 (aiReady
-                  ? (aiChannels.length ? '选择通道后点击生成，可对比不同模型' : '首次进入时使用商品库资料生成，之后可手动重新生成')
+                  ? '首次自动使用默认通道生成，之后可手动重新生成'
                   : 'AI 未配置，来源资料仍可正常查看和编辑')
               }}
             </p>

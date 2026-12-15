@@ -318,7 +318,7 @@ export const publishingApi = {
   /** 取得当前批次已有草稿，无可用文档时依接口契约处理。GET 请求，返回 ListingDocument | null。 */
   read: (bid: string, signal?: AbortSignal) => request<ListingDocument | null>(path(bid), { signal }),
   /** 依据预上架计划准备刊登草稿。POST 请求，返回 ListingDocument。 */
-  prepare: (bid: string) => request<ListingDocument>(path(bid) + '/prepare', body('POST')),
+  prepare: (bid: string, signal?: AbortSignal) => request<ListingDocument>(path(bid) + '/prepare', { ...body('POST'), signal }),
   /** 上传目标店铺使用的加拿大官方规格文件。POST 请求，返回 ListingDocument。 */
   importCanadaSpecs: (bid: string, specifications: unknown) =>
     request<ListingDocument>(path(bid) + '/canada/specifications', body('POST', specifications)),
