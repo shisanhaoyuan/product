@@ -17,7 +17,7 @@ from .operator_dispatch import OperatorExecutor
 from .database import is_postgres, write_lock
 from .concurrency import BoundedExecutor, WorkQueueFull, background_call, setting
 from .walmart_markets import spec_version, session as market_session
-from .listing_ai_client import ListingAIClient, ListingAISettings, ListingAIError
+from .listing_ai_client import ListingAIClient, ListingAISettings, ListingAIError, public_channels, client_for_report
 from .listing_generation import (RULES_VERSION, source_facts, choose_type, fill_row,
                                  validate_generated, summarize_generation_issues)
 from .prelisting import encoded, fingerprint
@@ -89,7 +89,7 @@ def dispatch_queued(catalog, publisher):
     with catalog.connect() as db:
         write_lock(db)
         stop_automatic_repairs(db)
-    if not ListingAISettings().configured:
+    if not ListingAISettings().configured and not any(c['configured'] for c in public_channels()):
         return
     with catalog.connect() as db:
         write_lock(db)
@@ -97,7 +97,7 @@ def dispatch_queued(catalog, publisher):
                    ('生成进程已中断，已保存资料保留，请重新生成未完成项', int(time.time()) - 600))
         db.execute("UPDATE listing_generation_jobs SET state='interrupted',message=? WHERE state='awaiting_sources' AND updated_at<?",
                    ('采集等待已超时，请重新打开批次继续生成', int(time.time()) - 3600))
-        rows = db.execute('''SELECT q.id,q.actor_id FROM listing_generation_jobs q WHERE q.state='queued'
+        rows = db.execute('''SELECT q.id,q.actor_id,q.report_json FROM listing_generation_jobs q WHERE q.state='queued'
             AND (SELECT COUNT(*) FROM listing_generation_jobs r WHERE r.state='running'
                  AND (r.actor_id=q.actor_id OR (r.actor_id IS NULL AND q.actor_id IS NULL)))<?
             ORDER BY q.started_at,q.id LIMIT 1000''',
@@ -107,7 +107,17 @@ def dispatch_queued(catalog, publisher):
         if row['actor_id'] in seen:
             continue
         seen.add(row['actor_id'])
-        if not schedule_job(catalog, publisher, row['id'], ListingAIClient()):
+        try:
+            report=json.loads(row['report_json'])
+            ai=(client_for_report(report) if report.get('ai_channel') or public_channels()
+                else ListingAIClient())
+        except ListingAIError as exc:
+            with catalog.connect() as db:
+                write_lock(db)
+                db.execute("UPDATE listing_generation_jobs SET message=? WHERE id=? AND state='queued' AND message<>?",
+                           (str(exc),row['id'],str(exc)))
+            continue
+        if not schedule_job(catalog, publisher, row['id'], ai):
             break
 
 
@@ -190,6 +200,10 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
             raise HTTPException(409,'加拿大官方规格未就绪，请重新部署或导入完整 MP_ITEM_INTL 规格')
         prior = latest(db,bid,recover=True)
         if prior and prior['state'] in ('queued','running','awaiting_sources'):
+            previous=json.loads(prior['report_json'])
+            channel=getattr(ai.settings,'channel','')
+            if channel and (previous.get('ai_channel')!=channel or previous.get('model')!=ai.settings.model):
+                raise HTTPException(409,'当前批次正在使用另一通道生成，请完成后再切换，或新建批次对比')
             return public_job(prior)
         active = db.execute("SELECT COUNT(*) FROM listing_generation_jobs WHERE state IN ('queued','running','awaiting_sources')").fetchone()[0]
         if active >= setting('CATALOG_GENERATION_QUEUE_LIMIT', 100, maximum=1000):
@@ -220,7 +234,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
                    for r in json.loads(stored['rows_json']) if r['product_type']}
         schema_digests = {pt:fingerprint(s) for pt,s in schemas.items() if s}
         identity = fingerprint(dict(rows=json.loads(stored['rows_json']),basis=basis,
-            version=stored['version'],rules=RULES_VERSION,model=vision_identity(ai),feedback=latest_results(db,bid),
+            version=stored['version'],rules=RULES_VERSION,model=vision_identity(ai),channel=getattr(ai.settings,'channel',''),feedback=latest_results(db,bid),
             features=[getattr(ai.settings,'vision',False),getattr(ai.settings,'supplement',False)],resources=resource_digest(db,bound),
             schemas=schema_digests,partner=bound['partner_id'],binding_revision=bound['revision']))
         from .listing_shared_collection import plan_amazon_sources
@@ -255,7 +269,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         started = max(int(time.time()*1000), prior['started_at']+1 if prior else 0)
         db.execute('INSERT INTO listing_generation_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (jid,bid,state,stored['revision'],basis['store']['id'],bound['partner_id'],bound['revision'],identity,
-             actor_id,encoded({'rules_version':RULES_VERSION,'model':ai.settings.model,'rows':catalog_rows,'previous_fields':previous_fields,'resources_digest':resource_digest(db,bound),'source_mode':source_mode,'source_policy':'catalog_first','source_targets':targets,'collected_sources':{},'total':len(json.loads(stored['rows_json'])),'source_digests':{i['listing_id']:i['source_digest'] for i in basis['items']}}),
+             actor_id,encoded({'rules_version':RULES_VERSION,'model':ai.settings.model,'ai_channel':getattr(ai.settings,'channel',''),'rows':catalog_rows,'previous_fields':previous_fields,'resources_digest':resource_digest(db,bound),'source_mode':source_mode,'source_policy':'catalog_first','source_targets':targets,'collected_sources':{},'total':len(json.loads(stored['rows_json'])),'source_digests':{i['listing_id']:i['source_digest'] for i in basis['items']}}),
              f'已复用 {len(catalog_rows)} 个 SKU 的商品库资料，待补采 {len(targets)} 个 SKU' if targets else '已加入生成队列，使用商品库资料计算售价、AI 填充与校验',started,timestamp))
         row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone()
     if schedule and state=='queued':
@@ -266,6 +280,8 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
 # 根据设置判断是否自动准备新建批次，并复用已有任务身份。
 def auto_start(catalog, publisher, bid, actor_id=None):
     try:
+        if public_channels():
+            return  # Let users choose the model before the first run when channels are configured.
         if ListingAISettings().configured:
             start_job(catalog,publisher,bid,actor_id,source_mode='shared')
     except (ValueError, HTTPException):
@@ -348,7 +364,7 @@ def run_job(catalog, publisher, jid, ai):
             stored,bound=checked_context(db,job)
             basis=json.loads(stored['basis_json']);rows=json.loads(stored['rows_json'])
             key_count=len(getattr(ai.settings,'keys',[]))
-            slots=key_count*getattr(ai.settings,'key_parallel',2) if key_count else 10
+            slots=getattr(ai.settings,'total_parallel',None) or (key_count*getattr(ai.settings,'key_parallel',2) if key_count else 10)
             sku_parallel=min(len(rows) or 1, slots, setting('CATALOG_GENERATION_SKU_PARALLEL',
                              10 if is_postgres(db) else 2, maximum=10))
             report['sku_parallel']=sku_parallel
@@ -713,7 +729,7 @@ def run_job(catalog, publisher, jid, ai):
                 schemas={r['product_type']:cache_value(db,bound,'spec',stored['version'],r['product_type'])
                     for r in json.loads(stored['rows_json']) if r['product_type']}
                 identity=fingerprint(dict(rows=json.loads(stored['rows_json']),basis=json.loads(stored['basis_json']),
-                    version=stored['version'],rules=RULES_VERSION,model=vision_identity(ai),feedback=latest_results(db,job['batch_id']),
+                    version=stored['version'],rules=RULES_VERSION,model=vision_identity(ai),channel=getattr(ai.settings,'channel',''),feedback=latest_results(db,job['batch_id']),
                     features=[getattr(ai.settings,'vision',False),getattr(ai.settings,'supplement',False)],resources=resource_digest(db,bound),
                     schemas={pt:fingerprint(s) for pt,s in schemas.items() if s},partner=bound['partner_id'],binding_revision=bound['revision']))
                 report.pop('previous_fields',None)
@@ -742,15 +758,31 @@ def generation_routes(catalog, publisher):
     def read(bid: str):
         with catalog.connect() as db:
             batch(db,bid)
-            return dict(job=public_job(latest(db,bid),db),ai=ListingAISettings().public())
+            return dict(job=public_job(latest(db,bid),db),ai=ListingAISettings().public(),channels=public_channels())
 
     # 为指定批次和操作人创建或恢复生成，返回可轮询的任务状态。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/generation。
+    from pydantic import BaseModel, ConfigDict
+    from typing import Literal
+
+    class ChannelSelection(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        channel: Literal['gpt', 'gemini'] | None = None
+
     @router.post('')
-    def start(bid: str,request: Request):
-        # Re-read app.state so tests and provider adapters can inject their client.
-        return start_job(catalog,request.app.state.walmart_publisher,bid,
-                         getattr(request.state,'user',{}).get('id'),source_mode='shared')
+    def start(bid: str,request: Request,data: ChannelSelection | None = None):
+        try:
+            ai=None
+            if data and data.channel:
+                settings=ListingAISettings(data.channel)
+                if not settings.configured:
+                    raise ListingAIError('所选 AI 通道未配置，请先完成通道设置')
+                ai=ListingAIClient(settings)
+            return start_job(catalog,request.app.state.walmart_publisher,bid,
+                             getattr(request.state,'user',{}).get('id'),
+                             ai=ai,source_mode='shared')
+        except ListingAIError as exc:
+            raise HTTPException(409,str(exc)) from None
 
     from .listing_shared_collection import SourceReceipts, resume_sources, source_lease, check_source_lease
 

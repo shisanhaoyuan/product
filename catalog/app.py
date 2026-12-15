@@ -199,10 +199,16 @@ def create_app(database=None):
     def runtime():
         from .listing_generation_jobs import POOL
         from .source_images import IMAGE_POOL
-        from .listing_ai_client import ListingAISettings
+        from .listing_ai_client import ListingAISettings, public_channels
         from .ai_dispatch import key_pool
         ai=ListingAISettings()
-        channels=key_pool(ai.base_url,ai.keys,ai.key_parallel).stats() if ai.keys else dict(keys=0,active=0,cooling=0)
+        channels=key_pool(ai.base_url,ai.keys,ai.key_parallel,ai.total_parallel).stats() if ai.keys else dict(keys=0,active=0,cooling=0)
+        providers={}
+        for profile in public_channels():
+            provider=ListingAISettings(profile['channel'])
+            providers[provider.channel]=dict(model=provider.model,configured=provider.configured,
+                **key_pool(provider.base_url,provider.keys,provider.key_parallel,provider.total_parallel).stats())
+        channels['providers']=providers
         with catalog.connect() as db:
             jobs={row['state']:row['count'] for row in db.execute('''SELECT state,COUNT(*) AS count FROM listing_generation_jobs
                 WHERE state IN ('queued','running','awaiting_sources') GROUP BY state''').fetchall()}

@@ -1,0 +1,162 @@
+import json
+
+import pytest
+
+from catalog.listing_ai_client import ListingAISettings, ListingAIError, public_channels, client_for_report
+from test_giga import settings
+from test_giga_prelisting import warehouse, plan
+from test_prelisting import create
+from test_listing_price_review import amazon
+from test_walmart_publishing import publishing
+from test_walmart_accounts import vault
+
+
+@pytest.fixture
+def channels(monkeypatch, tmp_path):
+    monkeypatch.setenv('CATALOG_ENVIRONMENT', 'production')
+    monkeypatch.setenv('CATALOG_LISTING_AI_ENV_FILE', str(tmp_path/'absent.env'))
+    monkeypatch.setenv('CATALOG_LISTING_AI_CHANNEL', 'gpt')
+    for channel, model in [('GPT', 'gpt-6-astra'), ('GEMINI', 'gemini-4-neon')]:
+        for name, value in dict(ENABLED='1', MODEL=model, KEY=channel.lower()+'-private-key',
+                                BASE_URL='https://ai.example.test/v1').items():
+            monkeypatch.setenv('CATALOG_LISTING_AI_'+channel+'_'+name, value)
+
+
+def test_channel_selection_keeps_keys_separate_and_private(channels, monkeypatch):
+    gpt, gemini = ListingAISettings(), ListingAISettings('gemini')
+    assert gpt.channel == 'gpt' and gpt.key == 'gpt-private-key'
+    assert gemini.model == 'gemini-4-neon' and gemini.key == 'gemini-private-key'
+    assert all(p['configured'] for p in public_channels())
+    assert 'private-key' not in json.dumps(public_channels())
+    monkeypatch.delenv('CATALOG_LISTING_AI_GEMINI_KEY')
+    monkeypatch.setenv('CATALOG_LISTING_AI_KEY', 'default-private-key')
+    assert not ListingAISettings('gemini').configured
+    assert ListingAISettings('gemini').keys == []
+    assert ListingAISettings('gpt').configured
+    assert len(public_channels()) == 2
+    with pytest.raises(ListingAIError):
+        ListingAISettings('unknown')
+
+
+def test_recovered_job_uses_saved_channel_and_detects_changed_model(channels, monkeypatch):
+    report = dict(ai_channel='gemini', model='gemini-4-neon')
+    assert client_for_report(report).settings.key == 'gemini-private-key'
+    assert client_for_report({'model': 'gemini-4-neon'}).settings.channel == 'gemini'
+    monkeypatch.setenv('CATALOG_LISTING_AI_GEMINI_MODEL', 'some-new-model')
+    with pytest.raises(ListingAIError):
+        client_for_report(report)
+
+
+def test_api_and_queued_dispatch_keep_selected_channel(publishing, channels, monkeypatch):
+    import catalog.listing_generation_jobs as jobs
+    client, catalog, _, _, batch, _, _ = publishing
+    scheduled = []
+    monkeypatch.setattr(jobs, 'schedule_job', lambda c, p, jid, ai: scheduled.append(ai.settings) or True)
+    endpoint = f"/api/prelisting/batches/{batch['id']}/walmart/generation"
+    summary = client.get(endpoint).json()
+    assert summary['ai']['channel'] == 'gpt'
+    assert len(summary['channels']) == 2
+    assert 'private-key' not in json.dumps(summary)
+    assert client.post(endpoint, json={'channel':'unknown'}).status_code == 422
+    result = client.post(endpoint, json={'channel':'gemini'})
+    assert result.status_code == 200, result.text
+    assert result.json()['report']['ai_channel'] == 'gemini'
+    assert result.json()['report']['model'] == 'gemini-4-neon'
+    assert scheduled[-1].key == 'gemini-private-key'
+    assert client.post(endpoint, json={'channel':'gpt'}).status_code == 409
+    scheduled.clear()
+    jobs.dispatch_queued(catalog, client.app.state.walmart_publisher)
+    assert [s.channel for s in scheduled] == ['gemini']
+    assert scheduled[0].model == 'gemini-4-neon'
+
+
+def test_source_resume_keeps_gemini_after_default_switch(amazon, channels, monkeypatch):
+    import catalog.listing_generation_jobs as jobs
+    from catalog.listing_shared_collection import resume_sources
+    from test_listing_shared_collection import capture_all
+    client, catalog, _, _, batch, endpoint, _ = amazon
+    scheduled = []
+    monkeypatch.setattr(jobs, 'schedule_job', lambda c, p, jid, ai: scheduled.append(ai.settings) or True)
+    result = client.post(endpoint+'/generation', json={'channel':'gemini'})
+    assert result.status_code == 200, result.text
+    job = result.json()
+    assert job['state'] == 'awaiting_sources'
+    receipts = capture_all(amazon, job)
+    resumed = resume_sources(catalog, client.app.state.walmart_publisher, batch['id'],
+                             job['id'], receipts)
+    assert resumed['state'] == 'queued'
+    assert [item.channel for item in scheduled] == ['gemini']
+    assert scheduled[0].key == 'gemini-private-key'
+
+
+def test_legacy_config_still_works_without_channel_selection(monkeypatch, tmp_path):
+    monkeypatch.setenv('CATALOG_LISTING_AI_ENV_FILE', str(tmp_path/'absent'))
+    monkeypatch.delenv('CATALOG_LISTING_AI_CHANNEL', raising=False)
+    monkeypatch.setenv('CATALOG_LISTING_AI_ENABLED', '1')
+    monkeypatch.setenv('CATALOG_LISTING_AI_KEY', 'legacy-gpt-key')
+    monkeypatch.setenv('CATALOG_LISTING_AI_BASE_URL', 'https://ai.example.test/v1')
+    monkeypatch.setenv('CATALOG_LISTING_AI_MODEL', 'gpt-6-astra')
+    assert not public_channels()
+    old = ListingAISettings()
+    assert old.configured and old.channel == '' and old.total_parallel is None
+
+
+@pytest.mark.parametrize('number_keys', [1, 3])
+def test_gemini_ten_requests_shared_across_clients_and_keys(channels, monkeypatch, number_keys):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    import httpx
+    from catalog.ai_dispatch import key_pool
+    from catalog.listing_ai_client import ListingAIClient
+    from test_ai_dispatch import completion
+    monkeypatch.setenv('CATALOG_LISTING_AI_GEMINI_KEYS',
+                       json.dumps([f'gemini-extra-{i}' for i in range(number_keys-1)]))
+    ai = ListingAISettings('gemini')
+    assert ai.key_parallel == ai.total_parallel == 10
+    assert ListingAISettings('gpt').key_parallel == 2
+    pool = key_pool(ai.base_url, ai.keys, ai.key_parallel, ai.total_parallel)
+    full, release = threading.Event(), threading.Event()
+    lock = threading.Lock()
+    active, peak = 0, 0
+
+    def remote(request):
+        nonlocal active, peak
+        body = json.loads(request.content)
+        assert body['model'] == 'gemini-4-neon'
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if active == 10:
+                full.set()
+        try:
+            assert release.wait(5)
+            return completion()
+        finally:
+            with lock:
+                active -= 1
+
+    ai.stream = False
+    with ThreadPoolExecutor(20) as executor:
+        futures = [executor.submit(ListingAIClient(ai, httpx.MockTransport(remote)).query, 'test', {})
+                   for _ in range(20)]
+        try:
+            assert full.wait(3)
+            assert pool.stats()['active'] == 10
+            # A busy Gemini provider does not consume the GPT provider's slots.
+            gpt = ListingAISettings('gpt')
+            with key_pool(gpt.base_url, gpt.keys, gpt.key_parallel, gpt.total_parallel).acquire(timeout=.1):
+                assert pool.stats()['active'] == 10
+        finally:
+            release.set()
+        assert [f.result(5) for f in futures] == [{'ok': True}]*20
+    assert peak == 10 and pool.stats()['active'] == 0
+
+
+def test_production_still_requires_verified_store(warehouse, channels):
+    client, _, _, _ = warehouse
+    batch, _ = create(client, plan(client))
+    endpoint = f"/api/prelisting/batches/{batch['id']}/walmart"
+    assert client.post(endpoint+'/taxonomy').status_code == 409
+    result = client.post(endpoint+'/generation', json={'channel': 'gemini'})
+    assert result.status_code == 409
+    assert '绑定' in result.json()['detail']

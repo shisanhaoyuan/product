@@ -11,9 +11,10 @@ class AIChannelsBusy(RuntimeError):
 
 
 class AIKeyPool:
-    def __init__(self, keys, parallel=1):
+    def __init__(self, keys, parallel=1, total_parallel=None):
         self.keys = tuple(keys)
         self.parallel = parallel
+        self.total_parallel = total_parallel
         self.active = [0] * len(keys)
         self.until = [0.0] * len(keys)
         self.next = 0
@@ -36,6 +37,8 @@ class AIKeyPool:
                     free = [i for step in range(len(self.keys))
                             if (i := (self.next + step) % len(self.keys)) in available
                             and self.active[i] < self.parallel]
+                    if self.total_parallel is not None and sum(self.active) >= self.total_parallel:
+                        free = []
                     if free and self.operators.next_ticket(
                             lambda t: any(i not in t.work for i in free)) is ticket:
                         index = next(i for i in free if i not in ticket.work)
@@ -68,7 +71,7 @@ class AIKeyPool:
     def stats(self):
         with self.condition:
             return dict(keys=len(self.keys), active=sum(self.active), per_key_parallel=self.parallel,
-                        waiting=len(self.operators.waiting),
+                        waiting=len(self.operators.waiting), total_parallel=self.total_parallel,
                         cooling=sum(deadline > time.monotonic() for deadline in self.until))
 
 
@@ -76,10 +79,10 @@ _lock = threading.Lock()
 _pools = {}
 
 
-def key_pool(base_url, keys, parallel):
+def key_pool(base_url, keys, parallel, total_parallel=None):
     # Private in-memory identity only; neither keys nor hashes appear in API/logs.
-    identity = (base_url, tuple(keys), parallel)
+    identity = (base_url, tuple(keys), parallel, total_parallel)
     with _lock:
         if identity not in _pools:
-            _pools[identity] = AIKeyPool(keys, parallel)
+            _pools[identity] = AIKeyPool(keys, parallel, total_parallel)
         return _pools[identity]

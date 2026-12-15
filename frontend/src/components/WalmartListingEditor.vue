@@ -294,6 +294,11 @@ const identityLabel = (row: ListingRow) => listingIdentityLabel(row.platform_sku
 watch(/* 监听当前行商品类型。 */ () => current.value?.product_type, /* 类目改变时收起旧规格的可选项。 */ () => (activeOptional.value = new Set()));
 const generation = ref<GenerationJob | null>(null);
 const aiReady = ref(false);
+const aiChannels = ref<{ channel: 'gpt' | 'gemini'; label: string; model: string; configured: boolean; total_parallel?: number }[]>([]);
+const aiChannel = ref<'gpt' | 'gemini'>();
+function selectAIChannel() {
+  aiReady.value = !!aiChannels.value.find(item => item.channel === aiChannel.value)?.configured;
+}
 const codePoolOpen = ref(false);
 const allocatingCodes = ref(false);
 let importedCodes = 0;
@@ -421,7 +426,14 @@ async function pollGeneration() {
     if (!live || sequence !== generationRequest) return;
     const wasRunning = generating.value;
     generation.value = status.job;
-    aiReady.value = status.ai.configured;
+    aiChannels.value = status.channels || [];
+    const activeChannel = status.job?.report.ai_channel;
+    if (generating.value && (activeChannel === 'gpt' || activeChannel === 'gemini'))
+      aiChannel.value = activeChannel;
+    if (!aiChannel.value && (status.ai.channel === 'gpt' || status.ai.channel === 'gemini'))
+      aiChannel.value = status.ai.channel;
+    if (aiChannel.value && aiChannels.value.length) selectAIChannel();
+    else aiReady.value = status.ai.configured;
     // 五位运营可同时查看同一批。只在草稿版本变化或任务结束时重新下载整份商品资料。
     if (!dirty.value && (generating.value || wasRunning) &&
         (status.job?.revision !== doc.value?.revision || (wasRunning && !generating.value))) await load(true);
@@ -441,7 +453,7 @@ async function generate(foregroundFirst = false, readyOnly = false) {
   await run(/* 保存草稿后启动生成，等待来源时沿用当前任务。 */ async () => {
     if (!awaitingSources.value) {
       await save();
-      generation.value = await publishingApi.generate(props.bid);
+      generation.value = await publishingApi.generate(props.bid, aiChannel.value);
     }
     if (generation.value?.state === 'awaiting_sources') {
       claimAutomaticCollection('listing', [props.bid, generation.value.id]);
@@ -922,7 +934,7 @@ async function prepare() {
     }
   });
   await pollGeneration();
-  if (canEdit.value && aiReady.value && doc.value?.canada_specs_ready !== false && shouldPrepareOnEntry(doc.value, generation.value)) await generate();
+  if (canEdit.value && aiReady.value && !aiChannels.value.length && doc.value?.canada_specs_ready !== false && shouldPrepareOnEntry(doc.value, generation.value)) await generate();
 }
 /** 取得店铺类目、发货节点等编辑元数据。 */
 async function loadMetadata() {
@@ -1357,7 +1369,7 @@ onMounted(async () => {
     live &&
     doc.value &&
     canEdit.value &&
-    aiReady.value &&
+    aiReady.value && !aiChannels.value.length &&
     doc.value.canada_specs_ready !== false &&
     shouldPrepareOnEntry(doc.value, generation.value) &&
     claimAutomaticCollection('listing', [props.bid, generation.value?.id || 'first'])
@@ -1508,13 +1520,22 @@ onBeforeUnmount(() => {
                 collectionMessage || (awaitingSources && !otherSourceSession && !collectingSources
                   ? '可继续当前批次，已处理的来源资料会保留。' : generation?.message) ||
                 (aiReady
-                  ? '首次进入时使用商品库资料生成，之后可手动重新生成'
+                  ? (aiChannels.length ? '选择通道后点击生成，可对比不同模型' : '首次进入时使用商品库资料生成，之后可手动重新生成')
                   : 'AI 未配置，来源资料仍可正常查看和编辑')
               }}
             </p>
             <p class="muted">优先使用当前 SKU 的商品库资料。仅当缺少必要来源信息时补采，然后计算售价、AI 填充并校验。</p>
+            <label v-if="aiChannels.length">
+              生成通道
+              <select v-model="aiChannel" :disabled="busy || saving || generating" @change="selectAIChannel">
+                <option v-for="channel in aiChannels" :key="channel.channel" :value="channel.channel" :disabled="!channel.configured">
+                  {{ channel.label }} · {{ channel.model }}{{ channel.total_parallel ? ' · 最多 ' + channel.total_parallel + ' 并发' : '' }}{{ channel.configured ? '' : '（未配置）' }}
+                </option>
+              </select>
+            </label>
+            <p v-if="aiChannels.length" class="muted">对比时建议用同一商品创建两个独立草稿批次，分别选择模型。已有资料和人工修改会保留。</p>
             <small v-if="generation"
-              >{{ generation.report.model }}
+              >本轮模型：{{ generation.report.model }}
               <template v-if="generation.state === 'running' && generation.report.sku_parallel">
                 · 生成或校验中 {{ fillingCount }} 个 · 本批并发上限 {{ generation.report.sku_parallel }}
               </template></small
