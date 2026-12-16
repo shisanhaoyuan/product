@@ -58,7 +58,7 @@ onMounted(async () => {
       <div>
         <h3>编辑商品图片</h3>
         <p>
-          {{ label || asin || '当前商品' }} · 已选 {{ selected.length }} 张 ·
+          {{ label || asin || '当前商品' }} · 草稿已选 {{ existing.length }} 张 ·
           点击可选择或取消，不限数量
         </p>
       </div>
@@ -72,14 +72,14 @@ onMounted(async () => {
       该 SKU 暂无来源图片，请关闭后使用“本地添加图片”。
     </p>
     <p class="picker-hint">
-      第一张选中的图片为主图；取消主图后，下一张自动成为主图。修改后点击“应用选择”保存。
+      第一张选中的图片为主图。点击“应用选择”后更新草稿，直接关闭会放弃本次修改。
     </p>
     <div class="picker-selection-actions">
       <button class="btn" :disabled="!available.length || allSelected" @click="selectAll">
         <AppIcon name="Check" />全选图片
       </button>
       <button class="btn" :disabled="!selected.length" @click="selected = []">取消全选</button>
-      <span>已选 {{ selected.length }} / 共 {{ available.length }} 张</span>
+      <span>本次勾选 {{ selected.length }} / 共 {{ available.length }} 张</span>
     </div>
     <div class="picker-grid">
       <label v-for="(url, i) in available" :key="url" :class="{ chosen: selected.includes(url) }">

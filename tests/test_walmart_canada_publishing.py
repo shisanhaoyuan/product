@@ -246,6 +246,40 @@ def test_ca_feed_details_pagination_above_fifty():
     assert calls==[0,50,100] and len(details)==121
 
 
+@pytest.mark.parametrize('failure', ['queue', 'timeout'])
+def test_generation_preserves_seven_selected_images_on_transient_failure(ca_publishing, monkeypatch, failure):
+    from catalog.concurrency import WorkQueueFull
+    from catalog.listing_content import image_urls
+    from test_listing_generation import AI
+    c,catalog,batch,base,_=ca_publishing
+    shape=canadian_spec()
+    orderable=shape['properties']['MPItem']['items']['properties']['Orderable']
+    orderable['properties']['productSecondaryImageURL']={'type':'array','items':{'type':'string','format':'uri'}}
+    assert c.post(base+'/canada/specifications',json=shape).status_code==200
+    doc=c.get(base).json()
+    urls=[f'https://m.media-amazon.com/images/I/{i}.jpg' for i in (5,3,1,4,6,7,2)]
+    first=doc['rows'][0]
+    first['visible'].update(mainImageUrl=urls[0],productSecondaryImageURL=urls[1:])
+    saved=c.patch(base,json={k:doc[k] for k in ('revision','version','rows')})
+    assert saved.status_code==200,saved.text
+    def fail(*args):
+        if failure=='queue':
+            raise WorkQueueFull()
+        raise httpx.ReadTimeout('image read')
+    monkeypatch.setattr('catalog.source_images.IMAGE_POOL.submit' if failure=='queue'
+                        else 'catalog.listing_vision.fetch_image',fail)
+    ai=AI()
+    publisher=c.app.state.walmart_publisher
+    job=start_job(catalog,publisher,batch['id'],ai=ai,schedule=False)
+    run_job(catalog,publisher,job['id'],ai)
+    status=c.get(base+'/generation').json()['job']
+    assert status['state']=='complete'
+    entry=status['report']['rows'][first['platform_sku']]
+    assert entry['vision']['state']=='failed'
+    assert '保留 7 张' in entry['image_collection']['message']
+    assert image_urls(c.get(base).json()['rows'][0]['visible'])==urls
+
+
 def test_ca_generation_uses_shared_engine_and_persists_isolated_cad_data(ca_publishing,monkeypatch):
     from test_listing_generation import AI
     from test_images import picture

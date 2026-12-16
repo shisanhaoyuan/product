@@ -292,6 +292,38 @@ def test_failed_hero_and_secondary_removed_even_when_recovery_is_blocked():
     assert row['visible']==dict(mainImageUrl='',productSecondaryImageURL=[])
 
 
+def test_partial_gallery_keeps_timed_out_selection_and_drops_dead_links(local,monkeypatch):
+    import httpx
+    from catalog.listing_content import image_urls
+    from catalog.listing_vision import select_listing_images
+    c,catalog=local
+    urls=['https://example.com/'+name+'.jpg' for name in ('slow','dead','good','slow2')]
+    def fetch(url):
+        if 'slow' in url: raise httpx.ReadTimeout('test')
+        if 'dead' in url: raise ListingAIError('HTTP 404')
+        return picture()
+    monkeypatch.setattr('catalog.listing_vision.fetch_image',fetch)
+    collection=collect_images(catalog,detail(c)['id'],'child-0',urls)
+    good,=collection['images']
+    row=dict(visible=dict(mainImageUrl=urls[0],productSecondaryImageURL=urls[1:]))
+    localize_row(row,collection)
+    select_listing_images(row,[good],{good:'1'},[
+        dict(attribute='listingImageRole',value='white_background',images=['1'],confidence=.99)])
+    assert image_urls(row['visible'])==[good,urls[0],urls[3]]
+
+
+def test_deferred_default_gallery_uses_only_stable_public_links():
+    from catalog.listing_content import image_urls
+    from catalog.walmart_listing_schema import feed_item
+    safe=[f'https://example.com/{i}.jpg' for i in range(10)]
+    urls=['http://example.com/x.jpg','https://127.0.0.1/y.jpg','https://example.com/x?signature=test',*safe]
+    row=dict(visible={})
+    localize_row(row,dict(images=[],saved=[],failed_urls=urls,deferred_urls=urls,message='队列繁忙'))
+    assert image_urls(row['visible'])==safe[:8]
+    with pytest.raises(ValueError,match='尚未选择主图'):
+        feed_item(dict(visible=dict(mainImageUrl=None)),{},'','')
+
+
 def test_vision_reads_only_collected_images_not_failed_old_links(local,monkeypatch):
     from types import SimpleNamespace
     from catalog.listing_vision import image_evidence

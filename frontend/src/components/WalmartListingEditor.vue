@@ -228,6 +228,11 @@ function setPhotos(urls: string[]) {
   update('visible', 'mainImageUrl', urls[0]);
   update('visible', 'productSecondaryImageURL', [...new Set(urls)].slice(1));
 }
+function applyPhotos(urls: string[]) {
+  if (locked.value || !current.value) return;
+  setPhotos(urls);
+  if (!props.reviewTarget) void run(save);
+}
 /** 在本行图库中把图片移动到目标位置并同步主附图。 */
 function reorderPhoto(from: number, to: number) {
   if (from === to || from < 0 || to < 0 || from >= photos.value.length || to >= photos.value.length)
@@ -2292,7 +2297,7 @@ onBeforeUnmount(() => {
             <div class="listing-subheading">
               <h4>商品图片</h4>
               <p>
-                已选 {{ photos.length }} 张 · 默认优选 8 张，可自由增减。拖动图片可调整顺序，第一张为主图。
+                草稿已选 {{ photos.length }} 张 · 默认优选 8 张，可自由增减。拖动图片可调整顺序，第一张为主图。
               </p>
               <div v-if="!locked" class="listing-image-actions">
                 <label class="btn listing-image-action upload-action" :class="{ disabled: busy }">
@@ -2308,7 +2313,7 @@ onBeforeUnmount(() => {
                 </label>
                 <button
                   class="btn listing-image-action edit-action"
-                  :disabled="busy"
+                  :disabled="busy || syncingImages"
                   @click="imagePickerOpen = true"
                 >
                   <AppIcon name="LayoutGrid" />编辑图片
@@ -2323,7 +2328,10 @@ onBeforeUnmount(() => {
               >
                 {{ syncingImages ? '正在同步图片…' : '从商品库同步图片' }}
               </button>
-              <small class="muted"
+              <small v-if="!photos.length && latestSourceImages.length" class="notice" role="status">
+                商品库中该 SKU 有 {{ latestSourceImages.length }} 张图片。可直接同步，或在“编辑图片”中勾选后点击“应用选择”。
+              </small>
+              <small v-else class="muted"
                 >按当前 SKU／ASIN 读取最新图库，替换当前选择并默认保留前 8
                 张；编辑图片可自由增减。</small
               >
@@ -2752,12 +2760,7 @@ onBeforeUnmount(() => {
         :existing="photos"
         :source-images="latestSourceImages"
         @close="imagePickerOpen = false"
-        @apply="
-          /* 应用员工选定的图库并关闭弹窗。 */ (urls) => {
-            setPhotos(urls);
-            imagePickerOpen = false;
-          }
-        "
+        @apply="applyPhotos"
       />
       <dialog
         ref="confirmDialog"

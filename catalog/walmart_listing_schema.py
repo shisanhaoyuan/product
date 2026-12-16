@@ -210,9 +210,10 @@ def feed_item(row, schema, version, origin, *, exemption=False, stock=None, db=N
     variant_values = row.get('variant_values') or {}
     if 'color' in axes and 'color' in variant_values:
         visible['color'] = copy.deepcopy(variant_values['color'])
-    for key in ('mainImageUrl',):
-        if key in visible:
-            visible[key] = public_image(visible[key], origin, db)
+    if 'mainImageUrl' in visible:
+        if visible['mainImageUrl'] in (None, ''):
+            raise ValueError('尚未选择主图，请从商品库同步图片或上传当前 SKU 的主图')
+        visible['mainImageUrl'] = public_image(visible['mainImageUrl'], origin, db)
     if 'productSecondaryImageURL' in visible:
         visible['productSecondaryImageURL'] = [public_image(v, origin, db) for v in visible['productSecondaryImageURL']]
     if isinstance(visible.get('swatchImages'), list):

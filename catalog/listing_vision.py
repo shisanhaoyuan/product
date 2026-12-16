@@ -224,8 +224,11 @@ def select_listing_images(row, urls, digests, observations):
     """Only rank actual current-SKU images; observations are never field values."""
     from .listing_content import image_policy, image_urls
     # An expanded gallery is an explicit user selection, not an automatic default.
-    if len(image_urls(row['visible'])) > 8:
-        return dict(state='manual_selection', selected=image_urls(row['visible']), reason='保留用户扩展选择的图片')
+    selected = image_urls(row['visible'])
+    if len(selected) > 8:
+        return dict(state='manual_selection', selected=selected, reason='保留用户扩展选择的图片')
+    if set(selected).difference(urls):
+        return dict(state='partial_gallery', selected=selected, reason='部分已选图片未参与识图，保留草稿选择')
     roles={}
     for observation in observations:
         if observation.get('attribute')!='listingImageRole' or observation.get('value') not in ('white_background','dimensions','other'):

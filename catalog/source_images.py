@@ -148,7 +148,8 @@ def collect_images(catalog, lid, sku, urls, *, saved_gallery=None):
                 reason = str(exc)
             else:
                 reason = '图片地址或文件无效，请重新采集或本地上传'
-            return dict(source_url=url, reason=reason)
+            return dict(source_url=url, reason=reason,
+                        temporary=isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)))
 
     results = [reuse(url) for url in selected]
     downloads = [(index, url) for index, url in enumerate(selected) if results[index] is None]
@@ -162,7 +163,7 @@ def collect_images(catalog, lid, sku, urls, *, saved_gallery=None):
                 pending.append((index, url, None))
         for index, url, future in pending:
             results[index] = future.result() if future else dict(
-                source_url=url, reason='图片处理繁忙，请稍后重试')
+                source_url=url, reason='图片处理繁忙，请稍后重试', temporary=True)
     saved = [r for r in results if r.get('url')]
     failures = [dict(index=i+1, reason=r['reason']) for i, r in enumerate(results) if not r.get('url')]
     images = list(dict.fromkeys(r['url'] for r in saved))
@@ -175,6 +176,7 @@ def collect_images(catalog, lid, sku, urls, *, saved_gallery=None):
     if len(candidates) > 32:
         message += '；本次最多采集前 32 张，其余原图保留'
     return dict(state=state, message=message, images=images, saved=saved, failures=failures,
+                deferred_urls=[r['source_url'] for r in results if r.get('temporary')],
                 discovered_count=len(candidates),
                 failed_urls=[r['source_url'] for r in results if not r.get('url')])
 
@@ -208,7 +210,7 @@ def recover_imported_images(catalog, item, variant, urls, collection):
         candidates = list(dict.fromkeys(u for u in urls if isinstance(u, str) and u))
         failed_urls = [candidates[f['index']-1] for f in collection['failures']
                        if 0 < f.get('index', 0) <= len(candidates)]
-    if not any(imported(u) for u in failed_urls):
+    if not any(imported(u) and u not in collection.get('deferred_urls', ()) for u in failed_urls):
         return collection
     try:
         market=source_market(item['source'])
@@ -219,6 +221,7 @@ def recover_imported_images(catalog, item, variant, urls, collection):
             state='partial' if images else 'failed', images=images,
             saved=collection['saved'] + recovered['saved'], recovery='amazon_current_asin',
             recovered_images=recovered['images'], failed_urls=failed_urls + recovered.get('failed_urls', []),
+            deferred_urls=collection.get('deferred_urls', []) + recovered.get('deferred_urls', []),
             recovery_failures=recovered['failures'],
             message=f'原图片已保存 {len(collection["images"])} 张；当前 ASIN 补采保存 {len(recovered["images"])} 张。'
                     + (f'共 {len(images)} 张可用，失效旧链接已从本次刊登选择中移除。' if images else recovered['message']))
@@ -265,11 +268,22 @@ def reuse_verified_source_gallery(collection, source_capture, asin):
 
 
 def localize_row(row, collection):
-    """Keep selected successes; omit known failed URLs and fill with verified recovery."""
+    """Localize verified images without discarding selections on transient failures."""
+    from .listing_content import DEFAULT_IMAGE_COUNT, image_urls
+    from .walmart_listing_schema import ensure_public_url
+
     mapping = {r['source_url']: r['url'] for r in collection['saved']}
     visible = row['visible']
-    original_count = len(visible.get('productSecondaryImageURL', [])) + bool(visible.get('mainImageUrl'))
+    original = image_urls(visible)
     failed = set(collection.get('failed_urls', []))
+    pending = []
+    for url in collection.get('deferred_urls', []):
+        try:
+            ensure_public_url(url)
+        except ValueError:
+            continue
+        pending.append(url)
+    failed.difference_update(pending)
     visible['mainImageUrl'] = mapping.get(visible.get('mainImageUrl'), visible.get('mainImageUrl', ''))
     if isinstance(visible.get('productSecondaryImageURL'), list):
         visible['productSecondaryImageURL'] = list(dict.fromkeys(
@@ -278,15 +292,25 @@ def localize_row(row, collection):
         visible['mainImageUrl'] = ''
     # Replace a failed hero with a verified image, preserving user-selected extras.
     if visible['mainImageUrl'] not in collection['images'] and collection['images']:
+        if visible['mainImageUrl'] in pending:
+            visible['productSecondaryImageURL'] = [visible['mainImageUrl'], *visible.get('productSecondaryImageURL', [])]
         visible['mainImageUrl'] = collection['images'][0]
         if not visible.get('productSecondaryImageURL'):
-            visible['productSecondaryImageURL'] = collection['images'][1:8]
+            visible['productSecondaryImageURL'] = collection['images'][1:DEFAULT_IMAGE_COUNT]
     if isinstance(visible.get('productSecondaryImageURL'), list):
         visible['productSecondaryImageURL'] = [u for u in visible['productSecondaryImageURL']
                                               if u != visible['mainImageUrl']]
     if collection.get('recovered_images'):
         selected = list(dict.fromkeys([visible['mainImageUrl'], *visible.get('productSecondaryImageURL', []),
                                        *collection['recovered_images']]))
-        selected = [u for u in selected if u][:max(8, original_count)]
+        selected = [u for u in selected if u][:max(DEFAULT_IMAGE_COUNT, len(original))]
         visible['mainImageUrl'] = selected[0] if selected else ''
         visible['productSecondaryImageURL'] = selected[1:]
+    if pending:
+        # Unverified URLs belong only to the draft, never to the vision input.
+        selected = image_urls(visible) or pending[:DEFAULT_IMAGE_COUNT]
+        visible['mainImageUrl'] = selected[0]
+        visible['productSecondaryImageURL'] = selected[1:]
+        count = len(set(selected).intersection(pending))
+        if count:
+            collection['message'] += f'。草稿保留 {count} 张原图链接，服务器尚未验证这些图片的内容'

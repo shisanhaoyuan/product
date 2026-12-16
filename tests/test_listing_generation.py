@@ -306,7 +306,7 @@ def test_concurrent_edit_rejected_and_completed_source_maps_kept(publishing):
 
 # 流式模型结果须完整，返回错误不暴露凭据。
 def test_client_stream_validates_completion_and_redacts_errors():
-    settings=SimpleNamespace(configured=True,key='not-a-real-key',base_url='https://example.test/v1',model='gpt-6-astra',stream=True)
+    settings=SimpleNamespace(configured=True,key='not-a-real-key',base_url='https://example.test/v1',model='gpt-6-astra',channel='gpt',stream=True)
     # 检查模型请求内容并模拟流式完成响应。
     def transport(req):
         body=json.loads(req.content)
