@@ -117,12 +117,9 @@ def test_store_rebinding_during_parallel_generation_prevents_saving(publishing):
 
 
 
-@pytest.mark.parametrize('warehouse',[tuple(f'W{i}' for i in range(1,11))],indirect=True)
-def test_ten_items_concurrently_return_to_the_correct_sku(publishing,monkeypatch):
-    from catalog.database import is_postgres
-    with publishing[1].connect() as db:
-        if not is_postgres(db):
-            monkeypatch.setenv('CATALOG_GENERATION_SKU_PARALLEL','10')
+@pytest.mark.parametrize('warehouse,number', [(tuple(f'W{i}' for i in range(1,n+1)), n) for n in (10,30)], indirect=['warehouse'])
+def test_many_items_concurrently_return_to_the_correct_sku(publishing,monkeypatch,number):
+    monkeypatch.delenv('CATALOG_GENERATION_SKU_PARALLEL', raising=False)
     extra_attribute(publishing[-1])
     client,_,_,_,_,base,_=publishing
     def wait_for_another_saved_row(sku):
@@ -136,11 +133,11 @@ def test_ten_items_concurrently_return_to_the_correct_sku(publishing,monkeypatch
                 return
             time.sleep(.05)
         pytest.fail('A slow SKU prevented faster results from being saved')
-    ai=VariantAI(threading.Barrier(10),wait_for_another_saved_row)
-    ai.settings=SimpleNamespace(model=ai.settings.model,keys=[f'test-{n}' for n in range(5)],key_parallel=2)
+    ai=VariantAI(threading.Barrier(number),wait_for_another_saved_row)
+    ai.settings=SimpleNamespace(model=ai.settings.model,keys=[f'test-{n}' for n in range(number//10)],key_parallel=10,total_parallel=number)
     doc,job=generate(publishing,ai)
     assert job['state']=='complete',job['message']
-    assert ai.peak==job['report']['sku_parallel']==10
-    assert len(set(ai.visited))==len(doc['rows'])==10
+    assert ai.peak==job['report']['sku_parallel']==number
+    assert len(set(ai.visited))==len(ai.visited)==len(doc['rows'])==number
     for row in doc['rows']:
         assert row['visible']['operatorLabel']=='Label '+row['source_sku']

@@ -42,7 +42,7 @@ def test_five_keys_allow_ten_requests_shared_across_clients(settings):
     assert responses == [{'ok': True}] * 10
     assert len(set(keys)) == 5
     assert all(keys.count(key) == 2 for key in set(keys))
-    assert key_pool(settings.base_url, settings.keys, settings.key_parallel).stats()['active'] == 0
+    assert key_pool(settings.base_url, settings.keys, settings.key_parallel, settings.total_parallel).stats()['active'] == 0
     assert not any(key in json.dumps(settings.public()) for key in settings.keys)
 
 
@@ -84,7 +84,7 @@ def test_rate_limited_key_cools_down_and_other_keys_continue(settings):
         assert client.query('test', {}) == {'ok': True}
     assert calls.count(settings.key) == 1
     assert len(set(calls)) == 5
-    assert key_pool(settings.base_url, settings.keys, settings.key_parallel).stats()['cooling'] == 1
+    assert key_pool(settings.base_url, settings.keys, settings.key_parallel, settings.total_parallel).stats()['cooling'] == 1
 
 
 def test_all_rejected_keys_stop_after_one_attempt_each_and_redact_secrets(settings):
@@ -110,7 +110,7 @@ def test_unknown_transport_outcome_is_not_replayed_and_key_slot_is_released(sett
     with pytest.raises(ListingAIError) as error:
         ListingAIClient(settings, httpx.MockTransport(remote)).query('test', {})
     assert calls == [1] and 'secret upstream detail' not in str(error.value)
-    assert key_pool(settings.base_url, settings.keys, settings.key_parallel).stats()['active'] == 0
+    assert key_pool(settings.base_url, settings.keys, settings.key_parallel, settings.total_parallel).stats()['active'] == 0
 
 
 def test_settings_accept_existing_key_and_deduplicate_additional_keys(settings, monkeypatch):

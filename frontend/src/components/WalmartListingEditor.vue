@@ -30,6 +30,7 @@ import { listingAsins, listingIdentityLabel } from '../utils/listingIdentity';
 import { listingProductGroups } from '../utils/listingProductGroups';
 import { claimAutomaticCollection } from '../utils/automaticCollection';
 import { pendingFilledReview, shouldPrepareOnEntry } from '../utils/listingPreparation';
+import { filterProductTypes } from '../utils/productTypes';
 import { completeGroupCandidates, toggleVariantSelection, reviewVariantValue, reviewedVariantAttributes } from '../utils/listingVariants';
 import { collectMissingPrices, preferLocalSourceBrowser } from '../utils/sourceCollection';
 import { applyListingDefaults, setFamilyProductType } from '../utils/listingDefaults';
@@ -506,6 +507,20 @@ async function cancelSourceCollection() {
     await pollGeneration();
   } catch (e) { error.value = errorMessage(e); }
 }
+/** Stop AI work while keeping the completed SKU progress available to resume. */
+async function cancelGeneration() {
+  const job = generation.value;
+  if (!job || !generating.value) return;
+  sourceCollection?.abort();
+  finishWithReadySources.value = false;
+  try {
+    generation.value = await publishingApi.cancelGeneration(props.bid, job.id);
+    collectingSources.value = false;
+    collectionMessage.value = '';
+    await pollGeneration();
+    message.value = '已停止生成；已完成的 SKU 和保存资料已保留，可继续未完成项';
+  } catch (e) { error.value = errorMessage(e); }
+}
 /** 打开当前采集需要的配送地区设置流程。 */
 async function setSourceLocation() {
   preferLocalSourceBrowser(true);
@@ -761,11 +776,8 @@ const optionalOrderableKeys = computed(() =>
   ),
 );
 // 按输入关键词筛选官方商品类型。
-const typeOptions = computed(() =>
-  taxonomy.value.filter(/* 用类目、分组或类型名称匹配搜索文字。 */ (t) =>
-    `${t.category} ${t.group} ${t.name}`.toLowerCase().includes(typeQuery.value.toLowerCase()),
-  ),
-);
+const typeOptions = computed(() => filterProductTypes(taxonomy.value, typeQuery.value));
+const visibleTypeOptions = computed(() => typeOptions.value.slice(0, 50));
 // 按各行处理及校验状态筛出可复核商品。
 const eligible = computed(
   () =>
@@ -946,7 +958,7 @@ async function prepare() {
 }
 /** 新草稿沿用默认通道自动开始生成。有任务记录的批次继续显示该任务。 */
 function canGenerateOnEntry() {
-  return live && canEdit.value && aiReady.value && !aiChannels.value.length && doc.value?.canada_specs_ready !== false &&
+  return live && canEdit.value && !reusedTemplate.value && aiReady.value && !aiChannels.value.length && doc.value?.canada_specs_ready !== false &&
     shouldPrepareOnEntry(doc.value, generation.value);
 }
 /** 取得店铺类目、发货节点等编辑元数据。 */
@@ -1082,6 +1094,11 @@ async function getSpec() {
 /** 切换组内商品类型并刷新依赖类目的字段。 */
 async function changeType(event: Event) {
   const type = (event.target as HTMLSelectElement).value;
+  await selectProductType(type);
+}
+/** Apply a filtered type suggestion using the same family save and schema refresh as the select. */
+async function selectProductType(type: string) {
+  typeQuery.value = '';
   await run(/* 将选定商品类型同步给同家族可编辑行。 */ async () => {
     if (!doc.value || !current.value) return;
     setFamilyProductType(doc.value, current.value.platform_sku, type);
@@ -1552,6 +1569,10 @@ onBeforeUnmount(() => {
           >
             {{ awaitingSources ? '继续补采并生成' : generation ? '重新生成' : '开始 AI 填充' }}
           </button>
+          <button v-if="generating && !awaitingSources" class="btn danger" type="button"
+            :disabled="busy && generation?.state !== 'running'" @click="cancelGeneration">
+            停止 AI 生成
+          </button>
         </div>
         <p v-for="change in generation?.report.source_replacements" :key="change.old_sku">
           {{ change.old_asin }} → {{ change.asin }} · {{ change.merged ? '已合并到批次已有行' : '已按新变体替换' }} · {{ change.platform_sku }}
@@ -1973,7 +1994,21 @@ onBeforeUnmount(() => {
                   placeholder="搜索类目或商品类型"
                   :disabled="locked || busy"
                   aria-label="搜索沃尔玛商品类型"
+                  aria-autocomplete="list"
+                  :aria-expanded="!!typeQuery.trim()"
+                  @keydown.enter.prevent="visibleTypeOptions[0] && selectProductType(visibleTypeOptions[0].name)"
+                  @keydown.esc="typeQuery = ''"
                 />
+                <div v-if="typeQuery.trim()" class="product-type-matches" role="listbox" aria-label="筛选后的商品类型">
+                  <button v-for="type in visibleTypeOptions" :key="type.name" type="button" role="option"
+                    :aria-selected="type.name === current.product_type" :disabled="busy || generating"
+                    @click="selectProductType(type.name)">
+                    <strong>{{ type.name }}</strong>
+                    <small>{{ type.category }} / {{ type.group }}</small>
+                  </button>
+                  <p v-if="!typeOptions.length">没有匹配的商品类型</p>
+                  <p v-else-if="typeOptions.length > visibleTypeOptions.length">匹配 {{ typeOptions.length }} 项，仅显示前 50 项；继续输入缩小结果</p>
+                </div>
                 <div class="listing-inline-controls">
                   <select
                     :value="current.product_type"
@@ -2786,6 +2821,35 @@ onBeforeUnmount(() => {
   gap: 10px;
   margin: 8px 0 12px;
 }
+.product-type-matches {
+  display: grid;
+  gap: 2px;
+  max-height: 280px;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid #d4dee6;
+  border-radius: 8px;
+  background: #fff;
+}
+.product-type-matches button {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #294051;
+  text-align: left;
+  cursor: pointer;
+}
+.product-type-matches button:hover,
+.product-type-matches button[aria-selected='true'] { background: #edf4f9; }
+.product-type-matches button:disabled { color: #7d8b99; cursor: default; }
+.product-type-matches small { color: #718194; }
+.product-type-matches p { margin: 6px 10px; color: #718194; font-size: 13px; }
 .listing-stock-fill { display: grid; gap: 10px; margin: 12px 0; padding: 12px; border: 1px solid #cbdbe7; border-radius: 10px; background: #f1f6fa; }
 .listing-stock-fill p { margin: 0; font-size: 12px; line-height: 1.6; }
 .listing-stock-fill label { display: flex; align-items: center; gap: 8px; font-size: 13px; }

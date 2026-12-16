@@ -266,24 +266,25 @@ def test_generation_durable_queue_cap_preserves_same_job_id(publishing, monkeypa
 
 
 # 单一运营第三个批次须排队。
-def test_same_operator_third_batch_stays_queued(publishing):
+def test_same_operator_sixth_batch_stays_queued(publishing):
     from catalog import listing_generation_jobs as jobs
     from test_listing_generation import AI
     c, catalog, *_, batch, base, remote = publishing
     first = jobs.start_job(catalog, c.app.state.walmart_publisher, batch['id'], ai=AI(), schedule=False)
     with catalog.connect() as db:
         db.execute("UPDATE listing_generation_jobs SET state='running' WHERE id=?", (first['id'],))
-        db.execute('''INSERT INTO listing_generation_jobs
-            SELECT ?,batch_id,'running',revision,store_id,partner_id,binding_revision,input_hash,
-            actor_id,report_json,message,started_at+1,updated_at FROM listing_generation_jobs WHERE id=?''',
-                   ('second-running-batch', first['id']))
+        for i in range(2, 6):
+            db.execute('''INSERT INTO listing_generation_jobs
+                SELECT ?,batch_id,'running',revision,store_id,partner_id,binding_revision,input_hash,
+                actor_id,report_json,message,started_at+?,updated_at FROM listing_generation_jobs WHERE id=?''',
+                       (f'running-batch-{i}', i, first['id']))
         db.execute('''INSERT INTO listing_generation_jobs
             SELECT ?,batch_id,'queued',revision,store_id,partner_id,binding_revision,input_hash,
-            actor_id,report_json,message,started_at+1,updated_at FROM listing_generation_jobs WHERE id=?''',
-                   ('next-batch', first['id']))
-    jobs.run_job(catalog, c.app.state.walmart_publisher, 'next-batch', AI())
+            actor_id,report_json,message,started_at+6,updated_at FROM listing_generation_jobs WHERE id=?''',
+                   ('sixth-batch', first['id']))
+    jobs.run_job(catalog, c.app.state.walmart_publisher, 'sixth-batch', AI())
     with catalog.connect() as db:
-        assert db.execute('SELECT state FROM listing_generation_jobs WHERE id=?', ('next-batch',)).fetchone()[0] == 'queued'
+        assert db.execute('SELECT state FROM listing_generation_jobs WHERE id=?', ('sixth-batch',)).fetchone()[0] == 'queued'
     assert not remote.posts and not remote.stock
 
 
@@ -309,6 +310,8 @@ def test_new_batch_cannot_jump_older_queued_batch_from_same_operator(publishing)
 
 # 单人积压时其他四人仍各有运行批次的机会。
 def test_five_operators_run_two_batches_each_despite_one_users_older_backlog(publishing, monkeypatch):
+    # Exercise the documented lower override; the default limit is five per model.
+    monkeypatch.setenv('CATALOG_GENERATION_PER_USER', '2')
     from catalog import listing_generation_jobs as jobs
     from test_listing_generation import AI
     c, catalog, *_, batch, base, remote = publishing

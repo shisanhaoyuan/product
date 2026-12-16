@@ -106,4 +106,4 @@ if __name__ == '__main__':
                 Path('/www/wwwroot/jiwu'), Path('/opt/jiwu-stage/current'))
     except (OSError, ValueError):
         raise SystemExit('Gemini 配置未完成。请核对正式服 GPT 和测试服 Gemini 配置；原文件已保留。') from None
-    print('正式服已添加 Gemini（最多 10 并发），默认仍为 GPT。请重启 jiwu 服务生效。')
+    print('正式服已添加 Gemini（每个密钥最多 10 并发），默认仍为 GPT。请重启 jiwu 服务生效。')

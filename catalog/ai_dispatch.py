@@ -70,9 +70,17 @@ class AIKeyPool:
 
     def stats(self):
         with self.condition:
-            return dict(keys=len(self.keys), active=sum(self.active), per_key_parallel=self.parallel,
+            now = time.monotonic()
+            active = sum(self.active)
+            capacity = self.total_parallel if self.total_parallel is not None else len(self.keys) * self.parallel
+            free = sum(max(0, self.parallel - count) for count, deadline
+                       in zip(self.active, self.until) if deadline <= now)
+            return dict(keys=len(self.keys), active=active, per_key_parallel=self.parallel,
                         waiting=len(self.operators.waiting), total_parallel=self.total_parallel,
-                        cooling=sum(deadline > time.monotonic() for deadline in self.until))
+                        cooling=sum(deadline > now for deadline in self.until),
+                        available=min(free, max(0, capacity - active)),
+                        per_key=[dict(number=i+1, active=count, capacity=self.parallel, cooling=deadline > now)
+                                 for i, (count, deadline) in enumerate(zip(self.active, self.until))])
 
 
 _lock = threading.Lock()

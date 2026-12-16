@@ -150,22 +150,23 @@ def test_legacy_config_still_works_without_channel_selection(monkeypatch, tmp_pa
     monkeypatch.setenv('CATALOG_LISTING_AI_MODEL', 'gpt-6-astra')
     assert not public_channels()
     old = ListingAISettings()
-    assert old.configured and old.channel == '' and old.total_parallel is None
+    assert old.configured and old.channel == '' and old.total_parallel == 10
 
 
-@pytest.mark.parametrize('number_keys', [1, 3])
-def test_gemini_ten_requests_shared_across_clients_and_keys(channels, monkeypatch, number_keys):
+@pytest.mark.parametrize('channel,number_keys', [('gpt', 1), ('gpt', 5), ('gemini', 1), ('gemini', 4)])
+def test_each_key_allows_ten_requests_shared_across_clients(channels, monkeypatch, channel, number_keys):
     import threading
     from concurrent.futures import ThreadPoolExecutor
     import httpx
     from catalog.ai_dispatch import key_pool
     from catalog.listing_ai_client import ListingAIClient
     from test_ai_dispatch import completion
-    monkeypatch.setenv('CATALOG_LISTING_AI_GEMINI_KEYS',
-                       json.dumps([f'gemini-extra-{i}' for i in range(number_keys-1)]))
-    ai = ListingAISettings('gemini')
-    assert ai.key_parallel == ai.total_parallel == 10
-    assert ListingAISettings('gpt').key_parallel == 2
+    monkeypatch.setenv(f'CATALOG_LISTING_AI_{channel.upper()}_KEYS',
+                       json.dumps([f'{channel}-extra-{i}' for i in range(number_keys-1)]))
+    monkeypatch.setenv('CATALOG_AI_KEY_PARALLEL', '2')  # Obsolete cap cannot suppress the new rule.
+    ai = ListingAISettings(channel)
+    capacity = number_keys * 10
+    assert ai.key_parallel == 10 and ai.total_parallel == capacity
     pool = key_pool(ai.base_url, ai.keys, ai.key_parallel, ai.total_parallel)
     full, release = threading.Event(), threading.Event()
     lock = threading.Lock()
@@ -174,11 +175,11 @@ def test_gemini_ten_requests_shared_across_clients_and_keys(channels, monkeypatc
     def remote(request):
         nonlocal active, peak
         body = json.loads(request.content)
-        assert body['model'] == 'gemini-4-neon'
+        assert body['model'] == ai.model
         with lock:
             active += 1
             peak = max(peak, active)
-            if active == 10:
+            if active == capacity:
                 full.set()
         try:
             assert release.wait(5)
@@ -188,20 +189,17 @@ def test_gemini_ten_requests_shared_across_clients_and_keys(channels, monkeypatc
                 active -= 1
 
     ai.stream = False
-    with ThreadPoolExecutor(20) as executor:
+    with ThreadPoolExecutor(capacity+5) as executor:
         futures = [executor.submit(ListingAIClient(ai, httpx.MockTransport(remote)).query, 'test', {})
-                   for _ in range(20)]
+                   for _ in range(capacity+5)]
         try:
             assert full.wait(3)
-            assert pool.stats()['active'] == 10
-            # A busy Gemini provider does not consume the GPT provider's slots.
-            gpt = ListingAISettings('gpt')
-            with key_pool(gpt.base_url, gpt.keys, gpt.key_parallel, gpt.total_parallel).acquire(timeout=.1):
-                assert pool.stats()['active'] == 10
+            assert pool.stats()['active'] == capacity
+            assert [key['active'] for key in pool.stats()['per_key']] == [10]*number_keys
         finally:
             release.set()
-        assert [f.result(5) for f in futures] == [{'ok': True}]*20
-    assert peak == 10 and pool.stats()['active'] == 0
+        assert [f.result(5) for f in futures] == [{'ok': True}]*(capacity+5)
+    assert peak == capacity and pool.stats()['active'] == 0
 
 
 def test_production_still_requires_verified_store(warehouse, channels):

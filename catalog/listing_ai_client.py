@@ -57,10 +57,10 @@ class ListingAISettings:
             raise ListingAIError('AI 多 Key 配置必须为密钥字符串的 JSON 数组') from None
         self.keys = list(dict.fromkeys(([primary] if primary else []) + additional))
         self.key = self.keys[0] if self.keys else ''
-        from .concurrency import setting as runtime_setting
-        self.key_parallel = (10 if self.channel == 'gemini'
-                             else runtime_setting('CATALOG_AI_KEY_PARALLEL', 2, maximum=4))
-        self.total_parallel = 10 if self.channel == 'gemini' else None
+        # Each distinct credential has ten slots; old GPT=2 / Gemini total=10
+        # configuration must not silently retain the former bottleneck.
+        self.key_parallel = 10
+        self.total_parallel = len(self.keys) * self.key_parallel
         self.base_url = setting('BASE_URL').rstrip('/')
         self.model = setting('MODEL', 'gemini-4-neon' if self.channel == 'gemini' else 'gpt-6-astra')
         self.stream = setting('STREAM', '1') == '1'
@@ -86,7 +86,13 @@ def public_channels():
 
 
 def public_configuration():
-    return dict(ai=ListingAISettings().public(), channels=public_channels())
+    from .ai_dispatch import key_pool
+    channels = public_channels()
+    for channel in channels:
+        settings = ListingAISettings(channel['channel'])
+        channel['usage'] = key_pool(settings.base_url, settings.keys, settings.key_parallel,
+                                    settings.total_parallel).stats()
+    return dict(ai=ListingAISettings().public(), channels=channels)
 
 
 def client_for_report(report):

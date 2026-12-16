@@ -212,7 +212,7 @@ def create_app(database=None):
         with catalog.connect() as db:
             jobs={row['state']:row['count'] for row in db.execute('''SELECT state,COUNT(*) AS count FROM listing_generation_jobs
                 WHERE state IN ('queued','running','awaiting_sources') GROUP BY state''').fetchall()}
-        generation={**POOL.stats(),'per_user_limit':setting('CATALOG_GENERATION_PER_USER',2,maximum=5),'jobs':jobs}
+        generation={**POOL.stats(),'per_user_limit':setting('CATALOG_GENERATION_PER_USER',5,maximum=5),'jobs':jobs}
         return dict(requests=gate.stats(),generation=generation,images=IMAGE_POOL.stats(),ai=channels,
                     database=({'backend':'postgresql',**catalog.pool().get_stats()} if catalog.postgres
                               else {'backend':'sqlite'}))

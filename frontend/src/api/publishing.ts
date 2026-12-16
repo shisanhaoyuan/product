@@ -223,7 +223,16 @@ export interface AIModelOption {
   label: string;
   model: string;
   configured: boolean;
+  key_count?: number;
+  key_parallel?: number;
   total_parallel?: number | null;
+  usage?: {
+    active: number;
+    waiting: number;
+    cooling: number;
+    available: number;
+    per_key: { number: number; active: number; capacity: number; cooling: boolean }[];
+  };
 }
 
 export interface AIConfiguration {
@@ -330,6 +339,9 @@ export const publishingApi = {
       `${path(bid)}/generation/${encodeURIComponent(jid)}/cancel-sources`,
       { method: 'POST', headers: { 'X-Generation-Session': token } },
     ),
+  /** Cooperatively stop AI generation, keeping all saved SKU progress for resume. */
+  cancelGeneration: (bid: string, jid: string) =>
+    request<GenerationJob>(`${path(bid)}/generation/${encodeURIComponent(jid)}/cancel`, { method: 'POST' }),
   /** 取得当前批次已有草稿，无可用文档时依接口契约处理。GET 请求，返回 ListingDocument | null。 */
   read: (bid: string, signal?: AbortSignal) => request<ListingDocument | null>(path(bid), { signal }),
   /** 依据预上架计划准备刊登草稿。POST 请求，返回 ListingDocument。 */

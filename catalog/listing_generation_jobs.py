@@ -13,9 +13,9 @@ from concurrent.futures import FIRST_COMPLETED, wait
 
 from fastapi import APIRouter, HTTPException, Request
 
-from .operator_dispatch import OperatorExecutor
-from .database import is_postgres, write_lock
-from .concurrency import BoundedExecutor, WorkQueueFull, background_call, setting
+from .generation_dispatch import GenerationExecutor, sku_pool, row_capacity
+from .database import write_lock
+from .concurrency import WorkQueueFull, background_call, setting
 from .walmart_markets import session as market_session
 from .listing_ai_client import ListingAIClient, ListingAISettings, ListingAIError, public_channels, public_configuration, client_for_report
 from .listing_generation import (RULES_VERSION, source_facts, choose_type, fill_row,
@@ -31,14 +31,11 @@ from .walmart_listing_schema import normalize_spec, taxonomy_options
 from .walmart_publishing import (batch, binding, document, ensure_document,
     normalize_titles, normalize_document_titles, latest_results, EDITABLE, cache_value, cache_put, unchanged_sources, source_issues, check_rows, validate_document)
 
-POOL = BoundedExecutor(
-    max_workers=setting('CATALOG_GENERATION_WORKERS', 10, maximum=20),
-    max_pending=0,
-    thread_name_prefix='listing-preparation')
-# Coordinators use POOL; rows from all running batches share these workers.
-SKU_POOL = OperatorExecutor(max_workers=10)
+POOL = GenerationExecutor()
 _DISPATCH_LOCK = threading.Lock()
 _INFLIGHT = set()
+_JOB_STOP_LOCK = threading.Lock()
+_JOB_STOP_EVENTS = {}
 logger = logging.getLogger(__name__)
 
 
@@ -83,6 +80,14 @@ def schedule_job(catalog, publisher, jid, ai):
     return True
 
 
+def job_channel(report, profiles):
+    channel = report.get('ai_channel')
+    if not channel:
+        matches = [p['channel'] for p in profiles if p['configured'] and p['model'] == report.get('model')]
+        channel = matches[0] if len(matches) == 1 else ''
+    return channel
+
+
 # 恢复超时任务的状态，并按运营与入队顺序尝试派发可运行批次。
 def dispatch_queued(catalog, publisher):
     from .listing_retry_takeover import stop_automatic_repairs
@@ -97,19 +102,25 @@ def dispatch_queued(catalog, publisher):
                    ('生成进程已中断，已保存资料保留，请重新生成未完成项', int(time.time()) - 600))
         db.execute("UPDATE listing_generation_jobs SET state='interrupted',message=? WHERE state='awaiting_sources' AND updated_at<?",
                    ('采集等待已超时，请重新打开批次继续生成', int(time.time()) - 3600))
-        rows = db.execute('''SELECT q.id,q.actor_id,q.report_json FROM listing_generation_jobs q WHERE q.state='queued'
-            AND (SELECT COUNT(*) FROM listing_generation_jobs r WHERE r.state='running'
-                 AND (r.actor_id=q.actor_id OR (r.actor_id IS NULL AND q.actor_id IS NULL)))<?
-            ORDER BY q.started_at,q.id LIMIT 1000''',
-                          (setting('CATALOG_GENERATION_PER_USER', 2, maximum=5),)).fetchall()
+        rows = db.execute("""SELECT id,actor_id,report_json,state FROM listing_generation_jobs
+            WHERE state IN ('queued','running') ORDER BY started_at,id""").fetchall()
+    profiles = public_channels()
+    active = {}
+    for row in rows:
+        if row['state'] == 'running':
+            lane = (row['actor_id'], job_channel(json.loads(row['report_json']), profiles))
+            active[lane] = active.get(lane, 0) + 1
     seen = set()
     for row in rows:
-        if row['actor_id'] in seen:
+        if row['state'] != 'queued':
             continue
-        seen.add(row['actor_id'])
+        report=json.loads(row['report_json'])
+        lane=(row['actor_id'],job_channel(report, profiles))
+        if lane in seen or active.get(lane, 0) >= setting('CATALOG_GENERATION_PER_USER', 5, maximum=5):
+            continue
+        seen.add(lane)
         try:
-            report=json.loads(row['report_json'])
-            ai=(client_for_report(report) if report.get('ai_channel') or public_channels()
+            ai=(client_for_report(report) if report.get('ai_channel') or profiles
                 else ListingAIClient())
         except ListingAIError as exc:
             with catalog.connect() as db:
@@ -117,8 +128,8 @@ def dispatch_queued(catalog, publisher):
                 db.execute("UPDATE listing_generation_jobs SET message=? WHERE id=? AND state='queued' AND message<>?",
                            (str(exc),row['id'],str(exc)))
             continue
-        if not schedule_job(catalog, publisher, row['id'], ai):
-            break
+        # A full GPT coordinator must not stop dispatch of queued Gemini work.
+        schedule_job(catalog, publisher, row['id'], ai)
 
 
 # 后台循环检查持久化队列，应用关闭时响应取消并停止新一轮调度。
@@ -153,6 +164,8 @@ def public_job(row, db=None):
     if not row:
         return None
     report = json.loads(row['report_json'])
+    if 'rows' not in report and 'report_rows' in report:
+        report['rows'] = copy.deepcopy(report['report_rows'])
     lease = report.pop('source_lease', {})
     report['source_busy'] = row['state'] == 'awaiting_sources' and lease.get('until', 0) > time.time()
     if db is not None:
@@ -263,9 +276,11 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
             db.execute('UPDATE walmart_listing_documents SET validation_json=? WHERE batch_id=?',('{}',bid))
         jid, timestamp = uuid.uuid4().hex, int(time.time())
         started = max(int(time.time()*1000), prior['started_at']+1 if prior else 0)
+        resume_report = json.loads(prior['report_json']) if prior else {}
+        resume_rows = resume_report.get('rows', {}) if prior and prior['state'] in ('failed','interrupted') else {}
         db.execute('INSERT INTO listing_generation_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (jid,bid,state,stored['revision'],basis['store']['id'],bound['partner_id'],bound['revision'],identity,
-             actor_id,encoded({'rules_version':RULES_VERSION,'model':ai.settings.model,'ai_channel':getattr(ai.settings,'channel',''),'rows':catalog_rows,'previous_fields':previous_fields,'resources_digest':resource_digest(db,bound),'source_mode':source_mode,'source_policy':'catalog_first','source_targets':targets,'collected_sources':{},'total':len(json.loads(stored['rows_json'])),'source_digests':{i['listing_id']:i['source_digest'] for i in basis['items']}}),
+             actor_id,encoded({'rules_version':RULES_VERSION,'model':ai.settings.model,'ai_channel':getattr(ai.settings,'channel',''),'rows':catalog_rows,'previous_fields':previous_fields,'report_rows':resume_rows,'resources_digest':resource_digest(db,bound),'source_mode':source_mode,'source_policy':'catalog_first','source_targets':targets,'collected_sources':resume_report.get('collected_sources',{}),'total':len(json.loads(stored['rows_json'])),'source_digests':{i['listing_id']:i['source_digest'] for i in basis['items']}}),
              f'已复用 {len(catalog_rows)} 个 SKU 的商品库资料，待补采 {len(targets)} 个 SKU' if targets else '已加入生成队列，使用商品库资料计算售价、AI 填充与校验',started,timestamp))
         row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone()
     if schedule and state=='queued':
@@ -336,6 +351,8 @@ def run_job(catalog, publisher, jid, ai):
     report = {}
     job_lock = threading.RLock()
     stopped = threading.Event()
+    with _JOB_STOP_LOCK:
+        _JOB_STOP_EVENTS[jid] = stopped
 
     # 在每次重新取得草稿前检查停止信号和当前任务上下文。
     def guarded_context(db, active_job):
@@ -351,22 +368,26 @@ def run_job(catalog, publisher, jid, ai):
                 return
             condition = 'actor_id IS NULL' if row['actor_id'] is None else 'actor_id=?'
             params = () if row['actor_id'] is None else (row['actor_id'],)
-            if db.execute("SELECT COUNT(*) FROM listing_generation_jobs WHERE state='running' AND " + condition, params).fetchone()[0] >= setting('CATALOG_GENERATION_PER_USER', 2, maximum=5):
-                return  # Leave this user's next batch queued; other operators may run.
-            oldest = db.execute("SELECT id FROM listing_generation_jobs WHERE state='queued' AND " + condition +
-                                ' ORDER BY started_at,id LIMIT 1', params).fetchone()
-            # 每位运营的批次按入队顺序开始。
-            # 达到批次上限的运营稍后重试，不会因此占住其他运营的配额。
-            if oldest[0] != jid:
-                return  # A newly submitted batch cannot jump this user's queue.
+            report=json.loads(row['report_json'])
+            profiles=public_channels()
+            channel=job_channel(report, profiles)
+            own=[other for other in db.execute(
+                "SELECT id,state,report_json FROM listing_generation_jobs WHERE state IN ('queued','running') AND "
+                + condition + ' ORDER BY started_at,id', params).fetchall()
+                if job_channel(json.loads(other['report_json']), profiles)==channel]
+            if sum(other['state']=='running' for other in own) >= setting('CATALOG_GENERATION_PER_USER', 5, maximum=5):
+                return
+            oldest=next((other['id'] for other in own if other['state']=='queued'), None)
+            if oldest != jid:
+                return  # FIFO within this operator and model, not across models.
             job=dict(row);report=json.loads(job['report_json'])
+            report['rows'] = copy.deepcopy(report.pop('report_rows', {}))
             job['resources_digest']=report.get('resources_digest')
             stored,bound=checked_context(db,job)
             basis=json.loads(stored['basis_json']);rows=json.loads(stored['rows_json'])
-            key_count=len(getattr(ai.settings,'keys',[]))
-            slots=getattr(ai.settings,'total_parallel',None) or (key_count*getattr(ai.settings,'key_parallel',2) if key_count else 10)
-            sku_parallel=min(len(rows) or 1, slots, setting('CATALOG_GENERATION_SKU_PARALLEL',
-                             10 if is_postgres(db) else 2, maximum=10))
+            workers=sku_pool(ai)
+            sku_parallel=min(len(rows) or 1, row_capacity(ai.settings),
+                             setting('CATALOG_GENERATION_SKU_PARALLEL', row_capacity(ai.settings), maximum=320))
             report['sku_parallel']=sku_parallel
             report['total']=len(rows)
             db.execute("UPDATE listing_generation_jobs SET state='running',updated_at=? WHERE id=?",(int(time.time()),jid))
@@ -483,6 +504,9 @@ def run_job(catalog, publisher, jid, ai):
                     entry.update(state='skipped',issues=[dict(path='',message='已有提交结果，保留并跳过')])
                     row_progress('skipped','已有提交结果，保留并跳过')
                     return
+                if (entry.get('state') in ('complete','skipped')
+                        and entry.get('preparation_state') in ('ready','skipped')):
+                    return  # A successful SKU remains saved when a later SKU is retried.
                 if entry.get('source_collection', {}).get('state') == 'deferred':
                     return
                 row_progress('collecting',f'正在补全 {sku} 的同 SKU 来源')
@@ -675,7 +699,7 @@ def run_job(catalog, publisher, jid, ai):
                 for _ in range(sku_parallel):
                     original=next(remaining,None)
                     if original is not None:
-                        pending.add(SKU_POOL.submit(job['actor_id'],process_row,original))
+                        pending.add(workers.submit(job['actor_id'],process_row,original))
                 while pending:
                     done,pending=wait(pending,timeout=30,return_when=FIRST_COMPLETED)
                     if not done:
@@ -689,7 +713,7 @@ def run_job(catalog, publisher, jid, ai):
                     for _ in done:
                         original=next(remaining,None)
                         if original is not None:
-                            pending.add(SKU_POOL.submit(job['actor_id'],process_row,original))
+                            pending.add(workers.submit(job['actor_id'],process_row,original))
             finally:
                 stopped.set()
                 for future in pending:
@@ -741,11 +765,15 @@ def run_job(catalog, publisher, jid, ai):
                 db.execute('INSERT INTO walmart_listing_events VALUES(?,?,?,?,?,?)',
                     (uuid.uuid4().hex,job['batch_id'],job['actor_id'],'generate',now(),encoded({'job_id':jid,'rules':RULES_VERSION})))
     except Exception as exc:
-        message=str(exc) if isinstance(exc,ListingAIError) else '生成任务中断：店铺、来源、规格或连接异常；已保存资料保留，可重试未完成项'
+        message=str(exc) if isinstance(exc,ListingAIError) else '生成遇到延迟或连接异常，已保存进度；可重试未完成项'
         with catalog.connect() as db:
             write_lock(db)
             db.execute("UPDATE listing_generation_jobs SET state='failed',message=?,report_json=?,updated_at=? WHERE id=? AND state IN ('queued','running')",
                 (message,encoded(report),int(time.time()),jid))
+    finally:
+        with _JOB_STOP_LOCK:
+            if _JOB_STOP_EVENTS.get(jid) is stopped:
+                _JOB_STOP_EVENTS.pop(jid, None)
 
 
 # 注册本批次生成状态、显式启动和采集交接的接口。
@@ -827,5 +855,25 @@ def generation_routes(catalog, publisher):
             db.execute("UPDATE listing_generation_jobs SET state='interrupted',message=?,updated_at=? WHERE id=?",
                        ('本轮采集已停止，可重新采集；商品库已取得的记录保留',int(time.time()),jid))
             return public_job(db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone())
+
+    @generation.post('/{jid}/cancel')
+    def cancel(bid: str, jid: str, request: Request):
+        """Cooperatively stop one AI job while preserving its last saved SKU progress."""
+        actor_id = getattr(request.state, 'user', {}).get('id')
+        with catalog.connect() as db:
+            write_lock(db)
+            row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=? AND batch_id=?',
+                             (jid, bid)).fetchone()
+            if not row or row['actor_id'] != actor_id:
+                raise HTTPException(409, '该生成任务不属于当前批次或操作者')
+            if row['state'] not in ('queued', 'running', 'awaiting_sources'):
+                return public_job(row)
+            with _JOB_STOP_LOCK:
+                signal = _JOB_STOP_EVENTS.get(jid)
+                if signal:
+                    signal.set()
+            db.execute("UPDATE listing_generation_jobs SET state='interrupted',message=?,updated_at=? WHERE id=?",
+                       ('已手动停止，已完成 SKU 和已保存资料保留；可继续未完成项', int(time.time()), jid))
+            return public_job(db.execute('SELECT * FROM listing_generation_jobs WHERE id=?', (jid,)).fetchone())
     router.include_router(generation)
     return router
