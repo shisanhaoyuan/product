@@ -186,6 +186,41 @@ def test_document_isolation_price_stock_identity_reopen_and_idempotent_save(publ
     assert c.patch(base,json={k:bad[k] for k in ('revision','version','rows')}).status_code==422
 
 
+@pytest.mark.parametrize('warehouse', [tuple(f'W{i}' for i in range(1, 31))], indirect=True)
+def test_editor_entry_keeps_preview_lazy_and_returns_one_compressed_draft(publishing):
+    client, _, _, _, batch, base, remote = publishing
+    path = base.removesuffix('/walmart')
+    summary = client.get(path, params={'summary': True}).json()
+    assert summary['preview'] == {'sku_rule': batch['preview']['sku_rule']}
+    assert client.get(path).json()['preview'] == batch['preview']
+    response = client.post(base+'/prepare?editor=true', headers={'accept-encoding': 'gzip'})
+    assert response.headers['content-encoding'] == 'gzip'
+    entry = response.json()
+    assert entry['document'] == client.get(base).json()
+    assert entry['job'] is None and not remote.posts
+    plain = client.post(base+'/prepare?editor=true', headers={'accept-encoding': 'gzip;q=0'})
+    assert 'content-encoding' not in plain.headers
+    assert plain.json() == entry and len(response.content) == len(plain.content)
+
+
+def test_opening_active_generation_keeps_revision_and_selected_sku_detail(publishing, monkeypatch):
+    from catalog.listing_generation_jobs import start_job
+    from test_listing_generation import AI
+    client, catalog, _, _, batch, base, _ = publishing
+    job = start_job(catalog, client.app.state.walmart_publisher, batch['id'], ai=AI(), schedule=False)
+    doc = client.get(base).json()
+    sku = doc['rows'][-1]['platform_sku']
+    def unexpected(*args, **kwargs):
+        pytest.fail('opening an active job must not rewrite the draft')
+    monkeypatch.setattr('catalog.walmart_publishing.normalize_document_titles', unexpected)
+    monkeypatch.setattr('catalog.listing_prerequisites.allocate_document_identifiers', unexpected)
+    monkeypatch.setattr('catalog.listing_generation_jobs.start_transaction', unexpected)
+    entry = client.post(base+'/prepare', params={'editor': True, 'detail_sku': sku}).json()
+    assert entry['document'] == doc
+    assert entry['job']['id'] == job['id']
+    assert entry['job'] == client.get(base+'/generation', params={'detail_sku': sku}).json()['job']
+
+
 def test_ean_default_preserves_existing_source_identifiers():
     from catalog.walmart_publishing import Identification, default_rows
     assert Identification().type == 'EAN'

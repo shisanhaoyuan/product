@@ -907,9 +907,13 @@ def prelisting_routes(catalog):
     # 读取单个批次的设置、状态和冻结的商品资料。
     # HTTP 接口 GET /api/prelisting/batches/{bid}。
     @router.get('/api/prelisting/batches/{bid}')
-    def detail(bid: str):
+    def detail(bid: str, summary: bool = False):
         with catalog.connect() as db:
-            return batch(db, bid)
+            result = batch(db, bid)
+            if summary:
+                # Only the SKU rule is needed to decide whether the editor can open.
+                result['preview'] = {'sku_rule': result['preview'].get('sku_rule')}
+            return result
 
     # 按目标批次执行指定状态操作，核对现有状态、来源和占用关系。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/action。

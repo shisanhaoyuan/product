@@ -29,12 +29,25 @@ const equivalentTypes: string[][] = [
   ],
 ];
 
+// Keep duplicate official matches ambiguous. Build this index only once per batch.
+function indexTypes(types: ProductType[]) {
+  const index = new Map<string, string[]>();
+  for (const { name } of types) {
+    const key = normalized(name);
+    const names = index.get(key);
+    if (names) names.push(name);
+    else index.set(key, [name]);
+  }
+  return index;
+}
+
 // A source category is a hint, never an option to append to Walmart's taxonomy.
 export function matchProductType(
   category: string,
   types: ProductType[],
   categories: string[] = [],
   title = '',
+  index = indexTypes(types),
 ): string {
   const hints = new Set(
     [category, ...categories]
@@ -49,8 +62,8 @@ export function matchProductType(
     if (aliases.some((alias) => hints.has(normalized(alias))))
       aliases.forEach((alias) => candidates.add(normalized(alias)));
   }
-  const matches = types.filter((type) => candidates.has(normalized(type.name)));
-  if (matches.length) return matches.length === 1 ? matches[0]!.name : '';
+  const matches = [...candidates].flatMap(key => index.get(key) || []);
+  if (matches.length) return matches.length === 1 ? matches[0]! : '';
   // Title fallback uses an explicit product family, never arbitrary substring matches.
   const text = normalized(title);
   const context = [...hints, text].join(' ');
@@ -69,10 +82,8 @@ export function matchProductType(
       );
     }),
   );
-  const inferred = types.filter((type) =>
-    families.some((family) => family.some((alias) => normalized(alias) === normalized(type.name))),
-  );
-  return inferred.length === 1 ? inferred[0]!.name : '';
+  const inferred = [...new Set(families.flat().map(normalized))].flatMap(key => index.get(key) || []);
+  return inferred.length === 1 ? inferred[0]! : '';
 }
 
 function canEdit(doc: ListingDocument, sku: string) {
@@ -88,8 +99,16 @@ export function applyListingDefaults(
 ): boolean {
   let changed = false;
   const editable = (row: ListingDocument['rows'][number]) => canEdit(doc, row.platform_sku);
-  for (const lid of new Set(doc.rows.map((row) => row.listing_id))) {
-    const family = doc.rows.filter((row) => row.listing_id === lid);
+  const index = indexTypes(types);
+  const valid = new Set(types.map((type) => type.name));
+  const items = new Map(doc.basis.items.map(item => [item.listing_id, item]));
+  const families = new Map<string, ListingDocument['rows']>();
+  for (const row of doc.rows) {
+    const family = families.get(row.listing_id);
+    if (family) family.push(row);
+    else families.set(row.listing_id, [row]);
+  }
+  for (const [lid, family] of families) {
     const fixed = new Set(
       family
         .filter((row) => !editable(row))
@@ -102,7 +121,6 @@ export function applyListingDefaults(
       const type = row.product_type.trim();
       if (type) counts.set(type, (counts.get(type) || 0) + 1);
     }
-    const valid = new Set(types.map((type) => type.name));
     if ([...counts.keys()].some((type) => valid.has(type)))
       for (const type of counts.keys()) if (!valid.has(type)) counts.delete(type);
     const maximum = Math.max(0, ...counts.values());
@@ -114,21 +132,22 @@ export function applyListingDefaults(
       )
       .find((row) => counts.get(row.product_type.trim()) === maximum)
       ?.product_type.trim();
-    const item = doc.basis.items.find((item) => item.listing_id === lid);
-    const candidates = new Set(
+    const item = items.get(lid);
+    const variants = new Map(item?.variants?.map(v => [v.platform_sku, v]));
+    const choices = fixed.size ? fixed : preferred ? new Set([preferred]) : new Set(
       family
         .map((row) => {
-          const variant = item?.variants?.find((v) => v.platform_sku === row.platform_sku);
+          const variant = variants.get(row.platform_sku);
           return matchProductType(
             item?.category || '',
             types,
             item?.category_hints || [],
             variant?.content?.copy?.title || String(row.visible.productName || ''),
+            index,
           );
         })
         .filter(Boolean),
     );
-    const choices = fixed.size ? fixed : preferred ? new Set([preferred]) : candidates;
     if (choices.size !== 1) continue;
     const type = [...choices][0]!;
     for (const row of family) {

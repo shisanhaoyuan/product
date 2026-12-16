@@ -435,21 +435,21 @@ let generationTimer: ReturnType<typeof setTimeout> | undefined;
 
 let generationRequest = 0;
 /** 仅最新一次读取能更新本页状态。暂时断网时保留上次进度并继续轮询。 */
-async function pollGeneration() {
+async function pollGeneration(initial?: Awaited<ReturnType<typeof publishingApi.generation>>) {
   clearTimeout(generationTimer);
   if (!live || draftConflict.value) return;
   const sequence = ++generationRequest;
   try {
-    const status = await publishingApi.generation(props.bid, readLifetime.signal, activeSku.value);
+    const status = initial ?? await publishingApi.generation(props.bid, readLifetime.signal, activeSku.value);
     if (!live || sequence !== generationRequest) return;
     const wasRunning = generating.value;
     generation.value = status.job;
     aiChannels.value = status.channels || [];
     aiReady.value = status.ai.configured || aiChannels.value.some(option => option.configured);
     // 生成期间只轮询报告；逐 SKU 保存会持续递增版本，不应每次下载整份草稿。
-    if (!dirty.value && status.job &&
+    if (!initial && !dirty.value && status.job &&
         (!doc.value || (!generating.value &&
-          (status.job.revision !== doc.value.revision || wasRunning)))) await load(true);
+          (status.job.revision > doc.value.revision || wasRunning)))) await load(true);
     if (wasRunning && !generating.value && canEdit.value && !draftConflict.value && !dirty.value) await loadMetadata();
   } catch (cause) {
     pauseOnConflict(cause);
@@ -467,6 +467,7 @@ async function generate(foregroundFirst = false, readyOnly = false) {
   await run(/* 保存草稿后启动生成，等待来源时沿用当前任务。 */ async () => {
     if (!awaitingSources.value) {
       await save();
+      if (!live || generating.value) return;
       generation.value = await publishingApi.generate(props.bid, selectedAIChannel.value);
     }
     if (generation.value?.state === 'awaiting_sources') {
@@ -955,12 +956,9 @@ async function prepare() {
     if (!live) return;
     install(prepared);
     await pollGeneration();
-    if (!generating.value) {
-      await loadMetadata();
-      if (current.value?.product_type) await getSpec();
-    }
   });
   if (canGenerateOnEntry()) await generate();
+  else if (live && !error.value && doc.value && !generating.value) void loadEditorOptions();
 }
 /** 新草稿沿用默认通道自动开始生成。有任务记录的批次继续显示该任务。 */
 function canGenerateOnEntry() {
@@ -968,16 +966,35 @@ function canGenerateOnEntry() {
     shouldPrepareOnEntry(doc.value, generation.value);
 }
 /** 取得店铺类目、发货节点等编辑元数据。 */
-async function loadMetadata() {
+let metadataRequest = 0;
+const optionsLoading = ref(false);
+async function loadEditorOptions() {
+  optionsLoading.value = true;
+  try {
+    await loadMetadata(true);
+    const type = current.value?.product_type;
+    if (live && !busy.value && !generating.value && type && !specs.value[type]) await getSpec();
+  } catch (cause) {
+    if (live && !generating.value && !busy.value) error.value = errorMessage(cause);
+  } finally {
+    optionsLoading.value = false;
+  }
+}
+async function loadMetadata(background = false) {
   if (!live) return;
+  const sequence = ++metadataRequest;
+  const original = doc.value;
   const values = await Promise.allSettled([
-    publishingApi.taxonomy(props.bid),
-    publishingApi.nodes(props.bid),
+    publishingApi.taxonomy(props.bid, readLifetime.signal),
+    publishingApi.nodes(props.bid, readLifetime.signal),
   ]);
-  if (!live) return;
+  if (!live || sequence !== metadataRequest) return;
   const [types, warehouses] = values;
   if (types.status === 'fulfilled') taxonomy.value = types.value.items;
   if (warehouses.status === 'fulfilled') nodes.value = warehouses.value.items;
+  // Never turn a late metadata response into a write during editing or generation.
+  if (background && (original !== doc.value || dirty.value || busy.value || saving.value ||
+      generating.value || draftConflict.value)) return;
   if (
     canEdit.value &&
     doc.value &&
@@ -1004,10 +1021,8 @@ async function save() {
   }
   if (!dirty.value || !doc.value || !canEdit.value || generating.value) return;
   saving.value = true;
-  const input = structuredClone(
-    doc.value ? JSON.parse(JSON.stringify(doc.value)) : null,
-  ) as ListingDocument;
-  const before = JSON.stringify({ version: input.version, rows: input.rows });
+  const before = serialized.value;
+  const input = { revision: doc.value.revision, ...JSON.parse(before) as Pick<ListingDocument, 'version' | 'rows'> };
   saveFlight = (/* 按发送时的版本保存，忽略已离开页面的旧响应。 */ async () => {
     try {
       const value = await publishingApi.save(props.bid, input);
@@ -1098,8 +1113,9 @@ const reviewGroup = computed(() => !!variantGroup.value && !!props.reviewTarget 
 async function getSpec() {
   if (!live || !current.value?.product_type) return;
   const pt = current.value.product_type;
-  const value = await publishingApi.spec(props.bid, JSON.parse(JSON.stringify(current.value)));
-  if (!live) return;
+  const original = doc.value;
+  const value = await publishingApi.spec(props.bid, JSON.parse(JSON.stringify(current.value)), readLifetime.signal);
+  if (!live || original !== doc.value) return;
   specs.value[pt] = value;
 }
 /** 切换组内商品类型并刷新依赖类目的字段。 */
@@ -1122,6 +1138,7 @@ watch(activeSku, /* 切换子项时关闭旧图片窗口并重置编辑视图。
   imagePickerOpen.value = false;
   tab.value = 'basic';
   typeQuery.value = '';
+  if (openingEditor) return;
   if (generation.value) void pollGeneration().catch(e => { if (live) error.value = errorMessage(e); });
   if (!generating.value && current.value?.product_type && !specs.value[current.value.product_type])
     await run(getSpec);
@@ -1346,6 +1363,7 @@ async function upload(e: Event) {
   });
   input.value = '';
 }
+let openingEditor = !props.reviewTarget;
 // 打开编辑器时加载草稿并恢复对应的任务状态。
 onMounted(async () => {
   const target = props.reviewTarget;
@@ -1368,50 +1386,38 @@ onMounted(async () => {
     if (live && doc.value) await jump(target);
     return;
   }
-  await run(/* 依据路由选中子项，恢复准备数据和必要轮询。 */ async () => {
-    await load();
-    if (!live) return;
-    if (
-      typeof route.query.sku === 'string' &&
-      doc.value?.rows.some(/* 核实路由指定的 SKU 确实属于当前草稿。 */ (r) => r.platform_sku === route.query.sku)
-    ) {
-      activeSku.value = route.query.sku;
-      if (route.query.view === 'results') {
-        await nextTick();
-        tab.value = 'results';
+  await run(async () => {
+    const targetSku = typeof route.query.sku === 'string' ? route.query.sku : '';
+    try {
+      const entry = await publishingApi.openEditor(props.bid, readLifetime.signal, targetSku);
+      if (!live) return;
+      if (entry.document) {
+        activeSku.value = targetSku;
+        install(entry.document);
       }
-    }
-    await pollGeneration();
-    if (!live) return;
-    if (doc.value && canEdit.value) {
-      if (!generating.value) {
-        const prepared = await publishingApi.prepare(props.bid);
-        if (!live) return;
-        install(prepared);
-        if (
-          doc.value.rows.some(
-            // 检测采用标识码模式但仍缺编码的行。
-            (row) => row.identification.mode === 'identifier' && !row.identification.value.trim(),
-          )
-        )
-          await assignCodes(false);
-        await loadMetadata();
-        if (current.value?.product_type) await getSpec();
+      await pollGeneration(entry);
+    } catch (cause) {
+      // A stale source may prevent preparation. Keep the saved document accessible for refresh.
+      if (live && !doc.value) {
+        await load();
+        if (doc.value) await pollGeneration();
       }
+      throw cause;
     }
+    await nextTick();
+    if (targetSku && activeSku.value === targetSku && route.query.view === 'results') tab.value = 'results';
   });
-  if (
-    doc.value?.attempts.some(
-      // 恢复尚未结束的结果查询或修复任务。
-      (a) => a.polling && ['pending', 'running', 'repair_pending'].includes(a.polling.state),
-    )
-  )
-    void pollResults();
-  // 兼容升级期间创建但还没有刊登草稿的批次。
-  if (live && !error.value && !doc.value && !generation.value && canEdit.value && aiReady.value) {
-    await prepare();
-  } else if (canGenerateOnEntry() && claimAutomaticCollection('listing', [props.bid, 'first'])) {
+  openingEditor = false;
+  if (!live || !doc.value) return;
+  if (doc.value.attempts.some(a => a.polling && ['pending', 'running', 'repair_pending'].includes(a.polling.state))) {
+    resultTimer = setTimeout(() => {
+      void pollResults().catch(e => { if (live) error.value = errorMessage(e); });
+    }, 15000);
+  }
+  if (!error.value && canGenerateOnEntry() && claimAutomaticCollection('listing', [props.bid, 'first'])) {
     await generate();
+  } else if (!error.value && canEdit.value && !generating.value) {
+    void loadEditorOptions();
   }
 });
 /** 在离开编辑页前处理尚未保存的草稿，避免页面切换丢失输入。 */
@@ -1505,6 +1511,7 @@ onBeforeUnmount(() => {
       <button v-if="canShowValidationFailure" type="button" class="btn small" @click="showValidationFailure">查看未通过商品</button>
     </p>
     <p v-if="reviewTarget && !doc" role="status">{{ busy ? '读取商品资料…' : '商品资料暂不可用' }}</p>
+    <p v-else-if="!doc && busy" role="status">正在读取刊登资料和生成进度…</p>
     <div v-else-if="!doc" class="listing-start">
       <h3>补齐沃尔玛要求的信息，再正式上架</h3>
       <p>自动带入本批次商品、价格和库存；类目、商品编码及必填属性可在这里继续填写。</p>
@@ -1563,6 +1570,7 @@ onBeforeUnmount(() => {
                   : 'AI 未配置，来源资料仍可正常查看和编辑')
               }}
             </p>
+            <p v-if="optionsLoading && !generating" class="muted">正在后台加载类目、发货仓和规格。<template v-if="aiChannels.length">可先选择模型开始填充。</template></p>
             <p class="muted">优先使用当前 SKU 的商品库资料。仅当缺少必要来源信息时补采，然后计算售价、AI 填充并校验。</p>
             <small v-if="generation"
               >本轮模型：{{ generation.report.model }}
@@ -1573,10 +1581,10 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-if="canEdit" class="listing-model-actions">
-          <ListingModelPicker v-if="aiChannels.length" v-model="pickerChannel" :channels="aiChannels" :disabled="busy || saving || generating" />
+          <ListingModelPicker v-if="aiChannels.length" v-model="pickerChannel" :channels="aiChannels" :disabled="busy || generating" />
           <button
             class="btn primary"
-            :disabled="busy || saving || (generating && !awaitingSources) || otherSourceSession || (!awaitingSources && !canStartAI)"
+            :disabled="busy || (generating && !awaitingSources) || otherSourceSession || (!awaitingSources && !canStartAI)"
             @click="generate()"
           >
             {{ awaitingSources ? '继续补采并生成' : generation && ['failed', 'interrupted'].includes(generation.state) ? '继续生成' : generation ? '重新生成' : '开始 AI 填充' }}

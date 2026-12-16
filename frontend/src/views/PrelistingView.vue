@@ -2,8 +2,8 @@
 // 按条件查询批次并维护勾选集合，批量生成、校验等操作须从当前选择取得目标。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
-import { prelistingApi, type BatchSkuProgress } from '../api/prelisting';
-import type { BatchPage, PrelistingBatch, ListingStore } from '../api/types';
+import { prelistingApi, type BatchSkuProgress, type BatchSummary } from '../api/prelisting';
+import type { BatchPage, PrelistingPreview as PreviewData, ListingStore } from '../api/types';
 import { errorMessage } from '../utils/display';
 import PrelistingPreview from '../components/PrelistingPreview.vue';
 import BatchReviewIssues from '../components/BatchReviewIssues.vue';
@@ -27,7 +27,7 @@ const route = useRoute();
 // 所有已登录成员都拥有完整操作权限。
 const canEdit = computed(() => true);
 const data = ref<BatchPage>(),
-  batch = ref<PrelistingBatch>(),
+  batch = ref<BatchSummary>(),
   loading = ref(false),
   busy = ref(false),
   error = ref(''),
@@ -258,6 +258,25 @@ const needsMixedSku = computed(
 );
 let controller: AbortController | undefined;
 const previewOpen = ref(false);
+const originalPreview = ref<PreviewData>();
+const previewError = ref('');
+const previewLoading = ref(false);
+async function showPreview(open: boolean) {
+  previewOpen.value = open;
+  const current = batch.value;
+  const signal = controller?.signal;
+  if (!open || !current || !signal || originalPreview.value || previewLoading.value) return;
+  previewLoading.value = true;
+  previewError.value = '';
+  try {
+    const result = await prelistingApi.batch(current.id, signal);
+    if (current === batch.value && !signal.aborted) originalPreview.value = result.preview;
+  } catch (cause) {
+    if (current === batch.value && !signal.aborted) previewError.value = errorMessage(cause);
+  } finally {
+    if (!signal.aborted) previewLoading.value = false;
+  }
+}
 const pageProgress = ref<Record<string, BatchSkuProgress>>();
 const progressUnavailable = ref(false);
 let progressTimer: ReturnType<typeof setTimeout> | undefined;
@@ -303,12 +322,15 @@ async function load() {
   loading.value = true;
   error.value = '';
   previewOpen.value = false;
+  originalPreview.value = undefined;
+  previewError.value = '';
+  previewLoading.value = false;
   batch.value = undefined;
   message.value = '';
   selected.value = [];
   try {
     if (typeof route.params.id === 'string') {
-      const result = await prelistingApi.batch(route.params.id, current.signal);
+      const result = await prelistingApi.summary(route.params.id, current.signal);
       if (!current.signal.aborted) batch.value = result;
     } else {
       if (!trash.value && !aiConfig.value) void loadAIModels(current.signal);
@@ -343,7 +365,10 @@ async function act(action: 'confirm' | 'upgrade_skus') {
   error.value = '';
   message.value = '';
   try {
-    batch.value = await prelistingApi.action(batch.value.id, action);
+    const updated = await prelistingApi.action(batch.value.id, action);
+    if (batch.value?.id !== updated.id) return;
+    batch.value = updated;
+    originalPreview.value = updated.preview;
     message.value =
       action === 'upgrade_skus'
         ? '目标 SKU 已升级为字母和数字混合尾码。'
@@ -508,9 +533,11 @@ onBeforeUnmount(() => {
         :key="batch.id"
         :bid="batch.id"
       />
-      <details class="listing-original-preview" @toggle="previewOpen = ($event.currentTarget as HTMLDetailsElement).open">
+      <details class="listing-original-preview" @toggle="showPreview(($event.currentTarget as HTMLDetailsElement).open)">
         <summary>查看创建批次时的来源预览</summary>
-        <PrelistingPreview v-if="previewOpen" :preview="batch.preview" />
+        <PrelistingPreview v-if="previewOpen && originalPreview" :preview="originalPreview" />
+        <p v-else-if="previewError" role="alert">{{ previewError }} <button class="btn small" @click="showPreview(true)">重试</button></p>
+        <p v-else-if="previewLoading" role="status">正在读取来源预览…</p>
       </details>
       <div v-if="canEdit && !batch.deleted_at" class="plan-footer">
         <button class="btn" :disabled="busy || bulkRunning" @click="confirmBulk([batch.id])">

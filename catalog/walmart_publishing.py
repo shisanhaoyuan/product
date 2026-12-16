@@ -6,6 +6,7 @@ The transaction commits a 'sending' record BEFORE the external POST. A crash or
 ambiguous response is never treated as a failed request that can be resent.
 """
 import copy
+import gzip
 import hashlib
 import hmac
 import json
@@ -19,7 +20,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request, Query
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .listing_content import normalize as normalize_content
@@ -28,7 +29,7 @@ from . import platform_sku
 from .listing_titles import branded_title, source_title, source_brands, normalize_copy_brand, brand_errors, BRAND_POLICY
 from .blacklist import active_entries, matches
 from .credential_vault import VaultError
-from .database import write_lock, is_postgres
+from .database import write_lock, is_postgres, read_snapshot
 from .object_storage import StorageError
 from .prelisting import PlanInput, build_preview, encoded, fingerprint
 from .projection import category
@@ -383,13 +384,14 @@ def public_document(db, bid):
 # 重建最新预览并核对来源及变体身份，只有身份对应不变才允许刷新。
 def fresh_basis(catalog, db, record):
     old = json.loads(record['preview_json'])
-    prepared, _ = build_preview(catalog, db, PlanInput.model_validate_json(record['settings_json']), exclude_batch=record['id'])
+    prepared, selected = build_preview(catalog, db, PlanInput.model_validate_json(record['settings_json']), exclude_batch=record['id'])
     # 用父商品、来源子 SKU 和平台 SKU 比较两次预览的身份集合。
     identities = lambda p: {(i['listing_id'], v['sku'], v.get('platform_sku')) for i in p['items'] for v in i['variants']}
     if identities(old) != identities(prepared) or any(not v.get('platform_sku') for i in prepared['items'] for v in i['variants']):
         raise HTTPException(409, '来源 SKU、平台 SKU 或变体对应关系已改变，请核查后重新创建批次')
+    sources = {row['id']: row['data_json'] for row in selected}
     for item in prepared['items']:
-        source=json.loads(db.execute('SELECT data_json FROM current_listings WHERE id=?',(item['listing_id'],)).fetchone()[0])
+        source=json.loads(sources[item['listing_id']])
         item['source_brands'] = source_brands(source)
         item['category'] = category(source)
         item['category_hints'] = source_category_hints(source)
@@ -936,21 +938,64 @@ def publishing_routes(catalog):
             batch(db,bid)
             return public_document(db,bid)
 
-    # 依据冻结预览及店铺绑定建立可编辑的刊登资料。
-    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/prepare。
-    @router.post('/prepare')
-    def prepare(bid: str, request: Request):
-        with catalog.connect() as db:
-            write_lock(db); current=batch(db,bid)
+    def prepare_draft(bid, request, config):
+        from .listing_generation_jobs import start_transaction
+        with start_transaction(catalog, bid) as db:
+            current=batch(db,bid)
+            if (config is not None and not config['ai']['configured'] and not config['channels']
+                    and not db.execute('SELECT 1 FROM walmart_listing_documents WHERE batch_id=?',(bid,)).fetchone()):
+                # Without an AI channel a new draft still requires the explicit prepare button.
+                return dict(document=None, job=None, **config)
             created = ensure_document(catalog, db, current)
             if created or not db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')",(bid,)).fetchone():
                 from .listing_prerequisites import allocate_document_identifiers
+                stored = document(db,bid)
                 if not created:
-                    normalize_document_titles(db, document(db,bid))
-                allocate_document_identifiers(db,document(db,bid),getattr(request.state,'user',{}).get('id'))
+                    stored = normalize_document_titles(db, stored)
+                allocate_document_identifiers(db,stored,getattr(request.state,'user',{}).get('id'))
             if created:
                 event(db,bid,request,'prepare')
-            return public_document(db,bid)
+            if config is None:
+                return public_document(db,bid)
+
+    def editor_snapshot(bid, detail_sku, *, active_only):
+        from .listing_generation_jobs import latest, public_job
+        with catalog.connect() as db:
+            read_snapshot(db)
+            if active_only and not db.execute("""SELECT 1 FROM listing_generation_jobs
+                    WHERE batch_id=? AND state IN ('awaiting_sources','queued','running') LIMIT 1""", (bid,)).fetchone():
+                return None
+            batch(db, bid)
+            draft = public_document(db, bid)
+            if draft is None:
+                raise HTTPException(409, '批次草稿已变化，请刷新后重试')
+            if draft['rows'] and not any(r['platform_sku'] == detail_sku for r in draft['rows']):
+                detail_sku = draft['rows'][0]['platform_sku']
+            job = public_job(latest(db,bid),db,detail_sku=detail_sku)
+        return dict(document=draft, job=job)
+
+    # 依据冻结预览及店铺绑定建立可编辑的刊登资料。
+    # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/prepare。
+    @router.post('/prepare')
+    def prepare(bid: str, request: Request, editor: bool = False, detail_sku: str = ''):
+        if not editor:
+            return prepare_draft(bid, request, None)
+        from .listing_ai_client import public_configuration
+        config = public_configuration()
+        # Opening a running job is read-only. Otherwise prepare under the batch
+        # lock, then read draft and job in the same snapshot after releasing it.
+        entry = editor_snapshot(bid, detail_sku, active_only=True)
+        if entry is None:
+            result = prepare_draft(bid, request, config)
+            if result is not None:
+                return result
+            entry = editor_snapshot(bid, detail_sku, active_only=False)
+        response = JSONResponse(entry | config, headers={'Vary': 'Accept-Encoding'})
+        accepted = request.headers.get('accept-encoding', '').lower().split(',')
+        if len(response.body) >= 16384 and any(token.strip() == 'gzip' for token in accepted):
+            return Response(gzip.compress(response.body, compresslevel=1), media_type='application/json',
+                            headers={'Vary': 'Accept-Encoding', 'Content-Encoding': 'gzip'})
+        return response
 
     # 为符合条件的当前草稿行分配真实商品编码，返回更新的草稿。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/identifiers/allocate。
@@ -1002,9 +1047,10 @@ def publishing_routes(catalog):
                 if any(k in r['orderable'] for k in ('sku','productIdentifiers','inventory','SkuUpdate','ProductIdUpdate')) or any(k in r['extra'] for k in ('Visible','Orderable')):
                     raise HTTPException(422,'店铺 SKU 和商品编码只能通过专用字段设置')
             basis=json.loads(doc['basis_json'])
-            rule_changes=normalize_titles(db,rows,basis,latest,data.version)
             from .listing_variants import plan, synchronize_types, context
             group_context=context(db,rows,basis,data.version)
+            rule_changes=normalize_titles(db,rows,basis,latest,data.version,
+                                          schemas=group_context['schemas'], sources=group_context['sources'])
             preferred={}
             for r in rows:
                 if r['product_type']!=old_map[r['platform_sku']]['product_type']:

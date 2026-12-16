@@ -34,6 +34,10 @@ export interface BatchSkuProgress {
   generation: BatchGenerationProgress | null;
 }
 
+export type BatchSummary = Omit<PrelistingBatch, 'preview'> & {
+  preview: Pick<PrelistingPreview, 'sku_rule'>;
+};
+
 export const prelistingApi = {
   /** 一次读取当前页批次的采集与填充进度，不触发任务调度。 */
   generationProgress: (ids: string[], signal: AbortSignal) =>
@@ -94,6 +98,8 @@ export const prelistingApi = {
       '/api/prelisting/batches/bulk-action',
       json('POST', { ids, action }),
     ),
+  summary: (id: string, signal: AbortSignal) =>
+    request<BatchSummary>(`/api/prelisting/batches/${encodeURIComponent(id)}?summary=true`, { signal }),
   /** 按 ID 读取批次详情及冻结的商品范围。 */
   batch: (id: string, signal?: AbortSignal) =>
     request<PrelistingBatch>(`/api/prelisting/batches/${encodeURIComponent(id)}`, { signal }),

@@ -346,13 +346,17 @@ export const publishingApi = {
     request<GenerationJob>(`${path(bid)}/generation/${encodeURIComponent(jid)}/cancel`, { method: 'POST' }),
   /** 取得当前批次已有草稿，无可用文档时依接口契约处理。GET 请求，返回 ListingDocument | null。 */
   read: (bid: string, signal?: AbortSignal) => request<ListingDocument | null>(path(bid), { signal }),
+  openEditor: (bid: string, signal: AbortSignal, sku: string) =>
+    request<AIConfiguration & { document: ListingDocument | null; job: GenerationJob | null }>(
+      path(bid) + '/prepare?editor=true&detail_sku=' + encodeURIComponent(sku), { ...body('POST'), signal },
+    ),
   /** 依据预上架计划准备刊登草稿。POST 请求，返回 ListingDocument。 */
   prepare: (bid: string, signal?: AbortSignal) => request<ListingDocument>(path(bid) + '/prepare', { ...body('POST'), signal }),
   /** 上传目标店铺使用的加拿大官方规格文件。POST 请求，返回 ListingDocument。 */
   importCanadaSpecs: (bid: string, specifications: unknown) =>
     request<ListingDocument>(path(bid) + '/canada/specifications', body('POST', specifications)),
   /** 携带草稿版本保存人工修改后的行。PATCH 请求，返回 ListingDocument。 */
-  save: (bid: string, doc: ListingDocument) =>
+  save: (bid: string, doc: Pick<ListingDocument, 'revision' | 'version' | 'rows'>) =>
     request<ListingDocument>(
       path(bid),
       body('PATCH', { revision: doc.revision, version: doc.version, rows: doc.rows }),
@@ -361,13 +365,13 @@ export const publishingApi = {
   refreshSource: (bid: string, revision: number) =>
     request<ListingDocument>(path(bid) + '/refresh-source', body('POST', { revision })),
   /** 读取与目标店铺市场相符的类目目录。POST 请求。 */
-  taxonomy: (bid: string) =>
-    request<{ items: ProductType[] }>(path(bid) + '/taxonomy', body('POST')),
+  taxonomy: (bid: string, signal?: AbortSignal) =>
+    request<{ items: ProductType[] }>(path(bid) + '/taxonomy', { ...body('POST'), signal }),
   /** 获取店铺可用的发货节点。POST 请求。 */
-  nodes: (bid: string) => request<{ items: ShipNode[] }>(path(bid) + '/nodes', body('POST')),
+  nodes: (bid: string, signal?: AbortSignal) => request<{ items: ShipNode[] }>(path(bid) + '/nodes', { ...body('POST'), signal }),
   /** 按当前商品行与类型请求正式字段规格。POST 请求，返回 ListingSpec。 */
-  spec: (bid: string, row: ListingRow) =>
-    request<ListingSpec>(path(bid) + '/spec', body('POST', row)),
+  spec: (bid: string, row: ListingRow, signal?: AbortSignal) =>
+    request<ListingSpec>(path(bid) + '/spec', { ...body('POST', row), signal }),
   /** 按草稿版本校验当前选择的 SKU，返回更新后的文档和逐行结论。POST 请求，返回 ListingDocument。 */
   validate: (bid: string, revision: number, skus?: string[], takeOverWaitingRepair = false, retryUnchanged = false) =>
     request<ListingDocument>(path(bid) + '/validate', body('POST', { revision, ...(skus ? { skus } : {}),
