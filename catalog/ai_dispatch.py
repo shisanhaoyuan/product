@@ -1,6 +1,7 @@
 """Process-wide, per-key admission for AI requests. Never expose credentials."""
 import threading
 import time
+from collections import Counter
 from contextlib import contextmanager
 
 from .operator_dispatch import OperatorQueue, current_operator
@@ -8,6 +9,13 @@ from .operator_dispatch import OperatorQueue, current_operator
 
 class AIChannelsBusy(RuntimeError):
     pass
+
+
+# One admission lock makes account and key reservations atomic across providers.
+# No key slot is occupied while waiting for an account's quota.
+OPERATOR_REQUEST_LIMIT = 15
+_ADMISSION = threading.Condition()
+_OPERATOR_ACTIVE = Counter()
 
 
 class AIKeyPool:
@@ -20,7 +28,7 @@ class AIKeyPool:
         self.cooldown_reason = [''] * len(keys)
         self.next = 0
         self.operators = OperatorQueue()
-        self.condition = threading.Condition()
+        self.condition = _ADMISSION
 
     @contextmanager
     def acquire(self, excluded=(), timeout=180):
@@ -41,11 +49,13 @@ class AIKeyPool:
                     if self.total_parallel is not None and sum(self.active) >= self.total_parallel:
                         free = []
                     if free and self.operators.next_ticket(
-                            lambda t: any(i not in t.work for i in free)) is ticket:
+                            lambda t: _OPERATOR_ACTIVE[t.operator] < OPERATOR_REQUEST_LIMIT
+                            and any(i not in t.work for i in free)) is ticket:
                         index = next(i for i in free if i not in ticket.work)
                         self.operators.admit(ticket)
                         admitted = True
                         self.active[index] += 1
+                        _OPERATOR_ACTIVE[operator] += 1
                         self.next = (index + 1) % len(self.keys)
                         break
                     remaining = deadline - now
@@ -62,6 +72,9 @@ class AIKeyPool:
             with self.condition:
                 self.operators.release(operator)
                 self.active[index] -= 1
+                _OPERATOR_ACTIVE[operator] -= 1
+                if not _OPERATOR_ACTIVE[operator]:
+                    del _OPERATOR_ACTIVE[operator]
                 self.condition.notify_all()
 
     def cooldown(self, index, seconds, reason='provider'):

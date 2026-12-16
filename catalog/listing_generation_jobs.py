@@ -9,12 +9,13 @@ import uuid
 import asyncio
 import logging
 import threading
+from contextlib import contextmanager, ExitStack
 from concurrent.futures import FIRST_COMPLETED, wait
 
 from fastapi import APIRouter, HTTPException, Request
 
 from .generation_dispatch import GenerationExecutor, sku_pool, row_capacity
-from .database import write_lock
+from .database import write_lock, DatabaseBusy
 from .concurrency import WorkQueueFull, background_call, setting
 from .walmart_markets import session as market_session
 from .listing_ai_client import ListingAIClient, ListingAISettings, ListingAIError, public_channels, public_configuration, client_for_report
@@ -37,6 +38,26 @@ _INFLIGHT = set()
 _JOB_STOP_LOCK = threading.Lock()
 _JOB_STOP_EVENTS = {}
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def generation_connection(catalog, stopped):
+    """Retry connection admission only; never replay a transaction or an AI call."""
+    for attempt in range(4):
+        stack = ExitStack()
+        try:
+            db = stack.enter_context(catalog.connect())
+        except DatabaseBusy:
+            stack.close()
+            if attempt == 3:
+                raise
+            logger.warning('Generation waiting for database admission; retry=%s', attempt + 1)
+            if stopped.wait(2 ** attempt) or getattr(catalog, '_closing', False):
+                raise ListingAIError('生成已停止，已保存资料保留') from None
+        else:
+            with stack:
+                yield db
+            return
 
 
 # 执行已调度的生成任务，结束时释放进程内占用，关闭中的库在最后一项退出后回收。
@@ -324,7 +345,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         resume_rows = resume_checkpoints(resume_report.get('rows', {})) if prior and prior['state'] in ('failed','interrupted') else {}
         db.execute('INSERT INTO listing_generation_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (jid,bid,state,stored['revision'],basis['store']['id'],bound['partner_id'],bound['revision'],identity,
-             actor_id,encoded({'rules_version':RULES_VERSION,'model':ai.settings.model,'ai_channel':getattr(ai.settings,'channel',''),'rows':catalog_rows,'previous_fields':previous_fields,'report_rows':resume_rows,'resources_digest':resource_digest(db,bound),'source_mode':source_mode,'source_policy':'catalog_first','source_targets':targets,'collected_sources':resume_report.get('collected_sources',{}),'total':len(json.loads(stored['rows_json'])),'source_digests':{i['listing_id']:i['source_digest'] for i in basis['items']}}),
+             actor_id,encoded({'rules_version':RULES_VERSION,'model':ai.settings.model,'ai_channel':getattr(ai.settings,'channel',''),'rows':{**catalog_rows, **resume_rows},'previous_fields':previous_fields,'report_rows':resume_rows,'resources_digest':resource_digest(db,bound),'source_mode':source_mode,'source_policy':'catalog_first','source_targets':targets,'collected_sources':resume_report.get('collected_sources',{}),'total':len(json.loads(stored['rows_json'])),'source_digests':{i['listing_id']:i['source_digest'] for i in basis['items']}}),
              f'已复用 {len(catalog_rows)} 个 SKU 的商品库资料，待补采 {len(targets)} 个 SKU' if targets else '已加入生成队列，使用商品库资料计算售价、AI 填充与校验',started,timestamp))
         row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone()
     if schedule and state=='queued':
@@ -405,7 +426,7 @@ def run_job(catalog, publisher, jid, ai):
         return checked_context(db, active_job)
 
     try:
-        with catalog.connect() as db:
+        with generation_connection(catalog, stopped) as db:
             write_lock(db)
             row=db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone()
             if not row or row['state']!='queued':
@@ -442,8 +463,32 @@ def run_job(catalog, publisher, jid, ai):
             from .listing_variants import context
             family_history=context(db,rows,basis,stored['version'])['history']
 
-        # 把指定 SKU 的阶段、消息及报告写入当前任务，使进度可跨页面恢复。
+        progress_saved_at = 0.0
+        progress_message = ''
+
+        # Status-only writes never need the global catalog lock or full source/code scans.
+        # Draft writes below still validate the complete context before persisting.
+        def persist_progress(force=False):
+            nonlocal progress_saved_at
+            if stopped.is_set() or getattr(catalog, '_closing', False):
+                raise ListingAIError('生成已停止，已保存资料保留')
+            if not force and time.monotonic() - progress_saved_at < 1:
+                return
+            with generation_connection(catalog, stopped) as db:
+                result = db.execute('''UPDATE listing_generation_jobs
+                    SET report_json=?,message=?,updated_at=?
+                    WHERE id=? AND state='running' AND revision=?
+                      AND EXISTS (SELECT 1 FROM walmart_listing_documents
+                                  WHERE batch_id=? AND revision=?)''',
+                    (encoded(report),progress_message,int(time.time()),jid,job['revision'],
+                     job['batch_id'],job['revision']))
+                if result.rowcount != 1:
+                    raise ListingAIError('生成任务已停止或资料已修改，已保存资料保留')
+            progress_saved_at = time.monotonic()
+
+        # Merge rapid stage updates; completed SKU checkpoints still save immediately.
         def progress(sku,stage,message,entry=None):
+            nonlocal progress_message
             if getattr(catalog, '_closing', False):
                 raise ListingAIError('服务正在重启，已保存资料保留，请重新生成未完成项')
             with job_lock:
@@ -456,10 +501,8 @@ def run_job(catalog, publisher, jid, ai):
                 entry['preparation_state']=stage
                 report['rows'][sku]=copy.deepcopy(entry)
                 report['usage']=getattr(ai,'usage_history',[])
-                with catalog.connect() as db:
-                    write_lock(db);guarded_context(db,job)
-                    db.execute('UPDATE listing_generation_jobs SET report_json=?,message=?,updated_at=? WHERE id=?',
-                        (encoded(report),message,int(time.time()),jid))
+                progress_message = message
+                persist_progress()
 
         # 在锁内重读最新草稿，仅替换目标 SKU 并递增版本，写完回读以检验一致性。
         # 对照原行保护人工库存、售价、真实编码和豁免。落库前再次读取平台状态，已开始提交的行必须停止写入。
@@ -479,7 +522,7 @@ def run_job(catalog, publisher, jid, ai):
                 for key in ('price','msrp','inventory','sku','productIdentifiers'):
                     if updated['orderable'].get(key)!=original['orderable'].get(key):
                         raise ListingAIError('生成结果改变价格或库存，已停止保存')
-                with catalog.connect() as db:
+                with generation_connection(catalog, stopped) as db:
                     write_lock(db);stored,_=guarded_context(db,job)
                     if latest_results(db,job['batch_id']).get(sku,{}).get('status','unsubmitted') not in EDITABLE:
                         raise ListingAIError('商品已开始提交，停止写入生成资料')
@@ -515,7 +558,7 @@ def run_job(catalog, publisher, jid, ai):
         from .listing_preparation_source import collect_before_generation
         stored=collect_before_generation(catalog,job,report,progress,checked_context)
         basis=json.loads(stored['basis_json']);rows=json.loads(stored['rows_json'])
-        with catalog.connect() as db:
+        with generation_connection(catalog, stopped) as db:
             checked_context(db,job)
             sources={i['listing_id']:json.loads(db.execute('SELECT data_json FROM current_listings WHERE id=?',
                 (i['listing_id'],)).fetchone()[0]) for i in basis['items']}
@@ -526,7 +569,7 @@ def run_job(catalog, publisher, jid, ai):
             if nodes is None:
                 from .walmart_publishing import normalize_nodes
                 nodes=normalize_nodes(remote.nodes())
-            with catalog.connect() as db:
+            with generation_connection(catalog, stopped) as db:
                 write_lock(db);checked_context(db,job)
                 cache_put(db,bound,'taxonomy',types);cache_put(db,bound,'nodes',nodes)
             by_sku={v['platform_sku']:(i,v) for i in basis['items'] for v in i['variants']}
@@ -547,7 +590,7 @@ def run_job(catalog, publisher, jid, ai):
                 def row_progress(stage,message):
                     progress(sku,stage,message,entry)
 
-                with job_lock, catalog.connect() as db:
+                with job_lock, generation_connection(catalog, stopped) as db:
                     write_lock(db);guarded_context(db,job)
                     status=latest_results(db,job['batch_id']).get(sku,{}).get('status','unsubmitted')
                 if status not in EDITABLE:
@@ -555,7 +598,7 @@ def run_job(catalog, publisher, jid, ai):
                     row_progress('skipped','已有提交结果，保留并跳过')
                     return
                 if (entry.get('state') in ('complete','skipped')
-                        and entry.get('preparation_state') in ('ready','skipped')):
+                        and entry.get('preparation_state') in ('ready','skipped','awaiting_validation')):
                     return  # A successful SKU remains saved when a later SKU is retried.
                 if entry.get('source_collection', {}).get('state') == 'deferred':
                     return
@@ -602,13 +645,17 @@ def run_job(catalog, publisher, jid, ai):
                                 message=('补采属性与商品库当前资料不同' + ('：' + '、'.join(fields[:10]) if fields else '')
                                          + '；已按当前商品库同 SKU 资料继续填充，最终校验仍检查草稿必填项'))
                             entry['collection'] = collection
-                    row_progress('collecting',f'正在采集并保存 {sku} 的图片')
+                    row_progress('collecting',f'正在准备 {sku} 的图片，优先复用商品库已保存图片')
                     from .source_images import collect_images, localize_row, recover_imported_images
                     urls=[updated['visible'].get('mainImageUrl',''),
                           *updated['visible'].get('productSecondaryImageURL',[]),
                           *(variant.get('content',{}).get('images')
                             or ((entry.get('source_collection') or {}).get('image_collection') or {}).get('images',[]))]
-                    image_collection=collect_images(catalog,item['listing_id'],variant['sku'],urls)
+                    capture = entry.get('source_collection') or {}
+                    saved_gallery = (capture.get('image_collection')
+                                     if capture.get('asin') == variant.get('asin') and variant.get('asin') else None)
+                    image_collection=collect_images(catalog,item['listing_id'],variant['sku'],urls,
+                                                    saved_gallery=saved_gallery)
                     if 'source_collection' in entry:
                         from .source_images import reuse_verified_source_gallery
                         image_collection=reuse_verified_source_gallery(
@@ -662,11 +709,11 @@ def run_job(catalog, publisher, jid, ai):
                         updated['fulfillment_center_id']=nodes[0]['id']
                         provenance['fulfillment_center_id']=dict(kind='user_rule',value=nodes[0]['id'],refs=[],reason='绑定店铺唯一启用发货仓')
                     with metadata_lock:
-                        with job_lock, catalog.connect() as db:
+                        with job_lock, generation_connection(catalog, stopped) as db:
                             schema=cache_value(db,bound,'spec',stored['version'],pt)
                         if schema is None:
                             schema=normalize_spec(remote.spec(pt,stored['version']),pt,stored['version'])
-                            with job_lock, catalog.connect() as db:
+                            with job_lock, generation_connection(catalog, stopped) as db:
                                 write_lock(db);guarded_context(db,job);cache_put(db,bound,'spec',schema,stored['version'],pt)
                     try:
                         if image_collection['images']:
@@ -699,7 +746,7 @@ def run_job(catalog, publisher, jid, ai):
                         issues=[dict(path='',message=str(exc) if isinstance(exc,ListingAIError) else '资料生成失败，请检查来源和官方规格')]
                 entry['issues']=issues
                 entry['generation_issues']=copy.deepcopy(issues)
-                with job_lock, catalog.connect() as db:
+                with job_lock, generation_connection(catalog, stopped) as db:
                     write_lock(db);guarded_context(db,job)
                     db.execute('''INSERT INTO listing_preparation_blockers VALUES(?,?,?) ON CONFLICT(batch_id,platform_sku)
                         DO UPDATE SET data_json=excluded.data_json''',(job['batch_id'],sku,encoded(blockers)))
@@ -707,7 +754,7 @@ def run_job(catalog, publisher, jid, ai):
                 seen=set()
                 for round_number in range(MAX_REPAIR_ROUNDS+1):
                     row_progress('validating',f'正在校验 {sku} 的上架资料')
-                    with job_lock, catalog.connect() as db:
+                    with job_lock, generation_connection(catalog, stopped) as db:
                         snapshot,_=guarded_context(db,job)
                         snapshot=dict(snapshot)
                     # Remote exemption queries and row checks must not occupy the
@@ -720,7 +767,7 @@ def run_job(catalog, publisher, jid, ai):
                         from .walmart_publishing import approved_exemption
                         exemption_checks[sku]=approved_exemption(remote,candidate_row,category,
                             candidate_row['identification']['submission_id'])
-                    with catalog.connect() as db:
+                    with generation_connection(catalog, stopped) as db:
                         validation=check_rows(db,snapshot,remote,bound,skus={sku},exemption_checks=exemption_checks)
                     current_errors=validation['rows'][sku]['errors']
                     # Collection conflicts and blocked prerequisites cannot be
@@ -733,7 +780,7 @@ def run_job(catalog, publisher, jid, ai):
                         break
                     seen.add(digest)
                     row_progress('repairing',f'正在修复 {sku} 第{round_number+1}轮')
-                    with job_lock, catalog.connect() as db:
+                    with job_lock, generation_connection(catalog, stopped) as db:
                         write_lock(db);guarded_context(db,job)
                         db.execute('INSERT INTO listing_preparation_rounds VALUES(?,?,?,?,?,?,?)',
                             (jid,sku,round_number+1,digest,'started',encoded({'errors':current_errors}),int(time.time())))
@@ -741,7 +788,7 @@ def run_job(catalog, publisher, jid, ai):
                         candidate,repair=repair_row(updated,schema,current_errors,facts,ai,provenance,round_number+1)
                     except ListingAIError as exc:
                         repair=dict(state='failed',message=str(exc),issues=current_errors);candidate=updated
-                    with job_lock, catalog.connect() as db:
+                    with job_lock, generation_connection(catalog, stopped) as db:
                         write_lock(db);guarded_context(db,job)
                         db.execute('UPDATE listing_preparation_rounds SET state=?,data_json=?,updated_at=? WHERE job_id=? AND platform_sku=? AND round=?',
                             (repair['state'],encoded(repair),int(time.time()),jid,sku,round_number+1))
@@ -764,12 +811,11 @@ def run_job(catalog, publisher, jid, ai):
                     if original is not None:
                         pending.add(workers.submit(job['actor_id'],process_row,original))
                 while pending:
-                    done,pending=wait(pending,timeout=30,return_when=FIRST_COMPLETED)
+                    done,pending=wait(pending,timeout=5,return_when=FIRST_COMPLETED)
                     if not done:
-                        # Keep a healthy coordinator alive while workers wait for slow providers.
-                        with job_lock, catalog.connect() as db:
-                            write_lock(db);guarded_context(db,job)
-                            db.execute('UPDATE listing_generation_jobs SET updated_at=? WHERE id=?',(int(time.time()),jid))
+                        # Flush coalesced progress while providers are slow, without a full scan.
+                        with job_lock:
+                            persist_progress(force=True)
                     for future in done:
                         # 在协调线程取出结果，让工作线程的异常进入批次的失败处理。
                         future.result()
@@ -778,14 +824,15 @@ def run_job(catalog, publisher, jid, ai):
                         if original is not None:
                             pending.add(workers.submit(job['actor_id'],process_row,original))
             finally:
-                stopped.set()
+                if pending:
+                    stopped.set()
                 for future in pending:
                     future.cancel()
                 if pending:
                     wait(pending)
 
             # This is exactly the validation used by the explicit Validate button.
-            with catalog.connect() as db:
+            with generation_connection(catalog, stopped) as db:
                 write_lock(db);checked_context(db,job)
                 db.execute('UPDATE listing_generation_jobs SET report_json=?,message=?,updated_at=? WHERE id=?',
                     (encoded(report),'正在保存最终店铺校验结果',int(time.time()),jid))
@@ -793,7 +840,7 @@ def run_job(catalog, publisher, jid, ai):
             # Final group normalization can advance the document revision. The
             # validator returns the exact guarded revision it persisted.
             job['revision']=validation['revision']
-            with catalog.connect() as db:
+            with generation_connection(catalog, stopped) as db:
                 write_lock(db);checked_context(db,job)
                 db.execute('UPDATE listing_generation_jobs SET revision=? WHERE id=?',(job['revision'],jid))
             for sku,entry in report['rows'].items():
@@ -805,7 +852,7 @@ def run_job(catalog, publisher, jid, ai):
                 entry['issues']=explanations+errors
                 entry['state']='review' if errors else 'complete'
                 entry['preparation_state']=('needs_prerequisite' if any(prerequisite_issue(i) for i in errors) else 'needs_review') if errors else 'ready'
-            with catalog.connect() as db:
+            with generation_connection(catalog, stopped) as db:
                 write_lock(db);stored,_=checked_context(db,job)
                 # Persist any evidence conflicts in the same final validation.
                 for sku,entry in report['rows'].items():
@@ -828,12 +875,20 @@ def run_job(catalog, publisher, jid, ai):
                 db.execute('INSERT INTO walmart_listing_events VALUES(?,?,?,?,?,?)',
                     (uuid.uuid4().hex,job['batch_id'],job['actor_id'],'generate',now(),encoded({'job_id':jid,'rules':RULES_VERSION})))
     except Exception as exc:
-        message=str(exc) if isinstance(exc,ListingAIError) else '生成遇到延迟或连接异常，已保存进度；可重试未完成项'
-        report['usage']=getattr(ai,'usage_history',[])
-        with catalog.connect() as db:
+        logger.warning('Generation interrupted: error_type=%s', type(exc).__name__)
+        message=('数据库连接持续繁忙，已保存进度；请点击继续生成处理未完成项' if isinstance(exc,DatabaseBusy)
+                 else str(exc) if isinstance(exc,ListingAIError)
+                 else '生成遇到延迟或连接异常，已保存进度；可继续生成未完成项')
+        with generation_connection(catalog, stopped) as db:
             write_lock(db)
-            db.execute("UPDATE listing_generation_jobs SET state='failed',message=?,report_json=?,updated_at=? WHERE id=? AND state IN ('queued','running')",
-                (message,encoded(report),int(time.time()),jid))
+            if report:
+                report['usage']=getattr(ai,'usage_history',[])
+                db.execute("UPDATE listing_generation_jobs SET state='failed',message=?,report_json=?,updated_at=? WHERE id=? AND state IN ('queued','running')",
+                    (message,encoded(report),int(time.time()),jid))
+            else:
+                # Admission may fail before loading the report; retain the stored checkpoints.
+                db.execute("UPDATE listing_generation_jobs SET state='failed',message=?,updated_at=? WHERE id=? AND state IN ('queued','running')",
+                    (message,int(time.time()),jid))
     finally:
         with _JOB_STOP_LOCK:
             if _JOB_STOP_EVENTS.get(jid) is stopped:

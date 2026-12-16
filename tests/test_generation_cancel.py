@@ -47,3 +47,33 @@ def test_stop_endpoint_interrupts_running_task_and_signals_worker(publishing):
     assert signal.is_set()
     with jobs._JOB_STOP_LOCK:
         jobs._JOB_STOP_EVENTS.pop(job['id'], None)
+
+
+def test_continue_keeps_counts_and_skips_rows_waiting_only_for_final_validation(publishing, monkeypatch):
+    from test_images import picture
+    client, catalog, _, _, batch, base, _ = publishing
+    monkeypatch.setattr('catalog.listing_vision.fetch_image', lambda _: picture())
+    publisher = client.app.state.walmart_publisher
+    first = jobs.start_job(catalog, publisher, batch['id'], ai=AI(), schedule=False)
+    jobs.run_job(catalog, publisher, first['id'], AI())
+    old = client.get(base + '/generation').json()['job']
+    assert old['state'] == 'complete'
+    document = client.get(base).json()
+    checkpoint = old['report']['rows']
+    assert checkpoint
+    for entry in checkpoint.values():
+        entry.update(state='complete', preparation_state='awaiting_validation', issues=[])
+    with catalog.connect() as db:
+        db.execute("UPDATE listing_generation_jobs SET state='failed',report_json=? WHERE id=?",
+                   (json.dumps(old['report'] | {'rows': checkpoint}), first['id']))
+    resumed = jobs.start_job(catalog, publisher, batch['id'], ai=AI(), schedule=False)
+    # The response immediately includes completed work, before the worker starts.
+    assert resumed['report']['rows'] == checkpoint
+    def forbidden(*args, **kwargs):
+        raise AssertionError('saved rows must go straight to final validation')
+    monkeypatch.setattr(jobs, 'fill_row', forbidden)
+    monkeypatch.setattr('catalog.source_images.collect_images', forbidden)
+    jobs.run_job(catalog, publisher, resumed['id'], AI())
+    done = client.get(base + '/generation').json()['job']
+    assert done['state'] == 'complete', done
+    assert client.get(base).json()['rows'] == document['rows']

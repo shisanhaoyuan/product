@@ -374,3 +374,78 @@ def test_wrong_location_does_not_discard_verified_images(local, monkeypatch):
     after = detail(c)
     assert after['images'][0].startswith(PREFIX)
     assert after['price'] == before['price']
+
+
+def test_saved_gallery_bypasses_full_download_queue_and_never_rewrites_assets(local, monkeypatch, tmp_path):
+    from catalog.concurrency import WorkQueueFull
+    from catalog.object_storage import FileStorage
+    c, catalog = local
+    lid = detail(c)['id']
+    monkeypatch.setenv('CATALOG_IMAGE_STORAGE', 'filesystem')
+    monkeypatch.setenv('CATALOG_IMAGE_ROOT', str(tmp_path / 'assets'))
+    urls = ['https://m.media-amazon.com/images/I/first.jpg',
+            'https://m.media-amazon.com/images/I/second.jpg']
+    import io
+    from PIL import Image
+    def fetch(url):
+        out = io.BytesIO()
+        Image.new('RGB', (32, 32), 'red' if url == urls[0] else 'blue').save(out, format='PNG')
+        return out.getvalue()
+    monkeypatch.setattr('catalog.listing_vision.fetch_image', fetch)
+    first = collect_images(catalog, lid, 'child-0', urls)
+    assert len(first['images']) == 2
+    def forbidden(*args, **kwargs):
+        pytest.fail('existing images must not download, normalize or rewrite storage')
+    monkeypatch.setattr('catalog.listing_vision.fetch_image', forbidden)
+    monkeypatch.setattr('catalog.listing_vision.normalize_image', forbidden)
+    monkeypatch.setattr(FileStorage, 'put', forbidden)
+    queued = []
+    def saturated(fn, url):
+        queued.append(url)
+        raise WorkQueueFull()
+    monkeypatch.setattr('catalog.source_images.IMAGE_POOL.submit', saturated)
+    # Manual main/secondary order wins; both remote aliases and local paths reuse.
+    row = dict(visible=dict(mainImageUrl=urls[1], productSecondaryImageURL=[first['images'][0]]))
+    result = collect_images(catalog, lid, 'child-0', [urls[1], first['images'][0], urls[0]])
+    assert result['state'] == 'complete' and result['failures'] == []
+    assert all(item['cached'] for item in result['saved']) and queued == []
+    localize_row(row, result)
+    assert row['visible'] == dict(mainImageUrl=first['images'][1], productSecondaryImageURL=[first['images'][0]])
+    # A sibling SKU must not inherit the same remote URL's association.
+    other = collect_images(catalog, lid, 'other-child', [urls[0]])
+    assert other['state'] == 'failed' and queued == [urls[0]]
+
+
+def test_corrupt_cached_bytes_are_refetched(local, monkeypatch):
+    c, catalog = local
+    lid = detail(c)['id']
+    calls = []
+    def fetch(url):
+        calls.append(url)
+        return picture()
+    monkeypatch.setattr('catalog.listing_vision.fetch_image', fetch)
+    url = 'https://example.com/original.jpg'
+    initial = collect_images(catalog, lid, 'child-0', [url])
+    with catalog.connect() as db:
+        db.execute('UPDATE image_assets SET content=?', (b'broken',))
+    again = collect_images(catalog, lid, 'child-0', [url])
+    assert len(calls) == 2 and again['images'] == initial['images']
+    assert collect_images(catalog, lid, 'child-0', [url])['saved'][0]['cached']
+    assert len(calls) == 2
+
+
+def test_saved_capture_alias_reused_before_fetching_old_url(local, monkeypatch):
+    c, catalog = local
+    lid = detail(c)['id']
+    monkeypatch.setattr('catalog.listing_vision.fetch_image', lambda _: picture())
+    url = 'https://pg-cdn-a2.datacaciques.com/old.jpg'
+    saved = collect_images(catalog, lid, 'child-0', [url])
+    # Older captures may retain a verified receipt without indexed URL evidence.
+    with catalog.connect() as db:
+        db.execute('DELETE FROM listing_image_evidence')
+    def forbidden(*args, **kwargs):
+        pytest.fail('saved capture image must bypass the network queue')
+    monkeypatch.setattr('catalog.source_images.IMAGE_POOL.submit', forbidden)
+    result = collect_images(catalog, lid, 'child-0', [url], saved_gallery=saved)
+    assert result['state'] == 'complete' and result['images'] == saved['images']
+    assert result['saved'][0]['cached']

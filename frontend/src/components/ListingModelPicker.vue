@@ -37,7 +37,7 @@ const options = computed(() => props.channels.map(option =>
         </span>
       </label>
     </div>
-    <p class="usage-hint">占用为全员当前 AI 请求数，每 5 秒刷新；采集、校验和保存不占 AI 通道。</p>
+    <p class="usage-hint">每个登录账号最多同时使用 15 个 AI 请求，GPT 与 Gemini、所有批次合并计算，超出后排队。占用为全员请求数，每 5 秒刷新；采集、校验和保存不占 AI 通道。</p>
   </fieldset>
 </template>
 

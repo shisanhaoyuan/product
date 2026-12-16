@@ -301,8 +301,13 @@ const generation = ref<GenerationJob | null>(null);
 const aiReady = ref(false);
 const aiChannels = ref<AIModelOption[]>([]);
 const aiChannel = ref<AIChannel>();
+const resumingGeneration = computed(() => ['failed', 'interrupted'].includes(generation.value?.state || ''));
+const selectedAIChannel = computed(() => {
+  const previous = generation.value?.report.ai_channel;
+  return aiChannel.value || (resumingGeneration.value && (previous === 'gpt' || previous === 'gemini') ? previous : undefined);
+});
 const canStartAI = computed(() => aiChannels.value.length
-  ? aiChannels.value.some(option => option.channel === aiChannel.value && option.configured)
+  ? aiChannels.value.some(option => option.channel === selectedAIChannel.value && option.configured)
   : aiReady.value);
 const codePoolOpen = ref(false);
 const allocatingCodes = ref(false);
@@ -348,7 +353,7 @@ const generating = computed(() => ['awaiting_sources', 'queued', 'running'].incl
 const pickerChannel = computed({
   get() {
     const channel = generation.value?.report.ai_channel;
-    return generating.value ? (channel === 'gpt' || channel === 'gemini' ? channel : undefined) : aiChannel.value;
+    return generating.value ? (channel === 'gpt' || channel === 'gemini' ? channel : undefined) : selectedAIChannel.value;
   },
   set(value: AIChannel | undefined) { aiChannel.value = value; },
 });
@@ -462,7 +467,7 @@ async function generate(foregroundFirst = false, readyOnly = false) {
   await run(/* 保存草稿后启动生成，等待来源时沿用当前任务。 */ async () => {
     if (!awaitingSources.value) {
       await save();
-      generation.value = await publishingApi.generate(props.bid, aiChannel.value);
+      generation.value = await publishingApi.generate(props.bid, selectedAIChannel.value);
     }
     if (generation.value?.state === 'awaiting_sources') {
       claimAutomaticCollection('listing', [props.bid, generation.value.id]);
@@ -1569,13 +1574,14 @@ onBeforeUnmount(() => {
             :disabled="busy || saving || (generating && !awaitingSources) || otherSourceSession || (!awaitingSources && !canStartAI)"
             @click="generate()"
           >
-            {{ awaitingSources ? '继续补采并生成' : generation ? '重新生成' : '开始 AI 填充' }}
+            {{ awaitingSources ? '继续补采并生成' : generation && ['failed', 'interrupted'].includes(generation.state) ? '继续生成' : generation ? '重新生成' : '开始 AI 填充' }}
           </button>
           <button v-if="generating && !awaitingSources" class="btn danger" type="button"
             :disabled="busy && generation?.state !== 'running'" @click="cancelGeneration">
             停止 AI 生成
           </button>
         </div>
+        <p v-if="generation && ['failed', 'interrupted'].includes(generation.state)" class="muted">继续生成会保留已完成数量和资料，只处理未完成项；已生成的商品直接进入最终校验。</p>
         <p v-for="change in generation?.report.source_replacements" :key="change.old_sku">
           {{ change.old_asin }} → {{ change.asin }} · {{ change.merged ? '已合并到批次已有行' : '已按新变体替换' }} · {{ change.platform_sku }}
         </p>

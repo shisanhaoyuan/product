@@ -43,6 +43,7 @@ def initialize(db):
                if is_postgres(db) else {r[1] for r in db.execute('PRAGMA table_info(listing_result_tasks)')})
     if 'repair_job_id' not in columns:
         db.execute("ALTER TABLE listing_result_tasks ADD COLUMN repair_job_id TEXT NOT NULL DEFAULT ''")
+    db.execute('CREATE INDEX IF NOT EXISTS listing_result_repair_job ON listing_result_tasks(repair_job_id)')
     db.execute('''CREATE TABLE IF NOT EXISTS listing_identifier_events(
         id TEXT PRIMARY KEY,code_key TEXT NOT NULL REFERENCES listing_real_identifiers(code_key),
         actor_id INTEGER,action TEXT NOT NULL,details_json TEXT NOT NULL,at BIGINT NOT NULL)''')

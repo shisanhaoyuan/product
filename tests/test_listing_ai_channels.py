@@ -189,9 +189,15 @@ def test_each_key_allows_ten_requests_shared_across_clients(channels, monkeypatc
                 active -= 1
 
     ai.stream = False
+    from catalog.operator_dispatch import current_operator
+    def request(n):
+        token = current_operator.set(f'employee-{n % 6}')
+        try:
+            return ListingAIClient(ai, httpx.MockTransport(remote)).query('test', {})
+        finally:
+            current_operator.reset(token)
     with ThreadPoolExecutor(capacity+5) as executor:
-        futures = [executor.submit(ListingAIClient(ai, httpx.MockTransport(remote)).query, 'test', {})
-                   for _ in range(capacity+5)]
+        futures = [executor.submit(request, n) for n in range(capacity+5)]
         try:
             assert full.wait(3)
             assert pool.stats()['active'] == capacity

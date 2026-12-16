@@ -85,3 +85,80 @@ def test_database_diagnostics_distinguish_waits_without_logging_driver_details(k
             pytest.fail('must not enter a failed connection')
     assert f'reason={reason}' in caplog.text
     assert 'private-dsn-and-sql' not in caplog.text
+
+
+def test_generation_retries_pool_admission_without_repeating_transaction():
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from catalog.database import DatabaseBusy
+    from catalog.listing_generation_jobs import generation_connection
+    attempts = []
+    waits = []
+    @contextmanager
+    def connect():
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise DatabaseBusy()
+        yield 'connection'
+    signal = SimpleNamespace(wait=lambda delay: waits.append(delay) or False)
+    with generation_connection(SimpleNamespace(connect=connect), signal) as db:
+        assert db == 'connection'
+    assert len(attempts) == 3 and waits == [1, 2]
+    # A transaction failure must not replay its body or persist stale revisions.
+    with pytest.raises(DatabaseBusy):
+        with generation_connection(SimpleNamespace(connect=connect), signal):
+            raise DatabaseBusy()
+    assert len(attempts) == 4
+
+
+def test_database_admission_wait_is_cancellable():
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from catalog.database import DatabaseBusy
+    from catalog.listing_generation_jobs import generation_connection
+    from catalog.listing_ai_client import ListingAIError
+    @contextmanager
+    def connect():
+        raise DatabaseBusy()
+        yield
+    with pytest.raises(ListingAIError, match='已停止'):
+        with generation_connection(SimpleNamespace(connect=connect), SimpleNamespace(wait=lambda _: True)):
+            pytest.fail('cancelled generation must not continue')
+
+
+def test_progress_writes_do_not_lock_catalog_or_reload_source_payloads(publishing, monkeypatch):
+    from contextlib import contextmanager
+    from catalog import listing_generation_jobs as jobs
+    from test_listing_generation import AI
+    from test_images import picture
+    client, catalog, _, _, batch, base, _ = publishing
+    monkeypatch.setattr('catalog.listing_vision.fetch_image', lambda _: picture())
+    ai = AI()
+    job = jobs.start_job(catalog, client.app.state.walmart_publisher, batch['id'], ai=ai, schedule=False)
+    connect = catalog.connect
+    transactions = []
+    class Tracked:
+        def __init__(self, db, queries):
+            self.db, self.queries = db, queries
+        def execute(self, query, args=()):
+            self.queries.append(' '.join(query.split()))
+            return self.db.execute(query, args)
+        def __getattr__(self, key):
+            return getattr(self.db, key)
+    @contextmanager
+    def traced():
+        with connect() as db:
+            queries = []
+            transactions.append(queries)
+            yield Tracked(db, queries)
+    monkeypatch.setattr(catalog, 'connect', traced)
+    jobs.run_job(catalog, client.app.state.walmart_publisher, job['id'], ai)
+    assert client.get(base + '/generation').json()['job']['state'] == 'complete'
+    progress = [queries for queries in transactions if any(
+        q.startswith('UPDATE listing_generation_jobs SET report_json=') and 'AND EXISTS' in q for q in queries)]
+    assert progress
+    assert all(len(queries) == 1 for queries in progress)
+    assert all('BEGIN IMMEDIATE' not in queries for queries in progress)
+    # Actual draft writes continue to perform identity/source protection.
+    assert any(any('UPDATE walmart_listing_documents SET revision=' in q for q in queries)
+               and any('current_listings' in q for q in queries) for queries in transactions)

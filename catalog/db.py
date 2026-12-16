@@ -145,7 +145,7 @@ class Catalog:
                     self.path, min_size=0,
                     max_size=setting('CATALOG_DB_POOL_SIZE', 16, maximum=64),
                     max_waiting=setting('CATALOG_DB_POOL_WAITING', 32, maximum=256),
-                    timeout=setting('CATALOG_DB_POOL_TIMEOUT', 3, maximum=30),
+                    timeout=setting('CATALOG_DB_POOL_TIMEOUT', 15, maximum=30),
                     max_idle=60, reconnect_timeout=10, num_workers=2,
                     kwargs=dict(row_factory=row_factory, connect_timeout=5,
                                 application_name='jiwu'),

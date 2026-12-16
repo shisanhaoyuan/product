@@ -20,6 +20,8 @@ it('shows live per-key and aggregate usage in both selectable model cards', asyn
   }];
   const render = () => renderToString(createSSRApp(ListingModelPicker, { channels: fixture.channels }));
   let html = await render();
+  expect(html).toContain('每个登录账号最多同时使用 15 个 AI 请求');
+  expect(html).toContain('GPT 与 Gemini、所有批次合并计算');
   for (const text of ['使用中 7/40', '空闲 23', '等待 2', '冷却 1', '通道 1：7/10', '通道 2：0/10（超时冷却）'])
     expect(html).toContain(text);
   fixture.state = 'error';

@@ -60,7 +60,7 @@ def fetch_image(url, transport=None):
     raise ListingAIError('图片重定向过多，未采用')
 
 
-def image_data(catalog,url,details=None):
+def image_data(catalog,url,details=None,*,thumbnail=True):
     storage=configured_storage(catalog)
     prefix='/api/products/images/assets/'
     if url.startswith(prefix):
@@ -75,22 +75,33 @@ def image_data(catalog,url,details=None):
             raise ListingAIError('该 SKU 引用的本地图片不存在')
     else:
         raw=fetch_image(url)
-    data,mime=normalize_image(raw)
     if url.startswith(prefix):
         if hashlib.sha256(raw).hexdigest()!=digest:
             raise ListingAIError('本地图片内容校验失败')
-        data=raw  # Keep an existing validated asset stable; do not recompress it each run.
-    digest=hashlib.sha256(data).hexdigest()
-    metadata=storage.put(digest,data,mime) if storage else None
-    with catalog.connect() as db:
-        if metadata:
-            save_metadata(db,metadata)
-        else:
-            db.execute('INSERT INTO image_assets VALUES(?,?,?,?,?) ON CONFLICT(digest) DO NOTHING',
-                       (digest,data,mime,str(int(time.time())),None))
+        # Existing content-addressed assets are read-only: no recompression,
+        # upload, fsync or metadata write on every generation/vision request.
+        data=raw
+    else:
+        data,mime=normalize_image(raw)
+        digest=hashlib.sha256(data).hexdigest()
+        metadata=storage.put(digest,data,mime) if storage else None
+        with catalog.connect() as db:
+            if metadata:
+                save_metadata(db,metadata)
+            else:
+                db.execute('''INSERT INTO image_assets VALUES(?,?,?,?,?) ON CONFLICT(digest)
+                           DO UPDATE SET content=excluded.content,mime=excluded.mime
+                           WHERE image_assets.content!=excluded.content''',
+                           (digest,data,mime,str(int(time.time())),None))
     with Image.open(io.BytesIO(data)) as original:
+        if (len(data)>MAX_UPLOAD or original.format not in {'JPEG','PNG','WEBP'}
+                or original.width*original.height>25000000):
+            raise ListingAIError('本地图片无效或尺寸过大')
+        original.load()
         if details is not None:
             details.update(width=original.width,height=original.height)
+        if not thumbnail:
+            return digest,''
         image=original.convert('RGB');image.thumbnail((1280,1280))
         out=io.BytesIO();image.save(out,format='JPEG',quality=85)
     return digest,'data:image/jpeg;base64,'+base64.b64encode(out.getvalue()).decode()

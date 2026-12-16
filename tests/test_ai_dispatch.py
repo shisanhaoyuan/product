@@ -162,3 +162,75 @@ def test_timed_out_waiter_does_not_block_the_next_request():
             executor.submit(blocked).result(1)
         with pool.acquire(timeout=.1):
             assert pool.stats()['waiting'] == 0
+
+
+def test_account_limit_is_shared_across_models_and_does_not_reserve_keys():
+    from contextlib import ExitStack
+    from catalog.operator_dispatch import current_operator
+    from catalog.ai_dispatch import _OPERATOR_ACTIVE
+    gpt = AIKeyPool(['g1', 'g2', 'g3', 'g4', 'g5'], parallel=10)
+    gemini = AIKeyPool(['m1', 'm2', 'm3', 'm4'], parallel=10)
+    entered = threading.Event()
+    other_entered = threading.Event()
+    release = threading.Event()
+    def request(operator, event):
+        token = current_operator.set(operator)
+        try:
+            with gemini.acquire(timeout=3):
+                event.set()
+                assert release.wait(3)
+        finally:
+            current_operator.reset(token)
+    token = current_operator.set('account-A')
+    try:
+        with ThreadPoolExecutor(2) as executor:
+            try:
+                with ExitStack() as held:
+                    for _ in range(10):
+                        held.enter_context(gpt.acquire())
+                    for _ in range(5):
+                        held.enter_context(gemini.acquire())
+                    future = executor.submit(request, 'account-A', entered)
+                    deadline = time.monotonic() + 2
+                    while gemini.stats()['waiting'] != 1 and time.monotonic() < deadline:
+                        time.sleep(.005)
+                    assert gemini.stats()['waiting'] == 1
+                    assert not entered.is_set()
+                    assert gemini.stats()['active'] == 5
+                    other = executor.submit(request, 'account-B', other_entered)
+                    assert other_entered.wait(1)
+                    assert not entered.is_set()  # B bypasses A's saturated quota.
+                    assert _OPERATOR_ACTIVE['account-A'] == 15
+                assert entered.wait(1)  # A wakes when either model releases slots.
+            finally:
+                release.set()
+            future.result(3)
+            other.result(3)
+    finally:
+        current_operator.reset(token)
+    assert not _OPERATOR_ACTIVE
+    assert gpt.stats()['active'] == gemini.stats()['active'] == 0
+
+
+def test_account_quota_is_released_on_failure_and_wait_timeout():
+    from contextlib import ExitStack
+    from catalog.operator_dispatch import current_operator
+    from catalog.ai_dispatch import _OPERATOR_ACTIVE, AIChannelsBusy
+    pool = AIKeyPool(['g1', 'g2'], parallel=10)
+    token = current_operator.set('account-timeout')
+    try:
+        with ExitStack() as held:
+            for _ in range(15):
+                held.enter_context(pool.acquire())
+            with pytest.raises(AIChannelsBusy):
+                with pool.acquire(timeout=.01):
+                    pytest.fail('sixteenth request must wait')
+            assert _OPERATOR_ACTIVE['account-timeout'] == 15
+            assert pool.stats()['waiting'] == 0
+        with pytest.raises(ValueError):
+            with pool.acquire():
+                raise ValueError('failed upstream')
+        assert not _OPERATOR_ACTIVE
+        assert pool.stats()['active'] == 0
+    finally:
+        current_operator.reset(token)

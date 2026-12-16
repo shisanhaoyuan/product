@@ -68,42 +68,74 @@ def cached_image(catalog, lid, sku, url):
     if len(rows) == 1:
         local = PREFIX + rows[0][0]
         try:
-            image_data(catalog, local)
+            image_data(catalog, local, thumbnail=False)
             return local
         except (ListingAIError, HTTPException, StorageError, ValueError, OSError):
             pass  # Missing/corrupt cached bytes must be collected again.
     return ''
 
 
-def collect_images(catalog, lid, sku, urls):
+def collect_images(catalog, lid, sku, urls, *, saved_gallery=None):
     from .listing_vision import image_data
     candidates = list(dict.fromkeys(u for u in urls if isinstance(u, str) and u))
     selected = candidates[:32]
 
-    def collect(url):
-        try:
-            cached = cached_image(catalog, lid, sku, url)
-            if cached:
-                # Backfill aliases for images downloaded before this rule existed.
-                with catalog.connect() as db:
-                    write_lock(db)
-                    for key in image_source_keys(url)[1:]:
-                        db.execute('''INSERT INTO listing_image_evidence
-                            SELECT listing_id,source_sku,?,digest,width,height,created_at
-                            FROM listing_image_evidence
-                            WHERE listing_id=? AND source_sku=? AND url_hash=? AND digest=?
-                            ON CONFLICT DO NOTHING''',
-                            (hashlib.sha256(key.encode()).hexdigest(), lid, sku,
-                             hashlib.sha256(url.encode()).hexdigest(), cached.removeprefix(PREFIX)))
-                return dict(source_url=url, url=cached, cached=True)
-            dimensions = {}
-            digest, _ = image_data(catalog, url, dimensions)
+    # Resolve only this SKU's associations once. Cached/local assets never enter
+    # the bounded network queue, even when other employees fill it with downloads.
+    with catalog.connect() as db:
+        evidence = {}
+        for row in db.execute("""SELECT url_hash,digest FROM listing_image_evidence
+                WHERE listing_id=? AND source_sku=?""", (lid, sku)):
+            evidence.setdefault(row[0], set()).add(row[1])
+    verified = {}
+    captured = {}
+    for row in (saved_gallery or {}).get('saved', []):
+        if isinstance(row, dict) and isinstance(row.get('url'), str) and row['url'].startswith(PREFIX):
+            captured.setdefault(row.get('source_url'), set()).add(row['url'])
+
+    def remember(url, digest, dimensions):
+        missing = [key for key in image_source_keys(url)
+                   if digest not in evidence.get(hashlib.sha256(key.encode()).hexdigest(), set())]
+        if missing:
             with catalog.connect() as db:
                 write_lock(db)
-                for key in image_source_keys(url):
+                for key in missing:
                     db.execute('INSERT INTO listing_image_evidence VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING',
                                (lid, sku, hashlib.sha256(key.encode()).hexdigest(), digest,
                                 dimensions['width'], dimensions['height'], int(time.time())))
+
+    def reuse(url):
+        if url.startswith(PREFIX):
+            local = url
+        else:
+            # Exact history wins; conflicting versions must not be guessed.
+            matches = evidence.get(hashlib.sha256(url.encode()).hexdigest(), set())
+            if not matches:
+                matches = set().union(*(evidence.get(hashlib.sha256(key.encode()).hexdigest(), set())
+                                        for key in image_source_keys(url)[1:]))
+            if len(matches) != 1:
+                saved = captured.get(url, set()) if not matches else set()
+                if len(saved) != 1:
+                    return None
+                local = next(iter(saved))
+            else:
+                local = PREFIX + next(iter(matches))
+        try:
+            if local not in verified:
+                dimensions = {}
+                digest, _ = image_data(catalog, local, dimensions, thumbnail=False)
+                verified[local] = digest, dimensions
+            digest, dimensions = verified[local]
+        except (ListingAIError, HTTPException, StorageError, ValueError, OSError):
+            return None  # Missing/corrupt assets need the original source again.
+        remember(url, digest, dimensions)
+        return dict(source_url=url, url=local, cached=True)
+
+    def collect(url):
+        try:
+            dimensions = {}
+            digest, _ = image_data(catalog, url, dimensions, thumbnail=False)
+            remember(url, digest, dimensions)
             return dict(source_url=url, url=PREFIX + digest, cached=url.startswith(PREFIX))
         except (ListingAIError, HTTPException, StorageError, ValueError, OSError, httpx.HTTPError) as exc:
             if isinstance(exc, HTTPException):
@@ -118,24 +150,26 @@ def collect_images(catalog, lid, sku, urls):
                 reason = '图片地址或文件无效，请重新采集或本地上传'
             return dict(source_url=url, reason=reason)
 
-    results = []
-    # At most two outstanding images per gallery, four downloads process-wide.
-    # A burst of requests never creates a fresh thread pool per gallery.
-    for offset in range(0, len(selected), 2):
+    results = [reuse(url) for url in selected]
+    downloads = [(index, url) for index, url in enumerate(selected) if results[index] is None]
+    # At most two outstanding missing images per gallery; preserve source order.
+    for offset in range(0, len(downloads), 2):
         pending = []
-        for url in selected[offset:offset + 2]:
+        for index, url in downloads[offset:offset + 2]:
             try:
-                pending.append((url, IMAGE_POOL.submit(collect, url)))
+                pending.append((index, url, IMAGE_POOL.submit(collect, url)))
             except WorkQueueFull:
-                pending.append((url, None))
-        for url, future in pending:
-            results.append(future.result() if future else dict(
-                source_url=url, reason='图片处理繁忙，请稍后重新采集'))
+                pending.append((index, url, None))
+        for index, url, future in pending:
+            results[index] = future.result() if future else dict(
+                source_url=url, reason='图片处理繁忙，请稍后重试')
     saved = [r for r in results if r.get('url')]
     failures = [dict(index=i+1, reason=r['reason']) for i, r in enumerate(results) if not r.get('url')]
     images = list(dict.fromkeys(r['url'] for r in saved))
     state = 'complete' if saved and not failures and len(candidates) <= 32 else 'partial' if saved else 'failed' if selected else 'missing'
     message = f'发现 {len(candidates)} 张图片，已保存 {len(images)} 张到服务器' if images else f'发现 {len(candidates)} 张图片，未取得可用图片'
+    if saved and all(r.get('cached') for r in saved):
+        message = f'已直接复用商品库图片 {len(images)} 张，无需重新下载'
     if failures:
         message += f'，{len(failures)} 张失败：' + failures[0]['reason']
     if len(candidates) > 32:

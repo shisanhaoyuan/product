@@ -59,11 +59,15 @@ def test_both_providers_fill_each_key_and_complete_each_sku_once(channels, monke
     try:
         for channel, client in clients.items():
             assert row_capacity(client.settings) >= client.settings.total_parallel * 2
-            # Two batches from one operator share the same provider executor.
+            # Six operators share both providers, each limited to 15 live requests.
             for n in range(client.settings.total_parallel * 2):
-                future = sku_pool(client).submit('employee', client.query, 'test', {'source_sku': str(n)})
+                future = sku_pool(client).submit(f'employee-{n % 6}', client.query, 'test', {'source_sku': str(n)})
                 futures.append((channel, str(n), future))
         assert all(event.wait(10) for event in ready.values())
+        from catalog.ai_dispatch import _ADMISSION, _OPERATOR_ACTIVE
+        with _ADMISSION:
+            assert len(_OPERATOR_ACTIVE) == 6
+            assert set(_OPERATOR_ACTIVE.values()) == {15}
         config = public_configuration()
         for channel in config['channels']:
             limit = 50 if channel['channel'] == 'gpt' else 40
