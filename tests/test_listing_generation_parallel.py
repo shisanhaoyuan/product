@@ -192,3 +192,23 @@ def test_selected_validation_only_synchronizes_its_product_family(publishing, mo
         result = publishing_module.check_rows(db, stored, remote, bound, skus={target['platform_sku']})
     assert seen == [({target['listing_id']}, {target['listing_id']})]
     assert set(result['rows']) == {target['platform_sku']}
+
+
+def test_finished_rows_are_complete_before_final_batch_validation(publishing, monkeypatch):
+    import catalog.listing_generation_jobs as jobs
+    c, catalog, _, _, batch, base, remote = publishing
+    original = jobs.validate_document
+    observed = []
+
+    def final_check(*args, **kwargs):
+        with catalog.connect() as db:
+            report = jobs.public_job(jobs.latest(db, batch['id']))['report']
+        observed.append(report)
+        assert all(r['state'] == 'complete' for r in report['rows'].values()), report
+        assert all(r['preparation_state'] == 'awaiting_validation' for r in report['rows'].values())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(jobs, 'validate_document', final_check)
+    doc, job = generate(publishing, AI())
+    assert observed and job['state'] == 'complete', job
+    assert doc['validation']['valid_count'] == 2

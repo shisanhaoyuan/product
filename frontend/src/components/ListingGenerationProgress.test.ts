@@ -54,8 +54,8 @@ it('shows the temporary fallback provider and clears the notice after returning'
 
 it('shows active validation separately without counting it as finished', async () => {
   const report = { rows: {
-    a: { state: 'pending', preparation_state: 'validating' },
-    b: { state: 'pending', preparation_state: 'collecting' },
+    a: { state: 'running', preparation_state: 'validating' },
+    b: { state: 'running', preparation_state: 'collecting' },
     c: { state: 'complete', preparation_state: 'ready' },
   } };
   const html = await render(report);
@@ -63,4 +63,16 @@ it('shows active validation separately without counting it as finished', async (
   expect(html).toContain('资料准备中 1 个');
   expect(html).toContain('已处理 1 / 4 个 SKU · 25%');
   expect(await render(report, 'interrupted')).not.toContain('校验中 1 个');
+});
+
+it('keeps finished validation rows in completed progress and out of active workers', async () => {
+  const rows: Record<string, object> = {};
+  for (let i = 0; i < 105; i++) rows[`done-${i}`] = { state: 'complete', preparation_state: 'validating' };
+  for (let i = 0; i < 79; i++) rows[`live-${i}`] = { state: 'running', preparation_state: 'generating' };
+  rows.pending = { state: 'pending', preparation_state: 'generating' };
+  const html = await render({ total: 544, rows });
+  expect(html).toContain('生成中 79 个');
+  expect(html).not.toContain('校验中 105 个');
+  expect(html).toContain('已处理 105 / 544 个 SKU');
+  expect(html).toContain('已处理 105 个，等待批次最终校验（不占工作位）');
 });

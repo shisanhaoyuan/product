@@ -20,9 +20,12 @@ const activeStages = computed(() => {
   if (props.job?.state !== 'running') return [];
   const rows = Object.values(props.job.report.rows || {});
   return [ ['collecting', '资料准备'], ['generating', '生成'], ['validating', '校验'], ['repairing', '修复'] ]
-    .map(([stage, label]) => ({ label, count: rows.filter(row => row.preparation_state === stage).length }))
+    .map(([stage, label]) => ({ label, count: rows.filter(row => row.state === 'running' && row.preparation_state === stage).length }))
     .filter(stage => stage.count > 0);
 });
+const awaitingValidation = computed(() => Object.values(props.job?.report.rows || {}).filter(row =>
+  row.state === 'complete' && ['awaiting_validation', 'validating'].includes(row.preparation_state || ''),
+).length);
 // 按任务回报分别计算采集和填充进度，并兼容缺少计数的历史任务。
 const bars = computed(() => {
   const report = props.job?.report;
@@ -60,6 +63,7 @@ const bars = computed(() => {
     <div v-if="activeStages.length" class="counts" aria-label="当前处理阶段">
       <span v-for="stage in activeStages" :key="stage.label">{{ stage.label }}中 {{ stage.count }} 个</span>
     </div>
+    <p v-if="awaitingValidation" class="validation-wait">已处理 {{ awaitingValidation }} 个，等待批次最终校验（不占工作位）</p>
     <p v-if="fallbackNotice" class="fallback-notice" role="status">{{ fallbackNotice }}</p>
     <div v-for="bar in bars" :key="bar.label" class="stage">
       <div class="counts">

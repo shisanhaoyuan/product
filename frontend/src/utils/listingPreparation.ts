@@ -27,5 +27,5 @@ export function pendingFilledReview(doc: ListingDocument, job: GenerationJob | n
   }
   const generated = job?.report.rows[sku];
   return job?.revision === doc.revision && generated?.state === 'complete' &&
-    !generated.issues.length && ['ready', 'needs_validation', 'validating'].includes(generated.preparation_state || '');
+    !(generated.issues?.length) && ['ready', 'needs_validation', 'validating', 'awaiting_validation'].includes(generated.preparation_state || '');
 }

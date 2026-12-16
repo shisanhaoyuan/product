@@ -178,13 +178,13 @@ def public_job(row, db=None, *, detail_sku=None):
                 if entry.get('preparation_state')=='ready':
                     entry['preparation_state']='needs_validation'
     for result in report.get('rows', {}).values():
-        result['issues'] = summarize_generation_issues(result.get('issues', []))
-    if row['state'] == 'running':
-        # Backfill the live stage of jobs created before row state was updated
-        # together with preparation_state. This also fixes currently running jobs.
-        for entry in report.get('rows', {}).values():
-            if entry.get('preparation_state') in ('collecting', 'generating', 'validating', 'repairing'):
-                entry['state'] = 'running'
+        result['issues'] = summarize_generation_issues(result.get('issues') or [])
+        result['fields'] = result.get('fields') or {}
+    # Older workers left successfully checked rows at "validating" while
+    # waiting for the final batch check. They have finished and hold no worker.
+    for entry in report.get('rows', {}).values():
+        if entry.get('state') == 'complete' and entry.get('preparation_state') == 'validating':
+            entry['preparation_state'] = 'awaiting_validation'
     if detail_sku is not None:
         # Poll all SKU states, but transfer evidence only for the open SKU.
         # Preserve collection handoff data only while the task awaits receipts.
@@ -204,6 +204,7 @@ def public_job(row, db=None, *, detail_sku=None):
                 if isinstance(value, dict):
                     light[key] = {field: value[field] for field in ('state', 'method', 'message', 'listing_id')
                                   if field in value}
+            light.update(issues=[], fields={})
             if entry.get('issues'):
                 light['issues'] = [{field: issue[field][:500] if isinstance(issue.get(field), str) else issue[field]
                                     for field in ('path', 'message') if field in issue}
@@ -231,6 +232,18 @@ def latest(db, bid, recover=False):
                    ('生成任务已中断，已保存的商品资料保留，请重新生成未完成项', row['id']))
         row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=?', (row['id'],)).fetchone()
     return row
+
+
+def resume_checkpoints(rows):
+    """Keep saved evidence, but a previous worker's active stage is not live work."""
+    checkpoints = copy.deepcopy(rows)
+    for entry in checkpoints.values():
+        if entry.get('state') in ('running', 'pending'):
+            entry.update(state='pending', preparation_state='pending')
+            entry.pop('stage_started_at', None)
+        elif entry.get('state') == 'complete' and entry.get('preparation_state') == 'validating':
+            entry['preparation_state'] = 'awaiting_validation'
+    return checkpoints
 
 
 # 冻结本次批次版本、来源与操作者，建立待采集或可排队的持久化任务。
@@ -308,7 +321,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         jid, timestamp = uuid.uuid4().hex, int(time.time())
         started = max(int(time.time()*1000), prior['started_at']+1 if prior else 0)
         resume_report = json.loads(prior['report_json']) if prior else {}
-        resume_rows = resume_report.get('rows', {}) if prior and prior['state'] in ('failed','interrupted') else {}
+        resume_rows = resume_checkpoints(resume_report.get('rows', {})) if prior and prior['state'] in ('failed','interrupted') else {}
         db.execute('INSERT INTO listing_generation_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (jid,bid,state,stored['revision'],basis['store']['id'],bound['partner_id'],bound['revision'],identity,
              actor_id,encoded({'rules_version':RULES_VERSION,'model':ai.settings.model,'ai_channel':getattr(ai.settings,'channel',''),'rows':catalog_rows,'previous_fields':previous_fields,'report_rows':resume_rows,'resources_digest':resource_digest(db,bound),'source_mode':source_mode,'source_policy':'catalog_first','source_targets':targets,'collected_sources':resume_report.get('collected_sources',{}),'total':len(json.loads(stored['rows_json'])),'source_digests':{i['listing_id']:i['source_digest'] for i in basis['items']}}),
@@ -413,7 +426,7 @@ def run_job(catalog, publisher, jid, ai):
                 return  # FIFO within this operator and model, not across models.
             job=dict(row);report=json.loads(job['report_json'])
             # Retain prepared catalog evidence alongside resumable SKU checkpoints.
-            report['rows'] = {**report.get('rows', {}), **copy.deepcopy(report.pop('report_rows', {}))}
+            report['rows'] = {**report.get('rows', {}), **resume_checkpoints(report.pop('report_rows', {}))}
             job['resources_digest']=report.get('resources_digest')
             stored,bound=checked_context(db,job)
             basis=json.loads(stored['basis_json']);rows=json.loads(stored['rows_json'])
@@ -739,7 +752,7 @@ def run_job(catalog, publisher, jid, ai):
                 entry['estimated']=sum(v.get('kind') in ('estimate','visual_inference') for v in provenance.values())
                 entry['state']='review' if entry['issues'] else 'complete'
                 entry['preparation_state']=('needs_prerequisite' if any(prerequisite_issue(i) for i in entry['issues']) else
-                    'needs_review') if entry['issues'] else 'validating'
+                    'needs_review') if entry['issues'] else 'awaiting_validation'
                 save_row(updated,expected_identity,entry)
 
             # 每当一个 SKU 返回就补入下一项，慢商品不会阻止同批其他商品完成。

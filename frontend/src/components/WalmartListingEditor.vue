@@ -357,7 +357,7 @@ const localSources = ref(new Set<string>());
 // 统计正在生成、校验或修复的 SKU 数量。
 const fillingCount = computed(() =>
   Object.values(generation.value?.report.rows || {}).filter(/* 只计入正在生成、校验或修复的运行项。 */ row =>
-    ['generating', 'validating', 'repairing'].includes(row.preparation_state || ''),
+    row.state === 'running' && ['generating', 'validating', 'repairing'].includes(row.preparation_state || ''),
   ).length,
 );
 // 取本 SKU 的生成报告。
@@ -379,6 +379,7 @@ const preparationLabels: Record<string, string> = {
   collecting: '补全来源',
   generating: '生成资料',
   validating: '实际店铺校验',
+  awaiting_validation: '本项已处理 · 等待批次最终校验',
   repairing: '定向修复',
   ready: '可提交',
   needs_prerequisite: '前提待补足',
@@ -675,7 +676,7 @@ const locked = computed(
 // 取得当前 SKU 的本地校验错误。
 const issues = computed(() => (doc.value?.validation.rows?.[activeSku.value]?.errors || []).map(/* 在本轮结果有效时补充税码错误的详细原因。 */ issue => {
   if (generationStale.value || !issue.path.toLowerCase().includes('producttaxcode')) return issue;
-  const reasons = generationRow.value?.issues.filter(/* 排除其他字段及已重复展示的税码提示。 */ detail =>
+  const reasons = generationRow.value?.issues?.filter(/* 排除其他字段及已重复展示的税码提示。 */ detail =>
     detail.path.toLowerCase().includes('producttaxcode') && detail.message !== issue.message &&
     !detail.message.includes('缺少必填项')).map(/* 只展示各诊断的可读原因。 */ detail => detail.message) || [];
   return reasons.length ? { ...issue, message: [issue.message, ...new Set(reasons)].join('；') } : issue;
@@ -1634,7 +1635,7 @@ onBeforeUnmount(() => {
         <p v-if="generationRow?.image_collection" class="notice" role="status">
           图片采集：{{ generationRow.image_collection.message }}
         </p>
-        <details v-if="generationRow?.image_collection?.failures.length">
+        <details v-if="generationRow?.image_collection?.failures?.length">
           <summary>查看图片采集失败原因</summary>
           <p
             v-for="failure in generationRow.image_collection.failures"
@@ -1683,11 +1684,11 @@ onBeforeUnmount(() => {
         <p v-if="generationStale" class="muted">
           资料已修改，生成记录为修改前的结果。请重新校验；仍有缺项时可重新生成。
         </p>
-        <p v-if="!generationStale && generationRow?.issues.length">
+        <p v-if="!generationStale && generationRow?.issues?.length">
           当前 SKU 还有 {{ generationRow.issues.length }} 项需要处理，同一字段的重复提示已合并。
         </p>
         <div
-          v-if="!generationStale && generationRow?.issues.length"
+          v-if="!generationStale && generationRow?.issues?.length"
           class="listing-generation-issues"
         >
           <button
@@ -1704,7 +1705,7 @@ onBeforeUnmount(() => {
         <details
           v-if="
             !generationStale &&
-            generationRow?.issues.some(/* 多条字段诊断时才提供展开入口。 */ (issue) => (issue.details?.length || 0) > 1)
+            generationRow?.issues?.some(/* 多条字段诊断时才提供展开入口。 */ (issue) => (issue.details?.length || 0) > 1)
           "
         >
           <summary>查看原始校验详情</summary>
@@ -1717,7 +1718,7 @@ onBeforeUnmount(() => {
             </template>
           </dl>
         </details>
-        <details v-if="generationRow && Object.keys(generationRow.fields).length">
+        <details v-if="generationRow && Object.keys(generationRow.fields || {}).length">
           <summary>查看当前 SKU 的生成依据</summary>
           <dl class="listing-generation-fields">
             <template v-for="(field, path) in generationRow.fields" :key="path"

@@ -1,6 +1,7 @@
 """Transactional repository; upstream IDs are scoped by adapter namespace."""
 import hashlib
 import json
+import logging
 import sqlite3
 import threading
 import weakref
@@ -171,7 +172,13 @@ class Catalog:
                     connection.execute("SET LOCAL statement_timeout='120s'")
                     yield PostgresConnection(connection)
             except (PoolTimeout, TooManyRequests, psycopg.errors.LockNotAvailable,
-                    psycopg.errors.QueryCanceled):
+                    psycopg.errors.QueryCanceled) as exc:
+                reason = ('pool_timeout' if isinstance(exc, PoolTimeout) else
+                          'pool_queue_full' if isinstance(exc, TooManyRequests) else
+                          'lock_timeout' if isinstance(exc, psycopg.errors.LockNotAvailable) else
+                          'query_canceled')
+                # Do not log the exception: driver messages may contain SQL or a DSN.
+                logging.getLogger(__name__).warning('Database busy: reason=%s', reason)
                 raise DatabaseBusy('数据库当前繁忙') from None
             return
         db = sqlite3.connect(self.path, timeout=20)

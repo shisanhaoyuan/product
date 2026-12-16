@@ -84,3 +84,16 @@ it('filters only editable complete rows still awaiting formal validation', () =>
   doc.validation = {revision:5, current:false, rows:{sku:check}};
   expect(pendingFilledReview(doc, null, 'sku')).toBe(false);
 });
+
+it('handles compact reports missing issues while a completed batch is reopened', () => {
+  const doc = document();
+  doc.revision = 8;
+  doc.validation = { rows: {} };
+  const job = { revision: 8, report: { rows: {
+    sku: { state: 'complete', preparation_state: 'validating' },
+  } } } as unknown as GenerationJob;
+  expect(() => pendingFilledReview(doc, job, 'sku')).not.toThrow();
+  expect(pendingFilledReview(doc, job, 'sku')).toBe(true);
+  job.report.rows.sku!.issues = [{path:'visible.color', message:'缺少颜色'}];
+  expect(pendingFilledReview(doc, job, 'sku')).toBe(false);
+});

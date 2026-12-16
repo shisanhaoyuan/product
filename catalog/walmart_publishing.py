@@ -498,9 +498,16 @@ def normalize_nodes(raw):
 # 逐件核对当前来源摘要与草稿依据，发生变化时要求重新读取。
 def unchanged_sources(db, doc):
     basis = json.loads(doc['basis_json'])
+    # Verify the same full batch without one database round trip per product.
+    ids = list(dict.fromkeys(item['listing_id'] for item in basis['items']))
+    digests = {}
+    for offset in range(0, len(ids), 400):
+        selected = ids[offset:offset + 400]
+        marks = ','.join('?' for _ in selected)
+        digests.update((r['id'], r['digest']) for r in db.execute(
+            f'SELECT id,digest FROM current_listings WHERE id IN ({marks})', selected))
     for item in basis['items']:
-        current = db.execute('SELECT digest FROM current_listings WHERE id=?', (item['listing_id'],)).fetchone()
-        if not current or current['digest'] != item['source_digest']:
+        if item['listing_id'] not in digests or digests[item['listing_id']] != item['source_digest']:
             raise HTTPException(409, '商品库来源价格、库存或内容已变化，请刷新来源并重新校验')
     return basis
 

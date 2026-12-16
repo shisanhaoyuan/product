@@ -186,6 +186,13 @@ def pool_assignment(db, source_system, source_sku, brand, actor_id=None):
     row=db.execute('''SELECT * FROM listing_real_identifiers WHERE
         source_system=? AND source_sku=? AND brand=? AND package_key=?''',identity).fetchone()
     if not row:
+        # An empty/exhausted pool cannot allocate anything. Avoid scanning all
+        # historical drafts for every SKU while holding the global write lock.
+        available = db.execute(
+            "SELECT 1 FROM listing_real_identifiers WHERE source_sku='' AND (brand=? OR brand='') LIMIT 1",
+            (brand,)).fetchone()
+        if not available:
+            return None
         # A manually entered code in an existing listing/attempt is already in
         # use even if it was imported into the pool later. Never draw it for a
         # different product, including failed/unknown historical submissions.
