@@ -406,6 +406,7 @@ def run_job(catalog, publisher, jid, ai):
                     entry=report['rows'].get(sku,dict(state='running',issues=[],fields={},rounds=[]))
                 entry['preparation_state']=stage
                 report['rows'][sku]=copy.deepcopy(entry)
+                report['usage']=getattr(ai,'usage_history',[])
                 with catalog.connect() as db:
                     write_lock(db);guarded_context(db,job)
                     db.execute('UPDATE listing_generation_jobs SET report_json=?,message=?,updated_at=? WHERE id=?',
@@ -766,6 +767,7 @@ def run_job(catalog, publisher, jid, ai):
                     (uuid.uuid4().hex,job['batch_id'],job['actor_id'],'generate',now(),encoded({'job_id':jid,'rules':RULES_VERSION})))
     except Exception as exc:
         message=str(exc) if isinstance(exc,ListingAIError) else '生成遇到延迟或连接异常，已保存进度；可重试未完成项'
+        report['usage']=getattr(ai,'usage_history',[])
         with catalog.connect() as db:
             write_lock(db)
             db.execute("UPDATE listing_generation_jobs SET state='failed',message=?,report_json=?,updated_at=? WHERE id=? AND state IN ('queued','running')",

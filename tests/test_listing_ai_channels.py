@@ -202,6 +202,66 @@ def test_each_key_allows_ten_requests_shared_across_clients(channels, monkeypatc
     assert peak == capacity and pool.stats()['active'] == 0
 
 
+def test_timeout_tries_another_key_before_switching_provider(channels, monkeypatch):
+    import httpx
+    from catalog.ai_dispatch import _pools, key_pool
+    from catalog.listing_ai_client import ListingAIClient
+    from test_ai_dispatch import completion
+
+    _pools.clear()
+    monkeypatch.setenv('CATALOG_LISTING_AI_GEMINI_KEYS', '["gemini-backup-key"]')
+    calls = []
+
+    def remote(request):
+        key = request.headers['Authorization']
+        calls.append(key)
+        if key == 'Bearer gemini-private-key':
+            raise httpx.ReadTimeout('provider stalled')
+        return completion()
+
+    settings = ListingAISettings('gemini')
+    settings.stream = False
+    result = ListingAIClient(settings, httpx.MockTransport(remote)).query('test', {})
+    assert result == {'ok': True}
+    assert calls == ['Bearer gemini-private-key', 'Bearer gemini-backup-key']
+    usage = key_pool(settings.base_url, settings.keys, 10, 20).stats()
+    assert usage['per_key'][0].get('cooldown_reason') == 'timeout', usage
+    assert usage['per_key'][1]['cooling'] is False
+
+
+def test_all_preferred_keys_timeout_falls_back_then_returns_after_cooldown(channels, monkeypatch):
+    import time
+    import httpx
+    from catalog.ai_dispatch import _pools
+    from catalog.listing_ai_client import ListingAIClient
+    from test_ai_dispatch import completion
+
+    _pools.clear()
+    monkeypatch.setattr('catalog.listing_ai_client.AI_TIMEOUT_COOLDOWN_SECONDS', .02)
+    calls = []
+
+    def remote(request):
+        body = json.loads(request.content)
+        model = body['model']
+        calls.append(model)
+        if model == 'gemini-4-neon' and calls.count(model) == 1:
+            raise httpx.ReadTimeout('provider stalled')
+        return completion()
+
+    settings = ListingAISettings('gemini')
+    settings.stream = False
+    monkeypatch.setenv('CATALOG_LISTING_AI_GPT_STREAM', '0')
+    client = ListingAIClient(settings, httpx.MockTransport(remote))
+    assert client.query('test', {}) == {'ok': True}
+    assert calls == ['gemini-4-neon', 'gpt-6-astra']
+    assert client.usage_history[-1]['channel'] == 'gpt'
+    assert client.usage_history[-1]['fallback_from'] == 'gemini'
+
+    time.sleep(.03)
+    assert client.query('test', {}) == {'ok': True}
+    assert calls[-1] == 'gemini-4-neon'  # Preferred provider is retried after key cooldown.
+
+
 def test_production_still_requires_verified_store(warehouse, channels):
     client, _, _, _ = warehouse
     batch, _ = create(client, plan(client))

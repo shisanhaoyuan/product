@@ -15,12 +15,12 @@ it('shows live per-key and aggregate usage in both selectable model cards', asyn
     key_count: 4, key_parallel: 10, total_parallel: 40,
     usage: { active: 7, available: 23, waiting: 2, cooling: 1, per_key: [
       { number: 1, active: 7, capacity: 10, cooling: false },
-      { number: 2, active: 0, capacity: 10, cooling: true },
+      { number: 2, active: 0, capacity: 10, cooling: true, cooldown_reason: 'timeout' },
     ] },
   }];
   const render = () => renderToString(createSSRApp(ListingModelPicker, { channels: fixture.channels }));
   let html = await render();
-  for (const text of ['使用中 7/40', '空闲 23', '等待 2', '冷却 1', '通道 1：7/10', '通道 2：0/10（冷却中）'])
+  for (const text of ['使用中 7/40', '空闲 23', '等待 2', '冷却 1', '通道 1：7/10', '通道 2：0/10（超时冷却）'])
     expect(html).toContain(text);
   fixture.state = 'error';
   html = await render();

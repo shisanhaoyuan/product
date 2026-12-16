@@ -17,6 +17,7 @@ class AIKeyPool:
         self.total_parallel = total_parallel
         self.active = [0] * len(keys)
         self.until = [0.0] * len(keys)
+        self.cooldown_reason = [''] * len(keys)
         self.next = 0
         self.operators = OperatorQueue()
         self.condition = threading.Condition()
@@ -63,9 +64,10 @@ class AIKeyPool:
                 self.active[index] -= 1
                 self.condition.notify_all()
 
-    def cooldown(self, index, seconds):
+    def cooldown(self, index, seconds, reason='provider'):
         with self.condition:
             self.until[index] = max(self.until[index], time.monotonic() + seconds)
+            self.cooldown_reason[index] = reason
             self.condition.notify_all()
 
     def stats(self):
@@ -79,7 +81,8 @@ class AIKeyPool:
                         waiting=len(self.operators.waiting), total_parallel=self.total_parallel,
                         cooling=sum(deadline > now for deadline in self.until),
                         available=min(free, max(0, capacity - active)),
-                        per_key=[dict(number=i+1, active=count, capacity=self.parallel, cooling=deadline > now)
+                        per_key=[dict(number=i+1, active=count, capacity=self.parallel, cooling=deadline > now,
+                                      cooldown_reason=self.cooldown_reason[i] if deadline > now else '')
                                  for i, (count, deadline) in enumerate(zip(self.active, self.until))])
 
 

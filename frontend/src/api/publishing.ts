@@ -231,7 +231,7 @@ export interface AIModelOption {
     waiting: number;
     cooling: number;
     available: number;
-    per_key: { number: number; active: number; capacity: number; cooling: boolean }[];
+    per_key: { number: number; active: number; capacity: number; cooling: boolean; cooldown_reason?: string }[];
   };
 }
 
@@ -255,6 +255,7 @@ export interface GenerationJob {
     source_targets?: { platform_sku: string; listing_id: string; sku: string; asin: string }[];
     model?: string;
     ai_channel?: string;
+    usage?: { purpose?: string; channel?: string; model?: string; fallback_from?: string }[];
     total?: number;
     validated_at?: number;
     rows: Record<

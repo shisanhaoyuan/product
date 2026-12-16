@@ -102,15 +102,17 @@ def test_all_rejected_keys_stop_after_one_attempt_each_and_redact_secrets(settin
     assert len(calls) == 5
 
 
-def test_unknown_transport_outcome_is_not_replayed_and_key_slot_is_released(settings):
+def test_timeout_rotates_keys_and_releases_each_key_slot(settings):
     calls = []
     def remote(request):
         calls.append(1)
         raise httpx.ReadTimeout('secret upstream detail', request=request)
     with pytest.raises(ListingAIError) as error:
         ListingAIClient(settings, httpx.MockTransport(remote)).query('test', {})
-    assert calls == [1] and 'secret upstream detail' not in str(error.value)
-    assert key_pool(settings.base_url, settings.keys, settings.key_parallel, settings.total_parallel).stats()['active'] == 0
+    stats = key_pool(settings.base_url, settings.keys, settings.key_parallel, settings.total_parallel).stats()
+    assert len(calls) == len(settings.keys) and 'secret upstream detail' not in str(error.value)
+    assert stats['active'] == 0 and stats['cooling'] == len(settings.keys)
+    assert all(key['cooldown_reason'] == 'timeout' for key in stats['per_key'])
 
 
 def test_settings_accept_existing_key_and_deduplicate_additional_keys(settings, monkeypatch):

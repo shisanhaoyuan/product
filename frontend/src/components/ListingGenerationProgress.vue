@@ -9,6 +9,13 @@ const props = defineProps<{
   rowCount: number;
   localSources: Set<string>;
 }>();
+const fallbackNotice = computed(() => {
+  const usage = props.job?.report.usage || [];
+  const latest = usage.at(-1);
+  if (!latest?.fallback_from || !latest.channel) return '';
+  const labels: Record<string, string> = { gpt: 'GPT', gemini: 'Gemini' };
+  return `首选 ${labels[latest.fallback_from] || latest.fallback_from} 密钥超时，当前临时使用 ${labels[latest.channel] || latest.channel}；冷却 5 分钟后会再试首选模型。`;
+});
 // 按任务回报分别计算采集和填充进度，并兼容缺少计数的历史任务。
 const bars = computed(() => {
   const report = props.job?.report;
@@ -43,6 +50,7 @@ const bars = computed(() => {
 
 <template>
   <div class="generation-progress">
+    <p v-if="fallbackNotice" class="fallback-notice" role="status">{{ fallbackNotice }}</p>
     <div v-for="bar in bars" :key="bar.label" class="stage">
       <div class="counts">
         <strong>{{ bar.label }}</strong>
@@ -75,6 +83,7 @@ const bars = computed(() => {
 .counts span {
   font-variant-numeric: tabular-nums;
 }
+.fallback-notice { margin: 0; padding: 8px 10px; border-radius: 7px; background: #fff5df; color: #805b15; font-size: 12px; }
 progress,
 .track {
   display: block;

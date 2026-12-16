@@ -28,7 +28,7 @@ const options = computed(() => props.channels.map(option =>
               <small>空闲 {{ option.usage.available }} · 等待 {{ option.usage.waiting }} · 冷却 {{ option.usage.cooling }} 个密钥</small>
               <span class="key-usage">
                 <small v-for="key in option.usage.per_key" :key="key.number">
-                  通道 {{ key.number }}：{{ key.active }}/{{ key.capacity }}{{ key.cooling ? '（冷却中）' : '' }}
+                  通道 {{ key.number }}：{{ key.active }}/{{ key.capacity }}{{ key.cooling ? (key.cooldown_reason === 'timeout' ? '（超时冷却）' : '（冷却中）') : '' }}
                 </small>
               </span>
             </span>
