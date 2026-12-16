@@ -51,3 +51,16 @@ it('shows the temporary fallback provider and clears the notice after returning'
   job.report.usage = [{ channel: 'gemini', model: 'gemini-4-neon', fallback_from: '' }];
   expect(await html()).not.toContain('首选 Gemini 密钥超时');
 });
+
+it('shows active validation separately without counting it as finished', async () => {
+  const report = { rows: {
+    a: { state: 'pending', preparation_state: 'validating' },
+    b: { state: 'pending', preparation_state: 'collecting' },
+    c: { state: 'complete', preparation_state: 'ready' },
+  } };
+  const html = await render(report);
+  expect(html).toContain('校验中 1 个');
+  expect(html).toContain('资料准备中 1 个');
+  expect(html).toContain('已处理 1 / 4 个 SKU · 25%');
+  expect(await render(report, 'interrupted')).not.toContain('校验中 1 个');
+});

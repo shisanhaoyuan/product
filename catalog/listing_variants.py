@@ -461,7 +461,8 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
 def context(db, rows, basis, version):
     from .walmart_publishing import cache_value
     bound = db.execute('SELECT * FROM walmart_accounts WHERE store_id=?', (basis['store']['id'],)).fetchone()
-    schemas = {r['product_type']: cache_value(db, bound, 'spec', version, r['product_type']) if bound else None for r in rows}
+    schemas = {pt: cache_value(db, bound, 'spec', version, pt) if bound else None
+               for pt in {r['product_type'] for r in rows}}
     sources, history = {}, {}
     for item in basis['items']:
         lid = item['listing_id']

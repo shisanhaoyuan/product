@@ -121,7 +121,8 @@ def record_source_progress(db,jid,platform_sku,actor_id,lid,sku,asin,capture):
         return
 
 
-# 逐个校验回执的新旧、归属、邮编以及采集期间来源摘要的变化。
+# 同商品采集记录由团队共享，不限定采集人或必须晚于任务创建时间。
+# 仍核对商品身份、最新报价、配送地区与来源变更，避免串用其他商品资料。
 def checked_receipts(db, job, report, receipts):
     targets=report.get('source_targets',[])
     deferred = set(report.get('deferred_sources', {}))
@@ -133,10 +134,11 @@ def checked_receipts(db, job, report, receipts):
             continue
         row=db.execute('SELECT * FROM source_captures WHERE id=?',
                        (receipts[target['platform_sku']],)).fetchone()
-        if (not row or row['listing_id']!=target['listing_id'] or row['variant_sku']!=target['sku']
-                or row['asin']!=target['asin'] or row['actor_id']!=job['actor_id']
-                or datetime.fromisoformat(row['captured_at']).timestamp()*1000 < job['started_at']):
-            raise HTTPException(409,'采集记录不属于本轮商品和操作者，请重新采集')
+        if not row:
+            raise HTTPException(409,'采集记录不存在，请刷新来源记录')
+        if (row['listing_id']!=target['listing_id'] or row['variant_sku']!=target['sku']
+                or row['asin']!=target['asin']):
+            raise HTTPException(409,'采集记录与当前商品或变体不匹配，请核对来源记录')
         # A concurrently captured quote must not silently replace the acknowledged one in pricing.
         # 生成必须使用操作员刚确认的那份报价；并发采集产生更新回执后，旧回执已经过期。
         newest=db.execute('SELECT id FROM source_captures WHERE listing_id=? AND asin=? ORDER BY captured_at DESC,id DESC LIMIT 1',
@@ -152,9 +154,9 @@ def checked_receipts(db, job, report, receipts):
 
 
 def check_source_changes(db, job, report):
-    """核对上次同事务确认基线以来的变更链，禁止接管其他人刚修改的商品资料。"""
+    """允许团队成员采集同商品，仍检查摘要链以识别不相关的资料修改。"""
     targets = report.get('source_targets', [])
-    # Only this operator's captures may change the source overlay during the handoff.
+    # Captures of the expected products may come from any team member.
     start=report.get('source_checked_at') or datetime.fromtimestamp(job['started_at']/1000,timezone.utc).isoformat()
     for lid,baseline in report.get('source_digests',{}).items():
         expected=baseline
@@ -162,7 +164,7 @@ def check_source_changes(db, job, report):
         if allowed:
             for capture in db.execute('SELECT * FROM source_captures WHERE listing_id=? AND captured_at>=? ORDER BY captured_at,id',(lid,start)):
                 data=json.loads(capture['data_json'])
-                if (capture['actor_id']!=job['actor_id'] or (capture['variant_sku'],capture['asin']) not in allowed
+                if ((capture['variant_sku'],capture['asin']) not in allowed
                         or data.get('source_digest_before')!=expected):
                     raise HTTPException(409,'采集期间商品库资料被其他操作修改，请刷新来源后重试')
                 expected=data.get('source_digest_after')

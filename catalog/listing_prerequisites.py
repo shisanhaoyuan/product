@@ -5,6 +5,7 @@ import secrets
 import time
 import uuid
 from datetime import datetime, timezone
+from contextlib import nullcontext
 
 from fastapi import APIRouter, HTTPException, Request, Query
 from pydantic import BaseModel, ConfigDict, Field
@@ -254,7 +255,7 @@ def allocate_document_identifiers(db, doc, actor_id=None):
     return dict(assigned=len(changed),missing=missing,skipped=skipped)
 
 
-def apply_prerequisites(catalog, bound, row, item, nodes, remote, audit, guard):
+def apply_prerequisites(catalog, bound, row, item, nodes, remote, audit, guard, *, write_guard=None):
     """Only this deterministic layer may allocate real codes; never the model."""
     with catalog.connect() as db:
         settings=preparation_settings(db,bound)
@@ -278,7 +279,7 @@ def apply_prerequisites(catalog, bound, row, item, nodes, remote, audit, guard):
             audit['identification']=dict(kind='verified_prerequisite',value=row['identification'],refs=[],
                 reason='当前店铺、品牌、类目及商品类型的已批准豁免已在线核验')
             return
-    with catalog.connect() as db:
+    with (write_guard if write_guard is not None else nullcontext()), catalog.connect() as db:
         write_lock(db);guard(db)
         assigned=pool_assignment(db,item['source'],row['source_sku'],brand)
     if assigned:

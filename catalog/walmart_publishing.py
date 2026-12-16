@@ -596,7 +596,8 @@ def feedback_errors(db,doc,row,spec,image_rechecks=None):
 
 
 # 对选中 SKU 运行正式规格及业务校验，返回逐行结果与可定位的错误。
-def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image_rechecks=None, retry_unchanged=False):
+def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image_rechecks=None, retry_unchanged=False,
+               exemption_checks=None):
     basis = unchanged_sources(db, doc)
     require_sources(basis['items'], market_of(binding_row))
     by_sku = {v['platform_sku']: (i,v) for i in basis['items'] for v in i['variants']}
@@ -610,9 +611,15 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
     from .listing_price_review import reviews, eligible
     price_reviews=reviews(db,doc)
     from .listing_variants import synchronize, POLICY
-    groups=synchronize(db,json.loads(doc['rows_json']),basis,doc['version'],latest_results(db,doc['batch_id']))
+    rows=json.loads(doc['rows_json'])
+    # A selected SKU needs all of its siblings/history, not every other family
+    # in a large batch. Final full-document validation still checks every family.
+    family_ids={r['listing_id'] for r in rows if skus is None or r['platform_sku'] in skus}
+    group_rows=[r for r in rows if r['listing_id'] in family_ids]
+    group_basis={**basis,'items':[item for item in basis['items'] if item['listing_id'] in family_ids]}
+    groups=synchronize(db,group_rows,group_basis,doc['version'],latest_results(db,doc['batch_id']))
     group_errors={sku:g['errors'] for g in groups for sku in g['skus']}
-    for row in json.loads(doc['rows_json']):
+    for row in rows:
         if skus is not None and row['platform_sku'] not in skus:
             continue
         sku = row['platform_sku']; item, variant = by_sku[sku]
@@ -662,7 +669,8 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
                     exempt = True  # Schema shape only; never claim upstream approval.
                     errors.append(dict(path='identification',message='豁免授权需在最终校验时向沃尔玛核实'))
                 else:
-                    exempt = approved_exemption(session,row,types[pt]['category'],row['identification']['submission_id'])
+                    exempt = (exemption_checks[sku] if exemption_checks is not None and sku in exemption_checks else
+                              approved_exemption(session,row,types[pt]['category'],row['identification']['submission_id']))
                     if not exempt:
                         errors.append(dict(path='identification',message='未查到该店铺、品牌及类目的已批准豁免，不能用申请中或其他店铺的豁免'))
             try:

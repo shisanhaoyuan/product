@@ -320,8 +320,9 @@ export const publishingApi = {
     ),
   aiModels: (signal?: AbortSignal) => request<AIConfiguration>('/api/prelisting/ai-models', { signal }),
   /** 读取本批最近的生成任务及 AI 配置状态。GET 请求。 */
-  generation: (bid: string, signal?: AbortSignal) =>
-    request<AIConfiguration & { job: GenerationJob | null }>(path(bid) + '/generation', { signal }),
+  generation: (bid: string, signal?: AbortSignal, detailSku?: string) =>
+    request<AIConfiguration & { job: GenerationJob | null }>(path(bid) + '/generation' +
+      (detailSku === undefined ? '' : `?detail_sku=${encodeURIComponent(detailSku)}`), { signal }),
   /** 启动本批资料生成并取得任务记录。POST 请求，返回 GenerationJob。 */
   generate: (bid: string, channel?: AIChannel) => request<GenerationJob>(path(bid) + '/generation', body('POST', channel ? { channel } : {})),
   /** 领取、续期或释放本页的补采执行权；首次领取返回已保存的回执。 */

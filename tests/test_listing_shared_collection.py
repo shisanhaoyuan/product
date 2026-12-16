@@ -64,8 +64,8 @@ def test_catalog_browser_quotes_are_used_without_a_second_collection(amazon,monk
         assert db.execute('SELECT COUNT(*) FROM source_captures').fetchone()[0]==2
 
 
-# 过期来源或无关商品不能恢复本轮填充。
-@pytest.mark.parametrize('invalid', ['old','wrong_sku','wrong_postcode','missing','other_actor','superseded'])
+# 无关商品、无效地区或已被更新的报价不能串用。
+@pytest.mark.parametrize('invalid', ['wrong_sku','wrong_postcode','missing','missing_record','other_actor','superseded'])
 def test_unrelated_or_stale_sources_cannot_resume_filling(amazon,invalid):
     c,catalog,_,_,b,base,_=amazon
     job=begin(amazon)
@@ -73,15 +73,47 @@ def test_unrelated_or_stale_sources_cannot_resume_filling(amazon,invalid):
     keys=list(captures)
     if invalid=='missing':captures.pop(keys[0])
     if invalid=='wrong_sku':captures[keys[0]]=captures[keys[1]]
-    if invalid=='old':
-        with catalog.connect() as db:
-            db.execute('UPDATE source_captures SET captured_at=?',('2000-01-01T00:00:00+00:00',))
+    if invalid=='missing_record':captures[keys[0]]='missing-capture'
     if invalid=='superseded':capture_all(amazon,job)
     with pytest.raises(HTTPException) as error:
         resume_sources(catalog,c.app.state.walmart_publisher,b['id'],job['id'],captures,
                        actor_id=999 if invalid=='other_actor' else None,ai=AI(),schedule=False)
     assert error.value.status_code==409
     assert c.get(base+'/generation').json()['job']['state']=='awaiting_sources'
+
+
+@pytest.mark.parametrize('older,other_collector', [(False, True), (True, False), (True, True)])
+def test_same_product_receipts_are_shared_across_collectors_and_runs(amazon, older, other_collector):
+    from datetime import datetime
+    c,catalog,_,_,batch,base,_=amazon
+    job=begin(amazon)
+    receipts=capture_all(amazon,job)
+    with catalog.connect() as db:
+        if other_collector:
+            # The receipt owner differs from the employee resuming this job.
+            db.execute('UPDATE source_captures SET actor_id=999')
+        if older:
+            # Simulate a new run created against already captured catalog data.
+            # Its baseline is the current source, and captures predate this run.
+            last=db.execute('SELECT max(captured_at) FROM source_captures').fetchone()[0]
+            started=int(datetime.fromisoformat(last).timestamp()*1000)+1
+            report=json.loads(db.execute('SELECT report_json FROM listing_generation_jobs WHERE id=?',
+                                         (job['id'],)).fetchone()[0])
+            report['source_digests']={lid:db.execute('SELECT digest FROM current_listings WHERE id=?',
+                (lid,)).fetchone()[0] for lid in report['source_digests']}
+            db.execute('UPDATE listing_generation_jobs SET started_at=?,report_json=? WHERE id=?',
+                       (started,json.dumps(report),job['id']))
+    ai=AI()
+    ready=resume_sources(catalog,c.app.state.walmart_publisher,batch['id'],job['id'],receipts,ai=ai,schedule=False)
+    assert ready['state']=='queued'
+    run_job(catalog,c.app.state.walmart_publisher,job['id'],ai)
+    status=c.get(base+'/generation').json()['job']
+    assert status['state']=='complete',status
+    for sku,receipt in receipts.items():
+        assert status['report']['rows'][sku]['source_collection']['capture_id']==receipt
+    assert all(row['orderable']['price']==107.99 for row in c.get(base).json()['rows'])
+    with catalog.connect() as db:
+        assert db.execute('SELECT count(1) FROM source_captures').fetchone()[0]==len(receipts)
 
 
 # 浏览器回传不能覆盖期间的人工草稿改动。

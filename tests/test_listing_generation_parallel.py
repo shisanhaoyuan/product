@@ -141,3 +141,54 @@ def test_many_items_concurrently_return_to_the_correct_sku(publishing,monkeypatc
     assert len(set(ai.visited))==len(ai.visited)==len(doc['rows'])==number
     for row in doc['rows']:
         assert row['visible']['operatorLabel']=='Label '+row['source_sku']
+
+
+def test_slow_row_validation_does_not_block_other_sku_progress(publishing, monkeypatch):
+    import catalog.listing_generation_jobs as jobs
+    c, catalog, _, _, batch, base, remote = publishing
+    extra_attribute(remote)
+    original = jobs.check_rows
+    barrier = threading.Barrier(2)
+    visited = set()
+    lock = threading.Lock()
+    active_states = []
+
+    def check(db, doc, session, bound, skus=None, **kwargs):
+        with lock:
+            first = skus is not None and not visited.intersection(skus)
+            if first:
+                visited.update(skus)
+        if first:
+            barrier.wait(timeout=10)
+            with catalog.connect() as read_db:
+                job = jobs.public_job(jobs.latest(read_db, batch['id']))
+            active_states.append(job['report']['rows'][next(iter(skus))]['state'])
+        return original(db, doc, session, bound, skus=skus, **kwargs)
+
+    monkeypatch.setattr(jobs, 'check_rows', check)
+    doc, job = generate(publishing, VariantAI())
+    assert job['state'] == 'complete', job['message']
+    assert len(visited) == 2 and active_states == ['running', 'running']
+    assert doc['validation']['valid_count'] == 2
+
+
+def test_selected_validation_only_synchronizes_its_product_family(publishing, monkeypatch):
+    import catalog.listing_variants as variants
+    import catalog.walmart_publishing as publishing_module
+    c, catalog, _, _, batch, base, remote = publishing
+    doc, job = generate(publishing, AI())
+    original = variants.synchronize
+    seen = []
+
+    def synchronize(db, rows, basis, *args, **kwargs):
+        seen.append(({row['listing_id'] for row in rows}, {item['listing_id'] for item in basis['items']}))
+        return original(db, rows, basis, *args, **kwargs)
+
+    monkeypatch.setattr(variants, 'synchronize', synchronize)
+    target = doc['rows'][0]
+    with catalog.connect() as db:
+        stored = publishing_module.document(db, batch['id'])
+        _, bound = publishing_module.binding(db, doc['store']['id'])
+        result = publishing_module.check_rows(db, stored, remote, bound, skus={target['platform_sku']})
+    assert seen == [({target['listing_id']}, {target['listing_id']})]
+    assert set(result['rows']) == {target['platform_sku']}

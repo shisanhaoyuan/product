@@ -16,6 +16,13 @@ const fallbackNotice = computed(() => {
   const labels: Record<string, string> = { gpt: 'GPT', gemini: 'Gemini' };
   return `首选 ${labels[latest.fallback_from] || latest.fallback_from} 密钥超时，当前临时使用 ${labels[latest.channel] || latest.channel}；冷却 5 分钟后会再试首选模型。`;
 });
+const activeStages = computed(() => {
+  if (props.job?.state !== 'running') return [];
+  const rows = Object.values(props.job.report.rows || {});
+  return [ ['collecting', '资料准备'], ['generating', '生成'], ['validating', '校验'], ['repairing', '修复'] ]
+    .map(([stage, label]) => ({ label, count: rows.filter(row => row.preparation_state === stage).length }))
+    .filter(stage => stage.count > 0);
+});
 // 按任务回报分别计算采集和填充进度，并兼容缺少计数的历史任务。
 const bars = computed(() => {
   const report = props.job?.report;
@@ -50,6 +57,9 @@ const bars = computed(() => {
 
 <template>
   <div class="generation-progress">
+    <div v-if="activeStages.length" class="counts" aria-label="当前处理阶段">
+      <span v-for="stage in activeStages" :key="stage.label">{{ stage.label }}中 {{ stage.count }} 个</span>
+    </div>
     <p v-if="fallbackNotice" class="fallback-notice" role="status">{{ fallbackNotice }}</p>
     <div v-for="bar in bars" :key="bar.label" class="stage">
       <div class="counts">

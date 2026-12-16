@@ -357,7 +357,7 @@ const localSources = ref(new Set<string>());
 // 统计正在生成、校验或修复的 SKU 数量。
 const fillingCount = computed(() =>
   Object.values(generation.value?.report.rows || {}).filter(/* 只计入正在生成、校验或修复的运行项。 */ row =>
-    row.state === 'running' && ['generating', 'validating', 'repairing'].includes(row.preparation_state || ''),
+    ['generating', 'validating', 'repairing'].includes(row.preparation_state || ''),
   ).length,
 );
 // 取本 SKU 的生成报告。
@@ -434,16 +434,16 @@ async function pollGeneration() {
   if (!live || draftConflict.value) return;
   const sequence = ++generationRequest;
   try {
-    const status = await publishingApi.generation(props.bid, readLifetime.signal);
+    const status = await publishingApi.generation(props.bid, readLifetime.signal, activeSku.value);
     if (!live || sequence !== generationRequest) return;
     const wasRunning = generating.value;
     generation.value = status.job;
     aiChannels.value = status.channels || [];
     aiReady.value = status.ai.configured || aiChannels.value.some(option => option.configured);
-    // 五位运营可同时查看同一批。只在草稿版本变化或任务结束时重新下载整份商品资料。
+    // 生成期间只轮询报告；逐 SKU 保存会持续递增版本，不应每次下载整份草稿。
     if (!dirty.value && status.job &&
-        (!doc.value || ((generating.value || wasRunning) &&
-          (status.job.revision !== doc.value.revision || (wasRunning && !generating.value))))) await load(true);
+        (!doc.value || (!generating.value &&
+          (status.job.revision !== doc.value.revision || wasRunning)))) await load(true);
     if (wasRunning && !generating.value && canEdit.value && !draftConflict.value && !dirty.value) await loadMetadata();
   } catch (cause) {
     pauseOnConflict(cause);
@@ -1111,6 +1111,7 @@ watch(activeSku, /* 切换子项时关闭旧图片窗口并重置编辑视图。
   imagePickerOpen.value = false;
   tab.value = 'basic';
   typeQuery.value = '';
+  if (generation.value) void pollGeneration().catch(e => { if (live) error.value = errorMessage(e); });
   if (!generating.value && current.value?.product_type && !specs.value[current.value.product_type])
     await run(getSpec);
 });

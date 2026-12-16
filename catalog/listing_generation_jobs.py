@@ -160,7 +160,7 @@ def initialize(db):
 
 
 # 从任务记录生成可展示的状态、行级报告及进度信息。
-def public_job(row, db=None):
+def public_job(row, db=None, *, detail_sku=None):
     if not row:
         return None
     report = json.loads(row['report_json'])
@@ -179,6 +179,37 @@ def public_job(row, db=None):
                     entry['preparation_state']='needs_validation'
     for result in report.get('rows', {}).values():
         result['issues'] = summarize_generation_issues(result.get('issues', []))
+    if row['state'] == 'running':
+        # Backfill the live stage of jobs created before row state was updated
+        # together with preparation_state. This also fixes currently running jobs.
+        for entry in report.get('rows', {}).values():
+            if entry.get('preparation_state') in ('collecting', 'generating', 'validating', 'repairing'):
+                entry['state'] = 'running'
+    if detail_sku is not None:
+        # Poll all SKU states, but transfer evidence only for the open SKU.
+        # Preserve collection handoff data only while the task awaits receipts.
+        state = row['state']
+        allowed = {'rows', 'model', 'ai_channel', 'total', 'sku_parallel',
+                   'source_busy', 'source_replacements', 'usage', 'readiness_current'}
+        if state == 'awaiting_sources':
+            allowed |= {'source_targets', 'collected_sources', 'source_capture_ids', 'deferred_sources'}
+        report = {key: value for key, value in report.items() if key in allowed}
+        for sku, entry in list(report.get('rows', {}).items()):
+            if sku == detail_sku:
+                continue
+            light = {key: entry[key] for key in (
+                'state', 'preparation_state', 'stage_started_at', 'estimated') if key in entry}
+            for key in ('collection', 'source_collection'):
+                value = entry.get(key)
+                if isinstance(value, dict):
+                    light[key] = {field: value[field] for field in ('state', 'method', 'message', 'listing_id')
+                                  if field in value}
+            if entry.get('issues'):
+                light['issues'] = [{field: issue[field][:500] if isinstance(issue.get(field), str) else issue[field]
+                                    for field in ('path', 'message') if field in issue}
+                                   for issue in entry['issues'][:12]]
+            report['rows'][sku] = light
+        report['usage'] = report.get('usage', [])[-1:]
     return {k: row[k] for k in ('id','batch_id','state','revision','message','started_at','updated_at')} | {
         'report':report}
 
@@ -381,7 +412,8 @@ def run_job(catalog, publisher, jid, ai):
             if oldest != jid:
                 return  # FIFO within this operator and model, not across models.
             job=dict(row);report=json.loads(job['report_json'])
-            report['rows'] = copy.deepcopy(report.pop('report_rows', {}))
+            # Retain prepared catalog evidence alongside resumable SKU checkpoints.
+            report['rows'] = {**report.get('rows', {}), **copy.deepcopy(report.pop('report_rows', {}))}
             job['resources_digest']=report.get('resources_digest')
             stored,bound=checked_context(db,job)
             basis=json.loads(stored['basis_json']);rows=json.loads(stored['rows_json'])
@@ -404,6 +436,10 @@ def run_job(catalog, publisher, jid, ai):
             with job_lock:
                 if entry is None:
                     entry=report['rows'].get(sku,dict(state='running',issues=[],fields={},rounds=[]))
+                if entry.get('preparation_state') != stage:
+                    entry['stage_started_at']=int(time.time())
+                if stage in ('collecting','generating','validating','repairing'):
+                    entry['state']='running'
                 entry['preparation_state']=stage
                 report['rows'][sku]=copy.deepcopy(entry)
                 report['usage']=getattr(ai,'usage_history',[])
@@ -604,9 +640,10 @@ def run_job(catalog, publisher, jid, ai):
                     updated['product_type']=pt
                     if decision['kind']!='existing' or 'product_type' not in provenance:
                         provenance['product_type']=decision | {'value':pt}
-                    with job_lock:
-                        # 在执行前置资源写入时重新核对本任务的草稿和归属。
-                        apply_prerequisites(catalog,bound,updated,item,nodes,remote,provenance,lambda db:guarded_context(db,job))
+                    # Only resource allocation holds the batch lock; upstream
+                    # exemption reads must not block other SKU progress writes.
+                    apply_prerequisites(catalog,bound,updated,item,nodes,remote,provenance,
+                                        lambda db:guarded_context(db,job),write_guard=job_lock)
                     expected_identity=copy.deepcopy(updated['identification'])
                     if not updated['fulfillment_center_id'] and len(nodes)==1:
                         updated['fulfillment_center_id']=nodes[0]['id']
@@ -659,7 +696,19 @@ def run_job(catalog, publisher, jid, ai):
                     row_progress('validating',f'正在校验 {sku} 的上架资料')
                     with job_lock, catalog.connect() as db:
                         snapshot,_=guarded_context(db,job)
-                        validation=check_rows(db,snapshot,remote,bound,skus={sku})
+                        snapshot=dict(snapshot)
+                    # Remote exemption queries and row checks must not occupy the
+                    # batch's save/progress lock. Persisting still rechecks the job
+                    # and live revision, so manual edits cannot be overwritten.
+                    candidate_row=next(r for r in json.loads(snapshot['rows_json']) if r['platform_sku']==sku)
+                    exemption_checks={}
+                    category=next((t['category'] for t in types if t['name']==candidate_row['product_type']),None)
+                    if candidate_row['identification']['mode']=='exemption' and category is not None:
+                        from .walmart_publishing import approved_exemption
+                        exemption_checks[sku]=approved_exemption(remote,candidate_row,category,
+                            candidate_row['identification']['submission_id'])
+                    with catalog.connect() as db:
+                        validation=check_rows(db,snapshot,remote,bound,skus={sku},exemption_checks=exemption_checks)
                     current_errors=validation['rows'][sku]['errors']
                     # Collection conflicts and blocked prerequisites cannot be
                     # hidden by a formally valid set of ordinary attributes.
@@ -790,10 +839,10 @@ def generation_routes(catalog, publisher):
     # 返回此批次最近生成任务与 AI 配置摘要，供界面判断应继续采集还是轮询。
     # HTTP 接口 GET /api/prelisting/batches/{bid}/walmart/generation。
     @generation.get('')
-    def read(bid: str):
+    def read(bid: str, detail_sku: str | None = None):
         with catalog.connect() as db:
             batch(db,bid)
-            return dict(job=public_job(latest(db,bid),db), **public_configuration())
+            return dict(job=public_job(latest(db,bid),db,detail_sku=detail_sku), **public_configuration())
 
     # 为指定批次和操作人创建或恢复生成，返回可轮询的任务状态。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/generation。
