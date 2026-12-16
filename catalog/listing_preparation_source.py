@@ -9,7 +9,7 @@ import uuid
 from decimal import Decimal, InvalidOperation
 
 from .database import write_lock
-from .prelisting import encoded
+from .prelisting import PROCESSED_GENERATION_STATES, encoded
 from .walmart_accounts import now
 from .listing_ai_client import ListingAIError
 
@@ -80,6 +80,7 @@ def collect_before_generation(catalog, job, report, progress, checked_context):
         basis=json.loads(stored['basis_json']);statuses=latest_results(db,job['batch_id'])
     targets=[(i,v) for i in basis['items'] if i.get('source') in ('Amazon', 'Amazon_CA') for v in i['variants']
              if statuses.get(v['platform_sku'],{}).get('status','unsubmitted') in EDITABLE
+             and report['rows'].get(v['platform_sku'], {}).get('state') not in PROCESSED_GENERATION_STATES
              and not report['rows'].get(v['platform_sku'], {}).get('source_collection')]
     for index,(item,variant) in enumerate(targets):
         sku=variant['platform_sku'];asin=variant['asin']

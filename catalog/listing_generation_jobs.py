@@ -21,7 +21,7 @@ from .walmart_markets import session as market_session
 from .listing_ai_client import ListingAIClient, ListingAISettings, ListingAIError, public_channels, public_configuration, client_for_report
 from .listing_generation import (RULES_VERSION, source_facts, choose_type, fill_row,
                                  validate_generated, summarize_generation_issues)
-from .prelisting import encoded, fingerprint
+from .prelisting import PROCESSED_GENERATION_STATES, encoded, fingerprint
 from .walmart_accounts import now
 from datetime import datetime,timezone
 from .listing_prerequisites import resource_digest, apply_prerequisites, validation_current
@@ -255,12 +255,24 @@ def latest(db, bid, recover=False):
     return row
 
 
+def mark_processed(entry):
+    issues = entry.get('issues') or []
+    entry['state'] = 'review' if issues else 'complete'
+    entry['preparation_state'] = ('needs_prerequisite' if any(prerequisite_issue(i) for i in issues)
+                                  else 'needs_review') if issues else 'awaiting_validation'
+
+
 def resume_checkpoints(rows):
     """Keep saved evidence, but a previous worker's active stage is not live work."""
     checkpoints = copy.deepcopy(rows)
     for entry in checkpoints.values():
         if entry.get('state') in ('running', 'pending'):
-            entry.update(state='pending', preparation_state='pending')
+            # Older resumes requeued finished rows, retaining the estimate count
+            # written only at the end of per-SKU validation (zero is valid).
+            if 'estimated' in entry and 'generation_issues' in entry:
+                mark_processed(entry)
+            else:
+                entry.update(state='pending', preparation_state='pending')
             entry.pop('stage_started_at', None)
         elif entry.get('state') == 'complete' and entry.get('preparation_state') == 'validating':
             entry['preparation_state'] = 'awaiting_validation'
@@ -313,7 +325,14 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
             schemas=schema_digests,partner=bound['partner_id'],binding_revision=bound['revision']))
         from .listing_shared_collection import plan_amazon_sources
         from .listing_price_review import reviews
-        targets, catalog_rows = plan_amazon_sources(db, basis, latest_results(db,bid), reviews(db,stored))
+        resume_report = json.loads(prior['report_json']) if prior and prior['state'] in ('failed','interrupted') else {}
+        resume_rows = resume_checkpoints(resume_report.get('rows', resume_report.get('report_rows', {})))
+        processed = {sku for sku, entry in resume_rows.items() if entry.get('state') in PROCESSED_GENERATION_STATES}
+        targets, catalog_rows = plan_amazon_sources(db, basis, latest_results(db,bid), reviews(db,stored),
+                                                   processed=processed)
+        target_skus = {target['platform_sku'] for target in targets}
+        receipts = {sku: receipt for sku, receipt in resume_report.get('collected_sources', {}).items()
+                    if sku in target_skus}
         if (not targets and prior and prior['state']=='complete' and prior['input_hash']==identity
                 and validation_current(db,stored,bound,json.loads(stored['validation_json']))
                 and all(r['state'] in ('complete','skipped') for r in json.loads(prior['report_json'])['rows'].values())):
@@ -341,12 +360,14 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
             db.execute('UPDATE walmart_listing_documents SET validation_json=? WHERE batch_id=?',('{}',bid))
         jid, timestamp = uuid.uuid4().hex, int(time.time())
         started = max(int(time.time()*1000), prior['started_at']+1 if prior else 0)
-        resume_report = json.loads(prior['report_json']) if prior else {}
-        resume_rows = resume_checkpoints(resume_report.get('rows', {})) if prior and prior['state'] in ('failed','interrupted') else {}
+        message = (f'已复用 {len(catalog_rows)} 个 SKU 的商品库资料，待补采 {len(targets)} 个 SKU'
+                   if targets else '已加入生成队列，使用商品库资料计算售价、AI 填充与校验')
+        if processed:
+            message = f'已保留 {len(processed)} 个已处理 SKU，' + (f'待补采 {len(targets)} 个 SKU' if targets else '继续未完成项及最终校验')
         db.execute('INSERT INTO listing_generation_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (jid,bid,state,stored['revision'],basis['store']['id'],bound['partner_id'],bound['revision'],identity,
-             actor_id,encoded({'rules_version':RULES_VERSION,'model':ai.settings.model,'ai_channel':getattr(ai.settings,'channel',''),'rows':{**catalog_rows, **resume_rows},'previous_fields':previous_fields,'report_rows':resume_rows,'resources_digest':resource_digest(db,bound),'source_mode':source_mode,'source_policy':'catalog_first','source_targets':targets,'collected_sources':resume_report.get('collected_sources',{}),'total':len(json.loads(stored['rows_json'])),'source_digests':{i['listing_id']:i['source_digest'] for i in basis['items']}}),
-             f'已复用 {len(catalog_rows)} 个 SKU 的商品库资料，待补采 {len(targets)} 个 SKU' if targets else '已加入生成队列，使用商品库资料计算售价、AI 填充与校验',started,timestamp))
+             actor_id,encoded({'rules_version':RULES_VERSION,'model':ai.settings.model,'ai_channel':getattr(ai.settings,'channel',''),'rows':{**catalog_rows, **resume_rows},'previous_fields':previous_fields,'report_rows':resume_rows,'resources_digest':resource_digest(db,bound),'source_mode':source_mode,'source_policy':'catalog_first','source_targets':targets,'collected_sources':receipts,'total':len(json.loads(stored['rows_json'])),'source_digests':{i['listing_id']:i['source_digest'] for i in basis['items']}}),
+             message,started,timestamp))
         row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone()
     if schedule and state=='queued':
         schedule_job(catalog,publisher,jid,ai)
@@ -597,11 +618,6 @@ def run_job(catalog, publisher, jid, ai):
                     entry.update(state='skipped',issues=[dict(path='',message='已有提交结果，保留并跳过')])
                     row_progress('skipped','已有提交结果，保留并跳过')
                     return
-                if (entry.get('state') in ('complete','skipped')
-                        and entry.get('preparation_state') in ('ready','skipped','awaiting_validation')):
-                    return  # A successful SKU remains saved when a later SKU is retried.
-                if entry.get('source_collection', {}).get('state') == 'deferred':
-                    return
                 row_progress('collecting',f'正在补全 {sku} 的同 SKU 来源')
                 # 每个工作线程独占本行和来源的副本。
                 # 模型调用期间其他 SKU 可以独立修改自己的字段。
@@ -797,13 +813,14 @@ def run_job(catalog, publisher, jid, ai):
                         break
                     updated=candidate;save_row(updated,expected_identity,entry)
                 entry['estimated']=sum(v.get('kind') in ('estimate','visual_inference') for v in provenance.values())
-                entry['state']='review' if entry['issues'] else 'complete'
-                entry['preparation_state']=('needs_prerequisite' if any(prerequisite_issue(i) for i in entry['issues']) else
-                    'needs_review') if entry['issues'] else 'awaiting_validation'
+                mark_processed(entry)
                 save_row(updated,expected_identity,entry)
 
             # 每当一个 SKU 返回就补入下一项，慢商品不会阻止同批其他商品完成。
-            remaining=iter(rows)
+            # A row that has contributed to the processed counter must never
+            # enter collecting/generating again during this continuation.
+            remaining=iter([row for row in rows
+                            if report['rows'].get(row['platform_sku'], {}).get('state') not in PROCESSED_GENERATION_STATES])
             pending=set()
             try:
                 for _ in range(sku_parallel):

@@ -18,6 +18,9 @@ from .product_search import normalize_identifiers
 from .product_ranges import ProductRanges
 from .giga_prelisting import claim_identity, prepare as prepare_giga
 
+# The progress counter and the resume queue must agree on which rows finished.
+PROCESSED_GENERATION_STATES = frozenset({'complete', 'review', 'failed', 'skipped'})
+
 # Only names visible in the user's screenshots; marketplace aliases are explicit.
 SCREENSHOT_STORES = [
     ('MY-H-20', 'MY-H-20'), ('MY-HDS', 'MY-HDS'), ('MY-L-16', 'HomeYao'),
@@ -859,7 +862,7 @@ def prelisting_routes(catalog):
             sources = set(report.get('collected_sources', {})) | set(report.get('source_capture_ids', {}))
             sources.update(sku for sku, row in rows.items()
                            if 'source_collection' in row or 'collection' in row or row.get('state') == 'skipped')
-            filled = sum(row.get('state') in ('complete', 'review', 'failed', 'skipped') for row in rows.values())
+            filled = sum(row.get('state') in PROCESSED_GENERATION_STATES for row in rows.values())
             unknown = (job['state'] in ('failed', 'interrupted') and report.get('source_targets') and
                        'collected_sources' not in report and 'source_capture_ids' not in report and not sources)
             progress[job['batch_id']] = dict(state=job['state'], total=report.get('total'),

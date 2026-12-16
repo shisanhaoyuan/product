@@ -2,8 +2,12 @@
 import json
 import threading
 
+import pytest
+
 from catalog import listing_generation_jobs as jobs
-from test_listing_generation import AI
+from test_listing_generation import AI, generation_image_downloads
+from test_listing_price_review import amazon
+from test_listing_shared_collection import begin, capture_all, resume_sources
 from test_walmart_publishing import publishing
 from test_giga import settings
 from test_giga_prelisting import warehouse
@@ -77,3 +81,88 @@ def test_continue_keeps_counts_and_skips_rows_waiting_only_for_final_validation(
     done = client.get(base + '/generation').json()['job']
     assert done['state'] == 'complete', done
     assert client.get(base).json()['rows'] == document['rows']
+
+
+@pytest.mark.parametrize('review', [True, False])
+def test_amazon_stop_continue_twice_only_runs_unfinished_sku(amazon, monkeypatch, review):
+    client, catalog, _, _, batch, base, _ = amazon
+    publisher = client.app.state.walmart_publisher
+    monkeypatch.setenv('CATALOG_GENERATION_SKU_PARALLEL', '1')
+    first = begin(amazon)
+    receipts = capture_all(amazon, first)
+    job = resume_sources(catalog, publisher, batch['id'], first['id'], receipts, ai=AI(), schedule=False)
+    saved, unfinished = [r['platform_sku'] for r in client.get(base).json()['rows']]
+    calls = []
+    snapshots = []
+    counts = []
+    fill, check = jobs.fill_row, jobs.check_rows
+
+    def check_one(*args, **kwargs):
+        result = check(*args, **kwargs)
+        if kwargs.get('skus') == {saved}:
+            result['rows'][saved]['errors'] = [{'path': '', 'message': '需人工核对'}] if review else []
+        return result
+
+    def stop_during_second_row(row, *args, **kwargs):
+        sku = row['platform_sku']
+        calls.append(sku)
+        progress = client.get('/api/prelisting/generation-progress', params={'ids': batch['id']}).json()
+        counts.append(progress[batch['id']]['filled'])
+        if sku == unfinished and len(snapshots) < 2:
+            response = client.post(base + f"/generation/{job['id']}/cancel")
+            response.raise_for_status()
+            snapshots.append(response.json())
+        return fill(row, *args, **kwargs)
+
+    monkeypatch.setattr(jobs, 'check_rows', check_one)
+    monkeypatch.setattr(jobs, 'fill_row', stop_during_second_row)
+    for attempt in range(2):
+        jobs.run_job(catalog, publisher, job['id'], AI())
+        assert len(snapshots) == attempt + 1
+        assert snapshots[-1]['state'] == 'interrupted'
+        assert counts == [0] + [1] * (len(counts) - 1)
+        checkpoint = snapshots[0]['report']['rows'][saved]
+        assert checkpoint['state'] == ('review' if review else 'complete')
+        assert snapshots[-1]['report']['rows'][saved] == checkpoint
+        job = jobs.start_job(catalog, publisher, batch['id'], ai=AI(), schedule=False)
+        assert job['state'] == 'queued'
+        assert job['report']['rows'][saved] == checkpoint
+        assert job['report']['rows'][unfinished]['state'] == 'pending'
+        progress = client.get('/api/prelisting/generation-progress', params={'ids': batch['id']}).json()
+        assert progress[batch['id']]['filled'] == 1
+        assert progress[batch['id']]['sources'] == 2
+    jobs.run_job(catalog, publisher, job['id'], AI())
+    assert client.get(base + '/generation').json()['job']['state'] == 'complete'
+    assert calls == [saved, unfinished, unfinished, unfinished]
+
+
+def test_old_requeued_review_recovers_before_source_planning(amazon):
+    client, catalog, _, _, batch, base, _ = amazon
+    publisher = client.app.state.walmart_publisher
+    old = begin(amazon)
+    first, second = old['report']['source_targets']
+    saved, unfinished = first['platform_sku'], second['platform_sku']
+    # The old worker had started collecting the first SKU a second time.
+    # The second SKU only reached its first validation and never finished it.
+    rows = {
+        saved: dict(state='running', preparation_state='collecting', estimated=0,
+                    issues=[dict(path='orderable.price', message='需核对售价')],
+                    fields={}, rounds=[], generation_issues=[], source_collection={'state': 'partial'}),
+        unfinished: dict(state='running', preparation_state='validating', issues=[], fields={},
+                         rounds=[], generation_issues=[]),
+    }
+    with catalog.connect() as db:
+        report = old['report'] | dict(rows=rows, collected_sources={saved: 'previous-receipt'})
+        db.execute("UPDATE listing_generation_jobs SET state='interrupted',report_json=? WHERE id=?",
+                   (json.dumps(report), old['id']))
+    for _ in range(2):
+        job = jobs.start_job(catalog, publisher, batch['id'], ai=AI(), schedule=False)
+        assert job['state'] == 'awaiting_sources'
+        assert job['report']['source_targets'] == [second]
+        assert job['report']['collected_sources'] == {}
+        recovered = job['report']['rows'][saved]
+        assert recovered['state'] == 'review'
+        assert recovered['preparation_state'] == 'needs_prerequisite'
+        assert recovered['issues'][0]['details'] == rows[saved]['issues']
+        assert job['report']['rows'][unfinished]['state'] == 'pending'
+        client.post(base + f"/generation/{job['id']}/cancel-sources").raise_for_status()
