@@ -73,7 +73,7 @@ def checked_payload_matches(proof, payload, product_type):
     return bool(proof.get('checks'))
 
 
-def recheck_failed_images(catalog, doc, skus=None):
+def recheck_failed_images(catalog, doc, skus=None, *, progress=None):
     """Recheck selected failed SKU images without holding a DB transaction during I/O."""
     from .walmart_publishing import latest_results, EDITABLE
     with catalog.connect() as db:
@@ -105,13 +105,15 @@ def recheck_failed_images(catalog, doc, skus=None):
         raise HTTPException(429, '图片检查繁忙，请稍后重新校验')
     try:
         checked = {}; reports = {}
-        for sku, key, values in candidates:
+        for index, (sku, key, values) in enumerate(candidates, 1):
             checks = []
             for path, url, error in values:
                 if error:
                     check = dict(ok=False, message=error)
                 else:
                     if url not in checked:
+                        if progress:
+                            progress(f'最终校验正在复查图片：第 {index}/{len(candidates)} 个 SKU')
                         checked[url] = probe(url)
                     check = checked[url]
                 checks.append(dict(path=path, **check))

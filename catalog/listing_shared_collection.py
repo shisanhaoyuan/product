@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from typing import Annotated
 from pydantic import BaseModel, Field
 
-from .database import write_lock
+from .database import write_lock, read_snapshot
 from .prelisting import encoded
 
 
@@ -132,11 +132,19 @@ def checked_receipts(db, job, report, receipts):
     if deferred & (set(receipts) | set(report.get('collected_sources', {}))) or (set(receipts) | deferred) != {t['platform_sku'] for t in targets}:
         raise HTTPException(409,'本轮采集尚未完成，请继续补采本批缺少资料的商品')
     result={}
+    ids = list(set(receipts.values()))
+    records = {}
+    for start in range(0,len(ids),400):
+        chunk=ids[start:start+400]
+        marks=','.join('?' for _ in chunk)
+        records.update((r['id'],r) for r in db.execute(f"""SELECT c.*,
+            (SELECT recent.id FROM source_captures recent WHERE recent.listing_id=c.listing_id
+             AND recent.asin=c.asin ORDER BY captured_at DESC,id DESC LIMIT 1) AS newest
+            FROM source_captures c WHERE c.id IN ({marks})""",chunk))
     for target in targets:
         if target['platform_sku'] in deferred:
             continue
-        row=db.execute('SELECT * FROM source_captures WHERE id=?',
-                       (receipts[target['platform_sku']],)).fetchone()
+        row=records.get(receipts[target['platform_sku']])
         if not row:
             raise HTTPException(409,'采集记录不存在，请刷新来源记录')
         if (row['listing_id']!=target['listing_id'] or row['variant_sku']!=target['sku']
@@ -144,9 +152,7 @@ def checked_receipts(db, job, report, receipts):
             raise HTTPException(409,'采集记录与当前商品或变体不匹配，请核对来源记录')
         # A concurrently captured quote must not silently replace the acknowledged one in pricing.
         # 生成必须使用操作员刚确认的那份报价；并发采集产生更新回执后，旧回执已经过期。
-        newest=db.execute('SELECT id FROM source_captures WHERE listing_id=? AND asin=? ORDER BY captured_at DESC,id DESC LIMIT 1',
-                          (target['listing_id'],target['asin'])).fetchone()
-        if not newest or newest['id']!=row['id']:
+        if row['newest']!=row['id']:
             raise HTTPException(409,'采集记录已被更新，请重新采集后继续')
         quote=json.loads(row['data_json'])
         if quote.get('status') not in ('captured','partial') or not location_matches(quote.get('delivery_location'), target.get('marketplace','US')):
@@ -161,18 +167,30 @@ def check_source_changes(db, job, report):
     targets = report.get('source_targets', [])
     # Captures of the expected products may come from any team member.
     start=report.get('source_checked_at') or datetime.fromtimestamp(job['started_at']/1000,timezone.utc).isoformat()
-    for lid,baseline in report.get('source_digests',{}).items():
-        expected=baseline
-        allowed={(t['sku'],t['asin']) for t in targets if t['listing_id']==lid}
-        if allowed:
-            for capture in db.execute('SELECT * FROM source_captures WHERE listing_id=? AND captured_at>=? ORDER BY captured_at,id',(lid,start)):
-                data=json.loads(capture['data_json'])
-                if ((capture['variant_sku'],capture['asin']) not in allowed
-                        or data.get('source_digest_before')!=expected):
-                    raise HTTPException(409,'采集期间商品库资料被其他操作修改，请刷新来源后重试')
-                expected=data.get('source_digest_after')
-        current=db.execute('SELECT digest FROM current_listings WHERE id=?',(lid,)).fetchone()
-        if not current or current[0]!=expected:
+    expected = dict(report.get('source_digests', {}))
+    allowed = {}
+    for target in targets:
+        allowed.setdefault(target['listing_id'],set()).add((target['sku'],target['asin']))
+    ids = list(expected)
+    tracked = [lid for lid in ids if lid in allowed]
+    for offset in range(0,len(tracked),400):
+        chunk = tracked[offset:offset+400]
+        marks = ','.join('?' for _ in chunk)
+        for capture in db.execute(f"""SELECT listing_id,variant_sku,asin,data_json FROM source_captures
+                WHERE listing_id IN ({marks}) AND captured_at>=? ORDER BY listing_id,captured_at,id""",
+                (*chunk,start)):
+            lid = capture['listing_id']
+            data=json.loads(capture['data_json'])
+            if ((capture['variant_sku'],capture['asin']) not in allowed[lid]
+                    or data.get('source_digest_before')!=expected[lid]):
+                raise HTTPException(409,'采集期间商品库资料被其他操作修改，请刷新来源后重试')
+            expected[lid]=data.get('source_digest_after')
+    for offset in range(0,len(ids),400):
+        chunk = ids[offset:offset+400]
+        marks = ','.join('?' for _ in chunk)
+        current = {r[0]:r[1] for r in db.execute(
+            f'SELECT id,digest FROM current_listings WHERE id IN ({marks})',chunk)}
+        if any(lid not in current or current[lid]!=expected[lid] for lid in chunk):
             raise HTTPException(409,'采集期间商品库资料被修改，请刷新来源后重试')
 
 
@@ -180,8 +198,22 @@ def check_source_changes(db, job, report):
 def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=None, schedule=True, token=None, deferred=None):
     from .listing_generation_jobs import checked_context, public_job, schedule_job
     from .listing_ai_client import ListingAIClient, client_for_report, ListingAIError, public_channels
+    from .walmart_publishing import batch, fresh_basis, unchanged_sources
+    # Build the preview in a read snapshot. Recheck receipts and source digests
+    # after taking the batch lock, including captures by another operator.
     with catalog.connect() as db:
-        write_lock(db)
+        read_snapshot(db)
+        request = db.execute('SELECT * FROM listing_generation_jobs WHERE id=? AND batch_id=?',
+                             (jid,bid)).fetchone()
+        prepared = None
+        if request and request['actor_id']==actor_id and request['state']=='awaiting_sources':
+            snapshot = json.loads(request['report_json'])
+            snapshot['deferred_sources'] = deferred or {}
+            checked_receipts(db,request,snapshot,receipts)
+            prepared = fresh_basis(catalog,db,batch(db,bid))
+            prepared_basis = {'basis_json':encoded(prepared)}
+    with catalog.connect() as db:
+        write_lock(db, batch_id=bid)
         row=db.execute('SELECT * FROM listing_generation_jobs WHERE id=? AND batch_id=?',(jid,bid)).fetchone()
         if not row or row['actor_id']!=actor_id:
             raise HTTPException(409,'该采集任务不属于当前批次或操作者')
@@ -201,7 +233,11 @@ def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=Non
         checked_receipts(db,row,report,receipts)
         from .listing_preparation_source import refresh_amazon
         from .walmart_publishing import document
-        stored=refresh_amazon(catalog,db,document(db,bid),actor_id,jid)
+        if prepared is None or request['revision'] != row['revision']:
+            raise HTTPException(409,'采集任务已变化，请刷新页面')
+        unchanged_sources(db, prepared_basis)
+        stored=refresh_amazon(catalog,db,document(db,bid),actor_id,jid,set(receipts),prepared=prepared)
+        report['source_prices_refreshed'] = True
         db.execute('UPDATE listing_generation_jobs SET revision=? WHERE id=?',(stored['revision'],jid))
         report['source_capture_ids']=receipts
         db.execute("UPDATE listing_generation_jobs SET state='queued',report_json=?,message=?,updated_at=? WHERE id=?",
@@ -214,25 +250,53 @@ def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=Non
 
 
 # 按平台 SKU 把已确认的采集事实写入生成报告，并刷新相应行的来源定价。
+def upsert_blockers(db, bid, blockers):
+    # Stable lock order for overlapping input, with a bounded placeholder count.
+    skus = sorted(blockers)
+    for start in range(0, len(skus), 250):
+        chunk = skus[start:start+250]
+        params = [value for sku in chunk for value in (bid,sku,blockers[sku])]
+        marks = ','.join('(?,?,?)' for _ in chunk)
+        db.execute(f"""INSERT INTO listing_preparation_blockers VALUES {marks}
+            ON CONFLICT(batch_id,platform_sku) DO UPDATE SET data_json=excluded.data_json""",params)
+
+
+def captured_attributes(stored, captures):
+    # 最终分组也读取这次核实的子项参数，避免生成后又从旧快照取回原颜色或尺寸。
+    from .listing_source_evidence import live_attributes
+    basis = json.loads(stored['basis_json'])
+    for item in basis['items']:
+        for variant in item['variants']:
+            fields = captures.get(variant['platform_sku'], {}).get('listing_facts') or {}
+            if fields.get('content.attributes'):
+                content = variant.setdefault('content', {})
+                content['attributes'] = live_attributes(content.get('attributes') or {}, fields['content.attributes'])
+    return encoded(basis)
+
+
 def apply_sources(catalog, job, report, progress, checked_context):
     from .listing_preparation_source import refresh_amazon
     with catalog.connect() as db:
-        write_lock(db)
+        read_snapshot(db)
         stored,_=checked_context(db,job)
         captures=checked_receipts(db,job,report,report.get('source_capture_ids',{}))
+        if not report.get('source_targets'):
+            return stored
+        pending = {}
+        previous = {r[0]: r[1] for r in db.execute(
+            'SELECT platform_sku,data_json FROM listing_preparation_blockers WHERE batch_id=?',
+            (job['batch_id'],))} if report.get('deferred_sources') else {}
+        items = {i['listing_id']:i for i in json.loads(stored['basis_json'])['items']}
         for target in report.get('source_targets',[]):
             sku=target['platform_sku']
             if sku in report.get('deferred_sources', {}):
                 # 缺失变体只建立本行的来源阻断记录，保留草稿和其他 SKU 的生成资格。
                 reason = f"{target['asin']} 来源待核实：{report['deferred_sources'][sku]}"
-                item = next(i for i in json.loads(stored['basis_json'])['items'] if i['listing_id'] == target['listing_id'])
+                item = items[target['listing_id']]
                 issue = dict(path='', message=reason)
-                prior = db.execute('SELECT data_json FROM listing_preparation_blockers WHERE batch_id=? AND platform_sku=?',
-                                   (job['batch_id'], sku)).fetchone()
-                blockers = [b for b in (json.loads(prior[0]) if prior else []) if b.get('kind') != 'source_deferred']
+                blockers = [b for b in json.loads(previous.get(sku, '[]')) if b.get('kind') != 'source_deferred']
                 blockers.append(dict(issue, kind='source_deferred', source_digest=item['source_digest']))
-                db.execute('INSERT INTO listing_preparation_blockers VALUES(?,?,?) ON CONFLICT(batch_id,platform_sku) DO UPDATE SET data_json=excluded.data_json',
-                           (job['batch_id'], sku, encoded(blockers)))
+                pending[sku] = encoded(blockers)
                 report['rows'][sku] = dict(state='review', preparation_state='needs_review', issues=[issue], fields={}, rounds=[],
                                            source_collection=dict(state='deferred', asin=target['asin'], message=reason))
                 continue
@@ -249,23 +313,24 @@ def apply_sources(catalog, job, report, progress, checked_context):
             entry['source_collection']=outcome
             if quote.get('image_collection'):
                 entry['image_collection']=quote['image_collection']
-            stored=refresh_amazon(catalog,db,stored,job.get('actor_id'),job['id'],sku)
+        prepared_basis = captured_attributes(stored, captures)
+        prepared_report = encoded(report)
+    with catalog.connect() as db:
+        write_lock(db, batch_id=job['batch_id'])
+        stored,_=checked_context(db,job)
+        checked_receipts(db,job,report,report.get('source_capture_ids',{}))
+        upsert_blockers(db, job['batch_id'], pending)
+        if captures and not report.get('source_prices_refreshed'):
+            # Compatibility with queued jobs created before price preparation moved to resume.
+            stored=refresh_amazon(catalog,db,stored,job.get('actor_id'),job['id'],set(captures))
             job['revision']=stored['revision']
-        # 最终分组也读取这次核实的子项参数，避免生成后又从旧快照取回原颜色或尺寸。
-        from .listing_source_evidence import live_attributes
-        basis = json.loads(stored['basis_json'])
-        for item in basis['items']:
-            for variant in item['variants']:
-                fields = captures.get(variant['platform_sku'], {}).get('listing_facts') or {}
-                if fields.get('content.attributes'):
-                    content = variant.setdefault('content', {})
-                    content['attributes'] = live_attributes(content.get('attributes') or {}, fields['content.attributes'])
-        if basis != json.loads(stored['basis_json']):
+            prepared_basis = captured_attributes(stored, captures)
+        if prepared_basis != stored['basis_json']:
             db.execute('UPDATE walmart_listing_documents SET basis_json=?,revision=revision+1,validation_json=? WHERE batch_id=?',
-                       (encoded(basis), '{}', job['batch_id']))
+                       (prepared_basis, '{}', job['batch_id']))
             from .walmart_publishing import document
             stored = document(db, job['batch_id'])
             job['revision'] = stored['revision']
         db.execute('UPDATE listing_generation_jobs SET revision=?,report_json=?,updated_at=? WHERE id=?',
-                   (job['revision'],encoded(report),int(time.time()),job['id']))
+                   (job['revision'],prepared_report,int(time.time()),job['id']))
         return stored

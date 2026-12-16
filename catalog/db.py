@@ -166,11 +166,13 @@ class Catalog:
         if self.postgres:
             import psycopg
             from psycopg_pool import PoolTimeout, TooManyRequests
+            db = None
             try:
                 with self.pool().connection() as connection:
                     connection.execute("SET LOCAL lock_timeout='20s'")
                     connection.execute("SET LOCAL statement_timeout='120s'")
-                    yield PostgresConnection(connection)
+                    db = PostgresConnection(connection)
+                    yield db
             except (PoolTimeout, TooManyRequests, psycopg.errors.LockNotAvailable,
                     psycopg.errors.QueryCanceled) as exc:
                 reason = ('pool_timeout' if isinstance(exc, PoolTimeout) else
@@ -178,8 +180,12 @@ class Catalog:
                           'lock_timeout' if isinstance(exc, psycopg.errors.LockNotAvailable) else
                           'query_canceled')
                 # Do not log the exception: driver messages may contain SQL or a DSN.
-                logging.getLogger(__name__).warning('Database busy: reason=%s', reason)
-                raise DatabaseBusy('数据库当前繁忙') from None
+                sqlstate = getattr(exc, 'sqlstate', None)
+                logging.getLogger(__name__).warning('Database busy: reason=%s sqlstate=%s', reason, sqlstate)
+                raise DatabaseBusy(reason=reason, sqlstate=sqlstate) from None
+            finally:
+                if db is not None:
+                    db.log_lock_duration()
             return
         db = sqlite3.connect(self.path, timeout=20)
         db.row_factory = sqlite3.Row

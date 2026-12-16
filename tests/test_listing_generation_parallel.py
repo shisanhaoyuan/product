@@ -212,3 +212,62 @@ def test_finished_rows_are_complete_before_final_batch_validation(publishing, mo
     doc, job = generate(publishing, AI())
     assert observed and job['state'] == 'complete', job
     assert doc['validation']['valid_count'] == 2
+
+
+def test_slow_final_validation_survives_dispatch_checks(publishing, monkeypatch):
+    """Two progressing rows can take over ten minutes together without a stalled worker."""
+    import catalog.listing_generation_jobs as jobs
+    import catalog.walmart_publishing as publishing_module
+    client, catalog, _, _, batch, _, _ = publishing
+    publisher = client.app.state.walmart_publisher
+    elapsed = 0
+    observed = []
+    validate = jobs.validate_document
+    check_schema = publishing_module.schema_errors
+
+    def slow_check(*args, **kwargs):
+        nonlocal elapsed
+        elapsed += 330
+        jobs.dispatch_queued(catalog, publisher)
+        with catalog.connect() as db:
+            observed.append(jobs.latest(db, batch['id'])['state'])
+        return check_schema(*args, **kwargs)
+
+    def final_check(*args, **kwargs):
+        monkeypatch.setattr(publishing_module, 'schema_errors', slow_check)
+        return validate(*args, **kwargs)
+
+    monkeypatch.setattr(jobs, 'time', SimpleNamespace(time=lambda: time.time() + elapsed,
+                                                      monotonic=lambda: time.monotonic() + elapsed))
+    monkeypatch.setattr(jobs, 'ListingAISettings', lambda: SimpleNamespace(configured=True))
+    monkeypatch.setattr(jobs, 'validate_document', final_check)
+    doc, job = generate(publishing, AI())
+    assert observed == ['running', 'running']
+    assert job['state'] == 'complete' and doc['validation']['valid_count'] == 2
+
+
+def test_busy_sku_does_not_cancel_siblings_and_continue_only_revisits_it(publishing, monkeypatch):
+    import catalog.listing_generation_jobs as jobs
+    from catalog.database import DatabaseBusy
+    client, _, _, _, _, base, _ = publishing
+    first, second = (r['platform_sku'] for r in client.get(base).json()['rows'])
+    checked = []
+    check = jobs.check_rows
+
+    def busy_once(*args, **kwargs):
+        sku, = kwargs['skus']
+        checked.append(sku)
+        if sku == first and checked.count(first) == 1:
+            raise DatabaseBusy()
+        return check(*args, **kwargs)
+
+    monkeypatch.setenv('CATALOG_GENERATION_SKU_PARALLEL', '1')
+    monkeypatch.setattr(jobs, 'check_rows', busy_once)
+    _, job = generate(publishing, AI())
+    assert checked == [first, second]
+    assert job['state'] == 'failed' and '1 个 SKU 未完成' in job['message']
+    assert job['report']['rows'][first]['state'] == 'pending'
+    assert job['report']['rows'][second]['state'] == 'complete'
+    doc, resumed = generate(publishing, AI())
+    assert checked == [first, second, first]
+    assert resumed['state'] == 'complete' and doc['validation']['valid_count'] == 2

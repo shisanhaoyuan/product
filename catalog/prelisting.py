@@ -65,6 +65,7 @@ def initialize(db):
             id INTEGER PRIMARY KEY, batch_id TEXT NOT NULL REFERENCES prelisting_batches(id),
             at TEXT NOT NULL, actor_id INTEGER, action TEXT NOT NULL);
     ''')
+    db.execute('CREATE INDEX IF NOT EXISTS prelisting_item_history ON prelisting_items(listing_id,batch_id)')
     if not db.execute('SELECT 1 FROM migrations WHERE version=4').fetchone():
         stores = [(name, alias, 'user_screenshot') for name, alias in SCREENSHOT_STORES]
         stores += [(r[0], r[0], 'catalog') for r in db.execute('SELECT DISTINCT store FROM listings') if r[0].strip()]
@@ -750,10 +751,11 @@ def prelisting_routes(catalog):
                 raise HTTPException(409, '本次选择包含重复商品，请调整选择')
             bid, now = uuid.uuid4().hex, datetime.now(timezone.utc).isoformat()
             from .listing_prerequisites import pool_assignment
+            candidates = {}
             for item in result['items']:
                 for variant in item['variants']:
                     variant['platform_sku'] = platform_sku.allocate(db, result['store'], item['source'], variant, now)
-                    assigned=pool_assignment(db,item['source'],variant['sku'],result['brand'],actor(request))
+                    assigned=pool_assignment(db,item['source'],variant['sku'],result['brand'],actor(request),candidates=candidates)
                     if assigned:
                         variant['assigned_identifier']=dict(state='assigned',type=assigned['kind'],value=assigned['value'])
                     elif 'assigned_identifier' in variant:

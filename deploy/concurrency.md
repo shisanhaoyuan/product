@@ -76,3 +76,33 @@ bash deploy/update-git.sh
 ```
 
 更新脚本会安装新增的连接池依赖、构建前端并重启服务。默认并发值无需额外配置；补充四把 Key 后重启即可启用对应通道。
+
+## 定位 AI 生成的 PostgreSQL 等锁
+
+在宝塔终端进入项目目录，更新服务前用数据库管理员执行以下命令。
+它只设置当前业务库，预期输出为 jiwu、on、1s。已有连接在服务重新启动后使用新设置。
+
+```bash
+runuser -u postgres -- psql -X -d jiwu -P pager=off < /www/wwwroot/jiwu/deploy/enable-lock-logging.sql
+```
+
+日志中按发生时间、数据库进程 PID 对照应用日志的 Catalog lock wait 和 Catalog lock held。
+等待期间可以直接执行以下只读查询，查出等待方和阻塞方。
+SQL 文本可能包含业务资料，无需将原文贴到聊天中。
+
+```sql
+SELECT w.pid AS waiting_pid, w.wait_event, b.pid AS blocking_pid,
+       b.state, now() - b.xact_start AS blocking_transaction_age,
+       left(b.query, 160) AS blocking_or_last_sql
+FROM pg_stat_activity w
+CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS blocker(pid)
+JOIN pg_stat_activity b ON b.pid=blocker.pid
+WHERE w.datname=current_database() AND w.wait_event_type='Lock';
+```
+
+如需还原为实例默认值，在对应数据库执行下列命令后重新建立连接。
+
+```sql
+ALTER DATABASE jiwu RESET log_lock_waits;
+ALTER DATABASE jiwu RESET deadlock_timeout;
+```

@@ -24,15 +24,18 @@ def positive(value):
 
 # 仅对满足刷新条件的行重算，生成中的目标 SKU 与其他行的手工改价需要分别处理。
 # 根据已核实的来源刷新亚马逊草稿，按行保留应受保护的价格和库存。
-def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_sku=None):
+def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_skus=(), *, prepared=None):
     from .walmart_publishing import batch, document, fresh_basis, latest_results, EDITABLE
     old=json.loads(doc['basis_json'])
     if not any(i.get('source') in ('Amazon', 'Amazon_CA') for i in old['items']):
         return doc
-    current=fresh_basis(catalog,db,batch(db,doc['batch_id']))
+    current=prepared if prepared is not None else fresh_basis(catalog,db,batch(db,doc['batch_id']))
     fresh={i['listing_id']:i for i in current['items']}
     basis=copy.deepcopy(old)
     rows=json.loads(doc['rows_json']);statuses=latest_results(db,doc['batch_id'])
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row['listing_id'], []).append(row)
     changes=[]
     for n,item in enumerate(old['items']):
         if item.get('source') not in ('Amazon', 'Amazon_CA'):
@@ -40,14 +43,14 @@ def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_sku=N
         revised=fresh[item['listing_id']]
         old_variants={v['platform_sku']:v for v in item['variants']}
         new_variants={v['platform_sku']:v for v in revised['variants']}
-        for row in (r for r in rows if r['listing_id']==item['listing_id']):
+        for row in grouped.get(item['listing_id'], ()):
             if statuses.get(row['platform_sku'],{}).get('status','unsubmitted') not in EDITABLE:
                 continue
             previous=old_variants[row['platform_sku']];new=new_variants[row['platform_sku']]
             price=row['orderable'].get('price')
             # An explicit filling run recalculates its freshly captured SKU, including old manual prices.
             # Other rows retain deliberate overrides; submitted rows are never changed.
-            automatic=row['platform_sku']==refreshed_sku or not positive(price) or (positive(previous.get('price')) and Decimal(str(price))==Decimal(str(previous['price'])))
+            automatic=row['platform_sku'] in refreshed_skus or not positive(price) or (positive(previous.get('price')) and Decimal(str(price))==Decimal(str(previous['price'])))
             before=copy.deepcopy(row['orderable'])
             if automatic:
                 if positive(new.get('price')):
@@ -115,7 +118,7 @@ def collect_before_generation(catalog, job, report, progress, checked_context):
             if captured is not None and (captured.get('status') in ('captured','partial','verification_required','browser_required') or (captured.get('image_collection') or {}).get('images')):
                 save_capture(catalog,db,item['listing_id'],variant.get('capture_sku') or None,asin,captured,
                              job.get('actor_id'),product_url(asin,market),'wraith_background' if method=='wraith_background' else 'generation_background')
-                stored=refresh_amazon(catalog,db,stored,job.get('actor_id'),job['id'],sku)
+                stored=refresh_amazon(catalog,db,stored,job.get('actor_id'),job['id'],{sku})
                 job['revision']=stored['revision']
             if outcome.get('image_collection'):
                 report['rows'][sku]['image_collection']=outcome['image_collection']

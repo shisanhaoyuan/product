@@ -5,7 +5,6 @@ import secrets
 import time
 import uuid
 from datetime import datetime, timezone
-from contextlib import nullcontext
 
 from fastapi import APIRouter, HTTPException, Request, Query
 from pydantic import BaseModel, ConfigDict, Field
@@ -60,6 +59,8 @@ def initialize(db):
         report_json TEXT NOT NULL,actor_id INTEGER,created_at TEXT NOT NULL)''')
     db.execute('CREATE INDEX IF NOT EXISTS listing_identifier_available ON listing_real_identifiers(source_sku,brand,code_key)')
     db.execute('INSERT INTO migrations VALUES(19) ON CONFLICT DO NOTHING')
+    from .listing_identifier_usage import initialize as initialize_usage
+    initialize_usage(db)
 
 
 def preparation_settings(db, bound):
@@ -179,45 +180,45 @@ def pool_lookup(db, source_system, source_sku, brand):
         (source_system,source_sku,brand)).fetchone()
 
 
-def pool_assignment(db, source_system, source_sku, brand, actor_id=None):
-    """Caller holds the catalog write lock; retries reuse the original binding."""
+def pool_assignment(db, source_system, source_sku, brand, actor_id=None, *, candidates=None):
+    """Caller holds the catalog write lock. Candidate lists live only for this transaction."""
     if not source_system or not source_sku or not brand:
         raise HTTPException(422,'编码分配必须有来源、子 SKU 和品牌')
-    identity=(source_system,source_sku,brand,'each')
-    row=db.execute('''SELECT * FROM listing_real_identifiers WHERE
-        source_system=? AND source_sku=? AND brand=? AND package_key=?''',identity).fetchone()
-    if not row:
-        # An empty/exhausted pool cannot allocate anything. Avoid scanning all
-        # historical drafts for every SKU while holding the global write lock.
-        available = db.execute(
-            "SELECT 1 FROM listing_real_identifiers WHERE source_sku='' AND (brand=? OR brand='') LIMIT 1",
-            (brand,)).fetchone()
+    existing = pool_lookup(db, source_system, source_sku, brand)
+    if existing:
+        return dict(existing)
+    if candidates is None:
+        candidates = {}
+    for scope in (brand, ''):
+        if scope not in candidates:
+            candidates[scope] = [r[0] for r in db.execute("""
+                SELECT p.code_key FROM listing_real_identifiers p
+                WHERE p.source_sku='' AND p.brand=? AND NOT EXISTS (
+                    SELECT 1 FROM listing_identifier_usage u WHERE u.code_key=p.code_key)
+                ORDER BY p.code_key""", (scope,))]
+        available = candidates[scope]
         if not available:
-            return None
-        # A manually entered code in an existing listing/attempt is already in
-        # use even if it was imported into the pool later. Never draw it for a
-        # different product, including failed/unknown historical submissions.
-        occupied=set()
-        for record in db.execute('SELECT rows_json FROM walmart_listing_documents UNION ALL SELECT rows_json FROM walmart_listing_attempts'):
-            for saved in json.loads(record[0]):
-                identification=saved.get('identification',{})
-                if identification.get('mode')=='identifier' and identification.get('value'):
-                    occupied.add(identification['value'].zfill(14))
-        # Prefer an explicitly brand-scoped pool, otherwise bind an unscoped
-        # imported code to the current brand exactly once. Random selection is
-        # performed under the same transaction as ownership and audit writes.
-        for scope in (brand,''):
-            candidates=[r[0] for r in db.execute("SELECT code_key FROM listing_real_identifiers WHERE source_sku='' AND brand=? ORDER BY code_key",(scope,)) if r[0] not in occupied]
-            if candidates:
-                row=db.execute('SELECT * FROM listing_real_identifiers WHERE code_key=?',(candidates[secrets.randbelow(len(candidates))],)).fetchone()
-                break
-        if row:
-            db.execute('UPDATE listing_real_identifiers SET source_system=?,source_sku=?,brand=?,package_key=? WHERE code_key=? AND source_sku=?',
-                       (source_system,source_sku,brand,'each',row['code_key'],''))
-            db.execute('INSERT INTO listing_identifier_events VALUES(?,?,?,?,?,?)',
-                (uuid.uuid4().hex,row['code_key'],actor_id,'assign',encoded(dict(source_system=source_system,source_sku=source_sku,brand=brand,package_key='each')),int(time.time())))
-            row=pool_lookup(db,source_system,source_sku,brand)
-    return dict(row) if row else None
+            continue
+        index = secrets.randbelow(len(available))
+        available[index], available[-1] = available[-1], available[index]
+        key = available.pop()
+        row = db.execute("""UPDATE listing_real_identifiers
+            SET source_system=?,source_sku=?,brand=?,package_key='each'
+            WHERE code_key=? AND source_sku='' RETURNING *""",
+            (source_system,source_sku,brand,key)).fetchone()
+        if not row:
+            raise HTTPException(409,'编码归属已变化，请重新分配')
+        db.execute('INSERT INTO listing_identifier_events VALUES(?,?,?,?,?,?)',
+            (uuid.uuid4().hex,key,actor_id,'assign',encoded(dict(source_system=source_system,
+             source_sku=source_sku,brand=brand,package_key='each')),int(time.time())))
+        return dict(row)
+    return None
+
+
+def needs_identifier(row):
+    identity = row['identification']
+    return (identity.get('mode')=='identifier' and not str(identity.get('value','')).strip()
+            and not identity.get('submission_id'))
 
 
 def allocate_document_identifiers(db, doc, actor_id=None):
@@ -228,9 +229,10 @@ def allocate_document_identifiers(db, doc, actor_id=None):
              for item in basis['items'] for variant in item['variants']}
     rows=json.loads(doc['rows_json']);latest=latest_results(db,doc['batch_id'])
     changed=[];missing=[];skipped=[]
+    candidates = {}
     for row in rows:
-        identity=row['identification'];sku=row['platform_sku']
-        if identity.get('mode')!='identifier' or str(identity.get('value','')).strip() or identity.get('submission_id'):
+        sku=row['platform_sku']
+        if not needs_identifier(row):
             continue
         if latest.get(sku,{}).get('status','unsubmitted') not in EDITABLE:
             skipped.append(sku);continue
@@ -239,7 +241,7 @@ def allocate_document_identifiers(db, doc, actor_id=None):
             raise HTTPException(409,'子 SKU 与来源不对应，已停止编码分配')
         if row['visible'].get('brand','')!=basis['brand']:
             raise HTTPException(409,'商品品牌与批次品牌不一致，已停止编码分配')
-        code=pool_assignment(db,source,row['source_sku'],row['visible'].get('brand',''),actor_id)
+        code=pool_assignment(db,source,row['source_sku'],row['visible'].get('brand',''),actor_id,candidates=candidates)
         if code:
             row['identification']=dict(mode='identifier',type=code['kind'],value=code['value'],submission_id='')
             changed.append(dict(platform_sku=sku,source_sku=row['source_sku'],type=code['kind'],value=code['value']))
@@ -263,7 +265,7 @@ def allocate_document_identifiers(db, doc, actor_id=None):
     return dict(assigned=len(changed),missing=missing,skipped=skipped)
 
 
-def apply_prerequisites(catalog, bound, row, item, nodes, remote, audit, guard, *, write_guard=None):
+def apply_prerequisites(catalog, bound, row, item, nodes, remote, audit, allocation_transaction):
     """Only this deterministic layer may allocate real codes; never the model."""
     with catalog.connect() as db:
         settings=preparation_settings(db,bound)
@@ -287,9 +289,18 @@ def apply_prerequisites(catalog, bound, row, item, nodes, remote, audit, guard, 
             audit['identification']=dict(kind='verified_prerequisite',value=row['identification'],refs=[],
                 reason='当前店铺、品牌、类目及商品类型的已批准豁免已在线核验')
             return
-    with (write_guard if write_guard is not None else nullcontext()), catalog.connect() as db:
-        write_lock(db);guard(db)
-        assigned=pool_assignment(db,item['source'],row['source_sku'],brand)
+    # start_job already allocated blank identifiers in bulk. Most remaining
+    # blanks have no usable pool. Reuse a binding or skip the global writer.
+    with catalog.connect() as db:
+        assigned=pool_lookup(db,item['source'],row['source_sku'],brand)
+        if not assigned and not db.execute("""SELECT 1 FROM listing_real_identifiers p
+                WHERE source_sku='' AND brand IN (?,'') AND NOT EXISTS (
+                    SELECT 1 FROM listing_identifier_usage u WHERE u.code_key=p.code_key) LIMIT 1""",
+                (brand,)).fetchone():
+            return
+    if not assigned:
+        with allocation_transaction() as db:
+            assigned=pool_assignment(db,item['source'],row['source_sku'],brand)
     if assigned:
         row['identification']=dict(mode='identifier',type=assigned['kind'],value=assigned['value'],submission_id='')
         audit['identification']=dict(kind='verified_prerequisite',value=row['identification'],refs=[],

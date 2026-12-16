@@ -604,7 +604,7 @@ def feedback_errors(db,doc,row,spec,image_rechecks=None):
 
 # 对选中 SKU 运行正式规格及业务校验，返回逐行结果与可定位的错误。
 def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image_rechecks=None, retry_unchanged=False,
-               exemption_checks=None):
+               exemption_checks=None, progress=None):
     basis = unchanged_sources(db, doc)
     require_sources(basis['items'], market_of(binding_row))
     by_sku = {v['platform_sku']: (i,v) for i in basis['items'] for v in i['variants']}
@@ -626,9 +626,12 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
     group_basis={**basis,'items':[item for item in basis['items'] if item['listing_id'] in family_ids]}
     groups=synchronize(db,group_rows,group_basis,doc['version'],latest_results(db,doc['batch_id']))
     group_errors={sku:g['errors'] for g in groups for sku in g['skus']}
-    for row in rows:
+    schemas = {}
+    for index, row in enumerate(rows, 1):
         if skus is not None and row['platform_sku'] not in skus:
             continue
+        if progress:
+            progress(f'正在进行整批最终校验：第 {index}/{len(rows)} 个 SKU')
         sku = row['platform_sku']; item, variant = by_sku[sku]
         from .listing_prerequisites import evidence_errors, identifier_ownership_errors
         errors = evidence_errors(db,doc,row,item) + group_errors.get(sku,[])
@@ -658,7 +661,9 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
                     if not found:
                         errors.append(dict(path='visible.'+field,message='本地图片不存在，请重新上传真实图片'))
         pt = row['product_type']
-        schema = cache_value(db,binding_row,'spec',doc['version'],pt)
+        if pt not in schemas:
+            schemas[pt] = cache_value(db,binding_row,'spec',doc['version'],pt)
+        schema = schemas[pt]
         if pt not in types:
             errors.append(dict(path='product_type',message='请选择当前沃尔玛实际存在的商品类型'))
         if schema is None:
@@ -669,7 +674,8 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
             # 显式重试保留历史回执，但不要求修改被平台退回的字段。
             if not retry_unchanged:
                 errors.extend(feedback_errors(db,doc,row,schema,image_rechecks))
-            schema_digests[pt] = fingerprint(schema)
+            if pt not in schema_digests:
+                schema_digests[pt] = fingerprint(schema)
             exempt = False
             if row['identification']['mode'] == 'exemption' and pt in types:
                 if preview:
@@ -709,21 +715,32 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
 
 
 # 清理可编辑行的品牌或标题内容，并为变更保留依据。
-def normalize_titles(db, rows, basis, latest, version=None):
+def normalize_titles(db, rows, basis, latest, version=None, *, schemas=None, sources=None):
     changes=[]
+    brands_by_listing = {}
+    schemas = {} if schemas is None else schemas
+    bound = db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(basis['store']['id'],)).fetchone() if version and rows else None
     for row in rows:
         if latest.get(row['platform_sku'],{}).get('status','unsubmitted') not in EDITABLE:
             continue
-        source=db.execute('SELECT data_json FROM current_listings WHERE id=?',(row['listing_id'],)).fetchone()
-        brands=source_brands(json.loads(source[0])) if source else []
+        lid = row['listing_id']
+        if lid not in brands_by_listing:
+            if sources is None:
+                source=db.execute('SELECT data_json FROM current_listings WHERE id=?',(lid,)).fetchone()
+                brands_by_listing[lid]=source_brands(json.loads(source[0])) if source else []
+            else:
+                brands_by_listing[lid]=source_brands(sources[lid]) if sources.get(lid) else []
+        brands=brands_by_listing[lid]
         old_content=copy.deepcopy(row['visible'])
         old_orderable=copy.deepcopy(row['orderable'])
         from .listing_prices import fill_msrp
         fill_msrp(row['orderable'])
         origin_audit={}
         if version:
-            bound=db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(basis['store']['id'],)).fetchone()
-            schema=cache_value(db,bound,'spec',version,row['product_type']) if bound else None
+            pt = row['product_type']
+            if pt not in schemas:
+                schemas[pt]=cache_value(db,bound,'spec',version,pt) if bound else None
+            schema=schemas[pt]
             if schema:
                 from .listing_skill_defaults import enforce_origin
                 enforce_origin(row,sections(schema,row['product_type']),origin_audit)
@@ -748,10 +765,14 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None):
     """Caller holds write lock. Explicit user rule also applies to existing drafts."""
     basis=unchanged_sources(db,doc)
     rows=json.loads(doc['rows_json'])
-    changes=normalize_titles(db,[r for r in rows if skus is None or r['platform_sku'] in skus],basis,latest_results(db,doc['batch_id']),doc['version'])
-    from .listing_variants import synchronize
+    from .listing_variants import context, plan
+    families = context(db,rows,basis,doc['version'])
+    schemas = families['schemas']
+    latest = latest_results(db,doc['batch_id'])
+    changes=normalize_titles(db,[r for r in rows if skus is None or r['platform_sku'] in skus],
+                             basis,latest,doc['version'],schemas=schemas,sources=families['sources'])
     before_groups=copy.deepcopy(rows)
-    variant_groups=synchronize(db,rows,basis,doc['version'],latest_results(db,doc['batch_id']),apply=True)
+    variant_groups=plan(rows,basis,latest=latest,apply=True,**families)
     if skus is not None:
         rows=[after if after['platform_sku'] in skus else before for before,after in zip(before_groups,rows)]
     group_changes=[dict(platform_sku=after['platform_sku'],before=before['visible'],after=after['visible'],
@@ -762,13 +783,15 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None):
     if clean_schema:
         from .listing_schema_cleanup import cleanup
         bound=db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(basis['store']['id'],)).fetchone()
-        latest=latest_results(db,doc['batch_id'])
         for row in rows:
             if skus is not None and row['platform_sku'] not in skus:
                 continue
             if latest.get(row['platform_sku'],{}).get('status','unsubmitted') not in EDITABLE:
                 continue
-            schema=cache_value(db,bound,'spec',doc['version'],row['product_type']) if bound else None
+            pt = row['product_type']
+            if pt not in schemas:
+                schemas[pt]=cache_value(db,bound,'spec',doc['version'],pt) if bound else None
+            schema=schemas[pt]
             if schema:
                 audit=cleanup(row,schema)
                 if audit:
@@ -786,10 +809,10 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None):
 # 写回结果时再检查草稿版本，防止校验结论落到后来编辑过的资料上。
 # 按请求版本校验文档，远端或图片检查结束后再次校验版本再保存。
 def validate_document(catalog, bid, revision, remote, bound, *, allow_generation=True, skus=None,
-                      take_over_waiting_repair=False, retry_unchanged=False):
+                      take_over_waiting_repair=False, retry_unchanged=False, progress=None):
     """Shared, read-only upstream validation with guarded persistence afterward."""
     with catalog.connect() as db:
-        write_lock(db);batch(db,bid);doc=document(db,bid);revision_check(doc,revision)
+        write_lock(db, batch_id=bid if allow_generation else None);batch(db,bid);doc=document(db,bid);revision_check(doc,revision)
         if skus is not None:
             available={r['platform_sku'] for r in json.loads(doc['rows_json'])}
             if not skus or len(set(skus))!=len(skus) or not set(skus)<=available:
@@ -805,10 +828,10 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
     from .listing_media_diagnostics import recheck_failed_images
     image_rechecks={**{sku:proof for sku,proof in json.loads(doc['validation_json']).get('image_rechecks',{}).items()
                       if skus is not None and sku not in skus},
-                    **({} if retry_unchanged else recheck_failed_images(catalog,doc,skus))}
+                    **({} if retry_unchanged else recheck_failed_images(catalog,doc,skus,progress=progress))}
     with catalog.connect() as db:
         report=check_rows(db,doc,remote,bound,skus=skus,image_rechecks=image_rechecks,
-                          retry_unchanged=retry_unchanged)
+                          retry_unchanged=retry_unchanged,progress=progress)
         if skus is not None:
             from .listing_prerequisites import validation_current
             from .listing_legacy_status import current_report_hints
@@ -826,7 +849,7 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
                 report['rows']={**hints,**report['rows']}
             report['checked_skus']=list(skus)
     with catalog.connect() as db:
-        write_lock(db);batch(db,bid);current=document(db,bid);revision_check(current,revision)
+        write_lock(db, batch_id=bid if allow_generation else None);batch(db,bid);current=document(db,bid);revision_check(current,revision)
         if not allow_generation and db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')",(bid,)).fetchone():
             raise HTTPException(409,'审核期间已开始生成资料，请生成完成后重新审核')
         unchanged_sources(db,current)

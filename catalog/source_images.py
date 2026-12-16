@@ -8,7 +8,6 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import HTTPException
 
-from .database import write_lock
 from .concurrency import BoundedExecutor, WorkQueueFull, setting
 from .listing_ai_client import ListingAIError
 from .object_storage import StorageError
@@ -98,11 +97,12 @@ def collect_images(catalog, lid, sku, urls, *, saved_gallery=None):
                    if digest not in evidence.get(hashlib.sha256(key.encode()).hexdigest(), set())]
         if missing:
             with catalog.connect() as db:
-                write_lock(db)
-                for key in missing:
-                    db.execute('INSERT INTO listing_image_evidence VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING',
-                               (lid, sku, hashlib.sha256(key.encode()).hexdigest(), digest,
-                                dimensions['width'], dimensions['height'], int(time.time())))
+                # Immutable evidence is idempotent under its composite primary key.
+                hashes = sorted({hashlib.sha256(key.encode()).hexdigest() for key in missing})
+                marks = ','.join('(?,?,?,?,?,?,?)' for _ in hashes)
+                params = [v for key in hashes for v in
+                          (lid, sku, key, digest, dimensions['width'], dimensions['height'], int(time.time()))]
+                db.execute(f'INSERT INTO listing_image_evidence VALUES {marks} ON CONFLICT DO NOTHING', params)
 
     def reuse(url):
         if url.startswith(PREFIX):

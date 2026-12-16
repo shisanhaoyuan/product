@@ -29,6 +29,8 @@ def initialize(db):
         actor_id INTEGER, data_json TEXT NOT NULL)''')
     db.execute('''CREATE INDEX IF NOT EXISTS source_capture_target
         ON source_captures(listing_id,variant_sku,asin,captured_at)''')
+    db.execute('''CREATE INDEX IF NOT EXISTS source_capture_latest_asin
+        ON source_captures(listing_id,asin,captured_at DESC,id DESC)''')
     db.execute('INSERT INTO migrations VALUES(8) ON CONFLICT DO NOTHING')
 
 

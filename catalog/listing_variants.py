@@ -42,8 +42,10 @@ def synchronize_types(rows, latest=None, history=None, preferred=None, product_t
     Explicit edits update the family; submitted siblings retain their type.
     """
     latest, history, preferred = latest or {}, history or {}, preferred or {}
-    for lid in {r['listing_id'] for r in rows}:
-        members = [r for r in rows if r['listing_id'] == lid]
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row['listing_id'], []).append(row)
+    for lid, members in grouped.items():
         locked = [r for r in members if latest.get(r['platform_sku'], {}).get('status', 'unsubmitted') not in EDITABLE]
         locked += [h['row'] for h in history.values() if h['row']['listing_id'] == lid and h['status'] not in EDITABLE]
         fixed = {r['product_type'] for r in locked if r['product_type']}
@@ -228,9 +230,10 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
     rows = copy.deepcopy(rows)
     from .listing_source_attributes import contents
     source_content = contents(basis, sources)
+    by_sku = {r['platform_sku']: r for r in rows}
     for item in basis['items']:
         for variant in item['variants']:
-            row = next((r for r in rows if r['platform_sku'] == variant['platform_sku']), None)
+            row = by_sku.get(variant['platform_sku'])
             if not row or 'color' in (row.get('variant_values') or {}):
                 continue
             saved = row['visible'].get('color')
@@ -245,9 +248,12 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             synchronize_tax_codes(rows, latest, schemas, previous)
         fill_shared_attributes(rows, basis, schemas, latest, source_content, history)
     groups = []
+    families = {}
+    for row in rows:
+        families.setdefault(row['listing_id'], []).append(row)
     for item in basis['items']:
         lid = item['listing_id']
-        current = [r for r in rows if r['listing_id'] == lid]
+        current = families.get(lid, [])
         if not current:
             continue
         old = {sku: h for sku, h in history.items() if h['row']['listing_id'] == lid}
@@ -467,19 +473,27 @@ def context(db, rows, basis, version):
     bound = db.execute('SELECT * FROM walmart_accounts WHERE store_id=?', (basis['store']['id'],)).fetchone()
     schemas = {pt: cache_value(db, bound, 'spec', version, pt) if bound else None
                for pt in {r['product_type'] for r in rows}}
-    sources, history = {}, {}
-    for item in basis['items']:
-        lid = item['listing_id']
-        source = db.execute('SELECT data_json FROM current_listings WHERE id=?', (lid,)).fetchone()
-        sources[lid] = json.loads(source[0]) if source else {}
-        records = db.execute('''SELECT a.rows_json,a.results_json FROM walmart_listing_attempts a
-            JOIN prelisting_items p ON p.batch_id=a.batch_id
-            WHERE a.store_id=? AND a.partner_id=? AND p.listing_id=? ORDER BY a.created_at,a.id''',
-            (basis['store']['id'], bound['partner_id'] if bound else '', lid))
+    ids = list(dict.fromkeys(item['listing_id'] for item in basis['items']))
+    sources, history = {lid:{} for lid in ids}, {}
+    for start in range(0,len(ids),400):
+        chunk = ids[start:start+400]
+        marks = ','.join('?' for _ in chunk)
+        sources.update((r[0],json.loads(r[1])) for r in db.execute(
+            f'SELECT id,data_json FROM current_listings WHERE id IN ({marks})', chunk))
+        # Fetch each feed once, even when many requested families shared that feed.
+        members = {}
+        for item in db.execute(f'SELECT batch_id,listing_id FROM prelisting_items WHERE listing_id IN ({marks})',chunk):
+            members.setdefault(item['batch_id'],set()).add(item['listing_id'])
+        if not members:
+            continue
+        records = db.execute(f"""SELECT a.batch_id,a.rows_json,a.results_json FROM walmart_listing_attempts a
+            WHERE a.store_id=? AND a.partner_id=? AND EXISTS (
+                SELECT 1 FROM prelisting_items p WHERE p.batch_id=a.batch_id AND p.listing_id IN ({marks}))
+            ORDER BY a.created_at,a.id""", (basis['store']['id'],bound['partner_id'] if bound else '',*chunk))
         for record in records:
             results = json.loads(record['results_json'])
             for row in json.loads(record['rows_json']):
-                if row['listing_id'] == lid:
+                if row['listing_id'] in members.get(record['batch_id'], ()):
                     result = normalize_saved_result(results.get(row['platform_sku'], {}))
                     history[row['platform_sku']] = dict(row=row, status=result.get('status', 'unknown'))
     if bound:

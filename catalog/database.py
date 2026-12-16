@@ -3,16 +3,27 @@
 SQL dialect differences belong in repository queries/schema, not in a SQL rewriter.
 SQLite remains available for offline access to historical files and migrations.
 """
+import logging
 import re
 import sqlite3
+import sys
+import time
 
 import psycopg
+
+logger = logging.getLogger(__name__)
+SLOW_LOCK_SECONDS = 2
 
 INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg.IntegrityError)
 
 
 class DatabaseBusy(RuntimeError):
     """A bounded database wait elapsed; never expose a DSN or SQL parameters."""
+
+    def __init__(self, message='数据库当前繁忙', *, reason='unknown', sqlstate=None):
+        super().__init__(message)
+        self.reason = reason
+        self.sqlstate = sqlstate
 
 
 class Row(dict):
@@ -45,6 +56,14 @@ class PostgresConnection:
 
     def __init__(self, connection):
         self.raw = connection
+        self.catalog_lock = None
+
+    def log_lock_duration(self):
+        if self.catalog_lock:
+            acquired, caller, pid, scope = self.catalog_lock
+            elapsed = time.monotonic() - acquired
+            if elapsed >= SLOW_LOCK_SECONDS:
+                logger.warning('Catalog lock held: pid=%s caller=%s scope=%s seconds=%.2f', pid, caller, scope, elapsed)
 
     def execute(self, query, params=()):
         return self.raw.execute(bound_sql(query), tuple(params))
@@ -59,14 +78,41 @@ def is_postgres(db):
     return getattr(db, 'dialect', '') == 'postgresql'
 
 
-def write_lock(db, scope='catalog'):
+def write_lock(db, scope='catalog', *, batch_id=None):
     """Serialize related decisions across workers, without blocking readers.
 
 Catalog writes share a lock so batch confirmation sees consistent edits, seller
-decisions and store status. Authentication has an independent lock.
+decisions and store status. A batch-only writer takes the catalog lock shared
+first, then its own exclusive lock. Never upgrade it to a global write lock.
+Authentication has an independent lock.
 """
+    if batch_id is not None and (scope != 'catalog' or not batch_id):
+        raise ValueError('Invalid batch lock scope')
     if is_postgres(db):
-        db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', ('jiwu:' + scope,))
+        started = time.monotonic()
+        acquired = False
+        try:
+            if batch_id is None:
+                db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', ('jiwu:' + scope,))
+            else:
+                db.execute('SELECT pg_advisory_xact_lock_shared(hashtextextended(?,0))', ('jiwu:catalog',))
+                db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', ('jiwu:listing-batch:' + batch_id,))
+            acquired = True
+        finally:
+            # Only log code locations and backend IDs, never SQL, parameters or credentials.
+            if scope == 'catalog' and isinstance(db, PostgresConnection) and db.catalog_lock is None:
+                now = time.monotonic()
+                caller = sys._getframe(1)
+                while caller.f_back and caller.f_code.co_name in ('generation_connection', '__enter__'):
+                    caller = caller.f_back
+                name = f"{caller.f_globals.get('__name__')}.{caller.f_code.co_qualname}:{caller.f_lineno}"
+                pid = getattr(getattr(db.raw, 'info', None), 'backend_pid', None)
+                kind = 'batch' if batch_id is not None else 'catalog'
+                if not acquired or now - started >= SLOW_LOCK_SECONDS:
+                    logger.warning('Catalog lock wait: pid=%s caller=%s scope=%s seconds=%.2f acquired=%s',
+                                   pid, name, kind, now - started, acquired)
+                if acquired:
+                    db.catalog_lock = now, name, pid, kind
     else:
         db.execute('BEGIN IMMEDIATE')
 

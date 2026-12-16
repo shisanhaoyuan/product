@@ -80,9 +80,12 @@ def test_database_diagnostics_distinguish_waits_without_logging_driver_details(k
     catalog = Catalog.__new__(Catalog)
     catalog.postgres = True
     catalog.pool = lambda: SimpleNamespace(connection=connection)
-    with pytest.raises(DatabaseBusy):
+    with pytest.raises(DatabaseBusy) as caught:
         with catalog.connect():
             pytest.fail('must not enter a failed connection')
+    assert caught.value.reason == reason
+    if kind == 'lock':
+        assert caught.value.sqlstate == '55P03'
     assert f'reason={reason}' in caplog.text
     assert 'private-dsn-and-sql' not in caplog.text
 
@@ -109,6 +112,36 @@ def test_generation_retries_pool_admission_without_repeating_transaction():
         with generation_connection(SimpleNamespace(connect=connect), signal):
             raise DatabaseBusy()
     assert len(attempts) == 4
+
+
+def test_initial_lock_timeout_rolls_back_before_retry_and_does_not_replay_work(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from catalog import listing_generation_jobs as jobs
+    from catalog.database import DatabaseBusy
+    events = []
+
+    @contextmanager
+    def connect():
+        events.append('open')
+        try:
+            yield object()
+        except DatabaseBusy:
+            events.append('rollback')
+            raise
+
+    def lock(db):
+        if events.count('open') == 1:
+            raise DatabaseBusy(reason='lock_timeout', sqlstate='55P03')
+
+    monkeypatch.setattr(jobs.random, 'uniform', lambda lo, hi: 0.15)
+    monkeypatch.setattr(jobs, 'write_lock', lock)
+    signal = SimpleNamespace(wait=lambda delay: events.append(delay))
+    with pytest.raises(DatabaseBusy):
+        with jobs.generation_connection(SimpleNamespace(connect=connect), signal, locked=True):
+            events.append('actual write')
+            raise DatabaseBusy()
+    assert events == ['open', 'rollback', 0.35, 'open', 'actual write', 'rollback']
 
 
 def test_database_admission_wait_is_cancellable():
@@ -162,3 +195,35 @@ def test_progress_writes_do_not_lock_catalog_or_reload_source_payloads(publishin
     # Actual draft writes continue to perform identity/source protection.
     assert any(any('UPDATE walmart_listing_documents SET revision=' in q for q in queries)
                and any('current_listings' in q for q in queries) for queries in transactions)
+
+
+def test_backfill_preserves_attempt_codes_when_draft_changes(tmp_path):
+    from catalog.db import Catalog
+    from catalog.listing_identifier_usage import initialize
+    from catalog.database import is_postgres
+    catalog = Catalog(tmp_path/'old-db')
+    code = '012345678905'
+    saved = json.dumps([dict(identification=dict(mode='identifier',value=code), note=chr(0))]*2)
+    with catalog.connect() as db:
+        # Simulate pre-migration history, including duplicate and escaped null data.
+        for kind,table in [('draft','walmart_listing_documents'),('attempt','walmart_listing_attempts')]:
+            if is_postgres(db):
+                db.execute(f'DROP TRIGGER sync_{kind}_codes ON {table}')
+            else:
+                for suffix in ('ins','upd','del'):
+                    db.execute(f'DROP TRIGGER sync_{kind}_codes_{suffix}')
+        db.execute('DELETE FROM migrations WHERE version=29')
+        db.execute('DROP TABLE listing_identifier_usage')
+        store = db.execute('SELECT id FROM listing_stores LIMIT 1').fetchone()[0]
+        db.execute("INSERT INTO prelisting_batches VALUES('batch','key','','draft','','',NULL,'{}','{}')")
+        db.execute("INSERT INTO walmart_listing_documents VALUES('batch',1,'',?,'{}','{}','')",(saved,))
+        db.execute("""INSERT INTO walmart_listing_attempts VALUES
+                   ('attempt','batch',?,'partner',1,1,'request','','failed','','{}',?,'{}','','','')""",(store,saved))
+        initialize(db)
+        initialize(db)
+        assert db.execute('SELECT count(1) FROM listing_identifier_usage').fetchone()[0] == 2
+        db.execute("UPDATE walmart_listing_documents SET rows_json='[]' WHERE batch_id='batch'")
+        remaining = db.execute('SELECT kind,code_key FROM listing_identifier_usage').fetchall()
+        assert [(r[0],r[1]) for r in remaining] == [('attempt',code.zfill(14))]
+        db.execute("DELETE FROM walmart_listing_attempts WHERE id='attempt'")
+        assert not db.execute('SELECT 1 FROM listing_identifier_usage').fetchone()
