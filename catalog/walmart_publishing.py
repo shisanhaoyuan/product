@@ -978,8 +978,10 @@ def publishing_routes(catalog):
                     raise HTTPException(409,'正在处理、结果未知或已成功的商品不能修改；请先查询处理结果')
                 if any(k in r['orderable'] for k in ('sku','productIdentifiers','inventory','SkuUpdate','ProductIdUpdate')) or any(k in r['extra'] for k in ('Visible','Orderable')):
                     raise HTTPException(422,'店铺 SKU 和商品编码只能通过专用字段设置')
-            rule_changes=normalize_titles(db,rows,json.loads(doc['basis_json']),latest,data.version)
-            from .listing_variants import synchronize, synchronize_types, context
+            basis=json.loads(doc['basis_json'])
+            rule_changes=normalize_titles(db,rows,basis,latest,data.version)
+            from .listing_variants import plan, synchronize_types, context
+            group_context=context(db,rows,basis,data.version)
             preferred={}
             for r in rows:
                 if r['product_type']!=old_map[r['platform_sku']]['product_type']:
@@ -988,10 +990,10 @@ def publishing_routes(catalog):
                         raise HTTPException(422,'同一商品的子变体只能选择一个沃尔玛商品类型')
                     preferred[lid]=r['product_type']
             try:
-                synchronize_types(rows,latest,context(db,rows,json.loads(doc['basis_json']),data.version)['history'],preferred)
+                synchronize_types(rows,latest,group_context['history'],preferred)
             except ValueError as exc:
                 raise HTTPException(422,str(exc)) from None
-            variant_groups=synchronize(db,rows,json.loads(doc['basis_json']),data.version,latest,apply=True)
+            variant_groups=plan(rows,basis,latest=latest,apply=True,previous=old_map,**group_context)
             if data.version!=doc['version'] and latest:
                 raise HTTPException(409,'已有提交记录的批次不能切换规格版本，请保留原版本')
             raw=encoded(rows)

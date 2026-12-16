@@ -33,7 +33,7 @@ import { pendingFilledReview, shouldPrepareOnEntry } from '../utils/listingPrepa
 import { filterProductTypes } from '../utils/productTypes';
 import { completeGroupCandidates, toggleVariantSelection, reviewVariantValue, reviewedVariantAttributes } from '../utils/listingVariants';
 import { collectMissingPrices, preferLocalSourceBrowser } from '../utils/sourceCollection';
-import { applyListingDefaults, setFamilyProductType } from '../utils/listingDefaults';
+import { applyListingDefaults, setFamilyProductType, setFamilyTaxCode } from '../utils/listingDefaults';
 import { listingIssuePath } from '../utils/reviewIssues';
 import ListingSchemaField from './ListingSchemaField.vue';
 import ListingVariantGroup from './ListingVariantGroup.vue';
@@ -1058,6 +1058,11 @@ function fieldIssues(key: string, section = 'Visible') {
 /** 将单字段修改写入草稿并触发后续保存或校验反馈。 */
 function update(section: 'visible' | 'orderable', key: string, value: unknown) {
   if (!current.value) return;
+  if (section === 'orderable' && key === 'productTaxCode' && doc.value?.marketplace === 'CA') {
+    if (value === undefined || typeof value === 'number')
+      setFamilyTaxCode(doc.value, current.value.platform_sku, value);
+    return;
+  }
   if (section === 'visible' && key !== 'color' && variantGroup.value && (reviewedVariantAttributes.includes(key) || variantGroup.value.axes.includes(key) || (current.value.visible.variantAttributeNames as string[] || []).includes(key))) {
     setVariantValue(current.value.platform_sku,key,value);
     return;

@@ -3,7 +3,8 @@ import json
 
 import pytest
 
-from catalog.canada_tax_codes import library, search, fill_tax_code, errors, unavailable
+from catalog.canada_tax_codes import (library, search, fill_tax_code, errors, unavailable,
+                                      synchronize_tax_codes, FamilyTaxCodes)
 from catalog.listing_ai_client import ListingAIError
 from catalog.listing_generation import fill_row, source_facts
 from catalog.walmart_canada import official_bundle
@@ -33,6 +34,115 @@ def ca_row():
     row = listing()
     row['product_type'] = 'Furniture'
     return row
+
+
+@pytest.fixture
+def ca_family(ca_publishing):
+    from test_amazon_import import import_market, A, B
+    from test_prelisting import create, inputs
+    c, catalog, _, _, _ = ca_publishing
+    import_market(c, 'CA', '57.99', [A, B])
+    batch, _ = create(c, inputs(c, filters={'source': 'Amazon_CA'}))
+    base = f"/api/prelisting/batches/{batch['id']}/walmart"
+    doc = c.post(base + '/prepare').json()
+    assert len(doc['rows']) == 2
+    return c, catalog, batch['id'], base, doc
+
+
+def test_manual_change_on_either_child_persists_for_family(ca_family):
+    c, _, _, base, doc = ca_family
+    for row in doc['rows']:
+        row['product_type'] = 'Furniture'
+    for index, code in [(0, 2040175), (1, 2038710), (0, None)]:
+        orderable = doc['rows'][index]['orderable']
+        if code:
+            orderable['productTaxCode'] = code
+        else:
+            orderable.pop('productTaxCode')
+        result = c.patch(base, json={k: doc[k] for k in ('revision', 'version', 'rows')})
+        assert result.status_code == 200, result.text
+        doc = c.get(base).json()
+        assert [r['orderable'].get('productTaxCode') for r in doc['rows']] == [code, code]
+
+
+def test_reused_legacy_template_shares_code_before_generation(ca_family):
+    from test_prelisting import create, inputs
+    c, catalog, bid, base, doc = ca_family
+    for row in doc['rows']:
+        row['product_type'] = 'Furniture'
+    doc['rows'][1]['orderable']['productTaxCode'] = 2040175
+    with catalog.connect() as db:
+        db.execute('UPDATE walmart_listing_documents SET rows_json=? WHERE batch_id=?',
+                   (json.dumps(doc['rows']), bid))
+    lid = doc['rows'][0]['listing_id']
+    clone, _ = create(c, inputs(c, filters={'source': 'Amazon_CA'}, brand='AnotherBrand',
+                                template_batches={lid: bid}))
+    saved = c.get(f"/api/prelisting/batches/{clone['id']}/walmart").json()
+    assert [r['orderable'].get('productTaxCode') for r in saved['rows']] == [2040175, 2040175]
+    assert 'productTaxCode' not in c.get(base).json()['rows'][0]['orderable']
+
+
+def test_family_sync_preserves_locked_invalid_and_unrelated_rows():
+    rows = [dict(ca_row(), platform_sku=str(i)) for i in range(6)]
+    rows[0]['orderable']['productTaxCode'] = 2040175
+    rows[1]['orderable']['productTaxCode'] = 2038710
+    rows[2]['orderable']['productTaxCode'] = 9999999
+    rows[3]['listing_id'] = 'another'
+    latest = {'1': {'status': 'published'}, '4': {'status': 'processing'}, '5': {'status': 'failed'}}
+    synchronize_tax_codes(rows, latest, official_bundle()['specs'])
+    assert [r['orderable'].get('productTaxCode') for r in rows] == [
+        2040175, 2038710, 9999999, None, None, 2040175]
+
+
+def test_family_tax_reuses_saved_codes_and_does_not_cache_failure():
+    schema = official_bundle()['specs']['Furniture']
+    rows = [dict(ca_row(), platform_sku=str(i), source_sku=str(i)) for i in range(3)]
+    rows[2]['listing_id'] = 'another'
+    rows[2]['orderable']['productTaxCode'] = 2038710
+    shared = FamilyTaxCodes(rows)
+    ai = TaxAI()
+    assert shared.fill(rows[0], schema, {}, ai, {})  # No usable evidence on the first child.
+    assert not shared.fill(rows[1], schema, {'content.copy': {'title': 'Wood chair'}}, ai, {})
+    ai.calls.clear()
+    assert not shared.fill(rows[0], schema, {}, ai, {})
+    assert rows[0]['orderable']['productTaxCode'] == 2040175
+    resumed = FamilyTaxCodes(rows)
+    child = dict(ca_row(), listing_id='another', platform_sku='new')
+    assert not resumed.fill(child, schema, {}, ai, {})
+    assert child['orderable']['productTaxCode'] == 2038710
+    assert not ai.calls
+
+
+@pytest.mark.parametrize('fail_second', [False, True])
+def test_generation_classifies_once_and_persists_to_all_children(ca_family, monkeypatch, fail_second):
+    from catalog.listing_generation_jobs import start_job, run_job
+    from catalog.walmart_publishing import document
+    from test_images import picture
+    c, catalog, bid, base, doc = ca_family
+
+    def collected(catalog, job, report, progress, checked):
+        with catalog.connect() as db:
+            return document(db, job['batch_id'])
+
+    def facts(catalog, source, item, variant, ai):
+        if fail_second and variant['platform_sku'] == doc['rows'][1]['platform_sku']:
+            raise ListingAIError('模拟子体采集失败')
+        return source_facts(source, item, variant), {'state': 'complete'}
+
+    monkeypatch.setattr('catalog.listing_preparation_source.collect_before_generation', collected)
+    monkeypatch.setattr('catalog.listing_generation_jobs.choose_type',
+                        lambda *args: ('Furniture', dict(kind='ai_source', refs=['category'], reason='家具')))
+    monkeypatch.setattr('catalog.listing_generation_jobs.supplement_facts', facts)
+    monkeypatch.setattr('catalog.listing_vision.fetch_image', lambda url: picture())
+    monkeypatch.setenv('CATALOG_PUBLIC_ORIGIN', 'https://catalog.example.test')
+    ai = TaxAI()
+    publisher = c.app.state.walmart_publisher
+    job = start_job(catalog, publisher, bid, ai=ai, schedule=False, source_mode='server')
+    run_job(catalog, publisher, job['id'], ai)
+    final = c.get(base + '/generation').json()['job']
+    assert final['state'] == 'complete', final
+    assert [p for p, _ in ai.calls if p.startswith('canada_tax')] == ['canada_tax_group', 'canada_tax_code']
+    assert [r['orderable'].get('productTaxCode') for r in c.get(base).json()['rows']] == [2040175, 2040175]
 
 
 def test_imported_codes_complete_and_traceable():

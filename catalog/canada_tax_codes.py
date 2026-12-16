@@ -1,8 +1,10 @@
-"""Canada GS codes from the user's May 2026 matrix, with bounded SKU classification."""
+"""Canadian GS codes: classify one SKU and share its code within the source product."""
 import gzip
 import hashlib
 import json
 import re
+import threading
+from collections import defaultdict
 from functools import lru_cache
 from importlib.resources import files
 
@@ -41,6 +43,97 @@ def unavailable(entry):
                           r'\breserved for (?!Canada\b)', text, re.I))
 
 
+def valid_code(row):
+    code = code_number(row['orderable'].get(FIELD))
+    if code is not None:
+        entry = library()['entries'].get(code)
+        if entry and not unavailable(entry):
+            return code
+    return None
+
+
+def tax_shape(schema, product_type):
+    if not schema or '_ca' not in schema:
+        return None
+    from .walmart_listing_schema import sections
+    return sections(schema, product_type)['orderable'].get('properties', {}).get(FIELD)
+
+
+def synchronize_tax_codes(rows, latest, schemas, previous=None):
+    """Apply a single manual edit first; otherwise prefer the primary variant, then draft order."""
+    from .listing_variants import EDITABLE
+    from .walmart_listing_schema import precise_validator
+    families = defaultdict(list)
+    for row in rows:
+        if latest.get(row['platform_sku'], {}).get('status', 'unsubmitted') in EDITABLE:
+            families[row['listing_id']].append(row)
+    for members in families.values():
+        if len(members) < 2:
+            continue
+        pt = members[0]['product_type']
+        shape = tax_shape(schemas.get(pt), pt)
+        if not shape:
+            continue
+        first = members[0]['orderable'].get(FIELD)
+        if previous is None and all(r['orderable'].get(FIELD) == first for r in members):
+            continue
+        validator = precise_validator(shape)
+        choices = []
+        targets = []
+        for row in members:
+            sku = row['platform_sku']
+            value = row['orderable'].get(FIELD)
+            changed = previous is not None and previous[sku]['orderable'].get(FIELD) != value
+            code = valid_code(row)
+            if value not in (None, '') and (code is None or not validator.is_valid(code)):
+                continue  # Keep invalid manual input visible for correction; never distribute it.
+            targets.append(row)
+            if changed or code is not None:
+                primary = row['visible'].get('isPrimaryVariant') == 'Yes'
+                choices.append(((changed, code is not None, primary), code))
+        if not choices:
+            continue
+        # A deliberate clear beats an unchanged sibling. Stable ties retain draft order.
+        _, chosen = max(choices, key=lambda entry: entry[0])
+        for row in targets:
+            if chosen is None:
+                row['orderable'].pop(FIELD, None)
+            else:
+                row['orderable'][FIELD] = chosen
+
+
+class FamilyTaxCodes:
+    """Job-local, independent of the database lock. Only a successful match is cached."""
+
+    def __init__(self, rows):
+        self.locks = {r['listing_id']: threading.Lock() for r in rows}
+        self.codes = {}
+        for row in rows:
+            code = valid_code(row)
+            if code is not None:
+                self.codes.setdefault(row['listing_id'], code)
+
+    def fill(self, row, schema, facts, ai, provenance):
+        from .walmart_listing_schema import precise_validator
+        shape = tax_shape(schema, row['product_type'])
+        if not shape:
+            return []
+        if row['orderable'].get(FIELD) not in (None, ''):
+            return errors(row, schema)
+        lid = row['listing_id']
+        with self.locks[lid]:
+            code = self.codes.get(lid)
+            if code is not None and precise_validator(shape).is_valid(code):
+                row['orderable'][FIELD] = code
+                provenance['orderable.' + FIELD] = dict(kind='family', value=code, refs=[],
+                    reason='沿用同一主商品已匹配的加拿大商品税码')
+                return []
+            issues = fill_tax_code(row, schema, facts, ai, provenance)
+            if not issues and FIELD in row['orderable']:
+                self.codes[lid] = row['orderable'][FIELD]
+            return issues
+
+
 def group_hints(candidates, paths, facts):
     """Expose specific descriptions hidden behind broad groups such as Misc Retail."""
     title = (facts.get('content.copy') or {}).get('title', '')
@@ -70,10 +163,7 @@ def search(query='', offset=0, limit=50, code=None):
 
 
 def errors(row, schema):
-    if '_ca' not in schema:
-        return []
-    from .walmart_listing_schema import sections
-    if FIELD not in sections(schema, row['product_type'])['orderable'].get('properties', {}):
+    if not tax_shape(schema, row['product_type']):
         return []
     value = row['orderable'].get(FIELD)
     if value in (None, ''):
@@ -88,9 +178,9 @@ def fill_tax_code(row, schema, facts, ai, provenance):
     """Only fill empty CA fields. Existing/manual values are validated, never replaced."""
     if '_ca' not in schema:
         return []
-    from .walmart_listing_schema import sections, precise_validator
+    from .walmart_listing_schema import precise_validator
     from .listing_generation import empty, fact_reference_exists, mapped_value
-    shape = sections(schema, row['product_type'])['orderable'].get('properties', {}).get(FIELD)
+    shape = tax_shape(schema, row['product_type'])
     if not shape:
         return []
     path = 'orderable.' + FIELD

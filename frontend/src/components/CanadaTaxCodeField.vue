@@ -87,7 +87,7 @@ onBeforeUnmount(() => {
       ><span><i v-if="required" class="listing-required">*</i>商品税码</span
       ><small>Product Tax Code · 加拿大</small></label
     >
-    <p class="muted">生成时按当前商品资料从税码表中自动匹配，也可搜索编码或英文说明后更改。</p>
+    <p class="muted">同一主商品共用税码。选择或清空后，会同步到本批次中所有可编辑的子变体。</p>
     <div
       v-if="modelValue !== undefined && modelValue !== null && modelValue !== ''"
       class="tax-selected"

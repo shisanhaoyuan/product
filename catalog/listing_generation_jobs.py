@@ -483,6 +483,9 @@ def run_job(catalog, publisher, jid, ai):
             types=cache_value(db,bound,'taxonomy',age=3600);nodes=cache_value(db,bound,'nodes',age=3600)
             from .listing_variants import context
             family_history=context(db,rows,basis,stored['version'])['history']
+            ca_bundle = bound.get('_ca_bundle')
+            if ca_bundle:
+                from .canada_tax_codes import FamilyTaxCodes, synchronize_tax_codes
 
         progress_saved_at = 0.0
         progress_message = ''
@@ -545,7 +548,8 @@ def run_job(catalog, publisher, jid, ai):
                         raise ListingAIError('生成结果改变价格或库存，已停止保存')
                 with generation_connection(catalog, stopped) as db:
                     write_lock(db);stored,_=guarded_context(db,job)
-                    if latest_results(db,job['batch_id']).get(sku,{}).get('status','unsubmitted') not in EDITABLE:
+                    latest=latest_results(db,job['batch_id'])
+                    if latest.get(sku,{}).get('status','unsubmitted') not in EDITABLE:
                         raise ListingAIError('商品已开始提交，停止写入生成资料')
                     title_changes=normalize_titles(db,[updated],basis,{},stored['version'])
                     if title_changes:
@@ -561,8 +565,12 @@ def run_job(catalog, publisher, jid, ai):
                         if value['platform_sku']==sku:
                             live_rows[n]=updated
                     from .listing_variants import synchronize_types
-                    synchronize_types(live_rows,latest_results(db,job['batch_id']),family_history,
+                    synchronize_types(live_rows,latest,family_history,
                         {updated['listing_id']:updated['product_type']} if updated['product_type'] else None)
+                    if ca_bundle:
+                        # Merge against the latest draft even if a slower sibling failed before filling.
+                        siblings = [r for r in live_rows if r['listing_id'] == updated['listing_id']]
+                        synchronize_tax_codes(siblings, latest, ca_bundle['specs'])
                     # Persist the chosen type for every sibling immediately, including
                     # children whose own attribute generation has not run or failed.
                     if live_rows!=json.loads(stored['rows_json']):
@@ -579,6 +587,7 @@ def run_job(catalog, publisher, jid, ai):
         from .listing_preparation_source import collect_before_generation
         stored=collect_before_generation(catalog,job,report,progress,checked_context)
         basis=json.loads(stored['basis_json']);rows=json.loads(stored['rows_json'])
+        family_tax = FamilyTaxCodes(rows) if ca_bundle else None
         with generation_connection(catalog, stopped) as db:
             checked_context(db,job)
             sources={i['listing_id']:json.loads(db.execute('SELECT data_json FROM current_listings WHERE id=?',
@@ -754,7 +763,7 @@ def run_job(catalog, publisher, jid, ai):
                                 updated['visible'][key] = value
                                 provenance['visible.' + key] = dict(kind='source', value=value, refs=['content.attributes'],
                                                                     reason='按本轮同 ASIN 商品页更新变体属性')
-                    updated,issues=fill_row(updated,schema,facts,ai,provenance)
+                    updated,issues=fill_row(updated,schema,facts,ai,provenance,family_tax=family_tax)
                 except (ListingAIError,ValueError) as exc:
                     if not facts:
                         blockers.append(dict(path='',message='同 SKU 来源无法核实，请处理来源后重新生成',source_digest=item['source_digest']))

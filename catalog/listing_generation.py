@@ -524,7 +524,7 @@ def synchronize_shipping_weight(row, spec, provenance):
 
 # 除字段值外还维护其来源，后续修复可以据此判断哪些字段允许调整。
 # 逐轮填充当前 SKU 的规格字段，记录采用的来源、估算及遗留问题。
-def fill_row(row, schema, facts, ai, provenance):
+def fill_row(row, schema, facts, ai, provenance, *, family_tax=None):
     reviewed_original = copy.deepcopy(row)
     row = copy.deepcopy(row)
     if (isinstance(row['visible'].get('color'), str) and '**' in row['visible']['color']
@@ -575,7 +575,8 @@ def fill_row(row, schema, facts, ai, provenance):
     prepare_copy(row,facts,provenance)
     problems = enforce_origin(row,spec,provenance)
     from .canada_tax_codes import fill_tax_code
-    problems.extend(fill_tax_code(row, schema, facts, ai, provenance))
+    tax_filler = family_tax.fill if family_tax else fill_tax_code
+    problems.extend(tax_filler(row, schema, facts, ai, provenance))
     from .listing_part_number import part_number_field, fill_part_number
     for section in ('visible', 'orderable'):
         for key, shape in spec[section].get('properties', {}).items():

@@ -75,16 +75,19 @@ export function matchProductType(
   return inferred.length === 1 ? inferred[0]!.name : '';
 }
 
+function canEdit(doc: ListingDocument, sku: string) {
+  return ['unsubmitted', 'failed', 'rejected', 'unpublished'].includes(
+    doc.results[sku]?.status || 'unsubmitted',
+  );
+}
+
 export function applyListingDefaults(
   doc: ListingDocument,
   types: ProductType[],
   nodes: ShipNode[],
 ): boolean {
   let changed = false;
-  const editable = (row: ListingDocument['rows'][number]) =>
-    ['unsubmitted', 'failed', 'rejected', 'unpublished'].includes(
-      doc.results[row.platform_sku]?.status || 'unsubmitted',
-    );
+  const editable = (row: ListingDocument['rows'][number]) => canEdit(doc, row.platform_sku);
   for (const lid of new Set(doc.rows.map((row) => row.listing_id))) {
     const family = doc.rows.filter((row) => row.listing_id === lid);
     const fixed = new Set(
@@ -158,12 +161,19 @@ export function setFamilyProductType(doc: ListingDocument, sku: string, type: st
   const current = doc.rows.find((row) => row.platform_sku === sku);
   if (!current) return;
   const family = doc.rows.filter((row) => row.listing_id === current.listing_id);
-  const editable = (row: typeof current) =>
-    ['unsubmitted', 'failed', 'rejected', 'unpublished'].includes(
-      doc.results[row.platform_sku]?.status || 'unsubmitted',
-    );
+  const editable = (row: typeof current) => canEdit(doc, row.platform_sku);
   if (!editable(current)) throw new Error('当前商品已提交，不能修改类目');
   if (family.some((row) => !editable(row) && row.product_type !== type))
     throw new Error('同组已有提交商品，类目必须沿用已提交的商品类型');
   for (const row of family) if (editable(row)) row.product_type = type;
+}
+
+export function setFamilyTaxCode(doc: ListingDocument, sku: string, code: number | undefined) {
+  const current = doc.rows.find((row) => row.platform_sku === sku);
+  if (doc.marketplace !== 'CA' || !current || !canEdit(doc, sku)) return;
+  for (const row of doc.rows) {
+    if (row.listing_id !== current.listing_id || !canEdit(doc, row.platform_sku)) continue;
+    if (code === undefined) delete row.orderable.productTaxCode;
+    else row.orderable.productTaxCode = code;
+  }
 }

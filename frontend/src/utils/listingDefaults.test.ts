@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ListingDocument, ProductType } from '../api/publishing';
-import { applyListingDefaults, matchProductType, setFamilyProductType } from './listingDefaults';
+import { applyListingDefaults, matchProductType, setFamilyProductType, setFamilyTaxCode } from './listingDefaults';
 
 const types: ProductType[] = ['Chairs', 'Desks'].map((name) => ({
   name,
@@ -33,6 +33,24 @@ function document(): ListingDocument {
 }
 
 describe('listing metadata defaults', () => {
+  it('sets and clears Canadian tax codes only for editable siblings, even without variant axes', () => {
+    const doc = document();
+    doc.marketplace = 'CA';
+    for (const sku of ['child', 'locked']) {
+      doc.rows.push({ ...structuredClone(doc.rows[0]!), platform_sku: sku });
+    }
+    doc.results.child = { status: 'failed', message: '', errors: [] };
+    doc.results.locked = { status: 'processing', message: '', errors: [] };
+    doc.rows[3]!.orderable.productTaxCode = 2038710;
+    const codes = () => doc.rows.map((row) => row.orderable.productTaxCode);
+    setFamilyTaxCode(doc, 'child', 2040175);
+    expect(codes()).toEqual([2040175, undefined, 2040175, 2038710]);
+    setFamilyTaxCode(doc, 'a', undefined);
+    expect(codes()).toEqual([undefined, undefined, undefined, 2038710]);
+    doc.marketplace = 'US';
+    setFamilyTaxCode(doc, 'child', 2040175);
+    expect(codes()).toEqual([undefined, undefined, undefined, 2038710]);
+  });
   it('repairs six legacy siblings with multiple saved types and blank categories', () => {
     const doc = document();
     doc.rows = ['', 'Chairs', 'Desks', '', 'Chairs', ''].map((type, n) => ({

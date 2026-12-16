@@ -216,7 +216,8 @@ def fill_shared_attributes(rows, basis, schemas, latest, content=None, history=N
                 row['visible'][key] = copy.deepcopy(value)
 
 
-def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, product_types=None, apply=False):
+def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, product_types=None, apply=False,
+         previous=None):
     """Pure planner. Apply only to editable rows; validate locked/history members too.
 
     History is latest attempted row per store SKU, scoped to these source parents.
@@ -239,6 +240,9 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                     row['visible']['color'] = own_color
     if apply:
         synchronize_types(rows, latest, history, product_types=product_types)
+        if basis['store'].get('marketplace') == 'CA':
+            from .canada_tax_codes import synchronize_tax_codes
+            synchronize_tax_codes(rows, latest, schemas, previous)
         fill_shared_attributes(rows, basis, schemas, latest, source_content, history)
     groups = []
     for item in basis['items']:

@@ -176,6 +176,11 @@ def create_document(catalog, db, bid, data, actor_id):
             copies.append(dict(source_batch_id=info['batch_id'],source_revision=info['revision'],
                 listing_id=row['listing_id'],source_sku=row['source_sku'],platform_sku=row['platform_sku']))
     from .walmart_listing_schema import DEFAULT_VERSION
+    if basis['store'].get('marketplace') == 'CA' and bound:
+        from .canada_tax_codes import synchronize_tax_codes
+        from .walmart_publishing import cache_value
+        specs = (cache_value(db, bound, 'ca_bundle') or {}).get('specs', {})
+        synchronize_tax_codes(rows, {}, specs)
     at=datetime.now(timezone.utc).isoformat()
     db.execute('INSERT INTO walmart_listing_documents VALUES(?,?,?,?,?,?,?)',
         (bid,1,version or DEFAULT_VERSION,encoded(rows),encoded(basis),'{}',at))
