@@ -4,6 +4,7 @@ import type { PrelistingPreview } from '../api/types';
 import { money as formatMoney, plain } from '../utils/display';
 import StatusBadge from './StatusBadge.vue';
 import ProductImage from './ProductImage.vue';
+import PrelistingChangeNotice from './PrelistingChangeNotice.vue';
 import ListingProductDetails from './ListingProductDetails.vue';
 import { ref } from 'vue';
 const detailId = ref('');
@@ -20,6 +21,7 @@ function money(value: string | number | null | undefined) {
 }
 </script>
 <template>
+  <PrelistingChangeNotice :changes="preview.creation_changes" />
   <div class="plan-summary">
     <div>
       <span>目标店铺</span
@@ -48,6 +50,7 @@ function money(value: string | number | null | undefined) {
   </p>
   <details v-for="item in preview.items" :key="item.listing_id" class="plan-item" @toggle="toggleItem(item.listing_id, $event)">
     <summary>
+      <StatusBadge v-if="item.creation_changed" type="warn">预览后有变化</StatusBadge>
       <StatusBadge :type="item.status === 'ready' ? 'good' : 'warn'">{{
         item.status === 'ready' ? '预检查通过' : '待复核'
       }}</StatusBadge

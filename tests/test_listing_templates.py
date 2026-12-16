@@ -75,17 +75,18 @@ def test_reuse_cross_store_content_brand_identity_and_independent_persistence(pu
     assert c.post(f"/api/prelisting/batches/{new['id']}/action",json={'action':'confirm'}).status_code==200
 
 
-def test_template_change_between_preview_and_create_is_rejected(publishing):
+def test_template_change_between_preview_and_create_is_marked(publishing):
     c,catalog,_,_,b,base,_=publishing
     doc=ready(publishing);inputs=target(publishing)
     p=c.post('/api/prelisting/preview',json=inputs).json()
     doc['rows'][0]['visible']['shortDescription']='Changed after preview'
     c.patch(base,json={k:doc[k] for k in ('revision','version','rows')})
-    response=c.post('/api/prelisting/batches',json=inputs|dict(preview_hash=p['preview_hash'],request_key=str(uuid.uuid4())))
-    assert response.status_code==409
+    response=c.post('/api/prelisting/batches',json=inputs|dict(preview_hash=p['preview_hash'],preview_baseline=p['preview_baseline'],request_key=str(uuid.uuid4())))
+    assert response.status_code==201, response.text
+    assert all(i['creation_changed'] for i in response.json()['preview']['items'])
     with catalog.connect() as db:
-        assert db.execute('SELECT count(*) FROM prelisting_batches').fetchone()[0]==1
-        assert not db.execute('SELECT 1 FROM platform_skus WHERE store_id=?',(inputs['store_id'],)).fetchone()
+        assert db.execute('SELECT count(*) FROM prelisting_batches').fetchone()[0]==2
+        assert db.execute('SELECT 1 FROM platform_skus WHERE store_id=?',(inputs['store_id'],)).fetchone()
 
 
 def test_wrong_product_missing_sku_trash_and_same_store_are_rejected(publishing):

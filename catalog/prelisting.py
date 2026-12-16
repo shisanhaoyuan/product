@@ -6,7 +6,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, BackgroundTasks
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -214,9 +214,18 @@ class PlanInput(StrictInput):
         return self
 
 
-# 在预览参数上附带摘要和请求标识，供正式建批时核对和去重。
+PreviewDigest = Annotated[str, Field(pattern=r'^[a-f0-9]{64}$')]
+
+
+class PreviewBaseline(StrictInput):
+    items: dict[Annotated[str, Field(min_length=1, max_length=100)], PreviewDigest] = Field(max_length=500)
+    context: PreviewDigest
+
+
+# 建批按最新资料执行；预览摘要只用于标记变化，请求标识用于防止重复建批。
 class CreateInput(PlanInput):
     preview_hash: str = Field(pattern=r'^[a-f0-9]{64}$')
+    preview_baseline: PreviewBaseline | None = None
     request_key: uuid.UUID
 
 
@@ -459,16 +468,42 @@ def build_preview(catalog, db, data, exclude_batch=None):
     annotate_preview(db, data, result, exclude_batch)
     # Allocation occurs only on creation; its persisted value is verified separately on confirmation.
     result['preview_hash'] = preview_fingerprint(result)
+    result['preview_baseline'] = preview_baseline(result)
     return result, rows
 
 
 # 预留 SKU 和编码的分配发生在后续步骤，从指纹中剔除后才可比较预览时的业务内容。
 # 比较预览业务内容时排除稍后才分配的平台编号及编码。
 def preview_fingerprint(result):
-    hash_input = {k: v for k, v in result.items() if k != 'preview_hash'} | {'items': [item | {'variants': [
-        {k: value for k, value in v.items() if k not in ('platform_sku','assigned_identifier')} for v in item['variants']
-    ]} for item in result['items']]}
+    hash_input = {k: v for k, v in result.items() if k not in ('preview_hash', 'preview_baseline', 'creation_changes')} | {'items': [preview_item(item) for item in result['items']]}
     return fingerprint(hash_input)
+
+
+def preview_item(item):
+    return {k: v for k, v in item.items() if k != 'creation_changed'} | {'variants': [
+        {k: value for k, value in v.items() if k not in ('platform_sku','assigned_identifier')} for v in item['variants']
+    ]}
+
+
+def preview_baseline(result):
+    return dict(items={item['listing_id']: fingerprint(preview_item(item)) for item in result['items']},
+                context=fingerprint({k: result.get(k) for k in ('store', 'brand', 'multiplier', 'price_rule', 'sku_rule')}))
+
+
+def mark_preview_changes(result, data):
+    if result['preview_hash'] == data.preview_hash:
+        return
+    latest = result['preview_baseline']
+    previous = data.preview_baseline
+    changed = [lid for lid, digest in latest['items'].items() if previous and previous.items.get(lid) != digest]
+    context_changed = bool(previous and previous.context != latest['context'])
+    for item in result['items']:
+        # 店铺或计价规则变化影响本批全部商品。旧页面缺少对照明细，只提示需核对。
+        if item['listing_id'] in changed or context_changed:
+            item['creation_changed'] = True
+    result['creation_changes'] = dict(changed_listing_ids=changed,
+        removed_listing_ids=sorted(set(previous.items) - set(latest['items'])) if previous else [],
+        context_changed=context_changed, details_available=previous is not None)
 
 
 # 为旧草稿迁移已预留的平台 SKU，检查冲突后才应用。
@@ -695,7 +730,7 @@ def prelisting_routes(catalog):
     # 按请求键和预览摘要创建批次，冻结来源并建立占用，重复请求可返回原结果。
     # HTTP 接口 POST /api/prelisting/batches。
     # 请求体按 CreateInput 校验，字段包括 listing_ids、variant_skus、filters、store_id、brand、multiplier。
-    # 显式错误：409 重复请求的参数发生变化，请重新预览；409 商品、名单或店铺状态已变化，请重新预览；409 包含重复或已在未取消批次中的商品，请调整选择。
+    # 预览变化只标记提醒；仍核对请求幂等性和所选商品身份。
     @router.post('/api/prelisting/batches', status_code=201)
     def create(data: CreateInput, request: Request, background_tasks: BackgroundTasks):
         request_hash = fingerprint(data.model_dump(mode='json'))
@@ -707,8 +742,7 @@ def prelisting_routes(catalog):
                     raise HTTPException(409, '重复请求的参数发生变化，请重新预览')
                 return batch(db, prior['id'])
             result, rows = build_preview(catalog, db, data)
-            if result['preview_hash'] != data.preview_hash:
-                raise HTTPException(409, '商品、名单或店铺状态已变化，请重新预览')
+            mark_preview_changes(result, data)
             if not result['can_create']:
                 raise HTTPException(409, '本次选择包含重复商品，请调整选择')
             bid, now = uuid.uuid4().hex, datetime.now(timezone.utc).isoformat()

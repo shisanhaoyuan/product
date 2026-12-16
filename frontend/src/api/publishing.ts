@@ -1,7 +1,7 @@
 // 约定草稿行、任务进度和平台尝试的返回结构。
 // 后续操作同时携带批次和相应版本或 SKU 选择。
 import { request } from './client';
-import type { PrelistingPreview, ListingStore } from './types';
+import type { PrelistingPreview, PrelistingChanges, ListingStore } from './types';
 
 /** 表示编辑器需要的 JSON 规格片段，包括嵌套属性、枚举及条件约束。 */
 export interface JsonSchema {
@@ -148,6 +148,8 @@ export interface ListingVariantGroup {
 }
 /** 单个批次的完整草稿与版本，汇集来源、逐行校验及提交历史。 */
 export interface ListingDocument {
+  creation_changes?: PrelistingChanges | null;
+  creation_changed_ids?: string[];
   stock_binding?: { partner: string; revision: number } | null;
   marketplace?: 'US' | 'CA';
   currency?: 'USD' | 'CAD';

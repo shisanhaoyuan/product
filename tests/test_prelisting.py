@@ -100,7 +100,7 @@ def test_scopes_filters_and_no_silent_truncation(local):
 
 
 @pytest.mark.parametrize('change', ['blacklist', 'source', 'store'])
-def test_stale_preview_and_confirmation_rejected(local,change):
+def test_stale_preview_warns_but_existing_confirmation_checks_remain(local,change):
     client,catalog=local
     settings=inputs(client)
     batch,_=create(client,settings)
@@ -117,7 +117,11 @@ def test_stale_preview_and_confirmation_rejected(local,change):
     response=client.post(f"/api/prelisting/batches/{new_batch['id']}/action",json={'action':'confirm'})
     assert response.status_code == 409
     assert client.get(f"/api/prelisting/batches/{new_batch['id']}").json()['status'] == 'draft'
-    assert client.post('/api/prelisting/batches',json=settings | {'preview_hash':preview['preview_hash'],'request_key':str(uuid.uuid4())}).status_code == 409
+    created=client.post('/api/prelisting/batches',json=settings | {
+        'preview_hash':preview['preview_hash'], 'preview_baseline':preview['preview_baseline'], 'request_key':str(uuid.uuid4())})
+    assert created.status_code == (409 if change == 'store' else 201), created.text
+    if change != 'store':
+        assert created.json()['preview']['creation_changes']['changed_listing_ids']
 
 
 def test_review_items_stored_but_not_confirmed(local):

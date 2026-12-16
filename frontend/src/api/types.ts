@@ -346,7 +346,19 @@ export interface PricePlan {
     | 'seller'
   >;
 }
+export interface PreviewBaseline {
+  items: Record<string, string>;
+  context: string;
+}
+export interface PrelistingChanges {
+  changed_listing_ids: string[];
+  removed_listing_ids: string[];
+  context_changed: boolean;
+  details_available: boolean;
+}
 export interface PrelistingPreview {
+  preview_baseline?: PreviewBaseline;
+  creation_changes?: PrelistingChanges;
   sku_rule?: string;
   store: ListingStore;
   brand: string;
@@ -362,6 +374,7 @@ export interface PrelistingPreview {
     category_hints?: string[];
     source?: string;
     listing_id: string;
+    creation_changed?: boolean;
     asin: string;
     sku: string;
     title: string;

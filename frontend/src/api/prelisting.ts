@@ -9,6 +9,7 @@ import type {
   TemplateOptions,
   PrelistingSelection,
   PrelistingSelectionItem,
+  PreviewBaseline,
 } from './types';
 /** 把对象编码为指定写入方法使用的 JSON 请求选项。 */
 const json = (method: string, data: unknown) => ({
@@ -65,10 +66,10 @@ export const prelistingApi = {
   templates: (input: PlanInput, signal?: AbortSignal) =>
     request<TemplateOptions>('/api/prelisting/templates', { ...json('POST', input), signal }),
   /** 携带请求键及预览摘要建批，使服务端能检查重传与预览过期。 */
-  create: (input: PlanInput, preview_hash: string, request_key: string) =>
+  create: (input: PlanInput, preview_hash: string, request_key: string, preview_baseline?: PreviewBaseline) =>
     request<PrelistingBatch>(
       '/api/prelisting/batches',
-      json('POST', { ...input, preview_hash, request_key }),
+      json('POST', { ...input, preview_hash, request_key, preview_baseline }),
     ),
   /** 按筛选与页码获取批次列表。 */
   batches: (

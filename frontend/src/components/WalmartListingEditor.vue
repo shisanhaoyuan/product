@@ -2,6 +2,7 @@
 // 编辑器以批次草稿为单位加载资料，以平台 SKU 追踪每一行的生成、校验和提交结果。
 import ListingGenerationProgress from './ListingGenerationProgress.vue';
 import ListingModelPicker from './ListingModelPicker.vue';
+import PrelistingChangeNotice from './PrelistingChangeNotice.vue';
 import CollectorPluginLinks from './CollectorPluginLinks.vue';
 import { sourceInfo } from '../utils/productSources';
 import { collectAndResume, localSourceSession } from '../utils/listingSourceSession';
@@ -1483,6 +1484,7 @@ onBeforeUnmount(() => {
       </button>
     </div>
     <template v-else>
+      <PrelistingChangeNotice :changes="doc.creation_changes" />
       <div v-if="!reviewTarget" class="listing-context-bar">
         <div>
           <span>目标店铺</span><strong>{{ doc.store.name }}</strong>
@@ -1785,6 +1787,7 @@ onBeforeUnmount(() => {
               @click="toggleProduct(group.listingId)"
             >
               <strong>商品 {{ group.index }}</strong>
+              <span v-if="doc.creation_changed_ids?.includes(group.listingId)" class="preview-change-badge">预览后有变化</span>
               <span>{{ group.total > 1 ? `${group.total} 个子变体` : '单规格商品' }} · {{ collapsedProducts.includes(group.listingId) ? '展开' : '收起' }}</span>
             </button>
             <p v-if="group.rows.length !== group.total" class="listing-group-hint">当前筛选显示 {{ group.rows.length }} / {{ group.total }} 个 SKU</p>
@@ -1868,6 +1871,7 @@ onBeforeUnmount(() => {
                 {{ identityLabel(current) }}</span
               >
               <h3>{{ plain(String(current.visible.productName || '请填写商品标题')) }}</h3>
+              <span v-if="doc.creation_changed_ids?.includes(current.listing_id)" class="preview-change-badge">预览后有变化 · 已使用建批时的最新资料</span>
               <p>
                 店铺 SKU <strong>{{ current.platform_sku }}</strong>
               </p>
@@ -2767,6 +2771,14 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.preview-change-badge {
+  display: inline-block;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: #fff3d6;
+  color: #81540a;
+  font-size: 12px;
+}
 .listing-model-actions {
   display: flex;
   flex-wrap: wrap;

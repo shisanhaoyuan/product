@@ -259,7 +259,7 @@ async function create() {
   busy.value = true;
   error.value = '';
   try {
-    const batch = await prelistingApi.create(submitted, preview.value.preview_hash, requestKey);
+    const batch = await prelistingApi.create(submitted, preview.value.preview_hash, requestKey, preview.value.preview_baseline);
     emit('created', batch.id);
   } catch (e) {
     error.value = errorMessage(e);
