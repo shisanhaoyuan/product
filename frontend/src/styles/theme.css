@@ -2903,8 +2903,9 @@ input[type='checkbox'] {
   gap: 8px;
 }
 .store-code-editor input {
-  width: 56px;
-  min-width: 56px;
+  width: 92px;
+  min-width: 92px;
+  text-transform: uppercase;
   text-align: center;
 }
 .store-code-editor .btn {

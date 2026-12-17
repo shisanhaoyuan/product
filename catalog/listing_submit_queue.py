@@ -128,6 +128,29 @@ def claim(db, expected=None):
     return dict(entry)
 
 
+def check_legacy_prices(db, bid, rows, payload):
+    """旧版已排队小批无法原地改价，若仍携带误采的自动价，退回重新校验。"""
+    from .amazon_pricing import invalid_reference
+    from .source_prices import valid_price
+    from decimal import Decimal
+    unchecked = {r['platform_sku'] for r in rows if not r.get('amazon_price_checked') and 'patrol_basis' not in r}
+    if not unchecked:
+        return
+    prices = {p['Orderable']['sku']: p['Orderable'].get('price') for p in payload['MPItem']}
+    doc = db.execute('SELECT basis_json FROM walmart_listing_documents WHERE batch_id=?', (bid,)).fetchone()
+    if not doc:
+        raise HTTPException(409, '旧版排队资料缺失，请重新校验')
+    for item in json.loads(doc[0])['items']:
+        if item.get('source') not in ('Amazon', 'Amazon_CA'):
+            continue
+        for variant in item['variants']:
+            sku = variant['platform_sku']
+            if (sku in unchecked and invalid_reference(variant.get('original'), variant.get('source_price'))
+                    and valid_price(prices.get(sku)) and valid_price(variant.get('price'))
+                    and Decimal(str(prices[sku])) == Decimal(str(variant['price']))):
+                raise HTTPException(409, f'{sku} 来源划线价低于商品售价，本小批未发送，请重新打开批次核价后提交')
+
+
 def deliver(app, entry, remote=None):
     """只发送已领取的冻结载荷；平台接收不确定时保留原尝试以供对账。"""
     from .walmart_publishing import batch, binding, event
@@ -147,14 +170,17 @@ def deliver(app, entry, remote=None):
             store, bound = binding(db, entry['store_id'], entry['partner_id'])
             if not store['active'] or bound['revision'] != entry['binding_revision']:
                 raise HTTPException(409, '排队期间店铺绑定已变化，请核对后重新提交')
+            rows = json.loads(entry['rows_json'])
+            payload = json.loads(entry['payload_json'])
+            check_legacy_prices(db, bid, rows, payload)
             blacklist = active_entries(db)
             if blacklist:
-                for lid in {row['listing_id'] for row in json.loads(entry['rows_json'])}:
+                for lid in {row['listing_id'] for row in rows}:
                     source = db.execute('SELECT data_json FROM current_listings WHERE id=?', (lid,)).fetchone()
                     if source and matches(json.loads(source[0]), blacklist):
                         raise HTTPException(409, '本小批有商品卖家已被拉黑，已阻止提交')
         with (nullcontext(remote) if remote else session(app.state.walmart_publisher, bound, writing=True)) as client:
-            feed_id = client.submit(json.loads(entry['payload_json']), aid)
+            feed_id = client.submit(payload, aid)
         state = result_status = 'processing'
         message = '沃尔玛已接收，等待逐项处理'
     except SubmissionUnknown as exc:

@@ -25,6 +25,7 @@ interface Item extends StoreItemImage {
   currency: string;
 }
 interface Page {
+  lookup_message?: string;
   as_of?: string;
   cached_at?: number;
   next_page_key?: string;
@@ -310,7 +311,7 @@ onMounted(async () => {
       >选择店铺<select v-model="sid" :disabled="busy && !rankProgress" @change="changeStore">
         <option value="" disabled>请选择已绑定店铺</option>
         <option v-for="s in stores" :key="s.id" :value="String(s.id)">
-          {{ s.name }} · {{ s.marketplace === 'CA' ? '加拿大 CA · CAD' : '美国 US · USD' }}
+          {{ s.name }}（ID {{ s.id }}） · {{ s.marketplace === 'CA' ? '加拿大 CA · CAD' : '美国 US · USD' }}
         </option>
       </select></label
     >
@@ -326,7 +327,7 @@ onMounted(async () => {
       </select>
     </label>
     <label class="sku-search"
-      >商品 SKU<input v-model="search" placeholder="输入完整店铺 SKU（如 MY 开头）精确查询" :disabled="busy"
+      >商品 SKU<input v-model="search" placeholder="输入完整店铺 SKU 精确查询" :disabled="busy"
     /></label>
     <button class="btn primary" :disabled="busy || !sid">
       {{ busy ? '正在查询…' : '查询' }}
@@ -437,7 +438,7 @@ onMounted(async () => {
         </tbody>
       </table>
     </div>
-    <p v-if="!data.items.length" class="empty">沃尔玛未返回匹配商品。</p>
+    <p v-if="!data.items.length" class="empty">{{ data.lookup_message || '沃尔玛未返回匹配商品。' }}</p>
     <div class="section-body actions">
       <button class="btn" :disabled="busy || !pages.length" @click="load(true)">返回首页</button>
       <span>第 {{ pages.length + 1 }} 页</span>

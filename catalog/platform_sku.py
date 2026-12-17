@@ -32,9 +32,24 @@ def fallback_code(name):
     return match[1].upper() + match[2][0] if match else None
 
 
+def prefix(code):
+    """旧店铺和冻结批次只保存了 MY 后两位，新配置直接保存完整前缀。"""
+    return 'MY' + code if code and len(code) == 2 else code
+
+
+def code_in_use(db, code, store_id=None):
+    # 同一前缀可能以旧两位或新四位保存。改前缀后，已分配的旧前缀也仍归原店铺。
+    full = prefix(code)
+    return db.execute("""SELECT 1 FROM listing_stores
+        WHERE id<>? AND (sku_code=? OR sku_code=?)
+        UNION ALL SELECT 1 FROM platform_skus WHERE store_id<>? AND substr(platform_sku,1,4)=?
+        LIMIT 1""", (store_id or -1, full, full[2:] if full.startswith('MY') else None,
+                     store_id or -1, full)).fetchone() is not None
+
+
 def available_code(db, name):
     for code in (inferred_code(name), fallback_code(name)):
-        if code and not db.execute('SELECT 1 FROM listing_stores WHERE sku_code=?', (code,)).fetchone():
+        if code and not code_in_use(db, code):
             return code
     return None
 
@@ -79,20 +94,20 @@ def create_table(db, table, *, if_missing=False):
 def backfill_codes(db):
     stores = db.execute('SELECT id,name,sku_code FROM listing_stores').fetchall()
     codes = Counter(inferred_code(s['name']) for s in stores)
-    used = {s['sku_code'] for s in stores if s['sku_code']}
+    used = {prefix(s['sku_code']) for s in stores if s['sku_code']}
     for store in stores:
         code = inferred_code(store['name'])
-        if code and codes[code] == 1 and code not in used and store['sku_code'] is None:
+        if code and codes[code] == 1 and prefix(code) not in used and store['sku_code'] is None:
             db.execute('UPDATE listing_stores SET sku_code=? WHERE id=?', (code, store['id']))
-            used.add(code)
+            used.add(prefix(code))
     # Resolve ambiguous numeric suffixes only when the shop-specific alternative is unique.
     pending = db.execute('SELECT id,name FROM listing_stores WHERE sku_code IS NULL').fetchall()
     alternatives = Counter(fallback_code(s['name']) for s in pending)
     for store in pending:
         code = fallback_code(store['name'])
-        if code and alternatives[code] == 1 and code not in used:
+        if code and alternatives[code] == 1 and prefix(code) not in used:
             db.execute('UPDATE listing_stores SET sku_code=? WHERE id=?', (code, store['id']))
-            used.add(code)
+            used.add(prefix(code))
 
 
 def identity(source, row):
@@ -113,13 +128,12 @@ def lookup(db, store_id, source, row):
 def allocate(db, store, source, row, at):
     existing = lookup(db, store['id'], source, row)
     if existing:
-        if not existing.startswith('MY' + store['sku_code']):
-            raise HTTPException(409, '平台 SKU 与目标店铺编码不一致，请核查')
+        # 前缀只用于新号；重复上架必须沿用同店、同来源、同商品的永久预留号。
         return existing
     key = identity(source, row)
     for _ in range(100):
         random_code = random_suffix()
-        sku = 'MY' + store['sku_code'] + random_code
+        sku = prefix(store['sku_code']) + random_code
         # ON CONFLICT preserves the PostgreSQL transaction when a random code collides.
         inserted = db.execute('''INSERT INTO platform_skus
             (store_id,source_key,identity_key,random_code,platform_sku,created_at)

@@ -20,6 +20,7 @@ from .database import write_lock
 from .giga_presentation import number
 from .walmart_accounts import now
 from .walmart_client import WalmartError
+from .walmart_publishing_client import ItemLookupNotFound
 from .walmart_publishing import admin, assert_not_sending, binding, inventory_target, normalize_nodes
 
 
@@ -287,11 +288,41 @@ def item_info(row):
                 currency=price.get('currency') if isinstance(price, dict) else '')
 
 
-def exact_item(remote, sku):
-    rows = remote.item(sku).get('ItemResponse')
-    if not isinstance(rows, list) or len(rows) != 1 or item_info(rows[0])['sku'] != sku:
-        raise WalmartError('沃尔玛未返回完全匹配的 SKU，请刷新商品列表')
-    return item_info(rows[0])
+def item_rows(raw):
+    rows = raw.get('ItemResponse', raw.get('responseRecord'))
+    if isinstance(rows, dict):
+        rows = [rows]
+    if not isinstance(rows, list):
+        raise WalmartError('沃尔玛商品列表响应异常')
+    return rows
+
+
+def exact_item(remote, sku, *, allow_empty=False):
+    rows = item_rows(remote.item(sku))
+    if allow_empty and not rows:
+        return None
+    item = item_info(rows[0]) if len(rows) == 1 else None
+    if not item or item['sku'] != sku:
+        raise WalmartError('沃尔玛商品详情与查询的 SKU 不匹配，请核对店铺和 SKU')
+    return item
+
+
+def lookup_sku(remote, sku):
+    """列表可能暂时缺失 SKU。只在当前店铺交叉查询，绝不回退到本地草稿执行操作。"""
+    try:
+        rows = item_rows(remote.items('*', sku))
+    except ItemLookupNotFound:
+        rows = []
+    matches = [item for item in map(item_info, rows) if item['sku'] == sku]
+    if len(matches) > 1:
+        raise WalmartError('沃尔玛返回了重复的店铺 SKU')
+    if matches:
+        return matches
+    try:
+        item = exact_item(remote, sku, allow_empty=True)
+    except ItemLookupNotFound:
+        return []
+    return [item] if item else []
 
 
 def stock_value(remote, sku, node):
@@ -362,25 +393,40 @@ def store_item_routes(catalog):
     def fetch(sid: int, request: Request, cursor: str = Query('*', min_length=1, max_length=8192),
               sku: str = Query('', max_length=200), refresh: bool = False,
               page_key: str = Query('', max_length=64)):
+        sku = sku.strip()
+        if sku in ('.', '..') or any(ord(c) < 32 for c in sku):
+            raise HTTPException(422, '无效 SKU')
+
         def read(db, bound):
             with session(request, sid, bound=bound) as (remote, _):
                 return fetch_page(db, bound, remote)
 
         def fetch_page(db, bound, remote):
-            raw = remote.items(cursor, sku)
-            rows = raw.get('ItemResponse')
-            if not isinstance(rows, list):
-                raise WalmartError('沃尔玛商品列表响应异常')
-            items = [item_info(row) for row in rows]
-            if len({i['sku'] for i in items}) != len(items) or not isinstance(raw.get('nextCursor') or '', str):
-                raise WalmartError('沃尔玛分页或 SKU 响应异常')
             if sku:
-                items = [item for item in items if item['sku'] == sku]
+                items = lookup_sku(remote, sku)
+                raw = {'totalItems': len(items)}
+            else:
+                raw = remote.items(cursor)
+                items = [item_info(row) for row in item_rows(raw)]
+                if len({i['sku'] for i in items}) != len(items) or not isinstance(raw.get('nextCursor') or '', str):
+                    raise WalmartError('沃尔玛分页或 SKU 响应异常')
             attach_images(db, items, sid, bound['partner_id'])
-            return dict(items=items, next_page_key=uuid4().hex, cursor=raw.get('nextCursor') or '', total=raw.get('totalItems'),
+            page = dict(items=items, next_page_key=uuid4().hex, cursor=raw.get('nextCursor') or '', total=raw.get('totalItems'),
                         partner=bound['partner_id'], revision=bound['revision'],
                         marketplace=bound['marketplace'], currency='CAD' if bound['marketplace']=='CA' else 'USD')
+            if sku and not items:
+                claim = db.execute('''SELECT a.results_json FROM walmart_listing_claims c
+                    JOIN walmart_listing_attempts a ON a.id=c.attempt_id AND a.store_id=c.store_id
+                    WHERE c.store_id=? AND c.platform_sku=? AND a.partner_id=?''',
+                    (sid, sku, bound['partner_id'])).fetchone()
+                unpublished = claim and json.loads(claim[0]).get(sku, {}).get('status') == 'unpublished'
+                hint = ('本店最近一次提交记录为「未发布」，请到审核进度刷新状态。' if unpublished else
+                        '请核对店铺和 SKU；如已提交，请到审核进度查看是否已发布。')
+                page['lookup_message'] = f'沃尔玛商品列表和详情均未返回 {sku}（店铺 ID {sid}）。{hint}'
+            return page
 
+        if sku:
+            return store_page_cache.cached_page(catalog, sid, 'items', ['exact', sku], refresh, read, cache_empty=False)
         # 美站滚动游标有时保持相同；每个已读页另发本地键，避免后一页误命中前页。
         if cursor != '*' and not page_key:
             with session(request, sid) as (remote, bound), catalog.connect() as db:

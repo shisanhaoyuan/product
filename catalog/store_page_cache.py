@@ -22,7 +22,7 @@ def initialize(db):
     db.execute('CREATE INDEX IF NOT EXISTS walmart_store_pages_age ON walmart_store_pages(saved)')
 
 
-def cached_page(catalog, sid, kind, query, refresh, load):
+def cached_page(catalog, sid, kind, query, refresh, load, *, cache_empty=True):
     """先校验当前绑定再读缓存；同页首次读取合并，平台错误不覆盖已保存的成功结果。"""
     from .walmart_publishing import binding
     def hit(db, key):
@@ -51,6 +51,9 @@ def cached_page(catalog, sid, kind, query, refresh, load):
         _, current = binding(db, sid, bound['partner_id'], include_spec=False)
         if current['revision'] != bound['revision']:
             raise HTTPException(409, '店铺绑定已变化，请刷新')
+        if not cache_empty and not page['items']:
+            db.execute('DELETE FROM walmart_store_pages WHERE store_id=? AND kind=? AND cache_key=?', (sid, kind, key))
+            return page
         saved = int(time())
         page['cached_at'] = saved
         db.execute('DELETE FROM walmart_store_pages WHERE saved<=?', (saved - TTL,))

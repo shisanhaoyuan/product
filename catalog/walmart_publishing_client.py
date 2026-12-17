@@ -24,7 +24,7 @@ class InventoryWriteRateLimited(WalmartError):
 
 
 class ItemLookupNotFound(WalmartError):
-    """The item read returned 404 after feed ingestion succeeded."""
+    """A store-scoped item or filtered list lookup returned HTTP 404."""
 
 
 def rate_limit_message(header):
@@ -44,8 +44,8 @@ def rate_limit_message(header):
 
 
 # 从商品查询的 HTTP 响应提取可识别的查无商品异常，供发布核对分支使用。
-def item_not_found(response):
-    message = '商品详情查询返回 HTTP 404'
+def item_not_found(response, *, listing=False):
+    message = '商品列表查询返回 HTTP 404' if listing else '商品详情查询返回 HTTP 404'
     # Retain structured API codes, never a raw error body or request credentials.
     raw = bytearray()
     for chunk in response.iter_bytes():
@@ -154,8 +154,11 @@ class WalmartPublishingClient:
                 if code not in (200, 201, 202):
                     if feed_post and (code >= 500 or code in (408, 409) or 300 <= code < 400):
                         raise SubmissionUnknown('提交响应异常，沃尔玛可能已接收；禁止直接重提，请核对并关联原批次编号')
-                    if code == 404 and method == 'GET' and path.startswith('/v3/items/') and kwargs.get('params', {}).get('productIdType') == 'SKU':
-                        raise item_not_found(response)
+                    params = kwargs.get('params') or {}
+                    if code == 404 and method == 'GET' and (
+                            (path.startswith('/v3/items/') and params.get('productIdType') == 'SKU')
+                            or (path == '/v3/items' and params.get('sku'))):
+                        raise item_not_found(response, listing=path == '/v3/items')
                     if code in (401, 403):
                         raise WalmartError('沃尔玛授权失效或权限不足，请检查该店铺的绑定')
                     if code == 429:

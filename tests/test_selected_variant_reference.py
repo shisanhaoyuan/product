@@ -15,6 +15,15 @@ def reference(value='119.99', asin=ASIN, section='catalog-selected-variant-refer
 
 
 @pytest.mark.parametrize('section', ['catalog-selected-variant-reference', 'catalog-main-reference'])
+@pytest.mark.parametrize('amount,expected', [('5.00', None), ('29.99', None), ('39.99', '39.99')])
+def test_supplemental_reference_must_exceed_the_same_offer(section, amount, expected):
+    main = '<span class="a-price"><span class="a-offscreen">$29.99</span></span>'
+    result = amazon_source(page(reference(amount, section=section), main), ASIN)
+    assert result['price'] == '29.99' and result.get('original_price') == expected
+    assert result['basis_price'] == (expected or '29.99')
+
+
+@pytest.mark.parametrize('section', ['catalog-selected-variant-reference', 'catalog-main-reference'])
 def test_reference_alone_can_price_without_inventing_current_offer(section):
     result = amazon_source(page(reference(section=section)), ASIN)
     assert result['original_price'] == result['basis_price'] == '119.99'

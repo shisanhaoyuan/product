@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue';
 import { prelistingApi } from '../api/prelisting';
 import type { ListingStore } from '../api/types';
 import { errorMessage } from '../utils/display';
+import { skuPrefix } from '../utils/listingIdentity';
 import AppIcon from '../components/AppIcon.vue';
 import StoreManagementNav from '../components/StoreManagementNav.vue';
 // 所有已登录成员都可以维护刊登店铺。
@@ -17,7 +18,7 @@ const stores = ref<ListingStore[]>([]),
 async function load() {
   try {
     stores.value = await prelistingApi.stores();
-    codes.value = Object.fromEntries(stores.value.map((s) => [s.id, s.sku_code || '']));
+    codes.value = Object.fromEntries(stores.value.map((s) => [s.id, skuPrefix(s.sku_code)]));
   } catch (e) {
     error.value = errorMessage(e);
   }
@@ -72,7 +73,7 @@ onMounted(load);
   </div>
   <StoreManagementNav />
   <p class="notice notice-space">
-    已录入截图可见店铺及商品库已有店铺，未推测缺失名称。店铺名称用于创建批次，不代表已连接平台账号。
+    SKU 前缀由 4 位英文字母或数字组成，小写自动转大写，后 6 位随机生成。修改前缀只影响新分配的 SKU，同店已分配的商品继续使用原号。
   </p>
   <section class="section">
     <form v-if="canEdit" class="section-body plan-form" @submit.prevent="add">
@@ -90,11 +91,12 @@ onMounted(load);
           placeholder="与系统名称不同时填写"
           :disabled="busy" /></label
       ><label
-        >SKU 店铺编码（可选）<input
+        >SKU 前缀（可选）<input
           v-model="code"
-          pattern="[A-Za-z0-9]{2}"
-          maxlength="2"
-          placeholder="如 21、H2"
+          pattern="[A-Za-z0-9]{4}"
+          maxlength="4"
+          title="请输入 4 位英文字母或数字"
+          placeholder="如 CA01、ABCD"
           :disabled="busy" /></label
       ><button class="btn primary" :disabled="busy || !name.trim()">添加店铺</button>
     </form>
@@ -105,7 +107,7 @@ onMounted(load);
           <tr>
             <th>系统店铺名</th>
             <th>平台显示名</th>
-            <th>SKU 店铺编码</th>
+            <th>SKU 前缀</th>
             <th>来源</th>
             <th>状态</th>
             <th v-if="canEdit">操作</th>
@@ -117,26 +119,26 @@ onMounted(load);
             <td>{{ s.marketplace_name }}</td>
             <td>
               <form v-if="canEdit" class="store-code-editor" @submit.prevent="saveCode(s)">
-                <span>MY</span>
                 <input
                   v-model="codes[s.id]"
-                  :aria-label="s.name + ' SKU 店铺编码'"
-                  pattern="[A-Za-z0-9]{2}"
-                  maxlength="2"
+                  :aria-label="s.name + ' SKU 前缀'"
+                  pattern="[A-Za-z0-9]{4}"
+                  maxlength="4"
+                  title="请输入 4 位英文字母或数字"
                   required
-                  placeholder="--"
+                  placeholder="如 CA01"
                   :disabled="busy"
                 />
                 <button
                   class="btn small"
-                  :aria-label="'保存 ' + s.name + ' SKU 编码'"
-                  title="保存店铺编码"
-                  :disabled="busy || codes[s.id] === s.sku_code"
+                  :aria-label="'保存 ' + s.name + ' SKU 前缀'"
+                  title="保存 SKU 前缀"
+                  :disabled="busy || codes[s.id]?.toUpperCase() === skuPrefix(s.sku_code)"
                 >
                   <AppIcon name="Save" />
                 </button>
               </form>
-              <span v-else>{{ s.sku_code ? 'MY' + s.sku_code : '未配置' }}</span>
+              <span v-else>{{ skuPrefix(s.sku_code) || '未配置' }}</span>
             </td>
             <td>
               {{

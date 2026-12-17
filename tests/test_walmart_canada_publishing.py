@@ -470,6 +470,74 @@ def test_amazon_canada_import_prelisting_uses_cad_and_canadian_schema(ca_publish
     assert c.post(base+'/taxonomy').status_code==200
 
 
+def test_reopen_corrects_old_canadian_unit_price_once_and_invalidates_validation(ca_publishing):
+    from test_amazon_import import import_market
+    from catalog.prelisting import encoded
+    c, catalog, *_ = ca_publishing
+    import_market(c, 'CA', '29.99')
+    batch, _ = create(c, inputs(c, filters={'source': 'Amazon_CA'}, multiplier='1'))
+    bid = batch['id']
+    path = f'/api/prelisting/batches/{bid}/walmart/prepare'
+    draft = c.post(path).json()
+    with catalog.connect() as db:
+        row = db.execute('SELECT * FROM walmart_listing_documents WHERE batch_id=?', (bid,)).fetchone()
+        basis, rows = json.loads(row['basis_json']), json.loads(row['rows_json'])
+        variant = basis['items'][0]['variants'][0]
+        variant.update(original='5.00', base='5.00', price='5.99', source_price='29.99', shipping_fee=None, landed=None)
+        rows[0]['orderable'].update(price=5.99, msrp=11.99)
+        db.execute('UPDATE walmart_listing_documents SET basis_json=?,rows_json=?,validation_json=? WHERE batch_id=?',
+                   (encoded(basis), encoded(rows), '{"id":"stale"}', bid))
+    fixed = c.post(path).json()
+    assert fixed['revision'] == draft['revision'] + 1
+    assert not fixed['validation'].get('id')
+    assert fixed['rows'][0]['orderable']['price'] == 29.99
+    assert fixed['rows'][0]['orderable']['msrp'] == 59.99
+    assert fixed['basis']['items'][0]['variants'][0]['original'] is None
+    assert c.post(path).json()['revision'] == fixed['revision']
+    with catalog.connect() as db:
+        events = db.execute("SELECT details_json FROM walmart_listing_events WHERE batch_id=? AND action='amazon_reference_correction'", (bid,)).fetchall()
+        assert len(events) == 1 and json.loads(events[0][0])['changes'][0]['before'] == 5.99
+
+
+def test_legacy_queued_unit_price_is_not_sent_and_lookup_distinguishes_unpublished(ca_publishing):
+    from test_amazon_import import import_market
+    from catalog.listing_submit_queue import tick
+    from catalog.prelisting import encoded
+    c, catalog, _, _, remote = ca_publishing
+    import_market(c, 'CA', '28.99')
+    batch, _ = create(c, inputs(c, filters={'source': 'Amazon_CA'}, multiplier='1'))
+    bid = batch['id']
+    doc = c.post(f'/api/prelisting/batches/{bid}/walmart/prepare').json()
+    sid = doc['store']['id']
+    row = doc['rows'][0]
+    sku = row['platform_sku']
+    row['orderable']['price'] = 4.99
+    payload = {'MPItem': [{'Orderable': {'sku': sku, 'price': 4.99}}]}
+    with catalog.connect() as db:
+        basis = doc['basis']
+        basis['items'][0]['variants'][0].update(original='4.83', price='4.99', source_price='28.99')
+        db.execute('UPDATE walmart_listing_documents SET basis_json=? WHERE batch_id=?', (encoded(basis), bid))
+        account = db.execute('SELECT * FROM walmart_accounts WHERE store_id=?', (sid,)).fetchone()
+        db.execute('INSERT INTO walmart_listing_attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                   ('legacy', bid, sid, account['partner_id'], account['revision'], doc['revision'], 'req', 'hash',
+                    'queued', '', encoded(payload), encoded([row]), encoded({sku: {'status': 'queued'}}), '', '1', '1'))
+        db.execute("INSERT INTO walmart_submit_queue(attempt_id,position,actor_id,blocked_until) VALUES('legacy',1,NULL,0)")
+        db.execute("INSERT INTO walmart_listing_claims VALUES(?,?,?,'legacy')", (sid, sku, bid))
+    tick(c.app)
+    with catalog.connect() as db:
+        attempt = db.execute("SELECT * FROM walmart_listing_attempts WHERE id='legacy'").fetchone()
+        assert attempt['state'] == 'rejected' and '划线价' in attempt['message'] and not remote.posts
+        db.execute("UPDATE walmart_listing_attempts SET state='complete',results_json=? WHERE id='legacy'",
+                   (encoded({sku: {'status': 'unpublished'}}),))
+    def handler(request):
+        if request.url.path.startswith('/v3/items'):
+            return httpx.Response(404)
+        return remote.handler(request)
+    c.app.state.walmart_publisher = WalmartPublishingClient(httpx.MockTransport(handler))
+    result = c.get(f'/api/store-items/{sid}', params={'sku': sku}).json()
+    assert not result['items'] and '最近一次提交记录为「未发布」' in result['lookup_message']
+
+
 def test_ca_store_preparation_brand_inventory_and_scope(ca_publishing):
     c,catalog,b,base,remote=ca_publishing
     sid=b['preview']['store']['id']

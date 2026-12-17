@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { isSupplier, sourceInfo } from '../utils/productSources';
+import { skuPrefix } from '../utils/listingIdentity';
 import type { PrelistingPreview } from '../api/types';
 import { money as formatMoney, plain } from '../utils/display';
 import StatusBadge from './StatusBadge.vue';
@@ -129,7 +130,7 @@ function money(value: string | number | null | undefined) {
               <td class="platform-sku">
                 <strong v-if="v.platform_sku">{{ v.platform_sku }}</strong>
                 <span v-else-if="preview.sku_rule" class="muted"
-                  >MY{{ preview.store.sku_code }} · 待分配</span
+                  >{{ skuPrefix(preview.store.sku_code) }} · 待分配</span
                 >
                 <span v-else class="muted">旧批次未分配</span>
               </td>

@@ -46,6 +46,8 @@ class ItemsRemote(Remote):
         if path == '/v3/items' and r.method == 'GET':
             assert r.url.params.get('limit') == '50' or r.url.params.get('sku')
             return httpx.Response(200,json={'ItemResponse':[self.item()], 'nextCursor':'next-page', 'totalItems':2})
+        if path == '/v3/items/NOT-EXIST':
+            return httpx.Response(404)
         if path == '/v3/items/REMOTE-ONLY':
             if r.method == 'GET':
                 item = self.item()
@@ -358,6 +360,53 @@ def ca_offers(tmp_path, vault):
     page = c.get(f'/api/store-items/{sid}')
     assert page.status_code == 200, page.text
     return c, r, sid, page.json()
+
+
+@pytest.mark.parametrize('first', [404, 200])
+def test_precise_lookup_cross_checks_missing_list_and_retries_empty_results(ca_offers, first):
+    c, remote, sid, _ = ca_offers
+    sku = 'MY1AYHZKE9'
+    checks = []
+
+    def handler(r):
+        if not r.url.path.startswith('/v3/items'):
+            return remote.handler(r)
+        assert r.method == 'GET' and r.headers['WM_MARKET'] == 'ca'
+        checks.append(r.url.path)
+        if r.url.path == '/v3/items':
+            assert dict(r.url.params) == {'sku': sku}
+            return httpx.Response(first, json={'ItemResponse': []})
+        assert r.url.path == '/v3/items/' + sku and r.url.params['productIdType'] == 'SKU'
+        if len(checks) == 2:
+            return httpx.Response(404, json={'error': 'PRIVATE'})
+        return httpx.Response(200, json={'responseRecord': remote.item() | {'sku': sku}})
+
+    c.app.state.walmart_publisher = WalmartPublishingClient(httpx.MockTransport(handler))
+    url = f'/api/store-items/{sid}'
+    missing = c.get(url, params={'sku': ' ' + sku + ' '}).json()
+    assert missing['items'] == [] and missing['total'] == 0 and not missing['cursor']
+    assert sku in missing['lookup_message'] and 'PRIVATE' not in str(missing)
+    found = c.get(url, params={'sku': sku}).json()
+    assert found['total'] == 1 and not found['cursor']
+    assert found['items'][0]['sku'] == sku and found['items'][0]['currency'] == 'CAD'
+    assert len(checks) == 4
+
+
+@pytest.mark.parametrize('status,reason', [(403, '权限不足'), (429, '429'), (200, '不匹配')])
+def test_precise_lookup_does_not_hide_errors_or_use_another_sku(ca_offers, status, reason):
+    c, remote, sid, _ = ca_offers
+    def handler(r):
+        if r.url.path == '/v3/items':
+            return httpx.Response(404)
+        if r.url.path == '/v3/items/MY1AYHZKE9':
+            return httpx.Response(status, json={'ItemResponse': [remote.item()]})
+        return remote.handler(r)
+
+    c.app.state.walmart_publisher = WalmartPublishingClient(httpx.MockTransport(handler))
+    response = c.get(f'/api/store-items/{sid}?sku=MY1AYHZKE9')
+    assert response.status_code == 502 and reason in response.text
+    assert c.get(f'/api/store-items/{sid}?refresh=true').status_code == 502
+    assert not remote.writes
 
 
 def ca_change(page, **kwargs):

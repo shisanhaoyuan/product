@@ -72,6 +72,48 @@ def capture(db, lid, sku, asin, original='72.89', **extra):
                ('test-capture', lid, sku, asin, '2026-11-20T10:00:00Z', None, json.dumps(data)))
 
 
+@pytest.mark.parametrize('sale,unit,shipping,multiplier,expected', [
+    ('29.99', '5.00', None, '1', '29.99'),
+    ('28.99', '4.83', None, '1', '28.99'),
+    ('29.99', '5.00', '5.50', '1.4', '49.99'),
+])
+def test_canadian_legacy_unit_reference_is_ignored_without_rewriting_receipt(
+        local, sale, unit, shipping, multiplier, expected):
+    client, catalog = local
+    with catalog.connect() as db:
+        row = db.execute("SELECT id,data_json FROM listings WHERE external_id='item-0'").fetchone()
+        product = json.loads(row['data_json'])
+        product['source'] = 'Amazon_CA'
+        variant = product['variants'][0]
+        capture(db, row['id'], variant['sku'], variant['asin'], original=unit, price=sale,
+                currency='CAD', delivery_location='M5V 3L9', original_price_state='verified',
+                offer_scope='main_offer', reference_scope='main_offer_reference', shipping=shipping)
+        plan = price_plan(db, row['id'], product, variant, Decimal(multiplier))
+        assert plan['original'] is None and plan['price'] == expected and not plan['error']
+        assert plan['shipping_fee'] == shipping
+    quote = client.get(f"/api/products/{row['id']}/source-capture", params={'variant_sku': variant['sku']}).json()
+    assert quote['original_price'] is None and quote['basis_price'] == sale
+    with catalog.connect() as db:
+        assert json.loads(db.execute("SELECT data_json FROM source_captures WHERE id='test-capture'").fetchone()[0])['original_price'] == unit
+
+
+def test_only_selected_editable_auto_prices_are_repaired():
+    from catalog.amazon_pricing import repair_draft_prices
+    from catalog.walmart_publishing import EDITABLE
+    variants = [dict(platform_sku=sku, original='5.00', base='7.00', source_price='29.99', price='9.99')
+                for sku in ('auto', 'manual', 'published', 'other')]
+    basis = dict(multiplier='1.4', items=[dict(source='Amazon_CA', variants=variants)])
+    rows = [dict(platform_sku=v['platform_sku'], orderable=dict(price=9.99, msrp=19.99)) for v in variants]
+    rows[1]['orderable'] = dict(price=55, msrp=99)
+    changes = repair_draft_prices(basis, rows, {'published': {'status': 'published'}}, EDITABLE,
+                                  {'auto', 'manual', 'published'})
+    assert [x['platform_sku'] for x in changes] == ['auto', 'manual']
+    assert rows[0]['orderable'] == dict(price=44.99, msrp=89.99)
+    assert rows[1]['orderable'] == dict(price=55, msrp=99)
+    assert [v['original'] for v in variants] == [None, None, '5.00', '5.00']
+    assert [r['orderable']['price'] for r in rows[2:]] == [9.99, 9.99]
+
+
 def test_latest_capture_original_overrides_erp_and_old_facts(local):
     client, catalog = local
     with catalog.connect() as db:

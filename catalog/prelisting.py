@@ -85,7 +85,8 @@ class StrictInput(BaseModel):
 
 # 在建立或维护店铺时接收并规范化店铺 SKU 编码。
 class StoreCodeInput(StrictInput):
-    sku_code: str | None = Field(default=None, pattern=r'^[A-Z0-9]{2}$')
+    # 兼容旧客户端提交的两位店铺编码；新版界面编辑完整四位前缀。
+    sku_code: str | None = Field(default=None, pattern=r'^(?:[A-Z0-9]{2}|[A-Z0-9]{4})$')
 
     # 规范店铺代码为大写并去除首尾空格。
     @field_validator('sku_code', mode='before')
@@ -117,7 +118,7 @@ class StoreState(StoreCodeInput):
     @model_validator(mode='after')
     def changes(self):
         if not self.model_fields_set or ('active' in self.model_fields_set and self.active is None):
-            raise ValueError('请提供店铺状态或两位 SKU 编码')
+            raise ValueError('请提供店铺状态或四位 SKU 前缀')
         return self
 
 
@@ -377,7 +378,7 @@ def build_preview(catalog, db, data, exclude_batch=None):
     from .walmart_markets import market_of, require_sources
     marketplace = market_of(bound)
     if not store['sku_code']:
-        raise HTTPException(409, '请先在店铺管理中设置该店铺唯一的两位 SKU 编码')
+        raise HTTPException(409, '请先在店铺管理中设置该店铺唯一的四位 SKU 前缀')
     rows = selected_rows(catalog, db, data)
     entries = active_entries(db)
     items, seen, seen_variants, conflict = [], set(), set(), False
@@ -518,7 +519,7 @@ def upgrade_draft_skus(db, current):
     if preview.get('sku_rule') not in (platform_sku.LEGACY_RULE, platform_sku.RULE):
         raise HTTPException(409, '旧批次没有 SKU 分配记录，请取消后重新创建')
     store = db.execute('SELECT * FROM listing_stores WHERE id=?', (preview['store']['id'],)).fetchone()
-    if not store or not store['sku_code'] or store['sku_code'] != preview['store'].get('sku_code'):
+    if not store or not store['sku_code'] or platform_sku.prefix(store['sku_code']) != platform_sku.prefix(preview['store'].get('sku_code')):
         raise HTTPException(409, '店铺编码已变化，请重新创建批次')
     targets = {}
     for item in preview['items']:
@@ -642,10 +643,8 @@ def prelisting_routes(catalog):
             with catalog.connect() as db:
                 write_lock(db)
                 code = data.sku_code or platform_sku.available_code(db, data.name)
-                if code and db.execute('SELECT 1 FROM listing_stores WHERE sku_code=?', (code,)).fetchone():
-                    if data.sku_code:
-                        raise HTTPException(409, 'SKU 店铺编码已被其他店铺使用')
-                    code = None
+                if data.sku_code and platform_sku.code_in_use(db, code):
+                    raise HTTPException(409, 'SKU 前缀已被其他店铺使用')
                 store_id = insert_id(db, "INSERT INTO listing_stores(name,name_key,marketplace_name,origin,sku_code) VALUES(?,?,?,'manual',?)",
                                  (data.name, seller_key(data.name), data.marketplace_name or data.name, code))
                 return dict(db.execute('SELECT * FROM listing_stores WHERE id=?', (store_id,)).fetchone())
@@ -655,7 +654,7 @@ def prelisting_routes(catalog):
     # 更新店铺启用状态或代码，检查是否与已有预留冲突。
     # HTTP 接口 PATCH /api/listing-stores/{store_id}。
     # 请求体按 StoreState 校验，字段包括 sku_code、active。
-    # 显式错误：404 店铺不存在；409 该店铺已分配 SKU，不能更改其编码；409 SKU 店铺编码已被其他店铺使用。
+    # 已分配 SKU 后只能显式设置完整前缀，不能清空或通过旧页面改写。
     @router.patch('/api/listing-stores/{store_id}')
     def store_status(store_id: int, data: StoreState):
         with catalog.connect() as db:
@@ -664,10 +663,11 @@ def prelisting_routes(catalog):
             if not store:
                 raise HTTPException(404, '店铺不存在')
             if 'sku_code' in data.model_fields_set and data.sku_code != store['sku_code']:
-                if db.execute('SELECT 1 FROM platform_skus WHERE store_id=?', (store_id,)).fetchone():
-                    raise HTTPException(409, '该店铺已分配 SKU，不能更改其编码')
-                if data.sku_code and db.execute('SELECT 1 FROM listing_stores WHERE sku_code=? AND id<>?', (data.sku_code, store_id)).fetchone():
-                    raise HTTPException(409, 'SKU 店铺编码已被其他店铺使用')
+                if len(data.sku_code or '') != 4 and db.execute(
+                        'SELECT 1 FROM platform_skus WHERE store_id=?', (store_id,)).fetchone():
+                    raise HTTPException(409, '该店铺已分配 SKU，请填写完整四位前缀')
+                if data.sku_code and platform_sku.code_in_use(db, data.sku_code, store_id):
+                    raise HTTPException(409, 'SKU 前缀已被其他店铺使用')
                 db.execute('UPDATE listing_stores SET sku_code=? WHERE id=?', (data.sku_code, store_id))
             if data.active is not None:
                 db.execute('UPDATE listing_stores SET active=? WHERE id=?', (int(data.active), store_id))
@@ -943,7 +943,9 @@ def prelisting_routes(catalog):
                     raise HTTPException(409, '旧批次尚未使用新规则 SKU，请先升级 SKU，或取消后重新创建')
                 row=db.execute('SELECT settings_json FROM prelisting_batches WHERE id=?',(bid,)).fetchone()
                 refreshed,_=build_preview(catalog,db,PlanInput.model_validate_json(row[0]),exclude_batch=bid)
-                if refreshed['preview_hash'] != current['preview']['preview_hash']:
+                # 已有批次的 SKU 已逐件预留，修改新号前缀不改变这批商品；下方仍逐件比对预留号。
+                refreshed['store']['sku_code'] = current['preview']['store'].get('sku_code')
+                if preview_fingerprint(refreshed) != current['preview']['preview_hash']:
                     raise HTTPException(409,'商品或规则状态已变化，请取消此批次并重新预览创建')
                 expected = [(i['listing_id'], v['sku'], v['platform_sku']) for i in refreshed['items'] for v in i['variants']]
                 frozen = [(i['listing_id'], v['sku'], v.get('platform_sku')) for i in current['preview']['items'] for v in i['variants']]

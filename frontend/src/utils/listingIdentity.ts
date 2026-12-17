@@ -3,7 +3,12 @@ import type { PrelistingPreview, ProductDetail } from '../api/types';
 
 const normalizedAsin = (value: string) => (value || '').trim().toUpperCase();
 
-// Resolve inside this store's document: MY SKU -> its own source child ASIN.
+// Older stores and frozen previews only saved the two characters following MY.
+export function skuPrefix(code?: string | null) {
+  return code?.length === 2 ? 'MY' + code : code || '';
+}
+
+// Resolve inside this store's document: platform SKU -> its own source child ASIN.
 // A source SKU label is never needed to join the two editor surfaces.
 export function listingAsins(rows: ListingRow[], basis: PrelistingPreview) {
   const result: Record<string, string> = {};

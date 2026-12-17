@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS listings(
  search_text TEXT NOT NULL, data_json TEXT NOT NULL, digest TEXT NOT NULL,
  UNIQUE(namespace,external_id));
 CREATE INDEX IF NOT EXISTS listing_store ON listings(store,uploaded_at);
+CREATE INDEX IF NOT EXISTS listing_product ON listings(product_id);
 CREATE TABLE IF NOT EXISTS variants(
  listing_id TEXT NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
  sku TEXT NOT NULL, asin TEXT NOT NULL, data_json TEXT NOT NULL, PRIMARY KEY(listing_id,sku));

@@ -12,6 +12,8 @@ globalThis.jiwuOfferReader = function () {
   let quoteSignature = '', quoteStable = 0;
   let referenceAsin = '';
   const beforeRegularReferences = new Set();
+  const unitPrice = ['contains-ppu', 'priceperunit', 'price-per-unit']
+    .map(marker => `[class*="${marker}" i], [id*="${marker}" i]`).join(', ');
 
   let regularSelected = false, opened = false, ticks = 0, last = '', stable = 0;
   return /* 逐次读取当前页面已展示的报价和身份片段。 */ function () {
@@ -111,14 +113,17 @@ globalThis.jiwuOfferReader = function () {
     function collectReferences(root, values, mainPrice) {
       for (const node of [root, ...root.querySelectorAll('*')]) {
         if (excluded(node, mainPrice)) continue;
+        // Unit prices also use a-text-price. Once serialized as <s>, their
+        // per-count context is lost, including when switching out of Prime.
+        if (node.closest(unitPrice)) continue;
         let struck = false;
         for (let parent = node; parent && root.contains(parent); parent = parent.parentElement) {
           if (parent.matches('s, del, strike, [data-a-strike="true"], .a-text-price:not([data-a-strike="false"]):not(.apex-pricetopay-value)') ||
               getComputedStyle(parent).textDecorationLine.includes('line-through')) struck = true;
         }
         const text = node.textContent.replace(/[\u200e\u200f\u202a-\u202e]/g, '').trim();
-        if (struck && /^(?:(?:US|USD|CA|CAD|CDN|C)\s*)?\$\s*[0-9]+(?:,[0-9]{3})*(?:\.[0-9]{2})?$/.test(text))
-          values.add(text);
+        if (struck && /^(?:(?:US|USD|CA|CAD|CDN|C)\s*)?\$\s*[0-9]+(?:,[0-9]{3})*(?:\.[0-9]{2})?$/.test(text)
+            && !node.querySelector(unitPrice)) values.add(text);
       }
     }
     /** 规范片段仅含 ASIN 和价格，不携带页面动作或会话数据。 */

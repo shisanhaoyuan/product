@@ -519,7 +519,7 @@ onBeforeUnmount(() => {
     <div class="section-body">
       <p v-if="legacySkuBatch" class="notice notice-space" role="status">
         此批次未按新规则分配目标店铺 SKU。请先在店铺管理中设置目标店铺唯一的两位编码，
-        再删除此批次并重新创建。新批次将生成 MY + 两位店铺编码 + 六位随机字母和数字。
+        再删除此批次并重新创建。新 SKU 由四位店铺前缀和六位随机字母数字组成。
         <RouterLink to="/listing-stores">前往店铺管理</RouterLink>
       </p>
       <p v-if="needsMixedSku" class="notice notice-space" role="status">

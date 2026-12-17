@@ -1,6 +1,7 @@
 # 从商品页提取可追溯的报价、卖家及配送信息，按 ASIN 保存采集记录。
 """ASIN-bound source observations, stored separately from ERP prices and evidence."""
 from .amazon_markets import product_path_matches, market_config, source_market, location_matches, product_url
+from .amazon_pricing import usable_quote
 import json
 import re
 import uuid
@@ -313,7 +314,10 @@ def amazon_source(html, asin, marketplace="US"):
         references = [parse_offer(n, scope, marketplace) for n in doc.ids(section)
                       if n.attrs.get('data-asin') == asin]
         originals = unique(r.get('original_price') for r in references)
-        if not primary.get('original_price') and len(originals) == 1:
+        # A separate reference fragment has no current price of its own.
+        # Recheck it against the same ASIN's main offer, including old plugins.
+        if (not primary.get('original_price') and len(originals) == 1
+                and (not primary.get('price') or Decimal(originals[0]) > Decimal(primary['price']))):
             primary.update(original_price=originals[0], basis_price=originals[0],
                            original_price_state='verified', currency=market_config(marketplace)['currency'],
                            reference_scope=scope)
@@ -498,7 +502,7 @@ def source_routes(catalog):
             row = db.execute('''SELECT data_json FROM source_captures
                 WHERE listing_id=? AND variant_sku=? AND asin=? ORDER BY captured_at DESC,id DESC LIMIT 1''',
                 (lid, variant_sku, v['asin'])).fetchone()
-        return json.loads(row[0]) if row else None
+        return usable_quote(json.loads(row[0])) if row else None
 
     # 取得当前目标的来源报价，成功时保存到该商品的观察记录。
     # HTTP 接口 POST /api/products/{lid}/source-capture。
@@ -546,7 +550,7 @@ def source_routes(catalog):
                 (lid, data.variant_sku or '', v['asin'])).fetchone()
             if not row:
                 raise HTTPException(404, '没有可补齐的采集记录，请先采集来源信息')
-            result = json.loads(row[0])
+            result = usable_quote(json.loads(row[0]))
             from .source_sync import sync_capture
             user = getattr(request.state, 'user', None)
             result['sync'] = sync_capture(catalog, db, lid, data.variant_sku, v['asin'], result,

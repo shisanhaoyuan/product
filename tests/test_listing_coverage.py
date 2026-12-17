@@ -94,6 +94,21 @@ def test_count_filters_use_global_templates_before_pagination(tmp_path):
     assert catalog.export() == before
 
 
+def test_record_counts_isolate_markets_and_reset_after_repeat_filter(tmp_path):
+    catalog = Catalog(tmp_path / 'counts.db')
+    catalog.ingest(ImportBundle(namespace='market', label='counts', listings=[
+        product(0), product(0, source='Amazon_CA', external_id='ca'),
+        product(0, source='Amazon_CA', external_id='ca-extra'),
+        product(1, source='Amazon_CA', asin=''), product(2, source='Amazon_CA', asin=''),
+    ]))
+    options = dict(source='Amazon_CA', deduplicate=True)
+    repeated = catalog.find(**options, listing_count_min=2)
+    assert repeated['total'] == 1 and repeated['items'][0]['listing_count'] == 2
+    assert catalog.find(**options, listing_count_min=1, listing_count_max=1)['total'] == 2
+    assert catalog.find(**options)['total'] == 3
+    assert catalog.find(source='Amazon', listing_count_min=2)['total'] == 0
+
+
 def test_count_filter_api_export_and_cross_page_prelisting_agree(tmp_path, monkeypatch):
     monkeypatch.delenv('CATALOG_AUTH_ENABLED', raising=False)
     app = create_app(tmp_path / 'test.db')

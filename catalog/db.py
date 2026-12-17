@@ -87,6 +87,7 @@ class Catalog:
                     search_text TEXT NOT NULL, data_json TEXT NOT NULL, digest TEXT NOT NULL,
                     UNIQUE(namespace, external_id));
                 CREATE INDEX IF NOT EXISTS listing_store ON listings(store,uploaded_at);
+                CREATE INDEX IF NOT EXISTS listing_product ON listings(product_id);
                 CREATE TABLE IF NOT EXISTS variants(
                     listing_id TEXT NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
                     sku TEXT NOT NULL, asin TEXT NOT NULL, data_json TEXT NOT NULL,
@@ -399,17 +400,19 @@ class Catalog:
                 WHERE b.active=1 AND s.listing_id=listings.id)""" if self.postgres else BLOCKED_SQL
             clauses.append(("NOT " if seller_status == "unblocked" else "") + blocked)
         if listing_count_min is not None or listing_count_max is not None:
-            # Same source-scoped ASIN/template count as listing_coverage, before other filters
-            # and pagination. Missing ASINs keep their individual count of one.
-            count_sql = """(CASE WHEN (SELECT asin FROM products WHERE id=listings.product_id)=''
-                THEN 1 ELSE (SELECT COUNT(*) FROM listings counted
-                    JOIN products counted_product ON counted_product.id=counted.product_id
-                    WHERE counted_product.asin=(SELECT asin FROM products WHERE id=listings.product_id)
-                    AND counted_product.source=(SELECT source FROM products WHERE id=listings.product_id)) END)"""
+            # A nonempty (source, ASIN) identifies one product_id. Aggregate once,
+            # before store/keyword filtering. Each blank-ASIN listing counts as one.
+            limits = []
             for value, operator in ((listing_count_min, '>='), (listing_count_max, '<=')):
                 if value is not None:
-                    clauses.append(f'{count_sql}{operator}?')
+                    limits.append(f'records.n {operator} ?')
                     args.append(value)
+            clauses.append(f"""listings.product_id IN (
+                SELECT records.product_id FROM (
+                    SELECT counted.product_id, CASE WHEN p.asin='' THEN 1 ELSE COUNT(*) END AS n
+                    FROM listings counted JOIN products p ON p.id=counted.product_id
+                    GROUP BY counted.product_id,p.asin
+                ) AS records WHERE {' AND '.join(limits)})""")
         if multi:
             for key, values in groups.items():
                 if key == 'inventory_status':

@@ -8,6 +8,7 @@ import { errorMessage } from '../utils/display';
 import FilterSelect from '../components/FilterSelect.vue';
 import AppIcon from '../components/AppIcon.vue';
 import { prelistingApi } from '../api/prelisting';
+import { skuPrefix } from '../utils/listingIdentity';
 const addingStore = ref(false), newStoreName = ref(''), newStoreAlias = ref(''), newStoreCode = ref('');
 const creatingStore = ref(false), createError = ref('');
 async function createStore() {
@@ -223,7 +224,7 @@ onBeforeUnmount(() => {
     <form class="section-body plan-form" @submit.prevent="createStore">
       <label>系统店铺名<input v-model="newStoreName" required maxlength="100" placeholder="例如 MYZ-L-25" :disabled="creatingStore" /></label>
       <label>平台显示名（可选）<input v-model="newStoreAlias" maxlength="100" placeholder="与系统名称不同时填写" :disabled="creatingStore" /></label>
-      <label>SKU 店铺编码（可选）<input v-model="newStoreCode" pattern="[A-Za-z0-9]{2}" maxlength="2" placeholder="如 25、H3" :disabled="creatingStore" /></label>
+      <label>SKU 前缀（可选）<input v-model="newStoreCode" pattern="[A-Za-z0-9]{4}" maxlength="4" title="请输入 4 位英文字母或数字" placeholder="如 CA01、ABCD" :disabled="creatingStore" /></label>
       <button class="btn primary" :disabled="creatingStore || !newStoreName.trim()">{{ creatingStore ? '正在添加…' : '添加并绑定 API' }}</button>
     </form>
   </section>
@@ -283,7 +284,7 @@ onBeforeUnmount(() => {
       <header>
         <div>
           <h2>{{ s.name }}</h2>
-          <span>{{ s.sku_code ? 'SKU 前缀 MY' + s.sku_code : '未设置 SKU 店铺编码' }}</span>
+          <span>{{ s.sku_code ? 'SKU 前缀 ' + skuPrefix(s.sku_code) : '未设置 SKU 前缀' }}</span>
           <p class="muted">默认品牌：{{ s.default_brand || '未设置' }}</p>
         </div>
         <span

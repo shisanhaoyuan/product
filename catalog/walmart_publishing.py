@@ -523,6 +523,10 @@ def source_issues(item, variant, price_verified=False, target_stock=None):
     # 这两项是来源档案的历史状态，不是当前沃尔玛草稿字段缺失。
     from .listing_legacy_status import LEGACY_SOURCE_FLAGS
     errors = [e for e in item['errors'] if e not in LEGACY_SOURCE_FLAGS and not e.startswith(ignored)]
+    from .amazon_pricing import invalid_reference
+    if item.get('source') in ('Amazon', 'Amazon_CA') and invalid_reference(
+            variant.get('original'), variant.get('source_price')):
+        errors.append('来源划线价低于商品售价，请刷新来源价格库存并重新校验')
     from .listing_price_review import eligible, MISSING
     # Each row owns its source-price warning; another SKU's acknowledgement cannot clear it.
     other_skus = tuple(f"{v['sku']}：" for v in item.get('variants', []) if v.get('sku') != variant.get('sku'))
@@ -771,6 +775,8 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None):
     families = context(db,rows,basis,doc['version'])
     schemas = families['schemas']
     latest = latest_results(db,doc['batch_id'])
+    from .amazon_pricing import repair_draft_prices
+    price_changes = repair_draft_prices(basis, rows, latest, EDITABLE, skus)
     changes=normalize_titles(db,[r for r in rows if skus is None or r['platform_sku'] in skus],
                              basis,latest,doc['version'],schemas=schemas,sources=families['sources'])
     before_groups=copy.deepcopy(rows)
@@ -798,9 +804,15 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None):
                 audit=cleanup(row,schema)
                 if audit:
                     cleanup_changes.append(dict(platform_sku=row['platform_sku'],product_type=row['product_type'],fields=audit))
-    if changes or encoded(rows)!=doc['rows_json']:
+    if price_changes:
+        db.execute('INSERT INTO walmart_listing_events VALUES(?,?,?,?,?,?)',
+            (uuid.uuid4().hex,doc['batch_id'],None,'amazon_reference_correction',now(),encoded({'changes':price_changes})))
+        db.execute('UPDATE walmart_listing_documents SET rows_json=?,basis_json=?,revision=revision+1,validation_json=?,updated_at=? WHERE batch_id=?',
+            (encoded(rows),encoded(basis),'{}',now(),doc['batch_id']))
+    elif changes or encoded(rows)!=doc['rows_json']:
         db.execute('UPDATE walmart_listing_documents SET rows_json=?,revision=revision+1,validation_json=?,updated_at=? WHERE batch_id=?',
             (encoded(rows),'{}',now(),doc['batch_id']))
+    if changes or group_changes or cleanup_changes:
         db.execute('INSERT INTO walmart_listing_events VALUES(?,?,?,?,?,?)',
             (uuid.uuid4().hex,doc['batch_id'],None,'variant_group_rule' if group_changes else 'title_brand_rule',now(),
              encoded({'rule':'target_brand_and_listing_content','changes':changes,'schema_cleanup':cleanup_changes,'variant_changes':group_changes,'variant_rules':{g['listing_id']:g['rule_mappings'] for g in variant_groups}})))
@@ -1425,6 +1437,8 @@ def publishing_routes(catalog):
                             raise HTTPException(409,'平台 SKU 与目标店铺分配记录不符')
                         claim=db.execute('SELECT * FROM walmart_listing_claims WHERE store_id=? AND platform_sku=?',(bound['store_id'],sku)).fetchone()
                         frozen_row = row | {'stock':row['target_stock'] if row.get('target_stock') is not None else int(basis_variant['stock'])}
+                        if basis_item['source'] in ('Amazon', 'Amazon_CA'):
+                            frozen_row['amazon_price_checked'] = True
                         if market_of(bound)=='CA' and 'inventory' not in report['payloads'][sku]['Orderable']:
                             # 首次提交才登记。资料失败重提可以继承本批次的初始化任务；
                             # 升级前已上架的 SKU 没有此标记，发布新版不会补写历史库存。

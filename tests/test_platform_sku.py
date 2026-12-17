@@ -99,7 +99,7 @@ def test_store_name_inference(name, code):
     assert inferred_code(name) == code
 
 
-def test_store_codes_are_explicit_unique_and_locked_after_use(local):
+def test_legacy_store_codes_are_unique_and_require_full_prefix_to_change_after_use(local):
     client, _ = local
     settings = inputs(client)
     stores = client.get('/api/listing-stores').json()
@@ -117,7 +117,43 @@ def test_store_codes_are_explicit_unique_and_locked_after_use(local):
         assert client.patch(f"/api/listing-stores/{new['id']}", json={'sku_code': bad}).status_code == 422
     missing = client.post('/api/listing-stores', json={'name': 'AnotherStore'}).json()
     result = client.post('/api/prelisting/preview', json=settings | {'store_id': missing['id']})
-    assert result.status_code == 409 and '两位 SKU 编码' in result.text
+    assert result.status_code == 409 and '四位 SKU 前缀' in result.text
+
+
+def test_prefix_change_applies_only_to_new_reservations_and_preserves_pending_batches(local):
+    client, _ = local
+    settings = inputs(client, filters={'q': 'parent-0'})
+    path = f"/api/listing-stores/{settings['store_id']}"
+    old, _ = create(client, settings)
+    old_sku = variants(old)[0]['platform_sku']
+    assert old_sku.startswith('MY17')
+    assert client.patch(path, json={'sku_code': 'my18'}).status_code == 409
+    assert client.patch(path, json={'sku_code': ' ca09 '}).status_code == 200
+    assert client.post('/api/listing-stores', json={'name': 'Other', 'sku_code': 'MY17'}).status_code == 409
+    assert client.post(f"/api/prelisting/batches/{old['id']}/action", json={'action': 'confirm'}).status_code == 200
+    mixed, _ = create(client, inputs(client))
+    skus = {v['sku']: v['platform_sku'] for v in variants(mixed)}
+    assert skus['child-0'] == old_sku
+    assert all(re.fullmatch('CA09[A-Z0-9]{6}', skus[key]) for key in ('child-1', 'child-2'))
+    for child, sku in skus.items():
+        page = client.get('/api/products', params={'q': sku.lower()}).json()
+        assert page['total'] == 1 and page['items'][0]['sku'] == child.replace('child', 'parent')
+    assert client.patch(path, json={'sku_code': 'MY17'}).status_code == 200
+    assert client.post('/api/listing-stores', json={'name': 'Other', 'sku_code': 'CA09'}).status_code == 409
+
+
+@pytest.mark.parametrize('code', ['abcd', '0070', 'Z0X1', 'MY88'])
+def test_new_store_uses_all_four_prefix_characters(local, code):
+    client, _ = local
+    response = client.post('/api/listing-stores', json={'name': 'Custom', 'sku_code': code})
+    assert response.status_code == 201
+    store = response.json()
+    assert store['sku_code'] == code.upper()
+    batch, _ = create(client, inputs(client, store_id=store['id']))
+    assert all(v['platform_sku'][:4] == code.upper() and len(v['platform_sku']) == 10 for v in variants(batch))
+    assert client.post('/api/listing-stores', json={'name': 'Other', 'sku_code': code.upper()}).status_code == 409
+    if code == 'MY88':
+        assert client.post('/api/listing-stores', json={'name': 'Legacy', 'sku_code': '88'}).status_code == 409
 
 
 def test_duplicate_child_identity_and_tampered_batch_cannot_confirm(local):

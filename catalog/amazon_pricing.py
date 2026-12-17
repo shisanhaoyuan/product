@@ -2,6 +2,7 @@
 # 来源价格和目标售价分别保存。
 """Amazon prelisting prices the reference price or ordinary offer plus known shipping."""
 from .amazon_markets import source_market, market_config, location_matches
+from .source_prices import valid_price
 import json
 import re
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
@@ -14,6 +15,62 @@ ORDINARY_PRICE_RULE = 'amazon_regular_no_reference_v2'
 def selling_price(basis, multiplier):
     """Automatic Amazon prices keep the multiplied dollar part and end in .99."""
     return (basis * multiplier).to_integral_value(rounding=ROUND_FLOOR) + Decimal('.99')
+
+
+def invalid_reference(reference, sale):
+    """Old browser captures could mark the per-unit amount as a verified list price."""
+    return (valid_price(reference) and valid_price(sale)
+            and Decimal(str(reference)) < Decimal(str(sale)))
+
+
+def usable_quote(facts):
+    """历史回执保留原文，读取、同步和计价时剔除误采的低原价。"""
+    if not invalid_reference(facts.get('original_price'), facts.get('price')):
+        return facts
+    return facts | dict(original_price=None, original_price_state='not_displayed',
+                        basis_price=facts['price'], reference_scope=None)
+
+
+def repair_draft_prices(basis, rows, latest, editable, skus=None):
+    """Reprice only affected editable Amazon rows from their own frozen offer."""
+    from .prelisting import money
+    from .listing_prices import suggested_msrp
+    by_sku = {row['platform_sku']: row for row in rows}
+    changes = []
+    for item in basis['items']:
+        if item.get('source') not in ('Amazon', 'Amazon_CA'):
+            continue
+        for variant in item['variants']:
+            sku = variant['platform_sku']
+            if (sku not in by_sku or (skus is not None and sku not in skus)
+                    or latest.get(sku, {}).get('status', 'unsubmitted') not in editable
+                    or not invalid_reference(variant.get('original'), variant.get('source_price'))):
+                continue
+            orderable = by_sku[sku]['orderable']
+            before = orderable.get('price')
+            try:
+                old = money(variant.get('price'))
+                fee = variant.get('shipping_fee')
+                sale = money(variant['source_price'])
+                if fee is None and variant.get('landed') is not None:
+                    fee = money(variant['landed']) - sale
+                if fee is None and variant.get('base') is not None:
+                    fee = money(variant['base']) - money(variant['original'])
+                base = sale + (money(fee, zero=True) if fee is not None else 0)
+                corrected = money(selling_price(base, money(basis['multiplier'])))
+            except (ValueError, InvalidOperation):
+                continue
+            # Do not overwrite a manual price or MSRP with a calculated suggestion.
+            if valid_price(before) and Decimal(str(before)) == old:
+                orderable['price'] = float(corrected)
+                msrp = orderable.get('msrp')
+                if valid_price(msrp) and Decimal(str(msrp)) == suggested_msrp(old):
+                    orderable['msrp'] = float(suggested_msrp(corrected))
+            changes.append(dict(platform_sku=sku, original=variant['original'], sale=variant['source_price'],
+                                before=before, after=orderable.get('price')))
+            variant.update(original=None, base=f'{base:.2f}', price=f'{corrected:.2f}',
+                           price_basis=ORDINARY_PRICE_RULE)
+    return changes
 
 
 # 没有可用划线价时，检查观察到的普通售价是否来自可确定的商品报价。
@@ -90,7 +147,7 @@ def price_plan(db, listing_id, product, variant, multiplier):
         if not asin or not re.fullmatch('[A-Z0-9]{10}', asin):
             raise ValueError('缺少明确的 Amazon ASIN，无法采集原价')
         capture = latest_capture(db, listing_id, product, variant)
-        facts = json.loads(capture[0]) if capture else variant.get('source_facts') or {}
+        facts = usable_quote(json.loads(capture[0]) if capture else variant.get('source_facts') or {})
         if facts.get('asin') and facts['asin'] != asin:
             raise ValueError('来源 ASIN 与当前商品不一致，请重新采集')
         if capture and not location_matches(facts.get('delivery_location'),market):

@@ -53,7 +53,7 @@ def keyword_sql(value, postgres):
     query = value.strip().casefold()
     # Allocated SKUs are canonical uppercase. Use the unique index for the
     # usual full-SKU lookup instead of scanning every reservation per listing.
-    exact = re.fullmatch(r'my[a-z0-9]{8}', query) is not None
+    exact = re.fullmatch(r'[a-z0-9]{10}', query) is not None
     predicate = 'ps.platform_sku=?' if exact else f"{contains}(lower(ps.platform_sku),?)>0"
     allocated = allocated_sku_sql(predicate, postgres)
     return f"({contains}(search_text,?)>0 OR {allocated})", [query, query.upper() if exact else query]
