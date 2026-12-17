@@ -33,7 +33,7 @@ import { pendingFilledReview, shouldPrepareOnEntry } from '../utils/listingPrepa
 import { filterProductTypes } from '../utils/productTypes';
 import { completeGroupCandidates, toggleVariantSelection, reviewVariantValue, reviewedVariantAttributes } from '../utils/listingVariants';
 import { collectMissingPrices, preferLocalSourceBrowser } from '../utils/sourceCollection';
-import { applyListingDefaults, setFamilyProductType, setFamilyTaxCode } from '../utils/listingDefaults';
+import { applyBatchLag, applyListingDefaults, setFamilyProductType, setFamilyTaxCode } from '../utils/listingDefaults';
 import { listingIssuePath } from '../utils/reviewIssues';
 import ListingSchemaField from './ListingSchemaField.vue';
 import ListingVariantGroup from './ListingVariantGroup.vue';
@@ -596,6 +596,19 @@ function setTargetStock(event: Event) {
   if (!current.value || locked.value) return;
   const value = (event.target as HTMLInputElement).value;
   current.value.target_stock = value === '' ? null : Number(value);
+}
+const batchLagDays = ref<number | string>(1);
+const lagNotice = ref('');
+async function fillBatchLag() {
+  if (!doc.value || busy.value || saving.value || generating.value || allocatingCodes.value || !canEdit.value || props.reviewTarget) return;
+  lagNotice.value = '';
+  await run(async () => {
+    const days = batchLagDays.value === '' ? NaN : Number(batchLagDays.value);
+    const { changed, locked, unsupported } = applyBatchLag(doc.value!, specs.value, days);
+    await save();
+    lagNotice.value = '备货 ' + days + ' 天：已修改 ' + changed + ' 个 SKU，跳过已锁定 ' + locked + ' 个' +
+      (unsupported ? '，规格未加载或不支持 ' + unsupported + ' 个' : '') + '。';
+  });
 }
 const batchStockQuantity = ref<number | string>(10);
 const missingSelectedStock = computed(() => (doc.value?.rows || []).filter(row =>
@@ -1554,6 +1567,15 @@ onBeforeUnmount(() => {
           刷新来源价格库存
         </button>
       </div>
+      <form v-if="!reviewTarget && canEdit" class="batch-lag" @submit.prevent="fillBatchLag">
+        <label>整批备货天数 <input v-model.number="batchLagDays" type="number" min="0" max="99" step="1" required
+          :disabled="busy || generating || allocatingCodes" @input="lagNotice = ''" /> 天</label>
+        <button class="btn small" :disabled="busy || saving || generating || allocatingCodes || !eligible.length || !!draftConflict">
+          应用到整批（{{ eligible.length }} 个可编辑 SKU）
+        </button>
+        <small class="muted">包含全部子变体，覆盖已有天数。2 天及以上需先获沃尔玛批准。</small>
+        <span v-if="lagNotice" role="status">{{ lagNotice }}</span>
+      </form>
       <section v-if="!reviewTarget" class="listing-generation notice-space" aria-label="自动生成状态" aria-live="polite">
         <div class="listing-subheading">
           <div>
@@ -2519,6 +2541,12 @@ onBeforeUnmount(() => {
                 @update:model-value="update('visible', key, $event)" />
               <template v-if="tab === 'optional'"
                 ><div class="listing-subheading"><h4>选填履约信息</h4></div>
+                <ListingSchemaField v-if="doc.marketplace === 'CA' && (!locked || current.ca_lag_days != null)"
+                  name="fulfillmentLagTime" path="ca_lag_days" :labels="doc.labels"
+                  :schema="{ title: 'Fulfillment Lag Time', type: 'integer', minimum: 0, maximum: 99,
+                    description: '默认 1 天，0 表示当天备好，留空则不修改平台设置。商品接收后单独同步，2 天及以上需先获沃尔玛批准。' }"
+                  :model-value="current.ca_lag_days" :disabled="busy || locked"
+                  @update:model-value="current!.ca_lag_days = typeof $event === 'number' ? $event : null" />
                 <ListingSchemaField
                   v-for="key in optionalOrderableKeys.filter(/* 可选履约区只显示员工已启用的可订购属性。 */ (k) => optionalAttributes.some((item) => item.section === 'orderable' && item.key === k && optionalIsSelected(item)))"
                   :key="key"
@@ -2874,6 +2902,10 @@ onBeforeUnmount(() => {
 .product-type-matches button:disabled { color: #7d8b99; cursor: default; }
 .product-type-matches small { color: #718194; }
 .product-type-matches p { margin: 6px 10px; color: #718194; font-size: 13px; }
+.batch-lag { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 16px; margin: 12px 0; font-size: 13px; }
+.batch-lag label { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.batch-lag input { width: 76px; padding: 7px 10px; border: 1px solid #cbdbe7; border-radius: 8px; }
+.batch-lag [role=status] { color: #16624f; }
 .listing-stock-fill { display: grid; gap: 10px; margin: 12px 0; padding: 12px; border: 1px solid #cbdbe7; border-radius: 10px; background: #f1f6fa; }
 .listing-stock-fill p { margin: 0; font-size: 12px; line-height: 1.6; }
 .listing-stock-fill label { display: flex; align-items: center; gap: 8px; font-size: 13px; }

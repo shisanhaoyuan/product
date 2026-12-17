@@ -543,6 +543,9 @@ onBeforeUnmount(() => {
                 <strong>{{ row.stock_verified ? '库存已核验' : /待同步|请点击查询并同步库存/.test(row.stock_message) ? '库存待同步' : '库存待处理' }}</strong>
                 <span>{{ row.stock_message }}</span>
               </div>
+              <div v-if="row.lag_time" class="review-stock-note" :class="{ pending: row.lag_time.state !== 'verified' }">
+                <strong>备货天数</strong><span>{{ row.lag_time.message }}</span>
+              </div>
               <WalmartResultReasons :errors="row.errors" />
               <small v-if="!row.binding_matches" class="warning">店铺绑定已变化，查询已保护</small
               ><small v-else-if="row.last_error" class="warning"
@@ -686,6 +689,10 @@ onBeforeUnmount(() => {
             (selected.stock_verified ? '已通过' : '尚未核验，进度查询不会修改库存')
           }}
         </dd>
+        <template v-if="selected.lag_time">
+          <dt>备货天数</dt>
+          <dd>{{ selected.lag_time.message }}<small v-if="selected.lag_time.feed_id">备货 Feed ID：{{ selected.lag_time.feed_id }}</small></dd>
+        </template>
         <dt>后台任务</dt>
         <dd>
           {{ pollingLabels[selected.polling_state || ''] || '未安排后台查询，可手动查询进度' }}

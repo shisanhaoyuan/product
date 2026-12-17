@@ -160,6 +160,8 @@ class WalmartPublishingClient:
                             or (path == '/v3/items' and params.get('sku'))):
                         raise item_not_found(response, listing=path == '/v3/items')
                     if code in (401, 403):
+                        if (kwargs.get('params') or {}).get('feedType') == 'lagtime':
+                            raise WalmartError('请检查店铺授权及备货时间（lagtime）写入权限')
                         raise WalmartError('沃尔玛授权失效或权限不足，请检查该店铺的绑定')
                     if code == 429:
                         message = rate_limit_message(response.headers.get('Retry-After'))
@@ -229,6 +231,24 @@ class WalmartSession:
         raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
         result = self.call('POST', '/v3/feeds', feed_post=True, params={'feedType': self.feed_type},
                            files={'file': (f'jiwu-{attempt_id}.json', raw, 'application/json')})
+        return self._feed_id(result)
+
+    def submit_ca_lag(self, days):
+        if self.marketplace != 'CA' or not days or any(type(v) is not int or not 0 <= v <= 99 for v in days.values()):
+            raise WalmartError('加拿大备货天数须为 0 至 99 的整数')
+        payload = {'lagTimeHeader': {'version': '1.0'}, 'lagTime': [
+            {'sku': sku, 'fulfillmentLagTime': value} for sku, value in days.items()]}
+        return self._feed_id(self.call('POST', '/v3/feeds', feed_post=True, params={'feedType': 'lagtime'}, json=payload))
+
+    def lag_days(self, sku):
+        result = self.call('GET', '/v3/lagtime', params={'sku': sku})
+        days = result.get('fulfillmentLagTime')
+        if result.get('sku') != sku or type(days) is not int or days < 0:
+            raise WalmartError('沃尔玛回读的 SKU 或备货天数无效')
+        return days
+
+    @staticmethod
+    def _feed_id(result):
         feed_id = result.get('feedId')
         if not isinstance(feed_id, str) or not 1 <= len(feed_id) <= 300 or any(ord(c) < 33 or ord(c) > 126 for c in feed_id):
             raise SubmissionUnknown('沃尔玛未返回有效批次编号，结果未知；请在卖家中心核对后关联，不能直接重提')

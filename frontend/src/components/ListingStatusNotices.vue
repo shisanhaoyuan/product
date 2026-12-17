@@ -59,6 +59,9 @@ const verifiedAt = computed(() => {
     >
       <span class="status-card-title"><AppIcon name="History" />沃尔玛处理状态</span>
       <p class="status-card-message">{{ result.message }}</p>
+      <p v-if="result.lag_time" class="status-card-stock" :class="{ pending: result.lag_time.state !== 'verified' }">
+        <strong>备货天数：</strong>{{ result.lag_time.message }}
+      </p>
       <p
         v-if="result.stock_message"
         class="status-card-stock"

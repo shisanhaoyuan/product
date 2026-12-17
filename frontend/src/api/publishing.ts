@@ -32,6 +32,7 @@ export interface ListingRow {
   product_type: string;
   fulfillment_center_id: string;
   target_stock?: number | null;
+  ca_lag_days?: number | null;
   variant_manual?: boolean;
   variant_reviewed_fields?: string[];
   variant_values?: Record<string, unknown>;
@@ -91,6 +92,7 @@ export interface ListingResult {
   message: string;
   stock_message?: string;
   stock_verified?: boolean;
+  lag_time?: { days: number; state: string; message: string; feed_id?: string };
   published_status?: string;
   publication_checks?: {
     endpoint: 'item' | 'items'; checked_at: string; sku?: string;

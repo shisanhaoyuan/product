@@ -121,6 +121,7 @@ class ListingRow(Input):
     variant_reviewed_fields: list[str] = Field(default_factory=list, max_length=100)
     variant_values: dict[str, Any] = Field(default_factory=dict)
     target_stock: int | None = Field(default=None, ge=0, le=999999999, strict=True)
+    ca_lag_days: int | None = Field(default=None, ge=0, le=99, strict=True)
     identification: Identification
     visible: dict[str, Any]
     orderable: dict[str, Any]
@@ -363,6 +364,10 @@ def public_document(db, bid):
     if validation['current']:
         validation['missing_stock_count'] = len(missing_stock_rows(rows, validation, latest))
     ca_bundle=cache_value(db,account,'ca_bundle') if market_of(account)=='CA' else None
+    if market_of(account)=='CA':
+        for entry in rows:
+            if latest.get(entry['platform_sku'], {}).get('status','unsubmitted') in EDITABLE:
+                entry.setdefault('ca_lag_days', 1)
     ca_info=({'version':ca_bundle['version'],'product_types':len(ca_bundle['specs']),
               'source':ca_bundle.get('source',{'kind':'store_import'})} if ca_bundle else None)
     return dict(revision=row['revision'], version=row['version'], rows=rows,
@@ -444,6 +449,8 @@ def default_rows(preview):
                 product_type='',fulfillment_center_id='__DEFAULT_CA__' if preview.get('store',{}).get('marketplace')=='CA' else '', identification=dict(mode='identifier',type=code_type,value=code,submission_id=''),
                 visible=visible,orderable=orderable,extra={}))
             target_stock = default_target_stock(v, item.get('source'))
+            if preview.get('store',{}).get('marketplace') == 'CA':
+                result[-1]['ca_lag_days'] = 1
             if target_stock is not None:
                 result[-1]['target_stock'] = target_stock
     if len(result) > 1000:
@@ -1037,7 +1044,8 @@ def publishing_routes(catalog):
                     raise HTTPException(409,'加拿大资料版本须与已导入官方规格一致，请在当前批次重新导入规格')
             elif not re.fullmatch(r'5\.0\.[A-Za-z0-9_-]+',data.version):
                 raise HTTPException(422,'美国站须使用正式的 5.0 商品规格版本')
-            rows=[r.model_dump() for r in data.rows];old=json.loads(doc['rows_json'])
+            rows=[r.model_dump(exclude=set() if 'ca_lag_days' in r.model_fields_set else {'ca_lag_days'}) for r in data.rows]
+            old=json.loads(doc['rows_json'])
             for r in rows:
                 if not r.get('variant_reviewed_fields'):
                     r.pop('variant_reviewed_fields',None)
@@ -1054,6 +1062,12 @@ def publishing_routes(catalog):
             latest=latest_results(db,bid)
             old_map={r['platform_sku']:r for r in old}
             for r in rows:
+                if basis_store.get('marketplace')=='CA':
+                    previous=old_map[r['platform_sku']]
+                    if 'ca_lag_days' in previous:
+                        r.setdefault('ca_lag_days', previous['ca_lag_days'])
+                else:
+                    r.pop('ca_lag_days',None)
                 if latest.get(r['platform_sku'],{}).get('status','unsubmitted') not in EDITABLE and r!=old_map[r['platform_sku']]:
                     raise HTTPException(409,'正在处理、结果未知或已成功的商品不能修改；请先查询处理结果')
                 if any(k in r['orderable'] for k in ('sku','productIdentifiers','inventory','SkuUpdate','ProductIdUpdate')) or any(k in r['extra'] for k in ('Visible','Orderable')):
@@ -1437,6 +1451,8 @@ def publishing_routes(catalog):
                             raise HTTPException(409,'平台 SKU 与目标店铺分配记录不符')
                         claim=db.execute('SELECT * FROM walmart_listing_claims WHERE store_id=? AND platform_sku=?',(bound['store_id'],sku)).fetchone()
                         frozen_row = row | {'stock':row['target_stock'] if row.get('target_stock') is not None else int(basis_variant['stock'])}
+                        if market_of(bound)=='CA':
+                            frozen_row.setdefault('ca_lag_days', 1)
                         if basis_item['source'] in ('Amazon', 'Amazon_CA'):
                             frozen_row['amazon_price_checked'] = True
                         if market_of(bound)=='CA' and 'inventory' not in report['payloads'][sku]['Orderable']:
@@ -1705,8 +1721,10 @@ def _refresh_attempt(catalog,bid,aid,request,poll_token,*,inventory_mode: Litera
         _,bound=binding(db,a['store_id'],a['partner_id'])
     submitted={r['platform_sku']:r for r in json.loads(a['rows_json'])}
     initial_skus={sku for sku,row in submitted.items() if market_of(bound)=='CA' and row.get('initialize_inventory')}
+    lag_targets={sku:row['ca_lag_days'] for sku,row in submitted.items()
+                 if market_of(bound)=='CA' and row.get('ca_lag_days') is not None}
     try:
-        with market_session(request.app.state.walmart_publisher,bound,writing=inventory_mode=='manual' or (inventory_mode=='initial' and bool(initial_skus))) as remote:
+        with market_session(request.app.state.walmart_publisher,bound,writing=inventory_mode=='manual' or (inventory_mode=='initial' and bool(initial_skus or lag_targets))) as remote:
             verify_feed_owner(remote,a['feed_id'],a['partner_id'])
             summary,details=read_feed(remote,a['feed_id'])
             indexed={r['sku']:r for r in details}
@@ -1787,11 +1805,17 @@ def _refresh_attempt(catalog,bid,aid,request,poll_token,*,inventory_mode: Litera
                     results[sku].update(stock_verified=stock_done,stock_message='库存回读已通过')
                 except WalmartError as exc:
                     results[sku].update(stock_verified=stock_done,stock_message=str(exc))
+            if lag_targets:
+                from .canada_lag_time import sync_lag
+                accepted={sku for sku,detail in indexed.items() if detail.get('ingestionStatus')=='SUCCESS'}
+                sync_lag(catalog,remote,a,poll_token,lag_targets,accepted,results,inventory_mode)
             terminal=all(r.get('status') in ('failed','published','unpublished') for r in results.values())
             state='complete' if terminal else 'processing'
         with catalog.connect() as db:
             write_lock(db)
             # Only update the same bound identity; never merge a response into another attempt.
+            if not db.execute('SELECT 1 FROM walmart_listing_polls WHERE attempt_id=? AND token=?',(aid,poll_token)).fetchone():
+                raise HTTPException(409,'查询任务已变化，请刷新')
             _,current=binding(db,a['store_id'],a['partner_id'])
             if current['revision']!=bound['revision']:
                 raise HTTPException(409,'查询期间店铺绑定变化，请重新查询')

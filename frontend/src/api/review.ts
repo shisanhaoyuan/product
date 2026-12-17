@@ -85,6 +85,7 @@ export interface ReviewRow {
   errors: ListingResult['errors'];
   stock_message?: string;
   stock_verified: boolean;
+  lag_time?: ListingResult['lag_time'];
   published_status: string;
   publication_checks?: ListingResult['publication_checks'];
   created_at: string;

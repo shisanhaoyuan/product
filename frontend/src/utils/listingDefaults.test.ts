@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ListingDocument, ProductType } from '../api/publishing';
-import { applyListingDefaults, matchProductType, setFamilyProductType, setFamilyTaxCode } from './listingDefaults';
+import { applyBatchLag, applyListingDefaults, matchProductType, setFamilyProductType, setFamilyTaxCode } from './listingDefaults';
 
 const types: ProductType[] = ['Chairs', 'Desks'].map((name) => ({
   name,
@@ -33,6 +33,31 @@ function document(): ListingDocument {
 }
 
 describe('listing metadata defaults', () => {
+  it('sets zero days across Canadian products and variants without changing locked rows or item payloads', () => {
+    const doc = document();
+    doc.marketplace = 'CA';
+    for (const sku of ['child', 'locked', 'published']) {
+      doc.rows.push({ ...structuredClone(doc.rows[0]!), platform_sku: sku, ca_lag_days: 3 });
+    }
+    doc.results.child = { status: 'failed', message: '', errors: [] };
+    doc.results.locked = { status: 'processing', message: '', errors: [] };
+    doc.results.published = { status: 'published', message: '', errors: [] };
+    expect(applyBatchLag(doc, {}, 0)).toEqual({ changed: 3, locked: 2, unsupported: 0 });
+    expect(doc.rows.map(row => row.ca_lag_days)).toEqual([0, 0, 0, 3, 3]);
+    expect(doc.rows.every(row => !('fulfillmentLagTime' in row.orderable))).toBe(true);
+    expect(() => applyBatchLag(doc, {}, 1.5)).toThrow();
+  });
+  it('only updates US rows whose loaded schema permits the lag time', () => {
+    const doc = document();
+    doc.marketplace = 'US';
+    doc.rows[0]!.product_type = 'Chairs';
+    const specs = { Chairs: { digest: 'x', labels: {}, sections: { orderable: { properties: {
+      fulfillmentLagTime: { type: 'integer', maximum: 3 },
+    } } } } };
+    expect(applyBatchLag(doc, specs, 4).unsupported).toBe(2);
+    expect(applyBatchLag(doc, specs, 2)).toEqual({ changed: 1, locked: 0, unsupported: 1 });
+    expect(doc.rows.map(row => row.orderable.fulfillmentLagTime)).toEqual([2, undefined]);
+  });
   it('sets and clears Canadian tax codes only for editable siblings, even without variant axes', () => {
     const doc = document();
     doc.marketplace = 'CA';

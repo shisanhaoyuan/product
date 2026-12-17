@@ -26,6 +26,11 @@ def authorized(db,app,actor_id):
     return dict(user)
 
 
+def pending_fulfillment(results):
+    return any(row.get('stock_sync_pending') or (row.get('lag_time') or {}).get('state') in
+               ('waiting', 'sending', 'unknown', 'pending') for row in results.values())
+
+
 def tick(app):
     """At most one due task. Each process uses a lease, feed refresh has its own lock."""
     catalog=app.state.catalog;token=uuid.uuid4().hex;task=None
@@ -46,15 +51,14 @@ def tick(app):
     try:
         with catalog.connect() as db:
             user=authorized(db,app,task['actor_id'])
-        if task['attempt_state'] in ('complete','rejected') and not any(
-            row.get('stock_sync_pending') for row in json.loads(task['results_json']).values()):
+        if task['attempt_state'] in ('complete','rejected') and not pending_fulfillment(json.loads(task['results_json'])):
             state='complete'
         else:
             from .walmart_publishing import refresh_attempt
             request=SimpleNamespace(app=app,state=SimpleNamespace(user=user))
-            # 普通轮询只读；新加拿大刊登逐 SKU 处理已登记的首次库存。
+            # 仅新加拿大刊登处理已登记的首次库存及备货天数。
             result=refresh_attempt(catalog,task['batch_id'],task['attempt_id'],request,inventory_mode='initial')
-            if result['state']=='complete' and not any(row.get('stock_sync_pending') for row in result['results'].values()):
+            if result['state']=='complete' and not pending_fulfillment(result['results']):
                 state='complete'
     except HTTPException as exc:
         error=str(exc.detail)

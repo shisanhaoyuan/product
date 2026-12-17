@@ -1,4 +1,4 @@
-import type { ListingDocument, ProductType, ShipNode } from '../api/publishing';
+import type { ListingDocument, ListingSpec, ProductType, ShipNode } from '../api/publishing';
 
 const normalized = (value: string) =>
   value.normalize('NFKC').trim().toLowerCase().replace(/&/g, ' and ').replace(/\s+/g, ' ');
@@ -90,6 +90,26 @@ function canEdit(doc: ListingDocument, sku: string) {
   return ['unsubmitted', 'failed', 'rejected', 'unpublished'].includes(
     doc.results[sku]?.status || 'unsubmitted',
   );
+}
+
+export function applyBatchLag(doc: ListingDocument, specs: Record<string, ListingSpec>, days: number) {
+  if (!Number.isInteger(days) || days < 0 || days > 99) throw new Error('备货天数须为 0 至 99 的整数');
+  let changed = 0, locked = 0, unsupported = 0;
+  for (const row of doc.rows) {
+    if (!canEdit(doc, row.platform_sku)) { locked++; continue; }
+    if (doc.marketplace === 'CA') {
+      if (row.ca_lag_days === days) continue;
+      row.ca_lag_days = days;
+    } else {
+      const shape = specs[row.product_type]?.sections.orderable?.properties?.fulfillmentLagTime;
+      if (!shape || days < (shape.minimum ?? 0) || days > (shape.maximum ?? 99) ||
+          (shape.enum && !shape.enum.includes(days))) { unsupported++; continue; }
+      if (row.orderable.fulfillmentLagTime === days) continue;
+      row.orderable.fulfillmentLagTime = days;
+    }
+    changed++;
+  }
+  return { changed, locked, unsupported };
 }
 
 export function applyListingDefaults(

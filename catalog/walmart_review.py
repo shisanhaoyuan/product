@@ -98,6 +98,8 @@ def public_row(record):
     item['errors'] = result.get('errors') or []
     item['stock_verified'] = result.get('stock_verified') is True
     item['stock_message'] = result.get('stock_message', '')
+    if result.get('lag_time'):
+        item['lag_time'] = result['lag_time']
     item['published_status'] = result.get('published_status', '')
     item['publication_checks'] = result.get('publication_checks', [])
     item['status_label'] = LABELS[item['status']]

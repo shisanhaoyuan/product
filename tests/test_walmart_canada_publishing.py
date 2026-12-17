@@ -57,6 +57,7 @@ def canadian_spec():
 class CanadaRemote(PublisherRemote):
     def __init__(self):
         super().__init__();self.node=DEFAULT_NODE
+        self.lag_posts=[];self.lag_days={}
 
     def handler(self,request):
         assert request.headers['WM_MARKET']=='ca'
@@ -64,7 +65,18 @@ class CanadaRemote(PublisherRemote):
         assert request.url.path not in ('/v3/settings/partnerprofile','/v3/items/taxonomy','/v3/items/spec',
                                         '/v3/settings/shipping/shipnodes')
         if request.url.path=='/v3/feeds' and request.method=='POST':
+            if request.url.params['feedType']=='lagtime':
+                data=json.loads(request.content)
+                assert data['lagTimeHeader']=={'version':'1.0'}
+                self.lag_posts.append(data['lagTime'])
+                self.lag_days.update({r['sku']:r['fulfillmentLagTime'] for r in data['lagTime']})
+                return httpx.Response(200,json={'feedId':'ca-lag-1'})
             assert request.url.params['feedType']=='MP_ITEM_INTL'
+        if request.url.path=='/v3/feeds/ca-lag-1':
+            return httpx.Response(200,json={'feedId':'ca-lag-1','feedStatus':'PROCESSED'})
+        if request.url.path=='/v3/lagtime':
+            sku=request.url.params['sku']
+            return httpx.Response(200,json={'sku':sku,'fulfillmentLagTime':self.lag_days[sku]})
         if request.url.path=='/v3/inventory':
             assert 'shipNode' not in request.url.params
             self.calls.append(request)
@@ -121,6 +133,75 @@ def ready_ca(env):
     doc=r.json()
     assert doc['validation']['valid_count']==len(doc['rows']),doc['validation']
     return doc
+
+
+def test_ca_legacy_draft_save_preserves_lag_and_validates_range(ca_publishing):
+    c,_,_,base,_=ca_publishing
+    draft=c.get(base).json()
+    payload={k:draft[k] for k in ('revision','version','rows')}
+    for value in (-1,100,1.5,True):
+        payload['rows'][0]['ca_lag_days']=value
+        assert c.patch(base,json=payload).status_code==422
+    payload['rows'][0]['ca_lag_days']=0
+    saved=c.patch(base,json=payload).json()
+    payload['revision']=saved['revision']
+    del payload['rows'][0]['ca_lag_days']
+    assert c.patch(base,json=payload).json()['rows'][0]['ca_lag_days']==0
+
+
+@pytest.mark.parametrize('scenario', ['normal','timeout','partial','blank','historical','superseded','wrong_sku','denied'])
+def test_ca_lag_feed_and_readback(ca_publishing,scenario):
+    from catalog.listing_result_worker import tick
+    c,catalog,_,base,remote=ca_publishing
+    doc=ready_ca(ca_publishing)
+    assert [row['ca_lag_days'] for row in doc['rows']]==[1,1]
+    for i,row in enumerate(doc['rows']):
+        row['ca_lag_days']=None if i and scenario=='blank' else i*2
+    saved=c.patch(base,json={k:doc[k] for k in ('revision','version','rows')}).json()
+    doc=c.post(base+'/validate',json={'revision':saved['revision']}).json()
+    assert [row['ca_lag_days'] for row in doc['rows']]==[0,None if scenario=='blank' else 2]
+    a=c.post(base+'/submit',json=submission(doc)).json()
+    aid=a['id'];first,second=a['skus']
+    assert all('fulfillmentLagTime' not in i['Orderable'] for i in remote.feeds[a['feed_id']]['MPItem'])
+    if scenario=='partial':remote.item_status[second]='DATA_ERROR'
+    if scenario=='historical':
+        with catalog.connect() as db:
+            rows=json.loads(db.execute('SELECT rows_json FROM walmart_listing_attempts WHERE id=?',(aid,)).fetchone()[0])
+            for row in rows:del row['ca_lag_days']
+            db.execute('UPDATE walmart_listing_attempts SET rows_json=? WHERE id=?',(json.dumps(rows),aid))
+    if scenario=='superseded':
+        with catalog.connect() as db:
+            db.execute('DELETE FROM walmart_listing_claims WHERE attempt_id=? AND platform_sku=?',(aid,second))
+    def handler(request):
+        if scenario=='denied' and request.url.params.get('feedType')=='lagtime':
+            return httpx.Response(403)
+        if scenario=='wrong_sku' and request.url.path=='/v3/lagtime':
+            return httpx.Response(200,json={'sku':'another','fulfillmentLagTime':0})
+        response=remote.handler(request)
+        if scenario=='timeout' and request.url.params.get('feedType')=='lagtime':
+            raise httpx.ReadTimeout('timeout',request=request)
+        return response
+    c.app.state.walmart_publisher=WalmartPublishingClient(httpx.MockTransport(handler))
+    url=f'/api/walmart-review/attempts/{aid}/refresh'
+    assert c.post(url).status_code==200 and not remote.lag_posts
+    for _ in range(2):
+        with catalog.connect() as db:
+            db.execute('UPDATE listing_result_tasks SET next_at=0 WHERE attempt_id=?',(aid,))
+        tick(c.app)
+    if scenario=='historical':
+        assert not remote.lag_posts
+        return
+    if scenario=='denied':
+        row=c.post(url).json()['results'][first]
+        assert row['status']=='published' and row['lag_time']['state']=='failed'
+        assert 'lagtime' in row['lag_time']['message']
+        return
+    expected=[{'sku':first,'fulfillmentLagTime':0}]
+    if scenario not in ('partial','blank','superseded'):expected.append({'sku':second,'fulfillmentLagTime':2})
+    assert remote.lag_posts==[expected]
+    result=c.get('/api/walmart-review',params={'q':first}).json()['items'][0]
+    assert result['lag_time']['state']==('pending' if scenario=='wrong_sku' else 'verified')
+    assert c.post(url).status_code==200 and len(remote.lag_posts)==1
 
 
 def test_ca_system_problem_is_unpublished_and_keeps_quality_reason(ca_publishing):
