@@ -271,3 +271,25 @@ def test_busy_sku_does_not_cancel_siblings_and_continue_only_revisits_it(publish
     doc, resumed = generate(publishing, AI())
     assert checked == [first, second, first]
     assert resumed['state'] == 'complete' and doc['validation']['valid_count'] == 2
+
+
+def test_selected_fill_limits_worker_writes_and_validation(publishing):
+    c,catalog,_,_,batch,base,remote=publishing
+    extra_attribute(remote)
+    before=c.get(base).json()
+    target, other=before['rows']
+    sku=target['platform_sku']
+    ai=VariantAI()
+    publisher=c.app.state.walmart_publisher
+    job=start_job(catalog,publisher,batch['id'],ai=ai,schedule=False,source_mode='fill',skus=[sku])
+    run_job(catalog,publisher,job['id'],ai)
+    status=c.get(base+'/generation',params={'detail_sku':sku}).json()['job']
+    assert status['state']=='complete',status
+    assert status['report']['selected_skus']==[sku] and status['report']['total']==1
+    assert list(status['report']['rows'])==[sku]
+    assert ai.visited==[target['source_sku']]
+    after=c.get(base).json()
+    assert after['rows'][1]==other
+    assert after['rows'][0]['visible']['operatorLabel']=='Label '+target['source_sku']
+    assert after['validation']['checked_skus']==[sku]
+    assert not remote.posts

@@ -24,7 +24,7 @@ def positive(value):
 
 # 仅对满足刷新条件的行重算，生成中的目标 SKU 与其他行的手工改价需要分别处理。
 # 根据已核实的来源刷新亚马逊草稿，按行保留应受保护的价格和库存。
-def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_skus=(), *, prepared=None):
+def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_skus=(), *, prepared=None, skus=None):
     from .walmart_publishing import batch, document, fresh_basis, latest_results, EDITABLE
     old=json.loads(doc['basis_json'])
     if not any(i.get('source') in ('Amazon', 'Amazon_CA') for i in old['items']):
@@ -44,6 +44,8 @@ def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_skus=
         old_variants={v['platform_sku']:v for v in item['variants']}
         new_variants={v['platform_sku']:v for v in revised['variants']}
         for row in grouped.get(item['listing_id'], ()):
+            if skus is not None and row['platform_sku'] not in skus:
+                continue
             if statuses.get(row['platform_sku'],{}).get('status','unsubmitted') not in EDITABLE:
                 continue
             previous=old_variants[row['platform_sku']];new=new_variants[row['platform_sku']]
@@ -72,7 +74,7 @@ def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_skus=
 
 # 在 AI 文本生成之前取得本轮来源，记录采集结果并据此更新价格。
 def collect_before_generation(catalog, job, report, progress, checked_context):
-    if report.get('source_mode') == 'shared':
+    if report.get('source_mode') in ('shared', 'fill'):
         from .listing_shared_collection import apply_sources
         return apply_sources(catalog,job,report,progress,checked_context)
     from .source_capture import collect_quote_page, save_capture

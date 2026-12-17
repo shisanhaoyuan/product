@@ -34,3 +34,11 @@ it('keeps confirmed receipts and defers only outstanding targets when generating
   expect(publishingApi.resumeSources).toHaveBeenCalledWith('batch', 'job', {current:'receipt'},
     expect.any(String), {old:expect.stringContaining('暂缓补采')});
 });
+
+
+it('explicitly finishes old waiting jobs without scheduling AI from the editor', async () => {
+  vi.mocked(publishingApi.sourceSession).mockResolvedValue({ targets: [current], completed: {} });
+  vi.mocked(collectListingSources).mockResolvedValue({ current: 'receipt' });
+  await collectAndResume('batch', job, new AbortController().signal, vi.fn(), false, undefined, false, true);
+  expect(publishingApi.resumeSources).toHaveBeenCalledWith('batch', 'job', {current:'receipt'}, expect.any(String), {}, true);
+});

@@ -5,14 +5,14 @@ import { money, plain, safeUrl } from './display';
 type SourceItem = PrelistingPreview['items'][number];
 
 /** 只在当前来源商品中按平台 SKU 找变体，分别保留来源币种和刊登币种。 */
-export function listingCardSource(row: ListingRow, item: SourceItem | undefined, currency: string, reviewedPrice?: string) {
+export function listingCardSource(row: ListingRow, item: SourceItem | undefined, currency: string, reviewedPrice?: string, reviewedShipping?: string | null) {
   const matches = item?.variants.filter(variant => variant.platform_sku === row.platform_sku) || [];
   const variant = matches.length === 1 ? matches[0] : undefined;
   const amazon = item?.source === 'Amazon' || item?.source === 'Amazon_CA';
   const sourceCurrency = variant?.currency || (item?.source?.endsWith('_CA') ? 'CAD' : 'USD');
   const original = reviewedPrice ?? (amazon ? variant?.original : variant?.unit_price);
   const sourcePrice = original ?? variant?.source_price;
-  const shipping = variant?.shipping_fee;
+  const shipping = reviewedShipping ?? variant?.shipping_fee;
   const shippingKnown = shipping != null && String(shipping).trim() !== '' && Number.isFinite(Number(shipping)) && Number(shipping) >= 0;
   const asin = variant?.asin?.trim().toUpperCase() || '';
   let url = safeUrl(variant?.content?.source_url);
@@ -25,6 +25,7 @@ export function listingCardSource(row: ListingRow, item: SourceItem | undefined,
     url,
     amazon,
     asin,
+    sourceCurrency, sourceAmount: String(sourcePrice ?? ''), shippingAmount: shippingKnown ? String(shipping) : '',
     sourceLabel: reviewedPrice != null ? '核对原价' : original != null ? '来源原价' : '来源售价',
     sourcePrice: sourcePrice != null ? money(sourcePrice, sourceCurrency) : '未采集',
     shippingPrice: shippingKnown ? money(shipping, sourceCurrency) : '须人工核实',

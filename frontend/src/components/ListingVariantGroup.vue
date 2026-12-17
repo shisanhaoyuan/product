@@ -5,7 +5,7 @@ import ListingSchemaField from './ListingSchemaField.vue';
 import { variantEditorColumns } from '../utils/listingVariants';
 import { listingIdentityLabel } from '../utils/listingIdentity';
 import type { VariantPriceDisplay } from '../utils/listingVariantPrices';
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   group: ListingVariantGroup;
   rows: ListingRow[];
   activeSku: string;
@@ -17,9 +17,12 @@ const props = defineProps<{
   editableSkus: string[];
   prices?: Record<string, VariantPriceDisplay>;
   pricesOnly?: boolean;
-}>();
+}>(), { selectable: true });
 const emit = defineEmits<{
   select: [sku: string];
+  cost: [sku: string, key: 'original_price' | 'shipping_fee', value: string];
+  resetCost: [sku: string];
+  selling: [sku: string, input: HTMLInputElement];
   axes: [axes: string[]];
   primary: [sku: string];
   value: [sku: string, key: string, value: unknown];
@@ -35,7 +38,7 @@ const axes = computed<string[]>(() => {
 const members = computed(() =>
   props.group.members.map((m) => {
     const row = props.rows.find((r) => r.platform_sku === m.platform_sku);
-    return { ...m, values: row ? { ...row.visible, ...(row.variant_values || {}) } : m.values };
+    return { ...m, price: props.prices?.[m.platform_sku], editable: !!row && m.in_batch && canEdit(m.platform_sku), values: row ? { ...row.visible, ...(row.variant_values || {}) } : m.values };
   }),
 );
 const columns = computed(() => props.pricesOnly ? [] : variantEditorColumns(axes.value));
@@ -146,7 +149,7 @@ function display(value: unknown) {
     </template>
     <div class="table-heading">
       <strong>规格参数 · 同页编辑全部子 SKU</strong
-      ><small>所有 SKU 始终显示价格，无需选择变体属性。倍率价为计算结果，当前上架价随草稿修改同步；表格可左右滚动。</small>
+      ><small>点击 ASIN 或 SKU 定位左侧商品。<template v-if="prices?.[activeSku]?.amazon">修改商品价或运费后，按（商品价 ＋ 运费）× 倍率计算，保留整数部分并以 .99 结尾。包邮请填 0。</template>上架价随草稿保存。</small>
     </div>
     <div class="variant-table-wrap">
       <table>
@@ -176,23 +179,46 @@ function display(value: unknown) {
                 type="button"
                 @click="emit('select', member.platform_sku)"
               >
-                {{ listingIdentityLabel(member.platform_sku, asins) }}</button
-              ><span v-else>{{ listingIdentityLabel(member.platform_sku, asins) }}{{ member.in_batch ? '' : '（历史成员）' }}</span
-              ><small v-if="asins[member.platform_sku]">{{ member.platform_sku }}</small>
+                {{ listingIdentityLabel(member.platform_sku, asins) }}
+                <small v-if="asins[member.platform_sku]">{{ member.platform_sku }}</small>
+              </button>
+              <span v-else>{{ listingIdentityLabel(member.platform_sku, asins) }}{{ member.in_batch ? '' : '（历史成员）' }}
+                <small v-if="asins[member.platform_sku]">{{ member.platform_sku }}</small>
+              </span>
             </td>
             <td class="price-cell">
-              <strong>{{ prices?.[member.platform_sku]?.sourcePrice || '未采集' }}</strong>
+              <label v-if="member.editable && member.price?.amazon" class="amount">
+                {{ member.price.sourceCurrency }}
+                <input inputmode="decimal" :aria-label="member.platform_sku + ' 亚马逊价格'" placeholder="未采集"
+                  :value="member.price.amount" @input="emit('cost', member.platform_sku, 'original_price', ($event.target as HTMLInputElement).value)" />
+              </label>
+              <strong v-else>{{ member.price?.sourcePrice || '未采集' }}</strong>
               <small>{{ prices?.[member.platform_sku]?.sourceLabel || '暂无来源价格' }}</small>
             </td>
             <td class="price-cell">
-              <strong :class="{ 'shipping-unknown': !prices?.[member.platform_sku]?.shippingKnown }">{{ prices?.[member.platform_sku]?.shippingPrice || '须人工核实' }}</strong>
+              <label v-if="member.editable && member.price?.amazon" class="amount">
+                {{ member.price.sourceCurrency }}
+                <input inputmode="decimal" :aria-label="member.platform_sku + ' 来源运费'" placeholder="须人工核实"
+                  :value="member.price.shipping" @input="emit('cost', member.platform_sku, 'shipping_fee', ($event.target as HTMLInputElement).value)" />
+              </label>
+              <strong v-else :class="{ 'shipping-unknown': !member.price?.shippingKnown }">{{ member.price?.shippingPrice || '须人工核实' }}</strong>
             </td>
             <td class="price-cell">
-              <strong>{{ prices?.[member.platform_sku]?.calculatedPrice || '—' }}</strong>
+              <template v-if="member.price?.invalidCost">
+                <span class="shipping-unknown">请补齐有效价格和运费</span>
+                <button type="button" @click="emit('resetCost', member.platform_sku)">撤销</button>
+              </template>
+              <strong v-else>{{ member.price?.calculatedPrice || '—' }}</strong>
               <small>倍率 ×{{ prices?.[member.platform_sku]?.multiplier || '—' }}</small>
             </td>
             <td class="price-cell listing-price">
-              <strong>{{ prices?.[member.platform_sku]?.listingPrice || '—' }}</strong>
+              <label v-if="member.editable && member.price" class="amount">
+                {{ member.price.currency }}
+                <input type="number" min="0.01" step="0.01" max="10000000" :aria-label="member.platform_sku + ' 当前上架价'"
+                  :value="member.price.selling" :disabled="member.price.invalidCost"
+                  @change="emit('selling', member.platform_sku, $event.target as HTMLInputElement)" />
+              </label>
+              <strong v-else>{{ member.price?.listingPrice || '—' }}</strong>
             </td>
             <td
               v-for="key in columns"
@@ -386,6 +412,30 @@ th small {
   color: #617889;
   font-size: 12px;
 }
+.amount {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #526e84;
+}
+.amount input {
+  box-sizing: border-box;
+  width: 106px;
+  min-width: 0;
+  border: 1px solid #c3d4e0;
+  border-radius: 7px;
+  padding: 7px 8px;
+  background: white;
+  font-size: 14px;
+  font-weight: 600;
+  color: #243c51;
+  font-variant-numeric: tabular-nums;
+}
+.amount input:focus { outline: 2px solid #397bb6; }
+.amount input::placeholder { color: #986024; font-size: 12px; }
+td:first-child button { text-align: left; padding: 0; }
+.listing-price .amount input,
 .listing-price strong {
   color: #176546;
 }

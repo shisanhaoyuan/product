@@ -106,7 +106,8 @@ def replace_variant(catalog, db, job, report, old_sku, page):
                (encoded(basis), encoded(rows), '{}', now(), bid))
     from .listing_prerequisites import allocate_document_identifiers, resource_digest
     document_now = document(db, bid)
-    allocate_document_identifiers(db, document_now, actor)
+    if report.get('source_mode') != 'collect':
+        allocate_document_identifiers(db, document_now, actor)
     document_now = document(db, bid)
     report['resources_digest'] = resource_digest(db, bound)
     targets = [t for t in report['source_targets'] if t['platform_sku'] not in (old_sku, new_sku)]

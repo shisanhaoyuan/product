@@ -156,3 +156,31 @@ def test_manual_original_preserves_custom_msrp_and_revision_checks(amazon):
     result=c.post(base+'/verify-source-price',json=payload).json()
     assert result['rows'][0]['orderable']['price']==84.99
     assert result['rows'][0]['orderable']['msrp']==111
+
+
+def test_inline_costs_use_batch_multiplier_persist_and_leave_evidence_untouched(amazon):
+    c,_,_,_,_,base,_=amazon
+    doc=c.get(base).json()
+    first,second=doc['rows']
+    sku=first['platform_sku']
+    data={k:doc[k] for k in ('revision','version','rows')}
+    def change(key, fee):
+        return c.patch(base,json={**data,'amazon_costs':{key:{'original_price':'72.89','shipping_fee':fee}}})
+    for fee in ('', '-1', '0.003', 'NaN'):
+        assert change(sku,fee).status_code==422
+    assert change('unknown','0').status_code==422
+    result=change(sku,'2.11')
+    assert result.status_code==200,result.text
+    saved=c.get(base).json()
+    assert saved['rows'][0]['orderable']['price']==90.99
+    assert saved['basis']==doc['basis'] and saved['rows'][1]==second
+    assert saved['source_price_reviews'][sku]['shipping_fee']=='2.11'
+    assert not saved['validation']['current']
+    assert change(sku,'0').status_code==409
+    data.update(revision=saved['revision'],rows=saved['rows'])
+    free=change(sku,'0').json()
+    assert free['rows'][0]['orderable']['price']==87.99
+    assert free['source_price_reviews'][sku]['shipping_fee']=='0'
+    checked=c.post(base+'/validate',json={'revision':free['revision']}).json()
+    assert checked['validation']['rows'][sku]['valid']
+    assert not checked['validation']['rows'][second['platform_sku']]['valid']

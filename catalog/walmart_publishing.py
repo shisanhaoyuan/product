@@ -151,11 +151,17 @@ class ListingRow(Input):
         return self
 
 
+class AmazonCost(Input):
+    original_price: Decimal = Field(gt=0, le=10000000, decimal_places=2)
+    shipping_fee: Decimal = Field(ge=0, le=10000000, decimal_places=2)
+
+
 # 将一组草稿行按客户端所见修订号和规格版本保存。
 class Save(Input):
     revision: int = Field(ge=1)
     version: str = Field(min_length=1, max_length=80, pattern=r'^[0-9]+\.[A-Za-z0-9_.-]+$')
     rows: list[ListingRow] = Field(min_length=1, max_length=1000)
+    amazon_costs: dict[str, AmazonCost] = Field(default_factory=dict, max_length=1000)
 
 
 # 要求写入或校验操作针对员工当前所见的草稿版本。
@@ -1087,6 +1093,13 @@ def publishing_routes(catalog):
                 if any(k in r['orderable'] for k in ('sku','productIdentifiers','inventory','SkuUpdate','ProductIdUpdate')) or any(k in r['extra'] for k in ('Visible','Orderable')):
                     raise HTTPException(422,'店铺 SKU 和商品编码只能通过专用字段设置')
             basis=json.loads(doc['basis_json'])
+            if data.amazon_costs:
+                from .listing_price_review import apply_costs, ACTION
+                if db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')",(bid,)).fetchone():
+                    raise HTTPException(409,'请先结束采集或填充再修改来源价格')
+                unchanged_sources(db,doc)
+                for record in apply_costs(basis,rows,old_map,latest,data.amazon_costs):
+                    event(db,bid,request,ACTION,record)
             from .listing_variants import plan, synchronize_types, context
             group_context=context(db,rows,basis,data.version)
             rule_changes=normalize_titles(db,rows,basis,latest,data.version,
@@ -1108,7 +1121,7 @@ def publishing_routes(catalog):
             raw=encoded(rows)
             if len(raw.encode())>12*1024*1024:
                 raise HTTPException(413,'上架资料过大，请拆分批次')
-            if raw!=doc['rows_json'] or data.version!=doc['version']:
+            if data.amazon_costs or raw!=doc['rows_json'] or data.version!=doc['version']:
                 db.execute('UPDATE walmart_listing_documents SET revision=revision+1,version=?,rows_json=?,validation_json=?,updated_at=? WHERE batch_id=?',
                     (data.version,raw,'{}',now(),bid))
                 # Refresh diagnostics from saved canonical values. No token, network

@@ -14,8 +14,8 @@ const stages = [{ key: 'sources', label: '采集' }, { key: 'filled', label: 'AI
 
 <template>
   <template v-if="progress">
-    <small>{{ labels[progress.state] }}</small>
-    <label v-for="stage in stages" :key="stage.key">
+    <small>{{ progress.collect_only && progress.state === 'complete' ? '采集结束' : labels[progress.state] }}</small>
+    <label v-for="stage in progress.collect_only ? stages.slice(0, 1) : stages" :key="stage.key">
       {{ stage.label }}
       <progress :max="progress.total || count || 1" :value="progress[stage.key] ?? undefined"></progress>
       <span>{{ progress[stage.key] === null ? '历史计数缺失' : (progress[stage.key] + ' / ' + (progress.total ?? count)) }}</span>

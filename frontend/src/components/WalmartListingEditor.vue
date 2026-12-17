@@ -10,6 +10,7 @@ import { computed, nextTick, onMounted, ref, watch, onBeforeUnmount } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router';
 import {
   publishingApi,
+  type AmazonCost,
   type ListingDocument,
   type ListingSpec,
   type ProductType,
@@ -28,8 +29,7 @@ import { errorMessage, plain, money as formatMoney } from '../utils/display';
 import { listingSourceImages } from '../utils/listingSourceImages';
 import { listingAsins, listingIdentityLabel } from '../utils/listingIdentity';
 import { listingProductGroups } from '../utils/listingProductGroups';
-import { claimAutomaticCollection } from '../utils/automaticCollection';
-import { pendingFilledReview, shouldPrepareOnEntry } from '../utils/listingPreparation';
+import { pendingFilledReview } from '../utils/listingPreparation';
 import { filterProductTypes } from '../utils/productTypes';
 import { completeGroupCandidates, toggleVariantSelection, reviewVariantValue, reviewedVariantAttributes } from '../utils/listingVariants';
 import { collectMissingPrices, preferLocalSourceBrowser } from '../utils/sourceCollection';
@@ -44,7 +44,7 @@ import ProductImage from './ProductImage.vue';
 import ListingProductDetails from './ListingProductDetails.vue';
 import ListingCardSource from './ListingCardSource.vue';
 import { listingCardSource } from '../utils/listingCardSource';
-import { listingVariantPrices, priceOnlyGroup } from '../utils/listingVariantPrices';
+import { amazonSellingPrice, listingVariantPrices, priceOnlyGroup } from '../utils/listingVariantPrices';
 import { assertTargetStockPreserved } from '../utils/listingStock';
 import ProductStoreHistory from './ProductStoreHistory.vue';
 import ListingImagePicker from './ListingImagePicker.vue';
@@ -283,8 +283,10 @@ let live = true;
 const readLifetime = new AbortController();
 let sourceCollection: AbortController | undefined;
 /** 序列化编辑状态用于比较是否有待保存变更。 */
+const costEdits = ref<Record<string, AmazonCost>>({});
+const initialSelling = new Map<string, unknown>();
 const serialized = computed(() =>
-  doc.value ? JSON.stringify({ version: doc.value.version, rows: doc.value.rows }) : '');
+  doc.value ? JSON.stringify({ version: doc.value.version, rows: doc.value.rows, amazon_costs: costEdits.value }) : '');
 // 判断草稿是否有未保存编辑。
 const dirty = computed(() => !!doc.value && serialized.value !== saved.value);
 // 用平台 SKU 选取当前草稿行。
@@ -296,7 +298,8 @@ const sourceCards = computed(() => {
   const items = new Map(doc.value?.basis.items.map(item => [item.listing_id, item]));
   return Object.fromEntries((doc.value?.rows || []).map(row => [row.platform_sku,
     listingCardSource(row, items.get(row.listing_id), doc.value?.currency || 'USD',
-      doc.value?.source_price_reviews?.[row.platform_sku]?.original_price),
+      costEdits.value[row.platform_sku]?.original_price ?? doc.value?.source_price_reviews?.[row.platform_sku]?.original_price,
+      costEdits.value[row.platform_sku]?.shipping_fee ?? doc.value?.source_price_reviews?.[row.platform_sku]?.shipping_fee),
   ]));
 });
 /** 用当前行的平台 SKU 和可确认 ASIN 生成身份标签。 */
@@ -306,7 +309,9 @@ const generation = ref<GenerationJob | null>(null);
 const aiReady = ref(false);
 const aiChannels = ref<AIModelOption[]>([]);
 const aiChannel = ref<AIChannel>();
-const resumingGeneration = computed(() => ['failed', 'interrupted'].includes(generation.value?.state || ''));
+const collectionOnly = computed(() => generation.value?.report.source_mode === 'collect');
+const resumingGeneration = computed(() => !collectionOnly.value && ['failed', 'interrupted'].includes(generation.value?.state || ''));
+const resumeSelection = computed(() => resumingGeneration.value && generation.value?.report.selected_skus);
 const selectedAIChannel = computed(() => {
   const previous = generation.value?.report.ai_channel;
   return aiChannel.value || (resumingGeneration.value && (previous === 'gpt' || previous === 'gemini') ? previous : undefined);
@@ -348,7 +353,6 @@ async function closeCodePool() {
     });
 }
 const collectingSources = ref(false);
-const finishWithReadySources = ref(false);
 const collectionMessage = ref('');
 // 判断生成任务是否正在等待来源采集。
 const otherSourceSession = computed(() => generation.value?.report.source_busy && !collectingSources.value && !localSourceSession(generation.value.id));
@@ -358,7 +362,7 @@ const generating = computed(() => ['awaiting_sources', 'queued', 'running'].incl
 const pickerChannel = computed({
   get() {
     const channel = generation.value?.report.ai_channel;
-    return generating.value ? (channel === 'gpt' || channel === 'gemini' ? channel : undefined) : selectedAIChannel.value;
+    return generating.value && !awaitingSources.value ? (channel === 'gpt' || channel === 'gemini' ? channel : undefined) : selectedAIChannel.value;
   },
   set(value: AIChannel | undefined) { aiChannel.value = value; },
 });
@@ -455,7 +459,8 @@ async function pollGeneration(initial?: Awaited<ReturnType<typeof publishingApi.
     if (!initial && !dirty.value && status.job &&
         (!doc.value || (!generating.value &&
           (status.job.revision > doc.value.revision || wasRunning)))) await load(true);
-    if (wasRunning && !generating.value && canEdit.value && !draftConflict.value && !dirty.value) await loadMetadata();
+    if (wasRunning && !generating.value && canEdit.value && !draftConflict.value && !dirty.value &&
+        !status.job?.report.selected_skus && status.job?.report.source_mode !== 'collect') await loadMetadata();
   } catch (cause) {
     pauseOnConflict(cause);
     throw cause;
@@ -466,35 +471,31 @@ async function pollGeneration(initial?: Awaited<ReturnType<typeof publishingApi.
       }, generating.value ? 2500 : 12000);
   }
 }
-/** 启动或恢复当前批次的来源采集与 AI 填充，更新行级报告。 */
-async function generate(foregroundFirst = false, readyOnly = false) {
-  if (!awaitingSources.value && !canStartAI.value) return;
-  await run(/* 保存草稿后启动生成，等待来源时沿用当前任务。 */ async () => {
+/** 采集与 AI 填充分开启动。即使接手旧版等待中的采集，也只交回回执。 */
+async function collectSources(foreground = false) {
+  if (otherSourceSession.value || (generating.value && !awaitingSources.value)) return;
+  await run(async () => {
     if (!awaitingSources.value) {
       await save();
       if (!live || generating.value) return;
-      generation.value = await publishingApi.generate(props.bid, selectedAIChannel.value);
+      generation.value = await publishingApi.generate(props.bid, undefined, 'collect');
     }
-    if (generation.value?.state === 'awaiting_sources') {
-      claimAutomaticCollection('listing', [props.bid, generation.value.id]);
-      const jobId = generation.value.id;
-      if (activeSourceJob.value !== jobId) {
-        activeSourceJob.value = jobId;
+    const job = generation.value;
+    if (job?.state === 'awaiting_sources') {
+      if (activeSourceJob.value !== job.id) {
+        activeSourceJob.value = job.id;
         localSources.value = new Set();
       }
       collectingSources.value = true;
-      sourceCollection = new AbortController();
+      const controller = sourceCollection = new AbortController();
       void pollGeneration().catch(e => { if (live) error.value = errorMessage(e); });
       try {
-        generation.value = await collectAndResume(props.bid, generation.value, sourceCollection.signal,
-          text => { collectionMessage.value = text; }, foregroundFirst, sku => localSources.value.add(sku), readyOnly);
+        generation.value = await collectAndResume(props.bid, job, controller.signal,
+          text => { collectionMessage.value = text; }, foreground, sku => localSources.value.add(sku), false, true);
       } catch (e) {
-        if (!finishWithReadySources.value || !live || !sourceCollection.signal.aborted) throw e;
-        sourceCollection = new AbortController();
-        generation.value = await collectAndResume(props.bid, generation.value!, sourceCollection.signal,
-          text => { collectionMessage.value = text; }, false, undefined, true);
+        if (!controller.signal.aborted) throw e;
+        return;
       } finally {
-        finishWithReadySources.value = false;
         collectionMessage.value = '';
         collectingSources.value = false;
       }
@@ -502,11 +503,15 @@ async function generate(foregroundFirst = false, readyOnly = false) {
     await pollGeneration();
   });
 }
-/** 员工选择用已有回执立即生成时，先退出当前采集，再以新租约核对已入库的结果。 */
-function generateReadySources() {
-  if (!collectingSources.value) return void generate(false, true);
-  finishWithReadySources.value = true;
-  sourceCollection?.abort();
+async function fillAI(skus?: string[]) {
+  if (!canStartAI.value || generating.value || (skus && !skus.length)) return;
+  const targets = skus ? [...skus] : undefined;
+  await run(async () => {
+    await save();
+    if (!live || generating.value) return;
+    generation.value = await publishingApi.generate(props.bid, selectedAIChannel.value, 'fill', targets);
+    await pollGeneration();
+  });
 }
 /** 取消当前来源采集等待并同步服务端任务状态。 */
 async function cancelSourceCollection() {
@@ -524,7 +529,6 @@ async function cancelGeneration() {
   const job = generation.value;
   if (!job || !generating.value) return;
   sourceCollection?.abort();
-  finishWithReadySources.value = false;
   try {
     generation.value = await publishingApi.cancelGeneration(props.bid, job.id);
     collectingSources.value = false;
@@ -536,7 +540,7 @@ async function cancelGeneration() {
 /** 打开当前采集需要的配送地区设置流程。 */
 async function setSourceLocation() {
   preferLocalSourceBrowser(true);
-  await generate(true);
+  await collectSources(true);
 }
 // 按当前商品类型取得正式规格。
 const currentSpec = computed(() =>
@@ -550,7 +554,7 @@ const source = computed(() =>
 const variantGroup = computed(() => doc.value?.variant_groups?.find(/* 按父商品定位本行所属变体组。 */ (g) => g.listing_id === current.value?.listing_id));
 // 价格展示独立于分组是否生成及属性是否勾选；未生成分组时也展示当前商品的所有 SKU。
 const displayedVariantGroup = computed(() => variantGroup.value || priceOnlyGroup(doc.value?.rows || [], current.value?.listing_id || ''));
-const variantPrices = computed(() => doc.value ? listingVariantPrices(doc.value) : {});
+const variantPrices = computed(() => doc.value ? listingVariantPrices(doc.value, costEdits.value) : {});
 // 问题侧栏与完整表单共用组级编辑和逐行版本保存逻辑。
 const groupEditorProps = computed(() => ({
   rows: doc.value!.rows, activeSku: activeSku.value, specs: specs.value, asins: asins.value,
@@ -558,7 +562,43 @@ const groupEditorProps = computed(() => ({
   editableSkus: eligible.value.map(row => row.platform_sku),
   prices: variantPrices.value,
 }));
-const groupEvents = { refresh: refreshVariantFields, select: (sku: string) => { activeSku.value = sku; },
+function changeCost(sku: string, key: keyof AmazonCost, value: string) {
+  const row = doc.value?.rows.find(r => r.platform_sku === sku);
+  const price = variantPrices.value[sku];
+  if (!row || !doc.value || !eligibleSkus.value.has(sku) || !price?.amazon) return;
+  if (!initialSelling.has(sku)) initialSelling.set(sku, row.orderable.price);
+  const cost = { original_price: price.amount, shipping_fee: price.shipping, [key]: value.trim() };
+  costEdits.value[sku] = cost;
+  const calculated = amazonSellingPrice(cost, doc.value.basis.multiplier);
+  if (calculated != null) row.orderable.price = calculated;
+  else restoreSelling(row);
+}
+function restoreSelling(row: ListingRow) {
+  const original = initialSelling.get(row.platform_sku);
+  if (original == null) delete row.orderable.price;
+  else row.orderable.price = original;
+}
+function resetCost(sku: string) {
+  const row = doc.value?.rows.find(r => r.platform_sku === sku);
+  if (row && initialSelling.has(sku)) restoreSelling(row);
+  delete costEdits.value[sku];
+  initialSelling.delete(sku);
+}
+function changeSelling(sku: string, input: HTMLInputElement) {
+  const value = input.value;
+  const row = doc.value?.rows.find(r => r.platform_sku === sku);
+  if (!row || !eligibleSkus.value.has(sku)) return;
+  if (!/^\d+(?:\.\d{1,2})?$/.test(value) || Number(value) <= 0 || Number(value) > 10000000) {
+    input.value = String(row.orderable.price ?? '');
+    error.value = '上架价须为正数，最多两位小数';
+    return;
+  }
+  if (Number(value) === Number(row.orderable.price)) return;
+  // 手动指定上架价时，以最后一次编辑为准，不让待保存的倍率计算覆盖它。
+  if (costEdits.value[sku]) resetCost(sku);
+  row.orderable.price = Number(value);
+}
+const groupEvents = { refresh: refreshVariantFields, select: locateSku, cost: changeCost, resetCost, selling: changeSelling,
   axes: setVariantAxes, primary: setPrimaryVariant, value: setVariantValue };
 
 /** 更新变体组的实际维度集合，按组维护相关行。 */
@@ -706,7 +746,11 @@ const issues = computed(() => (doc.value?.validation.rows?.[activeSku.value]?.er
   return reasons.length ? { ...issue, message: [issue.message, ...new Set(reasons)].join('；') } : issue;
 }));
 // 取得当前 SKU 的价格复核记录。
-const priceReview = computed(() => doc.value?.source_price_reviews?.[activeSku.value]);
+const priceReview = computed(() => {
+  const verified = doc.value?.source_price_reviews?.[activeSku.value];
+  return !costEdits.value[activeSku.value] && verified && Number(current.value?.orderable.price) === Number(verified.price)
+    ? verified : undefined;
+});
 const priceRecovery = ref<InstanceType<typeof ListingPriceRecovery>>();
 // 检查当前行是否已有可用售价。
 const hasSellingPrice = computed(() => Number.isFinite(Number(current.value?.orderable.price)) && Number(current.value?.orderable.price) > 0);
@@ -876,7 +920,22 @@ const resultRows = computed(() => doc.value?.rows.slice((resultPage.value - 1) *
 watch(statusFilter, () => { skuPage.value = 1; });
 watch(skuPages, pages => { skuPage.value = Math.min(skuPage.value, pages); });
 watch(resultPages, pages => { resultPage.value = Math.min(resultPage.value, pages); });
-watch(activeSku, sku => {
+async function locateSku(sku: string) {
+  if (props.reviewTarget || !doc.value?.rows.some(row => row.platform_sku === sku)) return;
+  if (!rowsToShow.value.some(row => row.platform_sku === sku)) {
+    statusFilter.value = 'all';
+    await nextTick();
+  }
+  activeSku.value = sku;
+  collapsedProducts.value = collapsedProducts.value.filter(id => id !== current.value?.listing_id);
+  showSkuPage(sku);
+  await nextTick();
+  const card = root.value?.querySelector<HTMLElement>('.listing-sku-card.active');
+  card?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  card?.querySelector<HTMLButtonElement>('.listing-sku-select')?.focus({ preventScroll: true });
+}
+watch(activeSku, showSkuPage);
+function showSkuPage(sku: string) {
   let offset = 0;
   for (const group of productGroups.value) {
     const index = group.rows.findIndex(row => row.platform_sku === sku);
@@ -885,7 +944,7 @@ watch(activeSku, sku => {
   }
   const resultIndex = doc.value?.rows.findIndex(row => row.platform_sku === sku) ?? -1;
   if (resultIndex >= 0) resultPage.value = Math.floor(resultIndex / pageSize) + 1;
-});
+}
 // 按来源商品 ID 去重计数。
 const productCount = computed(() => new Set(doc.value?.rows.map(/* 按来源父商品 ID 进行去重。 */ (row) => row.listing_id)).size);
 const collapsedProducts = ref<string[]>([]);
@@ -915,7 +974,9 @@ const completed = computed(
 /** 以服务器返回草稿更新编辑状态、版本及行级结果。 */
 function install(value: ListingDocument) {
   specs.value = { ...specs.value, ...value.specs };
-  saved.value = JSON.stringify({ version: value.version, rows: value.rows });
+  costEdits.value = {};
+  initialSelling.clear();
+  saved.value = JSON.stringify({ version: value.version, rows: value.rows, amazon_costs: {} });
   doc.value = value;
   if (!activeSku.value || !value.rows.some(/* 草稿更新后检查原活动 SKU 是否仍存在。 */ (r) => r.platform_sku === activeSku.value))
     activeSku.value = value.rows[0]?.platform_sku || '';
@@ -975,13 +1036,7 @@ async function prepare() {
     install(prepared);
     await pollGeneration();
   });
-  if (canGenerateOnEntry()) await generate();
-  else if (live && !error.value && doc.value && !generating.value) void loadEditorOptions();
-}
-/** 新草稿沿用默认通道自动开始生成。有任务记录的批次继续显示该任务。 */
-function canGenerateOnEntry() {
-  return live && canEdit.value && !reusedTemplate.value && aiReady.value && !aiChannels.value.length && doc.value?.canada_specs_ready !== false &&
-    shouldPrepareOnEntry(doc.value, generation.value);
+  if (live && !error.value && doc.value && !generating.value) void loadEditorOptions();
 }
 /** 取得店铺类目、发货节点等编辑元数据。 */
 let metadataRequest = 0;
@@ -1038,9 +1093,13 @@ async function save() {
     return save();
   }
   if (!dirty.value || !doc.value || !canEdit.value || generating.value) return;
+  const invalid = Object.keys(costEdits.value).find(sku => variantPrices.value[sku]?.invalidCost);
+  if (invalid) {
+    throw new Error(invalid + ' 请补齐有效商品价和运费，包邮填 0，或撤销改价');
+  }
   saving.value = true;
   const before = serialized.value;
-  const input = { revision: doc.value.revision, ...JSON.parse(before) as Pick<ListingDocument, 'version' | 'rows'> };
+  const input = { revision: doc.value.revision, ...JSON.parse(before) as Pick<ListingDocument, 'version' | 'rows'> & { amazon_costs: Record<string, AmazonCost> } };
   saveFlight = (/* 按发送时的版本保存，忽略已离开页面的旧响应。 */ async () => {
     try {
       const value = await publishingApi.save(props.bid, input);
@@ -1048,9 +1107,16 @@ async function save() {
       assertTargetStockPreserved(input.rows, value.rows);
       if (serialized.value === before) install(value);
       else {
-        const localRows = doc.value.rows,
-          localVersion = doc.value.version;
+        const localRows = doc.value.rows, localVersion = doc.value.version;
+        const pending = costEdits.value;
         install(value);
+        costEdits.value = pending;
+        for (const row of value.rows) {
+          const sku = row.platform_sku;
+          if (!pending[sku]) continue;
+          if (JSON.stringify(input.amazon_costs[sku]) === JSON.stringify(pending[sku])) delete pending[sku];
+          else initialSelling.set(sku, row.orderable.price);
+        }
         doc.value.rows = localRows;
         doc.value.version = localVersion;
       }
@@ -1069,6 +1135,7 @@ async function save() {
 /** 延迟合并连续编辑的保存工作，减少重复请求。 */
 function queueSave() {
   clearTimeout(saveTimer);
+  if (Object.keys(costEdits.value).some(sku => variantPrices.value[sku]?.invalidCost)) return;
   if (!draftConflict.value && !props.reviewTarget && dirty.value && !busy.value && canEdit.value)
     saveTimer = setTimeout(/* 合并连续编辑后再自动保存。 */ () => {
       save().catch(/* 把自动保存失败反馈给当前页面。 */ (e) => {
@@ -1091,6 +1158,7 @@ function fieldIssues(key: string, section = 'Visible') {
 /** 将单字段修改写入草稿并触发后续保存或校验反馈。 */
 function update(section: 'visible' | 'orderable', key: string, value: unknown) {
   if (!current.value) return;
+  if (section === 'orderable' && key === 'price' && costEdits.value[activeSku.value]) resetCost(activeSku.value);
   if (section === 'orderable' && key === 'productTaxCode' && doc.value?.marketplace === 'CA') {
     if (value === undefined || typeof value === 'number')
       setFamilyTaxCode(doc.value, current.value.platform_sku, value);
@@ -1432,9 +1500,7 @@ onMounted(async () => {
       void pollResults().catch(e => { if (live) error.value = errorMessage(e); });
     }, 15000);
   }
-  if (!error.value && canGenerateOnEntry() && claimAutomaticCollection('listing', [props.bid, 'first'])) {
-    await generate();
-  } else if (!error.value && canEdit.value && !generating.value) {
+  if (!error.value && canEdit.value && !generating.value) {
     void loadEditorOptions();
   }
 });
@@ -1582,6 +1648,8 @@ onBeforeUnmount(() => {
             <strong>{{
               awaitingSources && !otherSourceSession && !collectingSources
                 ? '等待继续补采'
+                : awaitingSources ? '正在采集来源资料'
+                : collectionOnly ? '来源资料采集'
                 : generating
                 ? '正在准备刊登资料'
                 : generation
@@ -1593,14 +1661,14 @@ onBeforeUnmount(() => {
                 collectionMessage || (awaitingSources && !otherSourceSession && !collectingSources
                   ? '可继续当前批次，已处理的来源资料会保留。' : generation?.message) ||
                 (aiReady
-                  ? (aiChannels.length ? '选择模型后开始 AI 填充' : '首次自动生成，之后可手动重新生成')
+                  ? (aiChannels.length ? '选择模型后开始 AI 填充' : '可手动开始 AI 填充')
                   : 'AI 未配置，来源资料仍可正常查看和编辑')
               }}
             </p>
             <p v-if="optionsLoading && !generating" class="muted">正在后台加载类目、发货仓和规格。<template v-if="aiChannels.length">可先选择模型开始填充。</template></p>
-            <p class="muted">优先使用当前 SKU 的商品库资料。仅当缺少必要来源信息时补采，然后计算售价、AI 填充并校验。</p>
-            <small v-if="generation"
-              >本轮模型：{{ generation.report.model }}
+            <p class="muted">采集只补齐缺失的来源资料，不会启动 AI。填充直接使用已有资料，完成后校验。可在左侧勾选指定 SKU。</p>
+            <small v-if="generation && !collectionOnly"
+              >本轮模型：{{ generation.report.model }} · {{ generation.report.selected_skus ? '选中 ' + generation.report.total + ' 个 SKU' : '整批' }}
               <template v-if="generation.state === 'running' && generation.report.sku_parallel">
                 · 生成或校验中 {{ fillingCount }} 个 · 本批并发上限 {{ generation.report.sku_parallel }}
               </template></small
@@ -1609,19 +1677,25 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="canEdit" class="listing-model-actions">
           <ListingModelPicker v-if="aiChannels.length" v-model="pickerChannel" :channels="aiChannels" :disabled="busy || generating" />
-          <button
-            class="btn primary"
-            :disabled="busy || (generating && !awaitingSources) || otherSourceSession || (!awaitingSources && !canStartAI)"
-            @click="generate()"
-          >
-            {{ awaitingSources ? '继续补采并生成' : generation && ['failed', 'interrupted'].includes(generation.state) ? '继续生成' : generation ? '重新生成' : '开始 AI 填充' }}
+          <button type="button" class="btn"
+            :disabled="busy || (generating && !awaitingSources) || otherSourceSession" @click="collectSources()">
+            {{ collectingSources ? '正在采集…' : awaitingSources ? '继续补采' : '采集缺失资料' }}
+          </button>
+          <button type="button" class="btn primary" :disabled="busy || generating || !canStartAI || !eligibleSkus.size" @click="fillAI()">
+            {{ resumingGeneration && !resumeSelection ? '继续整批生成' : '整批 AI 填充' }}
+          </button>
+          <button type="button" class="btn primary" :disabled="busy || generating || !canStartAI || !reviewSkus.length" @click="fillAI(reviewSkus)">
+            AI 填充选中（{{ reviewSkus.length }}）
+          </button>
+          <button v-if="resumeSelection" type="button" class="btn" :disabled="busy || generating || !canStartAI" @click="fillAI(resumeSelection)">
+            继续上次选中（{{ resumeSelection.length }}）
           </button>
           <button v-if="generating && !awaitingSources" class="btn danger" type="button"
             :disabled="busy && generation?.state !== 'running'" @click="cancelGeneration">
             停止 AI 生成
           </button>
         </div>
-        <p v-if="generation && ['failed', 'interrupted'].includes(generation.state)" class="muted">继续生成会保留已完成数量和资料，只处理未完成项；已生成的商品直接进入最终校验。</p>
+        <p v-if="resumingGeneration" class="muted">继续生成会保留已完成数量和资料，只处理未完成项；已生成的商品直接进入最终校验。</p>
         <p v-for="change in generation?.report.source_replacements" :key="change.old_sku">
           {{ change.old_asin }} → {{ change.asin }} · {{ change.merged ? '已合并到批次已有行' : '已按新变体替换' }} · {{ change.platform_sku }}
         </p>
@@ -1635,7 +1709,6 @@ onBeforeUnmount(() => {
           <p v-if="otherSourceSession">另一页面正在采集，本页会自动更新进度。</p>
           <p v-else>正在沿用商品库的采集方式。若邮编失效，可打开同一浏览器设置；浏览器会保留 Cookie，后续子商品继续使用。</p>
           <button class="btn" :disabled="busy || collectingSources || otherSourceSession" @click="setSourceLocation">打开网页设置当前站点配送邮编 并继续</button>
-          <button v-if="canEdit" class="btn" :disabled="(busy && !collectingSources) || finishWithReadySources || otherSourceSession" @click="generateReadySources">先生成已就绪商品</button>
           <button class="btn" :disabled="otherSourceSession" @click="cancelSourceCollection">停止本轮采集</button>
           <CollectorPluginLinks />
         </div>
@@ -1826,8 +1899,10 @@ onBeforeUnmount(() => {
             :checked="visibleReviewSkus.length > 0 && visibleReviewSkus.every(/* 可见范围非空且全部可复核项已选中时显示全选。 */ s => reviewSkuSet.has(s))"
             :indeterminate="visibleReviewSkus.some(/* 可见范围内既有已选又有未选项时显示半选。 */ s => reviewSkuSet.has(s)) && !visibleReviewSkus.every(s => reviewSkuSet.has(s))"
             :disabled="busy || generating || !canEdit || !visibleReviewSkus.length" @change="selectReview(visibleReviewSkus, $event)" />
-            全选当前筛选 · 待校验已选 {{ reviewSkus.length }} 个
+            全选当前筛选 · 已选 {{ reviewSkus.length }} 个
           </label>
+          <button v-if="canEdit" type="button" class="btn primary" :disabled="busy || generating || !canStartAI || !reviewSkus.length"
+            @click="fillAI(reviewSkus)">AI 填充选中（{{ reviewSkus.length }}）</button>
           <p class="listing-group-hint">同一框内为同一商品的子变体；不同商品独立分组提交。</p>
           <form class="listing-stock-fill" aria-label="批量补填目标库存" @submit.prevent="fillSelectedStock">
             <strong>批量补填库存</strong>
@@ -1848,7 +1923,7 @@ onBeforeUnmount(() => {
               :checked="group.rows.some(/* 只要求本家族中具备复核资格的成员全部勾选。 */ r => reviewSkuSet.has(r.platform_sku)) && group.rows.filter(r => eligibleSkus.has(r.platform_sku)).every(r => reviewSkuSet.has(r.platform_sku))"
               :indeterminate="group.rows.some(/* 当前组仍有可复核而未勾选的成员时显示半选。 */ r => reviewSkuSet.has(r.platform_sku)) && group.rows.some(r => eligibleSkus.has(r.platform_sku) && !reviewSkuSet.has(r.platform_sku))"
               :disabled="busy || generating || !canEdit || !group.rows.some(/* 组内没有可审核的 SKU 时禁用组勾选。 */ r => eligibleSkus.has(r.platform_sku))"
-              @change="selectReview(group.rows.map(/* 按组内平台 SKU 应用本次选择。 */ r => r.platform_sku), $event)" />选择本组校验</label>
+              @change="selectReview(group.rows.map(/* 按组内平台 SKU 应用本次选择。 */ r => r.platform_sku), $event)" />选择本组填充 / 校验</label>
             <button
               type="button"
               class="listing-product-group-heading"
@@ -1869,11 +1944,11 @@ onBeforeUnmount(() => {
             @click="!busy && (activeSku = row.platform_sku)"
           >
             <label class="listing-review-selection" @click.stop><input type="checkbox"
-              :aria-label="'选择校验 ' + identityLabel(row)"
+              :aria-label="'选择填充或校验 ' + identityLabel(row)"
               :checked="reviewSkuSet.has(row.platform_sku)"
               :disabled="busy || generating || !canEdit || !eligibleSkus.has(row.platform_sku)"
               @change="selectReview([row.platform_sku], $event)" />
-              {{ eligibleSkus.has(row.platform_sku) ? '选择校验' : '处理中或已提交' }}
+              {{ eligibleSkus.has(row.platform_sku) ? '选择填充 / 校验' : '处理中或已提交' }}
             </label>
             <button
               type="button"
@@ -1976,7 +2051,7 @@ onBeforeUnmount(() => {
             </details>
           </div>
           <p v-else-if="doc.validation.advisory && !doc.validation.refresh_error && !dirty && !saving" class="notice" role="status">当前 SKU 的缺项已补齐，请在提交前进行最终校验。</p>
-          <ListingStatusNotices :review="priceReview" :result="locked ? result : undefined" />
+          <ListingStatusNotices :currency="doc.currency" :source-currency="sourceCards[activeSku]?.sourceCurrency" :review="priceReview" :result="locked ? result : undefined" />
           <div v-if="unsupported.length" class="notice notice-space">
             <p>有 {{ unsupported.length }} 项旧类目属性不在当前规格中，请核对后移除。</p>
             <details>
@@ -2228,9 +2303,13 @@ onBeforeUnmount(() => {
                   <strong>计算售价 {{ money(sourceVariant?.price) }}</strong>
                 </p>
               </template>
+              <p v-else-if="costEdits[activeSku]">
+                商品价 {{ variantPrices[activeSku]?.sourcePrice }} ＋ 运费 {{ variantPrices[activeSku]?.shippingPrice }}
+                · 倍率 ×{{ doc.basis.multiplier }} · 计算售价 {{ variantPrices[activeSku]?.calculatedPrice }}
+              </p>
               <p v-else-if="priceReview?.original_price">
-                人工核对原价 {{ money(priceReview.original_price) }}
-                <template v-if="priceReview.shipping_fee != null">＋ 运费 {{ money(priceReview.shipping_fee) }}</template>
+                人工核对原价 {{ variantPrices[activeSku]?.sourcePrice }}
+                <template v-if="priceReview.shipping_fee != null">＋ 运费 {{ variantPrices[activeSku]?.shippingPrice }}</template>
                 · 倍率 ×{{ priceReview.multiplier }} · <strong>确认售价 {{ money(priceReview.price) }}</strong>
                 <span v-if="priceReview.shipping_fee === null"> · 运费须人工核实</span>
               </p>
@@ -2256,7 +2335,7 @@ onBeforeUnmount(() => {
                 · 目标库存 {{ current.target_stock ?? sourceVariant?.stock ?? '未核验' }}
                 <span
                   v-if="
-                    sourceVariant?.price != null &&
+                    !priceReview && !costEdits[activeSku] && sourceVariant?.price != null &&
                     current.orderable.price != null &&
                     Number(sourceVariant.price) !== Number(current.orderable.price)
                   "

@@ -53,7 +53,7 @@ const bars = computed(() => {
     ['interrupted', 'failed'].includes(props.job?.state ?? '');
   return [
     { label: '来源资料', done: Math.min(sources.size, total), total, unknown },
-    { label: 'AI 填充', done: Math.min(terminal.length, total), total, unknown: false },
+    ...(report?.source_mode === 'collect' ? [] : [{ label: 'AI 填充', done: Math.min(terminal.length, total), total, unknown: false }]),
   ];
 });
 </script>

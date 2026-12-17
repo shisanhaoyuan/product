@@ -76,3 +76,10 @@ it('keeps finished validation rows in completed progress and out of active worke
   expect(html).toContain('已处理 105 / 544 个 SKU');
   expect(html).toContain('已处理 105 个，等待批次最终校验（不占工作位）');
 });
+
+
+it('shows only the source bar after collecting without AI', async () => {
+  const html = await render({ source_mode: 'collect', total: 1, rows: { sku: { state: 'pending', source_collection: {} } } }, 'complete');
+  expect(html).toContain('已处理 1 / 1 个 SKU');
+  expect(html).not.toContain('AI 填充');
+});

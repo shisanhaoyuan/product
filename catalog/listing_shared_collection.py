@@ -17,6 +17,7 @@ from .prelisting import encoded
 
 # 生成任务恢复所需的逐项来源采集回执。
 class SourceReceipts(BaseModel):
+    collect_only: bool = False
     captures: dict[str, str] = Field(max_length=5000)
     deferred: dict[str, Annotated[str, Field(min_length=1, max_length=500)]] = Field(default_factory=dict, max_length=5000)
 
@@ -33,7 +34,7 @@ def has_listing_content(content, facts=None):
 
 
 # 按每个可编辑子项检查库内报价、资料和图库；保存可复用的证据，让执行线程无需再次访问商品页。
-def plan_amazon_sources(db, basis, statuses, price_reviews, *, processed=()):
+def plan_amazon_sources(db, basis, statuses, price_reviews, *, processed=(), allow_capture=True):
     from .amazon_pricing import latest_capture
     from .walmart_publishing import EDITABLE
     targets, rows = [], {}
@@ -61,14 +62,15 @@ def plan_amazon_sources(db, basis, statuses, price_reviews, *, processed=()):
             needs_capture = ((variant.get('price') is None and sku not in price_reviews)
                              or not has_listing_content(content, facts)
                              or not (content.get('images') or gallery.get('images')))
-            if needs_capture and re.fullmatch('[A-Z0-9]{10}', asin or ''):
+            if allow_capture and needs_capture and re.fullmatch('[A-Z0-9]{10}', asin or ''):
                 targets.append(dict(platform_sku=sku, listing_id=lid, sku=variant.get('capture_sku') or '',
                                     asin=asin, marketplace=market))
             else:
                 clean_facts = {key: value for key, value in facts.items() if key != 'capture_checks'}
                 collection = dict(state='catalog', method='catalog', asin=asin, facts=clean_facts,
                                   image_collection=gallery, capture_id=quote.get('capture_id'),
-                                  message=('缺少可定位的 ASIN，请核对该商品的来源资料' if needs_capture
+                                  message=('按已有资料填充，缺失项请另行补采或手动补齐' if needs_capture and not allow_capture
+                                           else '缺少可定位的 ASIN，请核对该商品的来源资料' if needs_capture
                                            else '使用商品库已保存的同 SKU 资料'))
                 rows[sku] = dict(state='pending', issues=[], fields={}, rounds=[], source_collection=collection)
     return targets, rows
@@ -195,7 +197,7 @@ def check_source_changes(db, job, report):
 
 
 # 校验全部目标回执后刷新草稿版本并进入排队状态，重传相同回执可复用结果。
-def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=None, schedule=True, token=None, deferred=None):
+def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=None, schedule=True, token=None, deferred=None, collect_only=False):
     from .listing_generation_jobs import checked_context, public_job, schedule_job
     from .listing_ai_client import ListingAIClient, client_for_report, ListingAIError, public_channels
     from .walmart_publishing import batch, fresh_basis, unchanged_sources
@@ -224,8 +226,11 @@ def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=Non
             raise HTTPException(409,'采集任务状态已变化，请刷新页面')
         if token is not None or 'source_lease' in report:
             check_source_lease(report, token)
+        if collect_only:
+            report['source_mode'] = 'collect'
         try:
-            ai=ai or (client_for_report(report) if report.get('ai_channel') or public_channels() else ListingAIClient())
+            if report.get('source_mode') != 'collect':
+                ai=ai or (client_for_report(report) if report.get('ai_channel') or public_channels() else ListingAIClient())
             checked_context(db,dict(row),check_sources=False)
         except ListingAIError as exc:
             raise HTTPException(409,str(exc)) from None
@@ -240,11 +245,23 @@ def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=Non
         report['source_prices_refreshed'] = True
         db.execute('UPDATE listing_generation_jobs SET revision=? WHERE id=?',(stored['revision'],jid))
         report['source_capture_ids']=receipts
-        db.execute("UPDATE listing_generation_jobs SET state='queued',report_json=?,message=?,updated_at=? WHERE id=?",
-                   (encoded(report),'已核对本轮来源，开始为资料就绪的商品生成刊登资料',int(time.time()),jid))
+        if report.get('source_mode') == 'collect':
+            # 只回写采集结果，绝不进生成队列（包括服务重启后的后台调度）。
+            for target in report['source_targets']:
+                sku = target['platform_sku']
+                reason = report['deferred_sources'].get(sku)
+                report['rows'][sku] = dict(state='pending', issues=[], fields={},
+                    source_collection=dict(state='deferred' if reason else 'captured', asin=target['asin'],
+                                           message=reason or '来源已采集，等待手动 AI 填充'))
+            message = f"采集完成：新增 {len(receipts)} 个，暂缓 {len(report['deferred_sources'])} 个。可手动开始 AI 填充"
+            state = 'complete'
+        else:
+            state, message = 'queued', '已核对本轮来源，开始为资料就绪的商品生成刊登资料'
+        db.execute("UPDATE listing_generation_jobs SET state=?,report_json=?,message=?,updated_at=? WHERE id=?",
+                   (state,encoded(report),message,int(time.time()),jid))
         row=db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone()
     # 事务提交后才启动调度，使执行线程能读到已保存的回执和新版本。
-    if schedule:
+    if schedule and state == 'queued':
         schedule_job(catalog,publisher,jid,ai)
     return public_job(row)
 

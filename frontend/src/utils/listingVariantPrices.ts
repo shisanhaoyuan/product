@@ -1,9 +1,9 @@
-import type { ListingDocument, ListingRow, ListingVariantGroup } from '../api/publishing';
+import type { AmazonCost, ListingDocument, ListingRow, ListingVariantGroup } from '../api/publishing';
 import { money } from './display';
 import { listingCardSource } from './listingCardSource';
 
 /** 按来源商品和平台 SKU 精确关联价格；倍率价沿用后端计价结果，实际售价读取最新草稿。 */
-export function listingVariantPrices(doc: ListingDocument) {
+export function listingVariantPrices(doc: ListingDocument, edits: Record<string, AmazonCost> = {}) {
   const items = new Map(doc.basis.items.map(item => [item.listing_id, item]));
   const currency = doc.currency || doc.store.currency || (doc.marketplace === 'CA' ? 'CAD' : 'USD');
   return Object.fromEntries(doc.rows.map(row => {
@@ -11,18 +11,39 @@ export function listingVariantPrices(doc: ListingDocument) {
     const matches = item?.variants.filter(variant => variant.platform_sku === row.platform_sku) || [];
     const variant = matches.length === 1 ? matches[0] : undefined;
     const review = doc.source_price_reviews?.[row.platform_sku];
-    const source = listingCardSource(row, item, currency, review?.original_price);
+    const edit = edits[row.platform_sku];
+    const source = listingCardSource(row, item, currency, edit?.original_price ?? review?.original_price,
+      edit?.shipping_fee ?? review?.shipping_fee);
+    const calculated = edit ? amazonSellingPrice(edit, doc.basis.multiplier) : review?.price ?? variant?.price;
     return [row.platform_sku, {
+      amazon: source.amazon, currency, sourceCurrency: source.sourceCurrency,
+      amount: source.sourceAmount, shipping: edit?.shipping_fee ?? source.shippingAmount,
+      invalidCost: !!edit && calculated == null,
+      selling: String(row.orderable.price ?? ''),
       sourcePrice: source.sourcePrice,
       shippingPrice: source.shippingPrice,
       shippingKnown: source.shippingKnown,
       sourceLabel: source.sourceLabel,
       sourceHeading: source.amazon ? '亚马逊价格' : '来源价格',
-      calculatedPrice: money(review?.price ?? variant?.price, currency),
+      calculatedPrice: money(calculated, currency),
       listingPrice: source.listingPrice,
       multiplier: review?.multiplier ?? doc.basis.multiplier,
     }];
   }));
+}
+
+// 与后端 Decimal 一致，用整数分和十进制倍率计算，避免浮点误差少算一元。
+export function amazonSellingPrice(cost: AmazonCost, multiplier: string) {
+  const cents = (value: string) => {
+    if (!/^\d{1,8}(?:\.\d{1,2})?$/.test(value) || Number(value) > 10000000) return null;
+    const [whole, fraction = ''] = value.split('.');
+    return BigInt(whole + fraction.padEnd(2, '0'));
+  };
+  const price = cents(cost.original_price), fee = cents(cost.shipping_fee);
+  if (!price || fee == null || !/^\d+(?:\.\d+)?$/.test(multiplier) || Number(multiplier) <= 0) return null;
+  const [whole, fraction = ''] = String(multiplier).split('.');
+  const dollars = (price + fee) * BigInt(whole + fraction) / (100n * 10n ** BigInt(fraction.length));
+  return dollars < 10000000n ? Number(dollars) + 0.99 : null;
 }
 
 export type VariantPriceDisplay = ReturnType<typeof listingVariantPrices>[string];

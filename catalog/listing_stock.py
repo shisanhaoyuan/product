@@ -11,7 +11,7 @@ def default_target_stock(variant, source):
     return 0 if str(variant.get('stock')) == '0' else 10
 
 
-def initialize_missing_stock(db, doc, actor_id=None):
+def initialize_missing_stock(db, doc, actor_id=None, *, skus=None):
     """生成任务冻结版本之前补齐旧草稿空库存，保留手填数量及不可编辑行。"""
     from .walmart_publishing import EDITABLE, latest_results, encoded, document
     rows = json.loads(doc['rows_json'])
@@ -20,6 +20,8 @@ def initialize_missing_stock(db, doc, actor_id=None):
     changed = []
     for row in rows:
         sku = row['platform_sku']
+        if skus is not None and sku not in skus:
+            continue
         if row.get('target_stock') is not None or latest.get(sku, {}).get('status', 'unsubmitted') not in EDITABLE:
             continue
         quantity = default_target_stock(*variants.get(sku, ({}, None)))

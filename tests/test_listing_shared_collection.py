@@ -460,3 +460,74 @@ def test_previous_parent_selection_keeps_only_its_original_identity():
     original = dict(sku=parent['sku'], asin=parent['asin'])
     assert selected_variant_keys(parent | {'variants':[original, new_child]}, ['__parent__']) == {'old-sku'}
     assert selected_variant_keys(parent | {'variants':[new_child]}, ['__parent__']) == {'__parent__'}
+
+
+def test_collect_only_finishes_without_model_or_dispatch(amazon, monkeypatch):
+    c,catalog,_,_,batch,base,_=amazon
+    def forbidden(*args, **kwargs):
+        pytest.fail('单独采集不能启动 AI')
+    monkeypatch.setattr('catalog.listing_generation_jobs.schedule_job',forbidden)
+    monkeypatch.setattr('catalog.listing_generation_jobs.ListingAIClient',forbidden)
+    response=c.post(base+'/generation',json={'mode':'collect'})
+    assert response.status_code==200,response.text
+    job=response.json()
+    assert job['state']=='awaiting_sources'
+    captures=capture_all(amazon,job)
+    finished=resume_sources(catalog,c.app.state.walmart_publisher,batch['id'],job['id'],captures)
+    assert finished['state']=='complete' and finished['report']['source_mode']=='collect'
+    assert all(r['state']=='pending' for r in finished['report']['rows'].values())
+    assert all(r['orderable']['price']==107.99 for r in c.get(base).json()['rows'])
+    reused=c.post(base+'/generation',json={'mode':'collect'}).json()
+    assert reused['state']=='complete' and not reused['report']['source_targets']
+
+
+def test_fill_only_bypasses_browser_and_rejects_invalid_scope(amazon, monkeypatch):
+    c,catalog,_,_,batch,base,_=amazon
+    sku=c.get(base).json()['rows'][0]['platform_sku']
+    monkeypatch.setattr('catalog.listing_generation_jobs.schedule_job',lambda *a:None)
+    for skus in ([], [sku,sku], ['unknown']):
+        assert c.post(base+'/generation',json={'mode':'fill','skus':skus}).status_code==422
+    result=c.post(base+'/generation',json={'mode':'fill','skus':[sku]})
+    assert result.status_code==200,result.text
+    job=result.json()
+    assert job['state']=='queued' and job['report']['source_targets']==[]
+    assert list(job['report']['rows'])==[sku]
+    assert c.post(base+'/generation',json={'mode':'fill'}).status_code==409
+    monkeypatch.setattr('catalog.images.fetch_amazon_page_with_verification',lambda *a:pytest.fail('unexpected browser'))
+    monkeypatch.setattr('catalog.source_images.recover_imported_images',lambda *a:pytest.fail('unexpected recapture'))
+    run_job(catalog,c.app.state.walmart_publisher,job['id'],AI())
+    assert c.get(base+'/generation').json()['job']['state']=='complete'
+
+
+def test_legacy_waiting_job_can_finish_collection_without_doing_ai(amazon, monkeypatch):
+    c,catalog,_,_,batch,base,_=amazon
+    job=begin(amazon)
+    receipts=capture_all(amazon,job)
+    monkeypatch.setattr('catalog.listing_generation_jobs.schedule_job',lambda *args:pytest.fail('scheduled AI'))
+    finished=resume_sources(catalog,c.app.state.walmart_publisher,batch['id'],job['id'],receipts,collect_only=True)
+    assert finished['state']=='complete'
+    assert finished['report']['source_mode']=='collect'
+    assert not c.get(base+'/generation').json()['job']['report'].get('source_busy')
+
+
+def test_inline_change_of_existing_quote_survives_selected_ai(amazon):
+    c,catalog,_,_,batch,base,_=amazon
+    publisher=c.app.state.walmart_publisher
+    job=start_job(catalog,publisher,batch['id'],source_mode='collect')
+    receipts=capture_all(amazon,job)
+    resume_sources(catalog,publisher,batch['id'],job['id'],receipts)
+    doc=c.get(base).json()
+    sku=doc['rows'][0]['platform_sku']
+    data={k:doc[k] for k in ('revision','version','rows')}
+    data['amazon_costs']={sku:dict(original_price='80.00',shipping_fee='15.00')}
+    saved=c.patch(base,json=data)
+    assert saved.status_code==200,saved.text
+    assert saved.json()['rows'][0]['orderable']['price']==114.99
+    ai=AI()
+    job=start_job(catalog,publisher,batch['id'],ai=ai,schedule=False,source_mode='fill',skus=[sku])
+    run_job(catalog,publisher,job['id'],ai)
+    result=c.get(base).json()
+    assert c.get(base+'/generation').json()['job']['state']=='complete'
+    assert result['rows'][0]['orderable']['price']==114.99
+    assert result['source_price_reviews'][sku]['shipping_fee']=='15.00'
+    assert result['rows'][1]==saved.json()['rows'][1]

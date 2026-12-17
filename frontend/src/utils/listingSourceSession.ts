@@ -11,7 +11,7 @@ export function localSourceSession(jobId: string) {
 
 /** 从服务端恢复回执，在等待商品页或人工设置邮编时续期，完成后交给原任务生成。 */
 export async function collectAndResume(bid: string, job: GenerationJob, signal: AbortSignal,
-  progress: (message: string) => void, foreground = false, onCollected?: (sku: string) => void, readyOnly = false) {
+  progress: (message: string) => void, foreground = false, onCollected?: (sku: string) => void, readyOnly = false, collectOnly = false) {
   signal.throwIfAborted();
   if (sessions.has(job.id)) throw new Error('本页已在执行该采集任务');
   const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
@@ -67,7 +67,9 @@ export async function collectAndResume(bid: string, job: GenerationJob, signal: 
       }
     }
     controller.signal.throwIfAborted();
-    const result = await publishingApi.resumeSources(bid, job.id, receipts, token, deferred);
+    const result = collectOnly
+      ? await publishingApi.resumeSources(bid, job.id, receipts, token, deferred, true)
+      : await publishingApi.resumeSources(bid, job.id, receipts, token, deferred);
     resumed = true;
     return result;
   } finally {

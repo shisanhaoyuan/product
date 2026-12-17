@@ -776,7 +776,7 @@ def prelisting_routes(catalog):
                 from .listing_templates import create_document
                 create_document(catalog, db, bid, data, actor(request))
             from .listing_generation_jobs import auto_start
-            # 复用模板的批次已有复制的文案，只有常规新建批次才在此安排自动生成。
+            # 复用模板的批次已有复制的文案，常规新建批次只准备草稿。
             if not data.template_batches:
                 background_tasks.add_task(auto_start,catalog,request.app.state.walmart_publisher,bid,actor(request))
             return batch(db, bid)
@@ -869,6 +869,8 @@ def prelisting_routes(catalog):
                        'collected_sources' not in report and 'source_capture_ids' not in report and not sources)
             progress[job['batch_id']] = dict(state=job['state'], total=report.get('total'),
                 sources=None if unknown else len(sources), filled=filled)
+            if report.get('source_mode') == 'collect':
+                progress[job['batch_id']]['collect_only'] = True
         if include_checks:
             return {bid: dict(**counts, generation=progress.get(bid)) for bid, counts in checks.items()}
         return progress

@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import ListingVariantGroup from './ListingVariantGroup.vue';
 import ListingSchemaField from './ListingSchemaField.vue';
 import { reviewVariantValue } from '../utils/listingVariants';
-import { listingVariantPrices, priceOnlyGroup } from '../utils/listingVariantPrices';
+import { amazonSellingPrice, listingVariantPrices, priceOnlyGroup } from '../utils/listingVariantPrices';
 import type { ListingDocument } from '../api/publishing';
 import type { ListingRow, ListingVariantGroup as Group } from '../api/publishing';
 
@@ -119,6 +119,7 @@ describe('variant review table', () => {
     expect(fallback.skus).toEqual(['red', 'blue']);
     expect(html).toContain('ASIN B000000001');
     expect(html).toContain('ASIN B000000002');
+    expect(html).toMatch(/<button[^>]*>\s*ASIN B000000001\s*<small[^>]*>red<\/small><\/button>/);
     expect(html).toContain('倍率计算价');
     expect(html).not.toContain('用哪些属性区分规格');
     expect(html).not.toContain('primary-picker');
@@ -205,4 +206,30 @@ describe('variant review table', () => {
     expect(html).toContain('value="Table Coffee"');
     expect(data[1].visible.color).toBe('Blue');
   });
+});
+
+
+it('prices manual Amazon costs with shipping before the multiplier and exact decimal boundaries', () => {
+  const calculate = (original_price: string, shipping_fee: string, multiplier: string) =>
+    amazonSellingPrice({ original_price, shipping_fee }, multiplier);
+  expect(calculate('212.76', '53.05', '1.0001')).toBe(265.99);
+  expect(calculate('72.89', '2.11', '1.2')).toBe(90.99);
+  expect(calculate('0.29', '0', '100')).toBe(29.99);
+  for (const invalid of ['', '-1', '1.555', 'NaN']) expect(calculate('25', invalid, '2')).toBeNull();
+});
+
+it('edits only the targeted Amazon row and leaves historical or submitted SKU prices read-only', async () => {
+  const doc = { rows, store: {}, currency: 'CAD', basis: { multiplier: '1.2',
+    items: [{ listing_id: 'parent', source: 'Amazon_CA', variants: [
+      { platform_sku: 'red', source_price: '20', shipping_fee: null },
+      { platform_sku: 'blue', source_price: '30', shipping_fee: '0' },
+    ] }] } } as unknown as ListingDocument;
+  const prices = listingVariantPrices(doc, { red: { original_price: '72.89', shipping_fee: '2.11' } });
+  expect(prices.red).toMatchObject({ shippingPrice: 'CAD 2.11', calculatedPrice: 'CAD 90.99' });
+  expect(prices.blue.shippingPrice).toBe('CAD 0.00');
+  const html = await renderToString(createSSRApp(ListingVariantGroup, { ...props, prices, editableSkus: ['red'] }));
+  for (const field of ['亚马逊价格', '来源运费', '当前上架价']) {
+    expect(html).toContain('aria-label="red ' + field + '"');
+    expect(html).not.toContain('aria-label="blue ' + field + '"');
+  }
 });

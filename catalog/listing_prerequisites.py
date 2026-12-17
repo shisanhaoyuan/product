@@ -221,7 +221,7 @@ def needs_identifier(row):
             and not identity.get('submission_id'))
 
 
-def allocate_document_identifiers(db, doc, actor_id=None):
+def allocate_document_identifiers(db, doc, actor_id=None, *, skus=None):
     """Caller holds write lock. Fill empty editable rows without AI/store API calls."""
     from .walmart_publishing import unchanged_sources, latest_results, EDITABLE
     basis=unchanged_sources(db,doc)
@@ -232,6 +232,8 @@ def allocate_document_identifiers(db, doc, actor_id=None):
     candidates = {}
     for row in rows:
         sku=row['platform_sku']
+        if skus is not None and sku not in skus:
+            continue
         if not needs_identifier(row):
             continue
         if latest.get(sku,{}).get('status','unsubmitted') not in EDITABLE:

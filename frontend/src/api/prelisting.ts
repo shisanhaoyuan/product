@@ -19,6 +19,7 @@ const json = (method: string, data: unknown) => ({
 });
 /** 最新一轮任务的 SKU 计数；旧任务可能缺少可还原的来源进度。 */
 export interface BatchGenerationProgress {
+  collect_only?: boolean;
   state: 'awaiting_sources' | 'queued' | 'running' | 'complete' | 'interrupted' | 'failed';
   total: number | null;
   sources: number | null;

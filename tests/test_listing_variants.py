@@ -562,3 +562,24 @@ def test_existing_other_batch_pending_group_can_be_queued_again_with_same_routin
     assert groups[0]['submission_mode'] == 'together'
     assert not submission_errors(groups, [r['platform_sku'] for r in rows], {}, history)
     assert [r['visible']['variantGroupId'] for r in rows] == [r['visible']['variantGroupId'] for r in original]
+
+
+def test_fill_one_child_preserves_the_other_child_in_storage(variant_publishing,monkeypatch):
+    from test_listing_generation import AI
+    from test_images import picture
+    from catalog.listing_generation_jobs import start_job, run_job
+    from catalog.walmart_publishing import document
+    c,catalog,_,_,batch,base,_=variant_publishing
+    monkeypatch.setattr('catalog.listing_vision.fetch_image',lambda url:picture())
+    monkeypatch.setenv('CATALOG_PUBLIC_ORIGIN','https://catalog.example.test')
+    with catalog.connect() as db:
+        target,other=json.loads(document(db,batch['id'])['rows_json'])
+    ai=AI()
+    publisher=c.app.state.walmart_publisher
+    job=start_job(catalog,publisher,batch['id'],ai=ai,schedule=False,source_mode='fill',skus=[target['platform_sku']])
+    run_job(catalog,publisher,job['id'],ai)
+    status=c.get(base+'/generation').json()['job']
+    assert status['state']=='complete',status
+    assert list(status['report']['rows'])==[target['platform_sku']]
+    with catalog.connect() as db:
+        assert json.loads(document(db,batch['id'])['rows_json'])[1]==other

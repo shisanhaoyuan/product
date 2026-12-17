@@ -7,6 +7,8 @@ import AppIcon from './AppIcon.vue';
 const props = defineProps<{
   review?: NonNullable<ListingDocument['source_price_reviews']>[string];
   result?: ListingResult;
+  currency?: string;
+  sourceCurrency?: string;
 }>();
 const verifiedAt = computed(() => {
   if (!props.review?.at) return '时间未记录';
@@ -39,7 +41,11 @@ const verifiedAt = computed(() => {
       <dl class="confirmed-price-facts">
         <div v-if="review.original_price">
           <dt>人工原价</dt>
-          <dd>{{ money(review.original_price) }}</dd>
+          <dd>{{ money(review.original_price, sourceCurrency || currency) }}</dd>
+        </div>
+        <div v-if="review.shipping_fee != null">
+          <dt>来源运费</dt>
+          <dd>{{ money(review.shipping_fee, sourceCurrency || currency) }}</dd>
         </div>
         <div v-if="review.original_price && review.multiplier">
           <dt>售价倍率</dt>
@@ -47,7 +53,7 @@ const verifiedAt = computed(() => {
         </div>
         <div class="confirmed-selling-price">
           <dt>确认售价</dt>
-          <dd>{{ money(review.price) }}</dd>
+          <dd>{{ money(review.price, currency) }}</dd>
         </div>
       </dl>
       <p class="status-card-note">修改售价或来源后，需要重新确认。</p>

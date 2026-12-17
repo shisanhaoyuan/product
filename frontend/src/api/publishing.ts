@@ -25,6 +25,8 @@ export interface JsonSchema {
   [key: string]: unknown;
 }
 /** 一条平台 SKU 的可编辑草稿，区分身份、商品类型和可发布字段。 */
+export type AmazonCost = { original_price: string; shipping_fee: string };
+
 export interface ListingRow {
   platform_sku: string;
   listing_id: string;
@@ -249,6 +251,8 @@ export interface GenerationJob {
   state: 'awaiting_sources' | 'queued' | 'running' | 'complete' | 'failed' | 'interrupted';
   message: string;
   report: {
+    source_mode?: 'shared' | 'collect' | 'fill' | 'server';
+    selected_skus?: string[] | null;
     source_busy?: boolean;
     source_replacements?: { old_sku: string; old_asin: string; asin: string; platform_sku: string; merged: boolean }[];
     collected_sources?: Record<string, string>;
@@ -326,16 +330,17 @@ export const publishingApi = {
     request<AIConfiguration & { job: GenerationJob | null }>(path(bid) + '/generation' +
       (detailSku === undefined ? '' : `?detail_sku=${encodeURIComponent(detailSku)}`), { signal }),
   /** 启动本批资料生成并取得任务记录。POST 请求，返回 GenerationJob。 */
-  generate: (bid: string, channel?: AIChannel) => request<GenerationJob>(path(bid) + '/generation', body('POST', channel ? { channel } : {})),
+  generate: (bid: string, channel?: AIChannel, mode: 'shared' | 'collect' | 'fill' = 'shared', skus?: string[]) =>
+    request<GenerationJob>(path(bid) + '/generation', body('POST', { channel, mode, skus })),
   /** 领取、续期或释放本页的补采执行权；首次领取返回已保存的回执。 */
   sourceSession: (bid: string, jid: string, action: 'claim' | 'renew' | 'release', token: string) =>
     request<{ completed?: Record<string, string>; targets?: GenerationJob['report']['source_targets'] }>(`${path(bid)}/generation/${encodeURIComponent(jid)}/source-session/${action}`,
       { method: 'POST', headers: { 'X-Generation-Session': token }, signal: AbortSignal.timeout(15000) }),
   /** 只允许当前采集会话交回全套回执，随后服务端继续生成。 */
-  resumeSources: (bid: string, jid: string, captures: Record<string, string>, token: string, deferred: Record<string, string> = {}) =>
+  resumeSources: (bid: string, jid: string, captures: Record<string, string>, token: string, deferred: Record<string, string> = {}, collect_only = false) =>
     request<GenerationJob>(
       `${path(bid)}/generation/${encodeURIComponent(jid)}/sources`,
-      { ...body('POST', { captures, deferred }), headers: { 'Content-Type': 'application/json', 'X-Generation-Session': token } },
+      { ...body('POST', { captures, deferred, collect_only }), headers: { 'Content-Type': 'application/json', 'X-Generation-Session': token } },
     ),
   /** 停止指定任务等待采集的阶段。POST 请求，返回 GenerationJob。 */
   cancelSources: (bid: string, jid: string, token = '') =>
@@ -358,10 +363,10 @@ export const publishingApi = {
   importCanadaSpecs: (bid: string, specifications: unknown) =>
     request<ListingDocument>(path(bid) + '/canada/specifications', body('POST', specifications)),
   /** 携带草稿版本保存人工修改后的行。PATCH 请求，返回 ListingDocument。 */
-  save: (bid: string, doc: Pick<ListingDocument, 'revision' | 'version' | 'rows'>) =>
+  save: (bid: string, doc: Pick<ListingDocument, 'revision' | 'version' | 'rows'> & { amazon_costs?: Record<string, AmazonCost> }) =>
     request<ListingDocument>(
       path(bid),
-      body('PATCH', { revision: doc.revision, version: doc.version, rows: doc.rows }),
+      body('PATCH', { revision: doc.revision, version: doc.version, rows: doc.rows, amazon_costs: doc.amazon_costs }),
     ),
   /** 刷新本批的来源资料及按规则计算的价格。POST 请求，返回 ListingDocument。 */
   refreshSource: (bid: string, revision: number) =>
