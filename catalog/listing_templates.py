@@ -167,7 +167,8 @@ def create_document(catalog, db, bid, data, actor_id):
             row['orderable']={k:copy.deepcopy(v) for k,v in template['orderable'].items()
                 if k not in {'sku','price','productIdentifiers','inventory','SkuUpdate','ProductIdUpdate','fulfillmentCenterID','shipNode','specProductType'}} | {
                     k:v for k,v in row['orderable'].items() if k=='price'}
-            row['fulfillment_center_id']=node
+            if basis['store'].get('marketplace') != 'CA':
+                row['fulfillment_center_id']=node
             if old_brand.casefold()!=data.brand.casefold() and not next(v for v in item['variants'] if v['sku']==row['source_sku']).get('assigned_identifier',{}).get('value'):
                 row['identification']=dict(mode='identifier',type='EAN',value='',submission_id='')
             from .listing_content import normalize

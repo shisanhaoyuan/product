@@ -361,6 +361,12 @@ def public_document(db, bid):
     from .listing_price_review import reviews
     from .listing_variants import synchronize
     groups=synchronize(db,rows,basis,row['version'],latest)
+    # 旧报告可能把未选中的来源规格也算进变体组。仅清理已失效的分组提示，不能据此放行。
+    grouped = {sku for group in groups for sku in group['skus']}
+    for sku, result in validation.get('rows', {}).items():
+        if sku not in grouped and any(e.get('code') == 'variant_group' for e in result.get('errors', [])):
+            result['errors'] = [e for e in result['errors'] if e.get('code') != 'variant_group']
+            result.update(valid=False, diagnostic_only=True)
     if validation['current']:
         validation['missing_stock_count'] = len(missing_stock_rows(rows, validation, latest))
     ca_bundle=cache_value(db,account,'ca_bundle') if market_of(account)=='CA' else None
@@ -409,6 +415,7 @@ def fresh_basis(catalog, db, record):
 # 把冻结的预览转换为按平台 SKU 独立的默认草稿行。
 def default_rows(preview):
     from .listing_stock import default_target_stock
+    from .walmart_canada import DEFAULT_NODE
     result = []
     for item in preview['items']:
         for v in item['variants']:
@@ -446,7 +453,7 @@ def default_rows(preview):
             normalize_content(visible)
             normalize_copy_brand(visible, preview['brand'], item.get('source_brands', []))
             result.append(dict(platform_sku=v['platform_sku'], listing_id=item['listing_id'],source_sku=v['sku'],
-                product_type='',fulfillment_center_id='__DEFAULT_CA__' if preview.get('store',{}).get('marketplace')=='CA' else '', identification=dict(mode='identifier',type=code_type,value=code,submission_id=''),
+                product_type='',fulfillment_center_id=DEFAULT_NODE if preview.get('store',{}).get('marketplace')=='CA' else '', identification=dict(mode='identifier',type=code_type,value=code,submission_id=''),
                 visible=visible,orderable=orderable,extra={}))
             target_stock = default_target_stock(v, item.get('source'))
             if preview.get('store',{}).get('marketplace') == 'CA':
@@ -471,6 +478,9 @@ def ensure_document(catalog, db, record):
 
 # 按店铺绑定、规格版本、类型和有效期读取缓存，兼容加拿大本地规格。
 def cache_value(db, binding_row, kind, version='', pt='', age=86400):
+    if kind == 'nodes' and market_of(binding_row) == 'CA':
+        from .walmart_canada import default_nodes
+        return normalize_nodes(default_nodes())
     if market_of(binding_row)=='CA' and kind in ('spec','taxonomy'):
         bundle=cache_value(db,binding_row,'ca_bundle') or {}
         if kind=='spec':
@@ -730,12 +740,16 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
 # 清理可编辑行的品牌或标题内容，并为变更保留依据。
 def normalize_titles(db, rows, basis, latest, version=None, *, schemas=None, sources=None):
     changes=[]
+    from .walmart_canada import DEFAULT_NODE
+    canada = market_of(basis['store']) == 'CA'
     brands_by_listing = {}
     schemas = {} if schemas is None else schemas
     bound = db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(basis['store']['id'],)).fetchone() if version and rows else None
     for row in rows:
         if latest.get(row['platform_sku'],{}).get('status','unsubmitted') not in EDITABLE:
             continue
+        if canada:
+            row['fulfillment_center_id'] = DEFAULT_NODE
         lid = row['listing_id']
         if lid not in brands_by_listing:
             if sources is None:

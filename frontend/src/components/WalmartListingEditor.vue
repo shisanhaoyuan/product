@@ -1004,7 +1004,7 @@ async function loadMetadata(background = false) {
   const original = doc.value;
   const values = await Promise.allSettled([
     publishingApi.taxonomy(props.bid, readLifetime.signal),
-    publishingApi.nodes(props.bid, readLifetime.signal),
+    original?.marketplace === 'CA' ? { items: [] as ShipNode[] } : publishingApi.nodes(props.bid, readLifetime.signal),
   ]);
   if (!live || sequence !== metadataRequest) return;
   const [types, warehouses] = values;
@@ -2102,7 +2102,11 @@ onBeforeUnmount(() => {
                 ><span><i class="listing-required">*</i>沃尔玛发货仓</span
                 ><small>Fulfillment Center</small></label
               >
-              <div class="listing-field-control">
+              <div v-if="doc.marketplace === 'CA'" class="listing-field-control">
+                <strong>加拿大站默认库存</strong>
+                <small class="muted">系统自动使用该店铺的默认发货仓，无需手动选择。</small>
+              </div>
+              <div v-else class="listing-field-control">
                 <select
                   v-model="current.fulfillment_center_id"
                   :disabled="locked || busy"

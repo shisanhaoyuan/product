@@ -135,6 +135,58 @@ def ready_ca(env):
     return doc
 
 
+def test_ca_node_survives_template_reuse_missing_cache_and_legacy_draft(ca_publishing):
+    c,catalog,b,base,remote=ca_publishing
+    draft=ready_ca(ca_publishing)
+    with catalog.connect() as db:
+        db.execute("DELETE FROM walmart_listing_metadata WHERE kind='nodes'")
+        rows=draft['rows']
+        rows[0]['fulfillment_center_id']=''
+        rows[1]['fulfillment_center_id']='stale-node'
+        db.execute('UPDATE walmart_listing_documents SET rows_json=? WHERE batch_id=?',
+                   (json.dumps(rows),b['id']))
+    restored=c.post(base+'/prepare').json()
+    assert all(r['fulfillment_center_id']==DEFAULT_NODE for r in restored['rows'])
+    restored['rows'][0]['fulfillment_center_id']=''
+    saved=c.patch(base,json={k:restored[k] for k in ('revision','version','rows')}).json()
+    assert saved['rows'][0]['fulfillment_center_id']==DEFAULT_NODE
+    checked=c.post(base+'/validate',json={'revision':saved['revision']}).json()
+    assert checked['validation']['valid_count']==2,checked['validation']
+    ids=[i['listing_id'] for i in b['preview']['items']]
+    settings=inputs(c,listing_ids=ids,template_batches={lid:b['id'] for lid in ids})
+    del settings['filters']
+    cloned,_=create(c,settings)
+    clone=c.get(f"/api/prelisting/batches/{cloned['id']}/walmart").json()
+    assert len(clone['rows'])==2 and all(r['fulfillment_center_id']==DEFAULT_NODE for r in clone['rows'])
+    assert not remote.posts and not remote.stock
+
+
+def test_ca_generation_repairs_missing_node_before_first_worker(ca_publishing,monkeypatch):
+    from test_listing_generation import AI
+    from test_images import picture
+    c,catalog,b,base,remote=ca_publishing
+    assert c.post(base+'/canada/specifications',json=canadian_spec()).status_code==200
+    monkeypatch.setattr('catalog.listing_vision.fetch_image',lambda url:picture())
+    rows=c.get(base).json()['rows']
+    for row in rows:
+        row['fulfillment_center_id']=''
+    with catalog.connect() as db:
+        db.execute('UPDATE walmart_listing_documents SET rows_json=? WHERE batch_id=?',
+                   (json.dumps(rows),b['id']))
+    publisher=c.app.state.walmart_publisher
+    ai=AI()
+    job=start_job(catalog,publisher,b['id'],ai=ai,schedule=False)
+    assert all(row['fulfillment_center_id']==DEFAULT_NODE for row in c.get(base).json()['rows'])
+    run_job(catalog,publisher,job['id'],ai)
+    assert c.get(base+'/generation').json()['job']['state']=='complete'
+    draft=c.get(base).json()
+    assert all(row['fulfillment_center_id']==DEFAULT_NODE for row in draft['rows'])
+    assert len(draft['validation']['rows'])==len(rows)
+    for result in draft['validation']['rows'].values():
+        assert not any(error.get('path')=='fulfillment_center_id' for error in result['errors'])
+    assert not remote.posts and not remote.stock
+
+
 def test_ca_legacy_draft_save_preserves_lag_and_validates_range(ca_publishing):
     c,_,_,base,_=ca_publishing
     draft=c.get(base).json()

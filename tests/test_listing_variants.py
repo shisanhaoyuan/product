@@ -256,10 +256,64 @@ def test_partial_selection_retry_primary_and_history_are_guarded():
     assert not groups[0]['errors'] and not submission_errors(groups, ['SKU-1'], latest, history)
     rows[1]['visible']['isPrimaryVariant'] = 'Yes'
     assert any('主变体' in e['message'] for e in plan(rows, basis, schemas, history=history, latest=latest, apply=True)[0]['errors'])
+
+def test_single_selected_child_ignores_unselected_source_and_clears_stale_group_fields():
+    rows, basis, schemas = family(('White',))
+    sources = {'parent': {'variants': [{'sku': 'child-0'}, {'sku': 'child-1'}]}}
+    rows[0]['visible'].update(variantAttributeNames=['count'], isPrimaryVariant='Yes',
+                              variantGroupId='old', swatchImages=[{}], countPerPack=150)
+    rows[0].update(variant_manual=True, variant_values={'color': 'White**150'})
+    original = copy.deepcopy(rows)
+    assert plan(rows, basis, schemas, sources=sources) == []
+    assert rows == original
+    plan(rows, basis, schemas, sources=sources, apply=True, latest={'SKU-0': {'status': 'published'}})
+    assert rows == original
+    assert plan(rows, basis, schemas, sources=sources, apply=True) == []
+    assert not set((*SYSTEM_FIELDS, 'swatchImages')) & rows[0]['visible'].keys()
+    assert 'variant_values' not in rows[0] and 'variant_manual' not in rows[0]
+    assert rows[0]['visible']['countPerPack'] == 150 and rows[0]['visible']['color'] == 'White'
+
+
+def test_one_selected_child_can_validate_and_submit_without_group(variant_publishing):
+    c, catalog, _, _, batch, _, remote = variant_publishing
+    item = batch['preview']['items'][0]
+    lid = item['listing_id']
+    settings = inputs(c, listing_ids=[lid], variant_skus={lid: [item['variants'][0]['sku']]})
+    del settings['filters']
+    chosen, _ = create(c, settings)
+    base = f"/api/prelisting/batches/{chosen['id']}/walmart"
+    env = c, catalog, None, None, chosen, base, remote
+    prepared = c.post(base+'/prepare').json()
+    assert prepared['variant_groups'] == []
+    sku = prepared['rows'][0]['platform_sku']
+    legacy = {'rows': {sku: {'valid': False, 'errors': [
+        {'code': 'variant_group', 'path': 'visible.count', 'message': '请填写有效的总数以区分变体'},
+        {'path': 'visible.count', 'message': '缺少必填项'}]}}}
+    with catalog.connect() as db:
+        db.execute('UPDATE walmart_listing_documents SET validation_json=? WHERE batch_id=?',
+                   (json.dumps(legacy), chosen['id']))
+    loaded = c.get(base).json()['validation']['rows'][sku]
+    assert not loaded['valid'] and loaded['errors'] == legacy['rows'][sku]['errors'][1:]
+    draft = ready(env)
+    assert draft['validation']['valid_count'] == 1, draft['validation']
+    assert draft['variant_groups'] == []
+    receipt = send(env, draft)
+    items = remote.feeds[receipt['feed_id']]['MPItem']
+    assert len(items) == 1 and not set(SYSTEM_FIELDS) & items[0]['Visible'][PT].keys()
+
+
+def test_single_child_with_existing_store_group_keeps_original_routing():
     rows, basis, schemas = family()
-    basis['items'][0]['variants'].pop(); rows.pop()
-    groups = plan(rows, basis, schemas, sources={'parent': {'variants': [1, 2]}}, apply=True)
-    assert any('至少两个' in e['message'] for e in groups[0]['errors'])
+    plan(rows, basis, schemas, apply=True)
+    history = {'SKU-0': {'row': copy.deepcopy(rows[0]), 'status': 'published'}}
+    basis['items'][0]['variants'].pop(0)
+    rows.pop(0)
+    for key in SYSTEM_FIELDS:
+        rows[0]['visible'].pop(key)
+    group, = plan(rows, basis, schemas, history=history, apply=True)
+    assert not group['errors'] and group['locked'] and group['primary_sku'] == 'SKU-0'
+    assert rows[0]['visible']['variantGroupId'] == history['SKU-0']['row']['visible']['variantGroupId']
+    assert rows[0]['visible']['isPrimaryVariant'] == 'No'
 
 
 def test_history_from_another_batch_participates_in_uniqueness_and_legacy_guard():

@@ -221,10 +221,8 @@ class WalmartSession:
 
     def nodes(self):
         if self.marketplace == 'CA':
-            from .walmart_canada import DEFAULT_NODE
-            # Global Inventory permits omitting shipNode for the seller's default
-            # inventory. This is an internal selector, never a fabricated node ID.
-            return [{'shipNode': DEFAULT_NODE, 'shipNodeName': '加拿大站默认库存', 'status': 'ACTIVE'}]
+            from .walmart_canada import default_nodes
+            return default_nodes()
         return self.call('GET', '/v3/settings/shipping/shipnodes', allow_list=True)
 
     def submit(self, payload, attempt_id):

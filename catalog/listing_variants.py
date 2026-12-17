@@ -13,7 +13,7 @@ from referencing.exceptions import NoSuchResource
 from .walmart_listing_schema import LABELS, sections, precise_validator
 from .walmart_publication import RETRYABLE_STATUSES, normalize_saved_result
 
-POLICY = 'source_parent_variants_unique_combinations_v6'
+POLICY = 'source_parent_variants_unique_combinations_v7'
 SYSTEM_FIELDS = ('variantGroupId', 'variantAttributeNames', 'isPrimaryVariant')
 EDITABLE = {'unsubmitted', 'failed', 'rejected', 'unpublished'}
 ALIASES = {
@@ -258,12 +258,21 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             continue
         old = {sku: h for sku, h in history.items() if h['row']['listing_id'] == lid}
         current_skus = {r['platform_sku'] for r in current}
+        historical = [h['row'] for h in old.values() if h['row']['visible'].get('variantGroupId')]
+        # 未选入批次的来源规格不参与组建。沿用当前 SKU 的历史分组及同店已接收的组。
+        if len(current_skus) == 1 and not any(
+                h['row']['visible'].get('variantGroupId') and
+                (sku in current_skus or h['status'] not in {'failed', 'rejected'})
+                for sku, h in old.items()):
+            row = current[0]
+            if apply and latest.get(row['platform_sku'], {}).get('status', 'unsubmitted') in EDITABLE:
+                for key in (*SYSTEM_FIELDS, 'swatchImages'):
+                    row['visible'].pop(key, None)
+                row.pop('variant_values', None)
+                row.pop('variant_manual', None)
+            continue
         others = [h['row'] for sku, h in old.items() if sku not in current_skus and h['status'] not in {'failed', 'rejected'}]
         members = current + others
-        source_count = len(sources.get(lid, {}).get('variants') or item['variants'])
-        multi = max(len(members), source_count) > 1
-        if not multi and not any(r['visible'].get(k) for r in members for k in SYSTEM_FIELDS):
-            continue
         manual = any(r.get('variant_manual',False) for r in current)
         errors = []
         def issue(message, path='visible.variantAttributeNames'):
@@ -271,10 +280,6 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         pt = current[0]['product_type']
         allowed, props = allowed_axes(schemas.get(pt), pt)
         gid = group_id(basis['store']['id'], lid)
-        if not multi:
-            issue('单规格商品不能手动关联其他商品的变体组，请清除变体组字段')
-        if len(members) < 2:
-            issue('该来源商品包含多个变体，首次组建变体组请在同一批次选择至少两个子 SKU')
         if len({r['product_type'] for r in members}) != 1:
             issue('同组子 SKU 的沃尔玛商品类型不一致，请统一真实类目', 'product_type')
         if len({r['visible'].get('brand', '') for r in members}) != 1:
@@ -283,7 +288,6 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             issue('当前类目规格未加载或缓存已过期，请点击“刷新类目属性”重新获取', 'product_type')
         elif not all(k in props for k in SYSTEM_FIELDS) or not allowed:
             issue('当前类目未提供可用的变体属性，请核对商品类型', 'product_type')
-        historical = [h['row'] for h in old.values() if h['row']['visible'].get('variantGroupId')]
         legacy = [h for h in old.values() if not h['row']['visible'].get('variantGroupId') and h['status'] not in {'failed', 'rejected'}]
         if legacy:
             issue('该商品已有按单品提交的记录，需先核对沃尔玛现有商品关系；本次不会自动重复上架或迁移旧商品')
@@ -435,7 +439,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         for row in current:
             expected = dict(variantGroupId=gid, variantAttributeNames=axes, isPrimaryVariant='Yes' if row['platform_sku'] == primary else 'No')
             editable = latest.get(row['platform_sku'], {}).get('status', 'unsubmitted') in EDITABLE
-            if apply and multi and editable and not errors:
+            if apply and editable and not errors:
                 row['visible'].update(expected)
                 # A real image of this SKU is a valid visual swatch; never copy a sibling's image.
                 if 'color' in axes and 'swatchImages' in props and not row['visible'].get('swatchImages'):

@@ -19,6 +19,13 @@ from jsonschema.validators import validator_for
 from .walmart_client import WalmartError
 
 DEFAULT_NODE = '__DEFAULT_CA__'
+
+
+def default_nodes():
+    # Global Inventory 省略 shipNode 时使用店铺默认库存，内部标记不是真实仓号。
+    return [{'shipNode': DEFAULT_NODE, 'shipNodeName': '加拿大站默认库存', 'status': 'ACTIVE'}]
+
+
 CONTENT = {'productName', 'brand', 'shortDescription', 'longDescription',
            'keyFeatures', 'mainImageUrl', 'productSecondaryImageURL'}
 OFFICIAL_URL = 'https://developer.walmart.com/file/mp/ca/CA_MP_ITEM_INTL_SPEC.json'
