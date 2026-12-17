@@ -651,21 +651,24 @@ async function fillBatchLag() {
   });
 }
 const batchStockQuantity = ref<number | string>(10);
-const missingSelectedStock = computed(() => (doc.value?.rows || []).filter(row =>
-  reviewSkus.value.includes(row.platform_sku) && eligibleSkus.value.has(row.platform_sku) && row.target_stock == null));
-/** 一次补齐当前勾选的空库存并保存，手填零或其他数量都不覆盖。 */
-async function fillSelectedStock() {
-  if (busy.value || saving.value || generating.value || !missingSelectedStock.value.length) return;
+const selectedStockRows = computed(() => eligible.value.filter(row => reviewSkuSet.value.has(row.platform_sku)));
+const missingSelectedStock = computed(() => selectedStockRows.value.filter(row => row.target_stock == null));
+const stockEditDisabled = computed(() => busy.value || saving.value || generating.value || allocatingCodes.value ||
+  !canEdit.value || !selectedStockRows.value.length);
+/** 只修改已勾选的可编辑草稿。补空值时，手填的 0 也要保留。 */
+async function fillSelectedStock(scope: 'all' | 'missing') {
+  if (stockEditDisabled.value) return;
+  const rows = scope === 'missing' ? missingSelectedStock.value : selectedStockRows.value;
+  if (!rows.length) return;
   const quantity = Number(batchStockQuantity.value);
   if (batchStockQuantity.value === '' || !Number.isInteger(quantity) || quantity < 0 || quantity > 999999999) {
     error.value = '请输入 0 到 999999999 之间的整数库存';
     return;
   }
   await run(async () => {
-    const rows = [...missingSelectedStock.value];
     for (const row of rows) row.target_stock = quantity;
     await save();
-    message.value = `已为选中的 ${rows.length} 个 SKU 保存目标库存 ${quantity}，请再点击“校验选中”。`;
+    message.value = `已保存 ${rows.length} 个 SKU 的草稿库存，每个 ${quantity} 件。请再点击“校验选中”。`;
   });
 }
 // 匹配当前行的来源子商品。
@@ -1904,14 +1907,15 @@ onBeforeUnmount(() => {
           <button v-if="canEdit" type="button" class="btn primary" :disabled="busy || generating || !canStartAI || !reviewSkus.length"
             @click="fillAI(reviewSkus)">AI 填充选中（{{ reviewSkus.length }}）</button>
           <p class="listing-group-hint">同一框内为同一商品的子变体；不同商品独立分组提交。</p>
-          <form class="listing-stock-fill" aria-label="批量补填目标库存" @submit.prevent="fillSelectedStock">
-            <strong>批量补填库存</strong>
+          <form class="listing-stock-fill" aria-label="批量设置目标库存" @submit.prevent="fillSelectedStock('all')">
+            <strong>批量设置目标库存</strong>
             <p v-if="!eligibleSkus.size" class="muted">本批没有可编辑的 SKU。已发布商品请使用“一键同步本批次库存”。</p>
             <p v-else-if="!reviewSkus.length" class="muted">请先勾选待校验商品。</p>
-            <p v-else-if="!missingSelectedStock.length" class="muted">已选 {{ reviewSkus.length }} 个 SKU 均已填写目标库存，无需补填。</p>
-            <p v-else class="muted">已选 {{ reviewSkus.length }} 个，缺库存 {{ missingSelectedStock.length }} 个。仅补空值，保留已填写数量。</p>
-            <label>每个 SKU 库存 <input v-model="batchStockQuantity" type="number" min="0" max="999999999" step="1" required :disabled="busy || saving || generating || !missingSelectedStock.length" /></label>
-            <button type="submit" class="btn primary" :disabled="busy || saving || generating || !missingSelectedStock.length">补填并保存库存（{{ missingSelectedStock.length }}）</button>
+            <p v-else class="muted">统一设置会覆盖选中 SKU 的草稿库存，不会直接修改店铺库存。</p>
+            <label>每个 SKU 库存 <input v-model="batchStockQuantity" type="number" min="0" max="999999999" step="1" required :disabled="stockEditDisabled" /></label>
+            <button type="submit" class="btn primary" :disabled="stockEditDisabled">统一设置并保存（{{ selectedStockRows.length }}）</button>
+            <button v-if="missingSelectedStock.length && missingSelectedStock.length < selectedStockRows.length"
+              type="button" class="btn" :disabled="stockEditDisabled" @click="fillSelectedStock('missing')">仅补空值并保存（{{ missingSelectedStock.length }}）</button>
           </form>
           <nav v-if="skuPages > 1" class="actions" aria-label="商品分组分页">
               <button type="button" class="btn small" :disabled="skuPage <= 1" @click="skuPage--">上一页</button>
