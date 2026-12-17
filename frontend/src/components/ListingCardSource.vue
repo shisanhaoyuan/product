@@ -8,23 +8,41 @@ const anchor = ref<HTMLAnchorElement>();
 const panel = ref<HTMLElement>();
 const opened = ref(false);
 const position = ref({ left: '12px', top: '12px' });
+let popoverToggleInProgress = false;
 let closeTimer: ReturnType<typeof setTimeout> | undefined;
 const capturedTime = computed(() => {
   const date = new Date(props.details.observedAt);
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
 });
 
+/** 原生浮窗切换时可能同步触发焦点事件，此时不能再次打开同一浮窗。 */
+function setPreviewVisible(visible: boolean) {
+  const el = panel.value;
+  if (popoverToggleInProgress || !el?.isConnected || typeof el.showPopover !== 'function') return;
+  popoverToggleInProgress = true;
+  try {
+    if (el.matches(':popover-open') !== visible) {
+      if (visible) el.showPopover();
+      else el.hidePopover();
+    }
+  } catch (error) {
+    // 浏览器正在切换顶层浮窗时，保留原链接和编辑页，允许下次再预览。
+    if (!(error instanceof DOMException && error.name === 'InvalidStateError')) throw error;
+  } finally {
+    popoverToggleInProgress = false;
+    opened.value = el.matches(':popover-open');
+  }
+}
 /** 原生顶层浮窗避免被商品列表的滚动容器裁切。 */
 function showPreview() {
   clearTimeout(closeTimer);
-  if (!panel.value || !anchor.value || !props.details.url) return;
-  opened.value = true;
-  panel.value.showPopover();
+  if (!anchor.value || !props.details.url) return;
   const rect = anchor.value.getBoundingClientRect();
   const width = Math.min(380, window.innerWidth - 24);
   const height = Math.min(500, window.innerHeight - 24);
   const left = rect.right + width + 12 <= window.innerWidth ? rect.right + 8 : Math.max(12, rect.left - width - 8);
   position.value = { left: `${left}px`, top: `${Math.max(12, Math.min(rect.top, window.innerHeight - height - 12))}px` };
+  setPreviewVisible(true);
 }
 /** 保留从链接移到浮窗的短暂间隙，进入浮窗后继续显示。 */
 function scheduleClose() {
@@ -38,15 +56,14 @@ function keepPreview() {
 /** 显式关闭及链接变更时同时清理顶层浮窗和延迟计时器。 */
 function closePreview() {
   clearTimeout(closeTimer);
-  panel.value?.hidePopover();
-  opened.value = false;
+  setPreviewVisible(false);
 }
 /** 点击后在独立浏览器窗口查看原网页，使用当前变体的来源链接。 */
 function openOriginal() {
   window.open(props.details.url, '_blank', 'popup,width=1000,height=780,noopener,noreferrer');
 }
 watch(() => props.details.url, closePreview);
-onBeforeUnmount(() => clearTimeout(closeTimer));
+onBeforeUnmount(closePreview);
 </script>
 
 <template>
@@ -58,7 +75,7 @@ onBeforeUnmount(() => clearTimeout(closeTimer));
       <div><dt>上架价格</dt><dd class="selling-price">{{ details.listingPrice }}</dd></div>
     </dl>
     <a v-if="details.url" ref="anchor" :href="details.url" target="_blank" rel="noopener noreferrer"
-      @mouseenter="showPreview" @focus="showPreview">{{ details.amazon ? '亚马逊原链接' : '商品原链接' }}</a>
+      @mouseenter="showPreview" @focus="!opened && showPreview()">{{ details.amazon ? '亚马逊原链接' : '商品原链接' }}</a>
     <span v-else class="muted">来源链接未采集</span>
     <div ref="panel" popover="auto" class="source-preview" :style="position"
       @mouseenter="keepPreview" @focusin="keepPreview" @mouseleave="scheduleClose"
