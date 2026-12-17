@@ -143,7 +143,7 @@ def validation_feedback_digest(latest):
 # 对照当前文档及前置资源判断已有校验能否继续用于提交。
 # 除草稿版本外，还比较店铺绑定、资源摘要、平台最新反馈和各项规则版本。
 # 运营在旧页面看到的通过结果只有在这些依赖仍一致时才能用于提交。
-def validation_problem(db, doc, bound, report):
+def validation_problem(db, doc, bound, report, *, retry_skus=None):
     from .listing_legacy_status import has_legacy_issues
     if has_legacy_issues(report):
         return '历史来源状态已更新，请按当前草稿重新校验'
@@ -156,10 +156,15 @@ def validation_problem(db, doc, bound, report):
             or report.get('resources_digest')!=resource_digest(db,bound)):
         return '商品资料、店铺设置或校验规则已变化，请重新校验'
     from .walmart_publishing import unchanged_sources, cache_value, latest_results
-    try:
-        unchanged_sources(db,doc)
-    except HTTPException:
-        return '来源商品资料已更新，请重新校验'
+    if report.get('retry_unchanged'):
+        # 重试使用已保存的草稿。该凭据不授权普通提交，也不能扩大重试范围。
+        if not retry_skus or not set(retry_skus) <= set(report['checked_skus']):
+            return '本次校验仅适用于选中的重试商品，请重新校验'
+    else:
+        try:
+            unchanged_sources(db,doc)
+        except HTTPException:
+            return '来源商品资料已更新，请重新校验'
     for pt,digest in report.get('schema_digests',{}).items():
         schema=cache_value(db,bound,'spec',doc['version'],pt)
         if not schema or fingerprint(schema)!=digest:

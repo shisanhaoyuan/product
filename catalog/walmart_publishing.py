@@ -310,7 +310,7 @@ def missing_stock_rows(rows, report, latest):
 
 
 # 将持久化草稿、校验、来源及平台结果整理为完整编辑器响应。
-def public_document(db, bid):
+def public_document(db, bid, *, retry_validation_id=None):
     row = db.execute('SELECT * FROM walmart_listing_documents WHERE batch_id=?', (bid,)).fetchone()
     if not row:
         return None
@@ -320,8 +320,10 @@ def public_document(db, bid):
     cached_specs={}
     requirements={}
     account=db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(p['store']['id'],)).fetchone()
-    from .listing_prerequisites import validation_current
-    validation['current']=validation_current(db,dict(row),account,json.loads(row['validation_json']))
+    from .listing_prerequisites import validation_problem
+    report=json.loads(row['validation_json'])
+    retry_skus = report.get('checked_skus') if retry_validation_id and retry_validation_id == report.get('id') else None
+    validation['current']=not validation_problem(db,dict(row),account,report,retry_skus=retry_skus)
     validation={k:v for k,v in validation.items() if k not in ('payloads','schema_digests','feed_headers')}
     rows=json.loads(row['rows_json'])
     if account:
@@ -537,6 +539,11 @@ def unchanged_sources(db, doc):
     return basis
 
 
+def validation_basis(db, doc, retry_unchanged):
+    # 审核页重试沿用上架草稿，不因商品库更新而刷新或重算价格、库存和图片。
+    return json.loads(doc['basis_json']) if retry_unchanged else unchanged_sources(db, doc)
+
+
 # 汇总该子项来源身份、价格和库存等准备问题，供行级校验显示。
 def source_issues(item, variant, price_verified=False, target_stock=None):
     # Presentation gaps can be filled in this document. Core evidence cannot be overridden here.
@@ -634,7 +641,7 @@ def feedback_errors(db,doc,row,spec,image_rechecks=None):
 # 对选中 SKU 运行正式规格及业务校验，返回逐行结果与可定位的错误。
 def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image_rechecks=None, retry_unchanged=False,
                exemption_checks=None, progress=None):
-    basis = unchanged_sources(db, doc)
+    basis = validation_basis(db, doc, retry_unchanged)
     require_sources(basis['items'], market_of(binding_row))
     by_sku = {v['platform_sku']: (i,v) for i in basis['items'] for v in i['variants']}
     results, payloads, schema_digests, headers = {}, {}, {}, {}
@@ -676,6 +683,8 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
         if row['fulfillment_center_id'] not in {n['id'] for n in nodes}:
             errors.append(dict(path='fulfillment_center_id',message='请选择该沃尔玛店铺实际启用的发货仓'))
         source=db.execute('SELECT data_json FROM current_listings WHERE id=?',(row['listing_id'],)).fetchone()
+        if not source:
+            errors.append(dict(path='',message='该商品的来源记录已不存在，请核对商品库'))
         errors.extend(brand_errors(row['visible'],basis['brand'],source_brands(json.loads(source[0])) if source else []))
         for field,urls in (('mainImageUrl',[row['visible'].get('mainImageUrl')]),
                            ('productSecondaryImageURL',row['visible'].get('productSecondaryImageURL',[])),
@@ -794,9 +803,9 @@ def normalize_titles(db, rows, basis, latest, version=None, *, schemas=None, sou
 
 
 # 在文档级统一执行标题规范及可选的规格清理，按选择限制处理范围。
-def normalize_document_titles(db, doc, *, clean_schema=True, skus=None):
+def normalize_document_titles(db, doc, *, clean_schema=True, skus=None, retry_unchanged=False):
     """Caller holds write lock. Explicit user rule also applies to existing drafts."""
-    basis=unchanged_sources(db,doc)
+    basis=validation_basis(db,doc,retry_unchanged)
     rows=json.loads(doc['rows_json'])
     from .listing_variants import context, plan
     families = context(db,rows,basis,doc['version'])
@@ -854,17 +863,21 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
     """Shared, read-only upstream validation with guarded persistence afterward."""
     with catalog.connect() as db:
         write_lock(db, batch_id=bid if allow_generation else None);batch(db,bid);doc=document(db,bid);revision_check(doc,revision)
+        if retry_unchanged and not skus:
+            raise HTTPException(422,'请选择要重试的商品')
         if skus is not None:
             available={r['platform_sku'] for r in json.loads(doc['rows_json'])}
             if not skus or len(set(skus))!=len(skus) or not set(skus)<=available:
                 raise HTTPException(422,'请选择本批次内的商品，不能重复选择或传入其他批次 SKU')
             latest=latest_results(db,bid)
+            if retry_unchanged and any(s not in latest for s in skus):
+                raise HTTPException(409,'所选商品没有可重试的提交记录')
             if any(latest.get(s,{}).get('status','unsubmitted') not in EDITABLE for s in skus):
                 raise HTTPException(409,'所选商品正在处理或已发布，请取消选择后重试')
         if not allow_generation:
             from .listing_retry_takeover import release_waiting_repair
             release_waiting_repair(db, bid, skus, enabled=take_over_waiting_repair)
-        doc=normalize_document_titles(db,doc,skus=skus)
+        doc=normalize_document_titles(db,doc,skus=skus,retry_unchanged=retry_unchanged)
         revision=doc['revision']
     from .listing_media_diagnostics import recheck_failed_images
     image_rechecks={**{sku:proof for sku,proof in json.loads(doc['validation_json']).get('image_rechecks',{}).items()
@@ -877,7 +890,7 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
             from .listing_prerequisites import validation_current
             from .listing_legacy_status import current_report_hints
             previous=json.loads(doc['validation_json'])
-            previous_current=validation_current(db,doc,bound,previous)
+            previous_current=not retry_unchanged and validation_current(db,doc,bound,previous)
             previous=current_report_hints(previous)
             if previous_current:
                 for key in ('rows','payloads','schema_digests','feed_headers'):
@@ -889,11 +902,14 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
                        for sku,row in previous.get('rows',{}).items() if sku not in skus}
                 report['rows']={**hints,**report['rows']}
             report['checked_skus']=list(skus)
+            if retry_unchanged:
+                report['retry_unchanged']=True
     with catalog.connect() as db:
         write_lock(db, batch_id=bid if allow_generation else None);batch(db,bid);current=document(db,bid);revision_check(current,revision)
         if not allow_generation and db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')",(bid,)).fetchone():
             raise HTTPException(409,'审核期间已开始生成资料，请生成完成后重新审核')
-        unchanged_sources(db,current)
+        if not retry_unchanged:
+            unchanged_sources(db,current)
         _,live=binding(db,bound['store_id'],bound['partner_id'])
         from .listing_prerequisites import resource_digest
         if live['revision']!=bound['revision'] or resource_digest(db,live)!=report['resources_digest']:
@@ -1391,7 +1407,7 @@ def publishing_routes(catalog):
                                          take_over_waiting_repair=data.take_over_waiting_repair, retry_unchanged=data.retry_unchanged)
             with catalog.connect() as db:
                 event(db,bid,request,'validate',{'valid_count':report['valid_count'],'revision':data.revision,'skus':data.skus,'retry_unchanged':data.retry_unchanged})
-                return public_document(db,bid)
+                return public_document(db,bid,retry_validation_id=report['id'] if data.retry_unchanged else None)
         except (WalmartError,VaultError) as exc:
             raise HTTPException(400,str(exc)) from None
 
@@ -1422,10 +1438,11 @@ def publishing_routes(catalog):
                         if prior['request_hash']!=request_hash or prior['batch_id']!=bid:
                             raise HTTPException(409,'请求编号冲突')
                         return receipt(db,prior)
-                    basis=unchanged_sources(db,doc);_,current_binding=binding(db,bound['store_id'])
+                    _,current_binding=binding(db,bound['store_id'])
                     report=json.loads(doc['validation_json'])
+                    retries = {data.skus[0]:data.retry_attempt_id} if data.retry_attempt_id else data.retry_attempts
                     from .listing_prerequisites import validation_problem
-                    problem = validation_problem(db, doc, current_binding, report)
+                    problem = validation_problem(db, doc, current_binding, report, retry_skus=retries)
                     if current_binding['revision'] != bound['revision']:
                         raise HTTPException(409, '店铺绑定在提交期间发生变化，请重新校验')
                     if problem:
@@ -1434,10 +1451,10 @@ def publishing_routes(catalog):
                         raise HTTPException(409, '校验凭据已被另一轮校验替换，未提交，请重新校验')
                     if data.confirm_store_id!=bound['store_id'] or data.confirm_partner_id!=bound['partner_id']:
                         raise HTTPException(409,'确认店铺与批次绑定不一致，未提交')
-                    retries = {data.skus[0]:data.retry_attempt_id} if data.retry_attempt_id else data.retry_attempts
                     if retries:
                         from .walmart_review import require_retryable_rows
                         require_retryable_rows(db,catalog.postgres,bid,bound['store_id'],bound['partner_id'],retries)
+                    basis=json.loads(doc['basis_json'])
                     assert_not_sending(db,bound['store_id'],skus=data.skus,submitting_batch=bid)
                     latest=latest_results(db,bid);all_rows={r['platform_sku']:r for r in json.loads(doc['rows_json'])}
                     from .listing_variants import context as variant_context, plan as variant_plan, submission_errors
@@ -1461,7 +1478,10 @@ def publishing_routes(catalog):
                                 image_proof,report.get('payloads',{}).get(sku,{}),row['product_type']):
                             raise HTTPException(409,'本次图片复查地址与实际提交地址不一致，请重新校验，未向沃尔玛提交')
                         source=db.execute('SELECT data_json FROM current_listings WHERE id=?',(row['listing_id'],)).fetchone()
-                        branding=brand_errors(row['visible'],basis['brand'],source_brands(json.loads(source[0])) if source else [])
+                        if not source:
+                            raise HTTPException(409,f'{sku} 的来源记录已不存在，请核对商品库')
+                        source=json.loads(source[0])
+                        branding=brand_errors(row['visible'],basis['brand'],source_brands(source))
                         if branding:
                             raise HTTPException(409,'；'.join(e['path']+'：'+e['message'] for e in branding))
                         pt=row['product_type'];s=cache_value(db,bound,'spec',doc['version'],pt)
@@ -1471,7 +1491,6 @@ def publishing_routes(catalog):
                         basis_variant=next(v for v in basis_item['variants'] if v['platform_sku']==sku)
                         if source_issues(basis_item,basis_variant,sku in price_reviews,row.get('target_stock')):
                             raise HTTPException(409,'来源售价或库存不符合要求，请刷新来源并重新校验')
-                        source=json.loads(db.execute('SELECT data_json FROM current_listings WHERE id=?',(row['listing_id'],)).fetchone()[0])
                         if matches(source,entries):
                             raise HTTPException(409,'商品卖家已被拉黑，已阻止提交')
                         if platform_sku.lookup(db,bound['store_id'],basis_item['source'],basis_variant)!=sku:

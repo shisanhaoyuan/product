@@ -1,6 +1,8 @@
 """显式重试允许原资料再次提交，历史反馈不再成为本地修改门槛。"""
 import json
 import pytest
+from catalog.giga import sync_page
+from catalog.listing_submit_queue import tick
 from test_walmart_publishing import publishing, ready, send, submission
 from test_walmart_review import outcome
 from test_giga_prelisting import warehouse
@@ -19,6 +21,7 @@ from test_giga_canada import canada
 ])
 def test_unchanged_retry_submits_without_historical_feedback_gate(request, monkeypatch, market, batch_retry, status, error):
     """单件和批量都沿用现有商品，图片重检繁忙也不会阻止显式重试。"""
+    monkeypatch.setenv('CATALOG_WALMART_FEED_INTERVAL', '0')
     if market == 'CA':
         env = request.getfixturevalue('ca_publishing')
         c, catalog, _, base, remote = env
@@ -56,3 +59,48 @@ def test_unchanged_retry_submits_without_historical_feedback_gate(request, monke
         old = json.loads(db.execute('SELECT results_json FROM walmart_listing_attempts WHERE id=?', (original['id'],)).fetchone()[0])
         assert old[selected[0]]['errors'] == [error]
         assert db.execute('SELECT count(*) FROM listing_generation_jobs').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('selected_sources', [('W2',), ('W1',), ('W1', 'W2')])
+def test_retry_uses_saved_draft_when_catalog_changes(publishing, selected_sources, monkeypatch):
+    monkeypatch.setenv('CATALOG_WALMART_FEED_INTERVAL', '90')
+    c, catalog, fake, settings, _, base, remote = publishing
+    original = send(publishing, ready(publishing))
+    outcome(catalog, original['id'], 'unpublished', errors=[
+        {'code': '', 'original': 'This item is missing a primary image.', 'message': '缺少主图'}])
+    draft = c.get(base).json()
+    rows = [row for row in draft['rows'] if row['source_sku'] in selected_sources]
+    selected = [row['platform_sku'] for row in rows]
+    rows[0]['orderable']['price'] = 91.99
+    rows[0]['visible']['mainImageUrl'] = 'https://example.com/replacement.jpg'
+    saved = c.patch(base, json={k: draft[k] for k in ('revision', 'version', 'rows')}).json()
+    fake.prices[0]['price'] = '70'
+    sync_page(catalog, settings, 1, client=fake)
+    params = {'revision': saved['revision'], 'skus': selected}
+    assert c.post(base + '/validate', json=params).status_code == 409
+    checked = c.post(base + '/validate', json=params | {'retry_unchanged': True, 'take_over_waiting_repair': True})
+    assert checked.status_code == 200, checked.text
+    doc = checked.json()
+    assert doc['validation']['current'] and doc['basis'] == saved['basis']
+    assert doc['rows'] == saved['rows']
+    fake.stock[1]['sellerInventoryInfo']['sellerAvailableInventory'] = 0
+    sync_page(catalog, settings, 1, client=fake)
+    # 这份校验只允许重试指定的原提交，不授权普通提交或过期重试。
+    payload = submission(doc, skus=selected)
+    assert c.post(base + '/submit', json=payload).status_code == 409
+    assert c.post(base + '/submit', json=payload | {'retry_attempts': dict.fromkeys(selected, 'stale')}).status_code == 409
+    assert len(remote.posts) == 1
+    retry = ({'retry_attempt_id': original['id']} if len(selected) == 1
+             else {'retry_attempts': dict.fromkeys(selected, original['id'])})
+    sent = send(publishing, doc, skus=selected, **retry)
+    assert sent['state'] == 'queued'
+    with catalog.connect() as db:
+        db.execute('UPDATE walmart_submit_queue SET blocked_until=0 WHERE attempt_id=?', (original['id'],))
+    tick(c.app)
+    assert len(remote.posts) == 2
+    items = {i['Orderable']['sku']: i for i in remote.feeds['feed-2']['MPItem']}
+    assert set(items) == set(selected)
+    item = items[selected[0]]
+    assert item['Orderable']['price'] == 91.99
+    assert item['Visible']['Chairs']['mainImageUrl'] == 'https://example.com/replacement.jpg'
+    assert all(i['Orderable']['inventory'][0]['quantity'] == 10 for i in items.values())
