@@ -25,7 +25,7 @@ def copy_errors(key, value, definition):
     return errors
 
 
-def fill_missing_copy(row, properties, facts, ai, provenance, rules, *, compose_description=False):
+def fill_missing_copy(row, properties, facts, ai, provenance, rules, *, compose_description=False, title_rewrite):
     # Local imports avoid a cycle with fill_row, which owns the shared fact resolver.
     from .listing_generation import empty, fact_reference_exists
     fields = {key: properties[key] for key in COPY_FIELDS
@@ -44,7 +44,7 @@ def fill_missing_copy(row, properties, facts, ai, provenance, rules, *, compose_
     feedback = []
     for attempt in range(2):
         try:
-            proposal = ai.query('listing_copy', dict(
+            proposal = title_rewrite.query(ai, 'listing_copy', dict(
                 source_sku=row['source_sku'], product_type=row['product_type'],
                 brand=row['visible'].get('brand', ''), facts=copy_facts,
                 fields={'visible.'+k: v for k, v in fields.items()},

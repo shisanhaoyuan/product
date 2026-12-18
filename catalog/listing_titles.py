@@ -5,7 +5,7 @@ import re
 
 BRAND_POLICY = 'brand_consistency_title_199_characters_subtitle_v5'
 MAX_TITLE_CHARACTERS = 199
-COPY_FIELDS = ('productName', 'shortDescription', 'longDescription', 'keyFeatures')
+COPY_FIELDS = ('productName', 'shortDescription', 'longDescription', 'keyFeatures', 'productInformation')
 
 
 def limit_title_characters(title):
@@ -82,14 +82,46 @@ def source_brands(source):
 
 
 def brand_pattern(brand):
-    pattern = re.escape(brand).replace(r'\ ', r'\s+')
-    return ((r'(?<!\w)' if brand[0].isascii() and brand[0].isalnum() else '') + pattern
-            + (r'(?!\w)' if brand[-1].isascii() and brand[-1].isalnum() else ''))
+    # Known names only. Allow separators at word/CamelCase boundaries, never
+    # consume part of an unrelated word (Oak in Oakwood, etc.).
+    name = brand.strip().strip('™®').strip()
+    if not name:
+        return r'(?!)'
+    if re.fullmatch(r'[A-Za-z]{6,32}', name) and not re.search(r'[a-z][A-Z]', name):
+        # A compact upper/lower-case label such as NORTHBAY loses its word boundaries.
+        parts = list(name)
+    else:
+        parts = re.split(r'[\s_\-‐‑‒–—]+|(?<=[a-z])(?=[A-Z])', name)
+    pattern = r'[\s_\-‐‑‒–—]*'.join(re.escape(p) for p in parts if p)
+    if not pattern:
+        return r'(?!)'
+    return ((r'(?<![^\W_])' if name[0].isascii() and name[0].isalnum() else '') + pattern
+            + (r'(?![^\W_])' if name[-1].isascii() and name[-1].isalnum() else '') + r'(?:\s*[™®])?')
+
+
+def replace_brand(value, brands, target):
+    """Replace only text nodes; match longest names first in a single pass."""
+    if isinstance(value, list):
+        return [replace_brand(v, brands, target) for v in value]
+    if isinstance(value, dict):
+        return {k: replace_brand(v, brands, target) for k,v in value.items()}
+    if not isinstance(value, str) or not brands:
+        return value
+    names = {b.strip() for b in brands if isinstance(b, str) and b.strip()}
+    if not names:
+        return value
+    if target:
+        names.add(target)
+    pattern = '|'.join(brand_pattern(b) for b in sorted(names, key=len, reverse=True))
+    parts = re.split(r'(<[^>]*>)', value)
+    for i in range(0, len(parts), 2):
+        parts[i] = re.sub(pattern, lambda _: target, parts[i], flags=re.I)
+    return ''.join(parts)
 
 
 def normalize_copy_brand(visible, target, brands):
-    from .listing_templates import replace_brand
-    visible['productName'] = branded_title(visible.get('productName', ''), target, brands)
+    if 'productName' in visible:
+        visible['productName'] = branded_title(visible['productName'], target, brands)
     for field in COPY_FIELDS[1:]:
         if field in visible:
             visible[field] = replace_brand(visible[field], brands, target)
@@ -134,12 +166,7 @@ def branded_title(title, brand, brands=()):
         return limit_title_characters(title)
     body = html.unescape(re.sub(r'<[^>]*>', ' ', title)).strip()
     brand = brand.strip()
-    for known in sorted({brand, *(v.strip() for v in brands if isinstance(v, str) and v.strip())}, key=len, reverse=True):
-        pattern = re.escape(known).replace(r'\ ', r'\s+')
-        # Letter/digit boundaries protect e.g. Oak in Oakwood and Apple in Pineapple.
-        pattern = (r'(?<!\w)' if known[0].isascii() and known[0].isalnum() else '') + pattern
-        pattern += r'(?!\w)' if known[-1].isascii() and known[-1].isalnum() else ''
-        body = re.sub(pattern + r'[™®]?', '', body, flags=re.I)
+    body = replace_brand(body, [brand, *brands], '')
     body = re.sub(r'\(\s*\)|\[\s*\]', '', body)
     body = re.sub(r'([-|:;·–—])\s*[-|:;·–—](?=\s|$)', r'\1', body)
     body = re.sub(r'\s+', ' ', body).strip(' \t\r\n-|:;,·–—™®')

@@ -1743,6 +1743,9 @@ onBeforeUnmount(() => {
         <p v-if="doc.validation.id && !validationCurrent" class="seller-risk-label">
           资料、来源、规格或店铺配置已变化，请重新校验后提交。
         </p>
+        <p v-if="!generationStale && generationRow?.brand_warning" class="notice" role="status">
+          {{ generationRow.brand_warning }}
+        </p>
         <p v-if="generationRow?.collection?.message" class="muted">
           来源补全：{{ generationRow.collection.message }}
           <RouterLink
@@ -1972,6 +1975,8 @@ onBeforeUnmount(() => {
                 ><span class="listing-sku-title">{{
                   plain(String(row.visible.productName || '未填写标题'))
                 }}</span
+                ><small v-if="!generationStale && generation?.report.rows[row.platform_sku]?.brand_warning"
+                  class="seller-risk-label">疑似原品牌，请核对</small
                 ><small
                   :class="{
                     'seller-risk-label':

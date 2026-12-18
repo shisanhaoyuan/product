@@ -2,13 +2,12 @@
 import copy
 import json
 import os
-import re
 import uuid
 from datetime import datetime, timezone
 
 from fastapi import HTTPException
 
-from .listing_titles import branded_title, source_brands
+from .listing_titles import normalize_copy_brand, source_brands, replace_brand
 from .prelisting import encoded, fingerprint
 
 
@@ -106,28 +105,6 @@ def annotate_preview(db, data, preview, existing_bid=None):
         raise HTTPException(409,'所选模板的沃尔玛规格版本不同，请分批复用')
 
 
-def replace_brand(value, brands, target):
-    if isinstance(value,list):
-        return [replace_brand(v,brands,target) for v in value]
-    if isinstance(value,dict):
-        return {k:replace_brand(v,brands,target) for k,v in value.items()}
-    if not isinstance(value,str):
-        return value
-    patterns=[]
-    for brand in sorted(set(b for b in brands if b and b.casefold()!=target.casefold()),key=len,reverse=True):
-        pattern=re.escape(brand).replace(r'\ ',r'\s+')
-        pattern=(r'(?<!\w)' if brand[0].isascii() and brand[0].isalnum() else '')+pattern
-        pattern+=r'(?!\w)' if brand[-1].isascii() and brand[-1].isalnum() else ''
-        patterns.append(pattern)
-    if not patterns:
-        return value
-    from .listing_titles import brand_pattern
-    # Protect the full target when it contains a source brand token.
-    target_pattern=brand_pattern(target) if target else r'(?!)'
-    return re.sub('('+target_pattern+')|(?:'+'|'.join(patterns)+')',
-                  lambda match:match[0] if match[1] else target,value,flags=re.I)
-
-
 def create_document(catalog, db, bid, data, actor_id):
     """Called inside batch creation's write transaction. No remote calls or submission."""
     from .walmart_publishing import fresh_basis, default_rows, ListingRow
@@ -159,10 +136,7 @@ def create_document(catalog, db, bid, data, actor_id):
             for key in SYSTEM_FIELDS:
                 row['visible'].pop(key,None)
             row['visible']['brand']=data.brand
-            row['visible']['productName']=branded_title(row['visible'].get('productName',''),data.brand,brands)
-            for key in ('shortDescription','keyFeatures'):
-                if key in row['visible']:
-                    row['visible'][key]=replace_brand(row['visible'][key],brands,data.brand)
+            normalize_copy_brand(row['visible'],data.brand,brands)
             # Content fields may be copied; price, identifiers, routing and inventory may not.
             row['orderable']={k:copy.deepcopy(v) for k,v in template['orderable'].items()
                 if k not in {'sku','price','productIdentifiers','inventory','SkuUpdate','ProductIdUpdate','fulfillmentCenterID','shipNode','specProductType'}} | {

@@ -240,7 +240,7 @@ def public_job(row, db=None, *, detail_sku=None):
             if sku == detail_sku:
                 continue
             light = {key: entry[key] for key in (
-                'state', 'preparation_state', 'stage_started_at', 'estimated') if key in entry}
+                'state', 'preparation_state', 'stage_started_at', 'estimated', 'brand_warning') if key in entry}
             for key in ('collection', 'source_collection'):
                 value = entry.get(key)
                 if isinstance(value, dict):
@@ -913,7 +913,18 @@ def run_job(catalog, publisher, jid, ai):
                                 updated['visible'][key] = value
                                 provenance['visible.' + key] = dict(kind='source', value=value, refs=['content.attributes'],
                                                                     reason='按本轮同 ASIN 商品页更新变体属性')
-                    updated,issues=fill_row(updated,schema,facts,ai,provenance,family_tax=family_tax)
+                    from .listing_title_generation import TitleRewrite
+                    template = item.get('reuse_template') or {}
+                    updated['visible']['brand'] = basis['brand']
+                    title = TitleRewrite(updated, facts, provenance,
+                                         extra_brands=[*item.get('source_brands', []), template.get('brand', '')],
+                                         frozen_copy=(variant.get('content') or {}).get('copy'), template=bool(template))
+                    updated,issues=fill_row(updated,schema,facts,ai,provenance,family_tax=family_tax,title_rewrite=title)
+                    warning = title.warning(updated['visible'])
+                    if warning:
+                        entry['brand_warning'] = warning
+                    else:
+                        entry.pop('brand_warning', None)
                 except (ListingAIError,ValueError) as exc:
                     if not facts:
                         blockers.append(dict(path='',message='同 SKU 来源无法核实，请处理来源后重新生成',source_digest=item['source_digest']))

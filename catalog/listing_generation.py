@@ -10,11 +10,11 @@ from pathlib import Path
 from jsonschema import Draft7Validator
 
 from .listing_ai_client import ListingAIError
-from .listing_titles import branded_title, source_title, source_brands, normalize_copy_brand, brand_errors
+from .listing_titles import COPY_FIELDS, branded_title, source_title, source_brands, normalize_copy_brand, brand_errors, replace_brand
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, length_fallback, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v29-amazon-subtitle'
+RULES_VERSION = 'listing-generation-v30-sku-title'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
 BLOCKED = re.compile(r'prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
@@ -259,7 +259,7 @@ def prepare_copy(row, facts, provenance):
         text = plain(text)
         if old_brand and brand and norm(old_brand) != norm(brand):
             # 用目标品牌的字面值替换命中的来源品牌。
-            text = re.sub(r'(?<!\w)' + re.escape(old_brand) + r'(?!\w)', lambda _:brand,text,flags=re.I)
+            text = replace_brand(text, [old_brand], brand)
         if description:
             parts = re.split(r'\n+|(?<=[.!?])\s+',text)
             text = '\n'.join(dict.fromkeys(p.strip() for p in parts if p.strip() and not forbidden.search(p)))
@@ -292,7 +292,7 @@ def source_copy(key, schema, facts, brand):
         value = copy_text(value)
         if old_brand and brand:
             # 将来源复制文案中的旧品牌替换为目标品牌原文。
-            value = re.sub(r'(?<!\w)'+re.escape(old_brand)+r'(?!\w)',lambda _:brand,value,flags=re.I)
+            value = replace_brand(value, [old_brand], brand)
         sentences = re.split(r'\n+|(?<=[.!?])\s+',value)
         return '\n'.join(dict.fromkeys(v.strip() for v in sentences if v.strip() and not re.search(
             r'\b(?:Amazon|ASIN|SKU|UPC|EAN|GTIN|manufacturer|warranty|shipping|delivery|discount|price|reviews)\b',v,re.I)))
@@ -524,7 +524,7 @@ def synchronize_shipping_weight(row, spec, provenance):
 
 # 除字段值外还维护其来源，后续修复可以据此判断哪些字段允许调整。
 # 逐轮填充当前 SKU 的规格字段，记录采用的来源、估算及遗留问题。
-def fill_row(row, schema, facts, ai, provenance, *, family_tax=None):
+def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewrite=None):
     reviewed_original = copy.deepcopy(row)
     row = copy.deepcopy(row)
     if (isinstance(row['visible'].get('color'), str) and '**' in row['visible']['color']
@@ -540,15 +540,17 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None):
         and empty((facts.get('content.copy') or {}).get('description'))
         and empty(facts.get('detail.description')))
     spec = sections(schema, row['product_type'])
+    from .listing_title_generation import TitleRewrite
+    title_rewrite = title_rewrite or TitleRewrite(row, facts, provenance)
+    brands = title_rewrite.brands
+    facts = dict(facts, source_brands=brands)
     copy_data = facts.get('content.copy') or {}
     subtitle = plain(copy_data.get('subtitle', '')).strip()
     current_title = row['visible'].get('productName', '')
-    source_only_title = branded_title(plain(copy_data.get('title', '')), row['visible'].get('brand', ''),
-                                     facts.get('source_brands', []) + [facts.get('source_brand', '')])
-    if (subtitle and source_only_title and norm(current_title) == norm(source_only_title)
+    source_only_title = branded_title(plain(copy_data.get('title', '')), row['visible'].get('brand', ''), brands)
+    if (title_rewrite.source and subtitle and source_only_title and norm(current_title) == norm(source_only_title)
             and subtitle.casefold() not in current_title.casefold()):
-        combined = source_title(copy_data, row['visible'].get('brand', ''),
-                                facts.get('source_brands', []) + [facts.get('source_brand', '')])
+        combined = source_title(copy_data, row['visible'].get('brand', ''), brands)
         if combined != current_title:
             row['visible']['productName'] = combined
             provenance['visible.productName'] = dict(kind='source', value=combined,
@@ -634,7 +636,7 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None):
                 else:
                     if not empty(current):
                         continue
-                    if section == 'visible' and key in ('shortDescription', 'keyFeatures'):
+                    if section == 'visible' and key in ('shortDescription', 'keyFeatures', 'brand', 'productName'):
                         # Copywriting has its own source-backed contract, not confidence-ranked attributes.
                         continue
                     if BLOCKED.search(key):
@@ -648,7 +650,7 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None):
             break
         attempted.update(missing)
         try:
-            proposal = ai.query('required_attributes', dict(source_sku=row['source_sku'],
+            proposal = title_rewrite.query(ai, 'required_attributes', dict(source_sku=row['source_sku'],
                 product_type=row['product_type'], brand=row['visible'].get('brand'), facts=facts,
                 fields=missing, existing=row, rules=RULES,
                 selection_policy='For every listed ordinary attribute, rank plausible valid values and fill the highest-confidence one. '
@@ -739,7 +741,8 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None):
             reason='user_authorized_rule：按原 Skill 将单条长卖点按完整句子、独立分句拆分；遵守当前类目条数与字符限制，保留事实及顺序，不复制凑数')
     from .listing_copy_generation import fill_missing_copy
     copy_problems = fill_missing_copy(row,spec['visible'].get('properties',{}),facts,ai,provenance,RULES,
-                                      compose_description=compose_description)
+                                      compose_description=compose_description, title_rewrite=title_rewrite)
+    title_rewrite.apply(ai, row['visible'], spec['visible'].get('properties', {}).get('productName', {}), provenance)
     # A later conditional pass may have filled a previously missing field.
     problems = [p for p in problems if '原产国固定规则' in p['message'] or not p['path'] or
                 empty(row.get(p['path'].split('.')[0], {}).get(p['path'].split('.')[-1]))]
@@ -749,10 +752,9 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None):
     for key in reviewed_original.get('variant_reviewed_fields',[]):
         provenance['visible.'+key]=dict(kind='manual',value=row['visible'].get(key),refs=[],reason='保留人工复验的变体参数')
     # Run after every AI/source-copy step so later prose generation cannot reintroduce a brand.
-    brands=list(dict.fromkeys(facts.get('source_brands',[]) + [facts.get('source_brand','')] + source_brands(facts)))
     before_brand=copy.deepcopy(row['visible'])
     normalize_copy_brand(row['visible'],row['visible'].get('brand',''),brands)
-    for field in ('productName','shortDescription','longDescription','keyFeatures'):
+    for field in COPY_FIELDS:
         if row['visible'].get(field)!=before_brand.get(field):
             provenance['visible.'+field]=dict(kind='user_rule',value=row['visible'].get(field),
                 previous_value=before_brand.get(field),refs=[],reason='强制品牌一致性：移除来源品牌残留，统一目标店铺品牌')

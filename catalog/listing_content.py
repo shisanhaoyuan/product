@@ -301,7 +301,7 @@ def source_specifications(visible, facts):
             specifications[key(label)] = point
     sections['Product Information'] = compact_specifications(list(specifications.values()))
     # Replace source brands after rebuilding, not before: the snapshot is immutable.
-    from .listing_templates import replace_brand
+    from .listing_titles import replace_brand
     brands = facts.get('source_brands', []) + [facts.get('source_brand', '')]
     for title, values in sections.items():
         sections[title] = [replace_brand(p, brands, visible.get('brand', '')) for p in values]

@@ -269,6 +269,7 @@ export interface GenerationJob {
       {
         state: string;
         preparation_state?: string;
+        brand_warning?: string;
         collection?: { state: string; message?: string; listing_id?: string };
         source_collection?: { state: string; message?: string };
         image_collection?: import('./types').ImageCollection;

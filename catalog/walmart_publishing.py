@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .listing_content import normalize as normalize_content
 from .product_store_history import histories
 from . import platform_sku, listing_oss
-from .listing_titles import branded_title, source_title, source_brands, normalize_copy_brand, brand_errors, BRAND_POLICY
+from .listing_titles import source_title, source_brands, normalize_copy_brand, brand_errors, BRAND_POLICY
 from .blacklist import active_entries, matches
 from .credential_vault import VaultError
 from .database import write_lock, is_postgres, read_snapshot
@@ -787,15 +787,10 @@ def normalize_titles(db, rows, basis, latest, version=None, *, schemas=None, sou
             if schema:
                 from .listing_skill_defaults import enforce_origin
                 enforce_origin(row,sections(schema,row['product_type']),origin_audit)
-        from .listing_templates import replace_brand
-        for field in ('shortDescription','longDescription','keyFeatures'):
-            if field in row['visible']:
-                row['visible'][field]=replace_brand(row['visible'][field],brands,basis['brand'])
-        normalize_content(row['visible'])
         previous=row['visible'].get('productName','')
-        title=branded_title(previous,basis['brand'],brands)
-        if title!=previous:
-            row['visible']['productName']=title
+        normalize_copy_brand(row['visible'],basis['brand'],brands)
+        normalize_content(row['visible'])
+        title=row['visible'].get('productName','')
         if row['visible']!=old_content or row['orderable']!=old_orderable:
             changes.append(dict(platform_sku=row['platform_sku'],before=previous,after=title,
                 content_before=old_content,content_after=copy.deepcopy(row['visible']),
