@@ -1,0 +1,334 @@
+"""Disposable copies for Walmart. The domestic file remains authoritative."""
+import asyncio
+import base64
+import hashlib
+import hmac
+import io
+import logging
+import os
+import re
+import time
+import uuid
+from functools import lru_cache
+
+import httpx
+from PIL import Image, ImageOps
+
+from .concurrency import background_call, setting
+from .database import write_lock
+from .walmart_listing_schema import image_signature, IMAGE_SUFFIXES, listing_media_origin
+
+LOG = logging.getLogger(__name__)
+PUBLISHED_TTL = 7 * 86400
+ABANDONED_TTL = 30 * 86400
+PREFIX = '/api/listing-media/'
+PATH = re.compile(PREFIX + r'([a-f0-9]{64})/([a-f0-9]{64})\.(jpg|png)')
+
+
+def enabled(store):
+    stores = {v.strip() for v in os.getenv('CATALOG_LISTING_OSS_STORES', '').split(',')}
+    return bool(bucket() and str(store) in stores and os.getenv('CATALOG_LISTING_OSS_DIRECT') == '1')
+
+
+def bucket():
+    value = os.getenv('CATALOG_LISTING_OSS_BUCKET', '').strip()
+    return value if re.fullmatch('[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', value) else ''
+
+
+def initialize(db):
+    for sql in (
+        """CREATE TABLE IF NOT EXISTS listing_media_copies(
+            bucket TEXT NOT NULL,digest TEXT NOT NULL,state TEXT NOT NULL,
+            priority BIGINT NOT NULL, touched BIGINT NOT NULL, next_at BIGINT NOT NULL DEFAULT 0,
+            failures INTEGER NOT NULL DEFAULT 0, token TEXT NOT NULL DEFAULT '',
+            sha TEXT NOT NULL DEFAULT '', bytes BIGINT NOT NULL DEFAULT 0,
+            mime TEXT NOT NULL DEFAULT '', PRIMARY KEY(bucket,digest))""",
+        """CREATE TABLE IF NOT EXISTS listing_media_refs(
+            bucket TEXT NOT NULL,digest TEXT NOT NULL,attempt_id TEXT NOT NULL,
+            sku TEXT NOT NULL,created_at BIGINT NOT NULL,published_at BIGINT NOT NULL DEFAULT 0,
+            PRIMARY KEY(bucket,digest,attempt_id,sku))""",
+        'CREATE INDEX IF NOT EXISTS media_refs_attempt ON listing_media_refs(attempt_id,sku)',
+        'CREATE INDEX IF NOT EXISTS media_refs_digest ON listing_media_refs(digest)',
+        'CREATE INDEX IF NOT EXISTS media_due ON listing_media_copies(bucket,state,next_at)',
+        """CREATE TABLE IF NOT EXISTS listing_media_lease(
+            bucket TEXT PRIMARY KEY, token TEXT NOT NULL, until_at BIGINT NOT NULL)""",
+    ):
+        db.execute(sql)
+
+
+def stage(db, items, attempt_id, position=0):
+    """Deduplicate before writing. Only the explicit submission creates public references."""
+    from .listing_media_diagnostics import payload_images
+    name = bucket()
+    if not name or not attempt_id:
+        return
+    origin = listing_media_origin().rstrip('/')
+    pairs = set()
+    priority = {}
+    for item in items:
+        for image in payload_images(item):
+            url = image['url']
+            if not url.startswith(origin + PREFIX):
+                continue
+            match = PATH.fullmatch(url[len(origin):])
+            if match and hmac.compare_digest(image_signature(match[1]), match[2]):
+                pairs.add((match[1], item['Orderable']['sku']))
+                # Avoid spreading the first few minutes of uploads over unrelated later feeds.
+                rank = position * 2 + int('mainImageUrl' not in image['path'])
+                priority[match[1]] = min(priority.get(match[1], rank), rank)
+    if not pairs:
+        return
+    stamp = int(time.time())
+    db.executemany("""INSERT INTO listing_media_copies(bucket,digest,state,touched,priority)
+        VALUES(?,?,'pending',?,?) ON CONFLICT(bucket,digest) DO UPDATE SET
+        touched=excluded.touched,
+        priority=CASE WHEN listing_media_copies.state='pending' AND listing_media_copies.priority<excluded.priority
+            THEN listing_media_copies.priority ELSE excluded.priority END,
+        state=CASE WHEN listing_media_copies.state='failed' OR
+            (listing_media_copies.state='ready' AND listing_media_copies.touched<excluded.touched-900)
+            THEN 'pending' ELSE listing_media_copies.state END,
+        failures=CASE WHEN listing_media_copies.state='failed' THEN 0 ELSE listing_media_copies.failures END,
+        next_at=CASE WHEN listing_media_copies.state='failed' THEN 0 ELSE listing_media_copies.next_at END""",
+        [(name, d, stamp, priority[d]) for d in sorted(priority)])
+    db.executemany("""INSERT INTO listing_media_refs(bucket,digest,attempt_id,sku,created_at)
+        VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING""",
+        [(name, d, attempt_id, sku, stamp) for d, sku in sorted(pairs)])
+
+
+def direct_payload(db, entry, payload):
+    """Only replace local image fields with verified direct URLs for this exact attempt."""
+    if not enabled(entry['store_id']):
+        return False
+    name = bucket()
+    rows = db.execute("""SELECT r.sku,c.digest,c.mime FROM listing_media_refs r
+        JOIN listing_media_copies c ON c.bucket=r.bucket AND c.digest=r.digest
+        WHERE r.attempt_id=? AND r.bucket=? AND c.state='ready'""", (entry['id'], name))
+    origin = listing_media_origin().rstrip('/')
+    links = {}
+    for row in rows:
+        path = '/' + key(row['digest'], row['mime'])
+        links[(row['sku'], origin + path)] = 'https://' + endpoint(name) + path
+    if not links:
+        return False
+
+    def replace(value, sku):
+        if isinstance(value, dict):
+            return {k:replace(v, sku) for k,v in value.items()}
+        if isinstance(value, list):
+            return [replace(v, sku) for v in value]
+        return links.get((sku,value), value)
+
+    changed = False
+    for item in payload['MPItem']:
+        sku = item['Orderable']['sku']
+        for section in [item['Orderable'], *item.get('Visible', {}).values()]:
+            if not isinstance(section,dict):
+                continue
+            for field in ('mainImageUrl','productSecondaryImageURL','swatchImages'):
+                if field in section:
+                    updated = replace(section[field], sku)
+                    changed |= updated != section[field]
+                    section[field] = updated
+    return changed
+
+
+def record_results(db, aid, results):
+    if results and db.execute('SELECT 1 FROM listing_media_refs WHERE attempt_id=? LIMIT 1', (aid,)).fetchone():
+        stamp = int(time.time())
+        db.executemany("""UPDATE listing_media_refs SET published_at=CASE
+            WHEN ?=0 THEN 0 WHEN published_at=0 THEN ? ELSE published_at END
+            WHERE attempt_id=? AND sku=?""",
+            [(int(r.get('status') == 'published'), stamp, aid, sku) for sku, r in results.items()])
+
+
+def compress(data, mime):
+    """Preserve dimensions, orientation, ICC profile and file type. Never enlarge."""
+    if len(data) <= 200_000 or mime != 'image/jpeg':
+        return data
+    with Image.open(io.BytesIO(data)) as original:
+        if original.mode != 'RGB' or original.format != 'JPEG' or original.width * original.height > 25_000_000:
+            return data
+        image = ImageOps.exif_transpose(original)
+        buf = io.BytesIO()
+        image.save(buf, 'JPEG', quality=88, optimize=True, icc_profile=original.info.get('icc_profile'))
+        return min(data, buf.getvalue(), key=len)
+
+
+def key(digest, mime):
+    # A mirror miss reaches the existing, signed domestic route.
+    return f'api/listing-media/{digest}/{image_signature(digest)}{IMAGE_SUFFIXES[mime]}'
+
+
+def endpoint(name):
+    if not re.fullmatch('[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', name):
+        raise ValueError('刊登 OSS 桶名无效')
+    return f'{name}.oss-us-west-1.aliyuncs.com'
+
+
+@lru_cache(maxsize=1)
+def client():
+    import alibabacloud_oss_v2 as oss
+    from alibabacloud_credentials.client import Client
+    from alibabacloud_credentials.models import Config
+    role = os.environ['CATALOG_LISTING_OSS_ROLE']
+    if not re.fullmatch(r'[a-zA-Z0-9-]{1,64}', role):
+        raise ValueError('刊登 OSS 角色无效')
+    provider = Client(Config(type='ecs_ram_role', role_name=role, disable_imds_v1=True))
+
+    def credentials():
+        c = provider.get_credential()
+        return oss.Credentials(c.access_key_id, c.access_key_secret, c.security_token)
+
+    return oss.Client(oss.Config(region='us-west-1', endpoint='https://oss-us-west-1.aliyuncs.com',
+        credentials_provider=oss.credentials.CredentialsProviderFunc(credentials),
+        connect_timeout=5, readwrite_timeout=30, enabled_redirect=False, retry_max_attempts=1))
+
+
+def upload(name, digest, data, mime):
+    import alibabacloud_oss_v2 as oss
+    endpoint(name)
+    sha = hashlib.sha256(data).hexdigest()
+    limit = setting('CATALOG_LISTING_OSS_MBPS', 6, maximum=9) * 1_000_000
+    client().put_object(oss.PutObjectRequest(bucket=name, key=key(digest, mime),
+        body=data, content_type=mime, content_length=len(data), traffic_limit=limit,
+        content_md5=base64.b64encode(hashlib.md5(data, usedforsecurity=False).digest()).decode(),
+        cache_control='private, max-age=300'))
+    # Walmart needs a stable URL returning the bytes directly, without cookies or redirects.
+    url = 'https://' + endpoint(name) + '/' + key(digest, mime)
+    with httpx.Client(timeout=20, trust_env=False, follow_redirects=False) as http:
+        head = http.head(url)
+        if head.status_code != 200 or head.headers.get('content-type','').split(';')[0] != mime:
+            raise ValueError(f'刊登图片 HEAD 未通过: {head.status_code}')
+        verify_download(http, url, mime, sha, len(data))
+    return sha
+
+
+def verify_download(http, url, mime, sha, size):
+    with http.stream('GET', url) as response:
+        if response.status_code != 200 or response.headers.get('content-type','').split(';')[0] != mime:
+            raise ValueError('刊登图片下载未通过')
+        actual = hashlib.sha256()
+        total = 0
+        for chunk in response.iter_bytes():
+            total += len(chunk)
+            if total > size:
+                raise ValueError('刊登图片长度异常')
+            actual.update(chunk)
+        if actual.hexdigest() != sha:
+            raise ValueError('刊登图片校验失败')
+
+
+def remove(name, digest, mime):
+    import alibabacloud_oss_v2 as oss
+    endpoint(name)
+    client().delete_object(oss.DeleteObjectRequest(bucket=name, key=key(digest, mime)))
+
+
+def claim(db, name, stamp):
+    """One leased transfer across workers. No transaction stays open during network I/O."""
+    write_lock(db, 'listing-media')
+    lease = db.execute('SELECT until_at FROM listing_media_lease WHERE bucket=?', (name,)).fetchone()
+    if lease and lease[0] > stamp:
+        return
+    row = db.execute("""SELECT c.* FROM listing_media_copies c
+        WHERE c.bucket=? AND c.next_at<=? AND
+        (c.state IN ('pending','uploading','deleting') OR
+        (c.state IN ('ready','failed') AND c.touched<=? AND c.mime<>'' AND NOT EXISTS (
+            SELECT 1 FROM listing_media_refs r WHERE r.bucket=c.bucket AND r.digest=c.digest
+            AND ((r.published_at=0 AND r.created_at>?) OR r.published_at>?))))
+        ORDER BY CASE WHEN c.state IN ('pending','uploading') THEN 0 ELSE 1 END,
+            c.priority,c.touched,c.digest LIMIT 1""", (name,stamp,stamp-PUBLISHED_TTL,stamp-ABANDONED_TTL,stamp-PUBLISHED_TTL)).fetchone()
+    if not row:
+        return
+    token = uuid.uuid4().hex
+    # Reconcile a crashed deletion as an upload if a new reference arrived.
+    deleting = row['state'] in ('ready','failed','deleting') and row['touched'] <= stamp-PUBLISHED_TTL
+    if deleting and db.execute("""SELECT 1 FROM listing_media_refs WHERE bucket=? AND digest=?
+            AND ((published_at=0 AND created_at>?) OR published_at>?) LIMIT 1""",(name,row['digest'],stamp-ABANDONED_TTL,stamp-PUBLISHED_TTL)).fetchone():
+        deleting = False
+    db.execute("""INSERT INTO listing_media_lease(bucket,token,until_at) VALUES(?,?,?)
+        ON CONFLICT(bucket) DO UPDATE SET token=excluded.token,until_at=excluded.until_at""",
+        (name,token,stamp+180))
+    db.execute('UPDATE listing_media_copies SET state=?,token=? WHERE bucket=? AND digest=?',
+               ('deleting' if deleting else 'uploading',token,name,row['digest']))
+    return dict(row, token=token, deleting=deleting)
+
+
+def original(catalog, storage, digest):
+    with catalog.connect() as db:
+        row = db.execute('SELECT * FROM image_objects WHERE digest=?',(digest,)).fetchone()
+        if not row and not catalog.postgres:
+            row = db.execute('SELECT content,mime FROM image_assets WHERE digest=?',(digest,)).fetchone()
+    if not row:
+        raise ValueError('原图不存在')
+    data = storage.get(row) if storage else row['content']
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError('原图摘要不一致')
+    return data, row['mime']
+
+
+def tick(app):
+    catalog = app.state.catalog
+    name = bucket()
+    if not name or os.getenv('CATALOG_LISTING_OSS_DIRECT') != '1':
+        return False
+    with catalog.connect() as db:
+        job = claim(db, name, int(time.time()))
+    if not job:
+        return False
+    digest, token = job['digest'], job['token']
+    mime = job['mime']
+    succeeded = False
+    try:
+        if job['deleting']:
+            remove(name, digest, mime)
+        else:
+            data, mime = original(catalog, app.state.image_storage, digest)
+            body = compress(data, mime)
+            sha = upload(name, digest, body, mime)
+            LOG.info('Listing OSS verified: image=%s original=%d sent=%d', digest[:12], len(data), len(body))
+        succeeded = True
+    except Exception as exc:
+        # Never include SDK exception text, URLs or response bodies.
+        LOG.warning('Listing OSS transfer: image=%s deleting=%s error=%s',
+                    digest[:12], job['deleting'], type(exc).__name__)
+    with catalog.connect() as db:
+        write_lock(db, 'listing-media')
+        args = (name,digest,token)
+        stamp = int(time.time())
+        if not succeeded:
+            failures = job['failures'] + 1
+            state = 'deleting' if job['deleting'] else ('pending' if failures < 3 else 'failed')
+            db.execute("""UPDATE listing_media_copies SET failures=?,state=?,next_at=?,mime=?,token=''
+                WHERE bucket=? AND digest=? AND token=?""",
+                (failures,state,stamp+min(600,5*2**min(failures,7)),mime,*args))
+        elif job['deleting']:
+            # A concurrent retry during deletion must queue a fresh upload.
+            deleted = db.execute("""DELETE FROM listing_media_copies
+                WHERE bucket=? AND digest=? AND token=? AND touched<=?
+                AND NOT EXISTS (SELECT 1 FROM listing_media_refs WHERE bucket=? AND digest=?
+                    AND ((published_at=0 AND created_at>?) OR published_at>?))""", (*args,stamp-PUBLISHED_TTL,name,digest,stamp-ABANDONED_TTL,stamp-PUBLISHED_TTL))
+            if not deleted.rowcount:
+                db.execute("""UPDATE listing_media_copies SET state='pending',next_at=0,token='',failures=0
+                    WHERE bucket=? AND digest=? AND token=?""", args)
+        else:
+            db.execute("""UPDATE listing_media_copies SET state='ready',sha=?,bytes=?,mime=?,
+                failures=0,token='',next_at=0 WHERE bucket=? AND digest=? AND token=?""",
+                (sha,len(body),mime,*args))
+        db.execute('DELETE FROM listing_media_lease WHERE bucket=? AND token=?',(name,token))
+    return True
+
+
+async def serve(app):
+    while True:
+        try:
+            if await background_call(tick, app):
+                continue
+        except Exception as exc:
+            LOG.warning('Listing OSS queue: error=%s', type(exc).__name__)
+        await asyncio.sleep(2)
+
+
+def ready(db, digest):
+    return db.execute("""SELECT * FROM listing_media_copies WHERE bucket=? AND digest=?
+        AND state='ready'""",(bucket(),digest)).fetchone()

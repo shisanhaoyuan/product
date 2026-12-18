@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .listing_content import normalize as normalize_content
 from .product_store_history import histories
-from . import platform_sku
+from . import platform_sku, listing_oss
 from .listing_titles import branded_title, source_title, source_brands, normalize_copy_brand, brand_errors, BRAND_POLICY
 from .blacklist import active_entries, matches
 from .credential_vault import VaultError
@@ -94,6 +94,7 @@ def initialize(db):
     ]
     for sql in statements:
         db.execute(sql)
+    listing_oss.initialize(db)
     db.execute('INSERT INTO migrations VALUES(16) ON CONFLICT DO NOTHING')
 
 
@@ -1867,6 +1868,8 @@ def _refresh_attempt(catalog,bid,aid,request,poll_token,*,inventory_mode: Litera
                 raise HTTPException(409,'查询期间店铺绑定变化，请重新查询')
             db.execute('UPDATE walmart_listing_attempts SET state=?,results_json=?,message=?,updated_at=? WHERE id=?',
                 (state,encoded(results),'处理结果已更新',now(),aid))
+            if listing_oss.bucket():
+                listing_oss.record_results(db,aid,results)
             event(db,bid,request,'refresh_result',{'attempt_id':aid,'statuses':{s:r['status'] for s,r in results.items()}})
             return public_attempt(attempt(db,bid,aid))
     except (WalmartError,VaultError) as exc:
@@ -1894,7 +1897,11 @@ def public_media_routes(catalog,storage):
                 raise HTTPException(404)
             # Only publish images explicitly referenced by a validated, submitted payload.
             with catalog.connect() as db:
-                issued=db.execute('SELECT 1 FROM walmart_listing_attempts WHERE payload_json LIKE ? LIMIT 1',('%/listing-media/'+digest+'/'+signature+'%',)).fetchone()
+                issued = db.execute('''SELECT 1 FROM listing_media_refs r
+                    JOIN walmart_listing_attempts a ON a.id=r.attempt_id
+                    WHERE r.digest=? LIMIT 1''',(digest,)).fetchone()
+                if not issued:
+                    issued=db.execute('SELECT 1 FROM walmart_listing_attempts WHERE payload_json LIKE ? LIMIT 1',('%/listing-media/'+digest+'/'+signature+'%',)).fetchone()
                 row=db.execute('SELECT * FROM image_objects WHERE digest=?',(digest,)).fetchone()
                 local=None if catalog.postgres else db.execute('SELECT content,mime FROM image_assets WHERE digest=?',(digest,)).fetchone()
             if not issued:

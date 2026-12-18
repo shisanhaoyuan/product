@@ -2,12 +2,14 @@
 import asyncio
 import json
 import logging
+import os
 import time
 import uuid
 from types import SimpleNamespace
 
 from fastapi import HTTPException
 
+from . import listing_oss
 from .concurrency import background_call, setting
 from .credential_vault import VaultError
 from .database import write_lock
@@ -88,6 +90,8 @@ def enqueue(db, bid, bound, data, request_hash, chosen, groups, report, request)
         db.executemany('''INSERT INTO walmart_listing_claims VALUES(?,?,?,?)
             ON CONFLICT(store_id,platform_sku) DO UPDATE SET batch_id=excluded.batch_id,attempt_id=excluded.attempt_id''',
                        [(bound['store_id'], sku, bid, aid) for sku in skus])
+        if listing_oss.enabled(bound['store_id']):
+            listing_oss.stage(db, payload['MPItem'], aid, position + index + 1)
         event(db, bid, request, 'submit_queued', dict(attempt_id=aid, skus=skus, payload_digest=fingerprint(payload)))
         first = first or aid
     db.execute('UPDATE walmart_submit_queue SET blocked_until=0 WHERE attempt_id=?', (first,))
@@ -102,6 +106,17 @@ def claim(db, expected=None):
     """
     timestamp = int(time.time())
     expected_sql = ' AND a.id=?' if expected else ''
+    if listing_oss.bucket() and os.getenv('CATALOG_LISTING_OSS_DIRECT') == '1':
+        # A failed transfer falls back to the signed domestic route. Cap waiting
+        # so a stopped worker cannot stall an entire store.
+        from datetime import datetime, timezone
+        expected_sql += """ AND (a.created_at<? OR NOT EXISTS (
+            SELECT 1 FROM listing_media_refs r JOIN listing_media_copies c
+            ON c.bucket=r.bucket AND c.digest=r.digest WHERE r.attempt_id=a.id
+            AND c.bucket=? AND c.state NOT IN ('ready','failed')))"""
+        extra = (datetime.fromtimestamp(timestamp-300, timezone.utc).isoformat(), listing_oss.bucket())
+    else:
+        extra = ()
     entry = db.execute("""SELECT a.*,q.actor_id FROM walmart_submit_queue q
         JOIN walmart_listing_attempts a ON a.id=q.attempt_id
         WHERE a.state='queued'
@@ -116,7 +131,7 @@ def claim(db, expected=None):
             WHERE older.store_id=a.store_id AND older.state='queued'
               AND (earlier.position<q.position OR (earlier.position=q.position AND older.id<a.id))
           )""" + expected_sql + ' ORDER BY q.position,a.id LIMIT 1',
-        (timestamp, expected) if expected else (timestamp,)).fetchone()
+        ((timestamp, expected) if expected else (timestamp,)) + extra).fetchone()
     if not entry:
         return
     # 工作进程意外退出时仅释放后续小批；中断的尝试保留 sending，沿用原有人工核对流程。
@@ -125,7 +140,15 @@ def claim(db, expected=None):
     outcomes = {sku: dict(status='unknown', message=message, errors=[]) for sku in json.loads(entry['results_json'])}
     db.execute("UPDATE walmart_listing_attempts SET state='sending',message=?,results_json=?,updated_at=? WHERE id=?",
                (message, encoded(outcomes), now(), entry['id']))
-    return dict(entry)
+    entry = dict(entry)
+    if listing_oss.enabled(entry['store_id']):
+        payload = json.loads(entry['payload_json'])
+        if listing_oss.direct_payload(db, entry, payload):
+            actual = encoded(payload)
+            if len(actual.encode()) <= 20 * 1024 * 1024:
+                db.execute('UPDATE walmart_listing_attempts SET payload_json=? WHERE id=?', (actual, entry['id']))
+                entry['payload_json'] = actual
+    return entry
 
 
 def check_legacy_prices(db, bid, rows, payload):

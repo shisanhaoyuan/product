@@ -37,7 +37,7 @@ main() {
   umask 027
   local app_dir=/www/wwwroot/jiwu data_dir=/www/server/jiwu-data
   local backup_root=/www/server/jiwu-backups before_sha target_sha backup_dir origin
-  local stopped=0 patrol_timer_active=0
+  local stopped=0 patrol_timer_active=0 oss_wheels=''
   for executable in git node npm flock systemctl runuser curl pg_dump tar; do
     command -v "$executable" >/dev/null || { printf '缺少命令：%s\n' "$executable" >&2; return 1; }
   done
@@ -78,6 +78,16 @@ PY
   git merge-base --is-ancestor "$before_sha" "$target_sha" || {
     printf '%s\n' '本地与远端历史已分叉或本地领先，停止更新。' >&2; return 1;
   }
+  # Resolve optional wheels before downtime. Never source the secrets file as shell.
+  if grep -Eq '^[[:space:]]*CATALOG_LISTING_OSS_DIRECT=1[[:space:]]*$' /etc/jiwu.env; then
+    oss_wheels=$(mktemp -d /var/tmp/jiwu-oss-wheels.XXXXXXXX)
+    trap 'rm -rf -- "$oss_wheels"' EXIT
+    git show "$target_sha:deploy/requirements.lock" > "$oss_wheels/runtime.lock"
+    git show "$target_sha:pyproject.toml" | .venv/bin/python -c \
+      'import sys,tomllib; print(*tomllib.loads(sys.stdin.read())["project"]["optional-dependencies"]["listing-oss"],sep="\n")' > "$oss_wheels/oss.txt"
+    .venv/bin/python -m pip download --only-binary=:all: -d "$oss_wheels" \
+      -c "$oss_wheels/runtime.lock" -r "$oss_wheels/oss.txt"
+  fi
   install -d -m 700 -o jiwu -g jiwu "$backup_root"
   backup_dir=$(mktemp -d "$backup_root/update-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
   chown jiwu:jiwu "$backup_dir"
@@ -86,7 +96,7 @@ PY
   git archive --format=tar.gz -o "$backup_dir/previous-code.tar.gz" "$before_sha"
   .venv/bin/python -m pip freeze > "$backup_dir/previous-dependencies.txt"
   if [[ -d web/dist ]]; then tar -czf "$backup_dir/previous-frontend.tar.gz" -C web dist; fi
-  trap 'if [[ $stopped == 1 ]]; then systemctl stop jiwu || true; printf "更新未完成，服务已停止。备份：%s；原提交：%s。请检查错误后再启动，勿直接覆盖数据库。\n" "$backup_dir" "$before_sha" >&2; fi' EXIT
+  trap 'if [[ -n $oss_wheels ]]; then rm -rf -- "$oss_wheels"; fi; if [[ $stopped == 1 ]]; then systemctl stop jiwu || true; printf "更新未完成，服务已停止。备份：%s；原提交：%s。请检查错误后再启动，勿直接覆盖数据库。\n" "$backup_dir" "$before_sha" >&2; fi' EXIT
   # Stop before backup so the backup includes the last accepted write.
   stopped=1
   if systemctl is-active --quiet jiwu-giga-patrol.timer; then
@@ -101,6 +111,13 @@ PY
   cat "$backup_dir/data-backup.txt"
   git merge --ff-only "$target_sha"
   .venv/bin/python -m pip install -r deploy/requirements.lock
+  if [[ -n $oss_wheels ]]; then
+    .venv/bin/python -m pip install --no-index --find-links "$oss_wheels" \
+      -c deploy/requirements.lock -r "$oss_wheels/oss.txt"
+    .venv/bin/python -c 'import alibabacloud_oss_v2, alibabacloud_credentials.client'
+    rm -rf -- "$oss_wheels"
+    oss_wheels=''
+  fi
   .venv/bin/python -m pip install --no-deps -e .
   .venv/bin/python -m pip check
   (cd frontend && npm ci --include=dev && npm run build)

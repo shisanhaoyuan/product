@@ -64,6 +64,9 @@ def create_app(database=None):
         catalog._closing=False
         from .listing_submit_queue import serve as serve_submit_queue
         tasks=[asyncio.create_task(serve_submit_queue(app))]
+        from . import listing_oss
+        if listing_oss.bucket():
+            tasks.append(asyncio.create_task(listing_oss.serve(app)))
         from .sales_ranking import serve as serve_sales_ranking
         app.state.sales_ranking_stopping=False
         tasks.append(asyncio.create_task(serve_sales_ranking(app)))

@@ -132,6 +132,9 @@ def check_target(url):
     ensure_public_url(url)
     parsed = urlsplit(url)
     hosts = {urlsplit(origin).netloc for origin in (listing_media_origin(), os.environ.get('CATALOG_PUBLIC_ORIGIN', ''))}
+    from . import listing_oss
+    if listing_oss.bucket():
+        hosts.add(listing_oss.endpoint(listing_oss.bucket()))
     if _LOCAL_PATH.fullmatch(parsed.path):
         if parsed.netloc not in hosts or parsed.port not in (None, 443):
             raise ValueError('提交图片的域名与当前公网配置不一致，请核对历史地址或重新校验')
@@ -143,7 +146,19 @@ def check_target(url):
         allowed_image_url(url)
 
 
-def probe(url, transport=None):
+def catalog_probe(catalog, url):
+    from . import listing_oss
+    parsed = urlsplit(url)
+    match = listing_oss.PATH.fullmatch(parsed.path)
+    if match and listing_oss.bucket() and parsed.netloc == listing_oss.endpoint(listing_oss.bucket()):
+        with catalog.connect() as db:
+            cached = listing_oss.ready(db, match[1])
+        if cached:
+            return probe(url, expected=cached['sha'])
+    return probe(url)
+
+
+def probe(url, transport=None, *, expected=None):
     result = dict(url=url, ok=False, message='', head_status=None, get_status=None)
     try:
         check_target(url)
@@ -174,7 +189,16 @@ def probe(url, transport=None):
                     if len(data) > MAX_UPLOAD:
                         result['message'] = '图片超过本系统 8 MB 检查上限'
                         return result
-        result['download_ms'] = round((time.monotonic() - started) * 1000)
+            result['download_ms'] = round((time.monotonic() - started) * 1000)
+            # A cold mirror returns 404 for HEAD; only GET populates the object.
+            # Keep the initial status for diagnostics and verify the warmed URL.
+            if result['head_status'] == 404:
+                from . import listing_oss
+                parsed = urlsplit(url)
+                if (listing_oss.bucket() and parsed.netloc == listing_oss.endpoint(listing_oss.bucket())
+                        and listing_oss.PATH.fullmatch(parsed.path)):
+                    result['initial_head_status'] = 404
+                    result['head_status'] = client.head(url).status_code
         result['bytes'] = len(data)
         with Image.open(io.BytesIO(data)) as picture:
             result.update(format=picture.format, mode=picture.mode, width=picture.width, height=picture.height)
@@ -183,7 +207,7 @@ def probe(url, transport=None):
         with Image.open(io.BytesIO(data)) as picture:
             picture.load()
         local = _LOCAL_PATH.fullmatch(urlsplit(url).path)
-        if local and hashlib.sha256(data).hexdigest() != local[1]:
+        if local and hashlib.sha256(data).hexdigest() not in (local[1], expected):
             result['message'] = '公开图片内容与保存的图片摘要不一致'
         elif result['format'] not in {'JPEG', 'PNG', 'BMP'} or result['mode'] == 'CMYK':
             result['message'] = f"图片实际为 {result['format']} / {result['mode']}，请转换为 RGB JPEG 或 PNG 后重新校验"
@@ -194,7 +218,8 @@ def probe(url, transport=None):
             result['message'] = ('GET 能下载图片，但 HEAD 探测失败' + (f'（HTTP {status}）' if status else '')
                                  + '；外部平台可能因此无法接收图片')
         else:
-            result.update(ok=True, message='无登录 GET 下载及 HEAD 探测通过，文件可解析；不代表沃尔玛端已下载成功')
+            note = '首次 HEAD 返回 404，GET 回源后复检通过' if result.get('initial_head_status') else '无登录 GET 下载及 HEAD 探测通过'
+            result.update(ok=True, message=note + '，文件可解析；不代表沃尔玛端已下载成功')
     except httpx.TimeoutException:
         result['message'] = '公网图片请求超时，请检查服务器带宽及访问链路'
     except httpx.ConnectError as exc:
@@ -278,7 +303,7 @@ def diagnose(catalog, doc, row):
         # Bound image traffic across the two concurrent diagnostics; repeated URLs download once.
         urls = list(dict.fromkeys(image['url'] for image in submitted_images if image['url']))
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix='image-diagnostics') as pool:
-            probed = dict(zip(urls, pool.map(probe, urls)))
+            probed = dict(zip(urls, pool.map(lambda url: catalog_probe(catalog, url), urls)))
         for entry in submitted_images:
             check = probed.get(entry['url'], dict(url='', ok=False, message='实际提交的图片地址为空或缺失'))
             checks.append(entry | submitted | check)

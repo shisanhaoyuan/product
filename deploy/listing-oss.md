@@ -1,0 +1,31 @@
+# 沃尔玛刊登图片：硅谷 OSS 小范围试用
+
+只在店铺提交时复制本地 JPG、PNG。商品查询、图片编辑、草稿校验和未启用的店铺继续走原路径。
+保留 CATALOG_IMAGE_STORAGE=filesystem 和原有 CATALOG_PUBLIC_ORIGIN。不要把 CATALOG_LISTING_MEDIA_ORIGIN 改成 OSS，以免回源循环或失去国内兜底。
+
+## 先准备权限
+
+1. 使用独立桶 jiwu-listing-media-usw-20261218（us-west-1），镜像回源仅匹配 api/listing-media/，404 时原路径访问国内 HTTPS 服务，不透传查询参数，不跟随重定向。
+2. 生产 ECS 的 JiwuListingMedia 角色只需该桶上述目录的 GetObject、PutObject 和 DeleteObject。凭据使用 ECS 角色临时获取；无需把 AccessKey 写进配置。
+3. **未获确认前保留阻止公共访问，保持功能关闭**。签名下载成功只验证了实例权限，不能代替匿名直连验证。
+4. 获得授权后，仅在此专用桶关闭阻止公共访问，保留私有 ACL。仅为以下对象路径授予匿名 oss:GetObject，不授权列目录、写入或删除。该权限覆盖符合路径的所有对象，OSS 不验证路径中的应用签名；文件名由服务生成，拥有链接即可读取。切勿在此存放其他文件。
+
+   - jiwu-listing-media-usw-20261218/api/listing-media/*/*.jpg
+   - jiwu-listing-media-usw-20261218/api/listing-media/*/*.png
+
+5. 用一条已经提交且可用的图片路径，将域名替换为该桶的 OSS 外网域名。用不带 Cookie、凭据和查询参数的 GET 核对 200、图片 MIME、内容和摘要，再确认 HEAD 返回 200。未缓存的图片首次 HEAD 可能返回 404，只有 GET 才触发镜像回源。正式刊登必须先上传，验证 HEAD 和 GET 均通过后再发送直链。不要向沃尔玛提交临时签名地址。
+6. 应用只清理它登记的副本。镜像回源在清理后可能重新缓存旧图片，建议在确认国内回源可持续使用后，为该专用前缀配置 45 天过期作为兜底。
+
+## 部署与退出
+
+首次更新先使用默认配置关闭功能，待新脚本就位后再启用。将 jiwu.env.example 中五项 CATALOG_LISTING_OSS_ 配置写到 /etc/jiwu.env，STORES 先只填一个数字店铺 ID；多店用英文逗号分隔。开启使用单独一行 CATALOG_LISTING_OSS_DIRECT=1。
+新版 update-git.sh 在停服前下载可选 SDK 及依赖，下载失败可使用以下单次镜像命令重试：
+
+```bash
+PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ bash /www/wwwroot/jiwu/deploy/update-git.sh
+```
+
+小批内优先主图，单条上传通道默认限速 6 Mbps。上传后验证匿名 HEAD、GET 和 SHA-256。每张图最多尝试 3 次，小批自入队起最多为图片等待 300 秒；届时仅对已验证的图替换域名，其他图使用原来的国内链接。沃尔玛实际收到的链接以 walmart_listing_attempts.payload_json 为准。关注日志 Listing OSS verified / Listing OSS transfer 和平台回执中的主图错误。国内原图始终保留。
+
+共用图片在所有引用发布满 7 天，且最近 7 天无新提交后清理。无发布回执的引用保护 30 天。清理后再次读取会触发镜像回源。
+暂停新店铺同步可将 STORES 留空并重启，保留 DIRECT=1 继续清理；完全停用设 DIRECT=0 并重启。已提交的北美链接仍需可读，不要在审核中撤掉其读取权限。
