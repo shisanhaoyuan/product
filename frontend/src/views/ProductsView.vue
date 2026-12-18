@@ -528,6 +528,9 @@ onBeforeUnmount(() => {
       <h1>
         {{ libraryName }}<span class="heading-count">{{ data?.total ?? '—' }}</span>
       </h1>
+      <p v-if="auth.enabled && !isWarehouse" class="muted">
+        {{ auth.user?.catalog_admin ? '商品库管理员 · 可查看全部采集商品' : '仅显示本人通过链接或 ASIN 采集的商品' }} · JSON 导入全员共享
+      </p>
     </div>
     <div class="actions">
       <RouterLink

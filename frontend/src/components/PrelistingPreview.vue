@@ -16,7 +16,7 @@ function toggleItem(id: string, event: Event) {
   else openItems.value.delete(id);
 }
 import AttributeValue from './AttributeValue.vue';
-const props = defineProps<{ preview: PrelistingPreview }>();
+const props = defineProps<{ preview: PrelistingPreview; bid?: string }>();
 function money(value: string | number | null | undefined) {
   return formatMoney(value, props.preview.store.currency || 'USD');
 }
@@ -242,5 +242,5 @@ function money(value: string | number | null | undefined) {
       </details>
     </div>
   </details>
-  <ListingProductDetails v-if="detailId" :listing-id="detailId" @close="detailId = ''" />
+  <ListingProductDetails v-if="detailId" :bid="props.bid" :listing-id="detailId" @close="detailId = ''" />
 </template>

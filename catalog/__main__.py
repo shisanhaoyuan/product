@@ -18,7 +18,7 @@ def main():
     backup=sub.add_parser('backup');backup.add_argument('file',type=Path)
     migrate=sub.add_parser('migrate-sqlite');migrate.add_argument('source',type=Path)
     sub.add_parser('storage-check',help='检查独立图片存储写入、回读及内容摘要；保留小型探针对象')
-    admin=sub.add_parser('create-admin',help='交互创建管理员（密码不回显）');admin.add_argument('username')
+    admin=sub.add_parser('create-admin',help='新建独立商品库管理员（密码不回显）');admin.add_argument('username')
     reset=sub.add_parser('reset-password',help='服务器恢复账号密码并撤销所有会话');reset.add_argument('username')
     args=parser.parse_args()
     if args.env_file:
@@ -45,7 +45,8 @@ def main():
             diag.write_text(json.dumps(info,ensure_ascii=False,indent=2))
         print(json.dumps(info,ensure_ascii=False,indent=2))
     elif args.command=='import-json':
-        result=Catalog(args.db).ingest(ImportBundle.model_validate_json(args.file.read_text()))
+        from .catalog_access import shared_file
+        result=Catalog(args.db).ingest(shared_file(ImportBundle.model_validate_json(args.file.read_text())))
         print(json.dumps(result,ensure_ascii=False))
     elif args.command in {'create-admin','reset-password'}:
         from getpass import getpass
@@ -55,7 +56,7 @@ def main():
         try:
             auth=AuthStore(Catalog(args.db))
             if args.command=='create-admin':
-                auth.create_user(args.username,password,'admin',temporary=False)
+                auth.create_user(args.username,password,'admin',temporary=False,catalog_admin=True)
             else:
                 from .auth import password_hash
                 hashed=password_hash(password)

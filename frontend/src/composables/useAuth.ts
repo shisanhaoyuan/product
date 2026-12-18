@@ -4,6 +4,7 @@ export interface User {
   id: number;
   username: string;
   role: 'admin' | 'editor' | 'viewer';
+  catalog_admin?: boolean;
   active: number;
   must_change_password: number;
 }

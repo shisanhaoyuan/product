@@ -45,6 +45,8 @@ def initialize(db):
         runner_id TEXT NOT NULL, lease_until BIGINT NOT NULL, revision BIGINT NOT NULL)''')
     db.execute('INSERT INTO migrations VALUES(26) ON CONFLICT DO NOTHING')
     db.execute('INSERT INTO migrations VALUES(27) ON CONFLICT DO NOTHING')
+    from .catalog_access import initialize as initialize_access
+    initialize_access(db)
 
 
 def parse_inputs(text, marketplace="US"):
@@ -580,6 +582,9 @@ def finalize(catalog,jid,uid,identity=''):
         result['_request_digest']=json.loads(job['result_json']).get('_request_digest')
         result.update(listing_ids=[hashlib.sha256(f'{config["namespace"]}:{l.external_id}'.encode()).hexdigest()[:24] for l in listings],failed_roots=failures,stale_roots=stale,
                       incomplete=sum(r['state']!='done' for r in rows))
+        if uid and result['listing_ids']:
+            db.executemany('INSERT INTO amazon_catalog_owners(listing_id,actor_id) VALUES(?,?) ON CONFLICT DO NOTHING',
+                           [(lid,uid) for lid in result['listing_ids']])
         db.execute("UPDATE amazon_import_jobs SET state='complete',result_json=? WHERE id=?",(json.dumps(result),jid))
         db.execute("UPDATE amazon_import_execution SET runner_id='',lease_until=0 WHERE job_id=?",(jid,))
         touch(db,jid)

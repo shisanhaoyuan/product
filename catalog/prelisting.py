@@ -11,6 +11,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException, Query, Request, BackgroundTasks
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .catalog_access import catalog_actor, visibility, can_open
 from .blacklist import active_entries, matches, seller_key
 from .database import INTEGRITY_ERRORS, write_lock, read_snapshot, insert_id, is_postgres, stored_jsonb
 from . import platform_sku
@@ -322,18 +323,19 @@ def selected_variant_keys(product, keys):
 # 显式勾选时逐个检查 ID。
 # 跨页全选则按原筛选条件重新取商品，才能纳入当前页以外的匹配项。
 # 按显式商品 ID 或筛选条件取得本批范围，核对每个要求的商品仍然存在。
-def selected_rows(catalog, db, data):
+def selected_rows(catalog, db, data, *, actor_id=None):
     if data.listing_ids is not None:
         placeholders = ','.join('?' for _ in data.listing_ids)
-        rows = db.execute(f'SELECT * FROM current_listings AS listings WHERE id IN ({placeholders}) ORDER BY uploaded_at DESC,id', data.listing_ids).fetchall()
+        scope, args = visibility(actor_id)
+        rows = db.execute(f'SELECT * FROM current_listings AS listings WHERE id IN ({placeholders}) AND {scope} ORDER BY uploaded_at DESC,id', [*data.listing_ids, *args]).fetchall()
         if len(rows) != len(data.listing_ids):
             raise HTTPException(409, '部分所选商品不存在，请刷新商品库')
     else:
-        query, args = catalog.selection_sql(**data.filters.model_dump())
+        query, args = catalog.selection_sql(actor_id=actor_id, **data.filters.model_dump())
         rows = db.execute(f'SELECT * FROM ({query}) AS listings ORDER BY uploaded_at DESC,id LIMIT 501', args).fetchall()
     if not rows or len(rows) > 500:
         raise HTTPException(422, '每批请选择 1–500 个商品；请缩小筛选范围')
-    if data.variant_skus is not None:
+    if isinstance(data, PlanInput) and data.variant_skus is not None:
         selected_rows=[]
         for row in rows:
             product=json.loads(row['data_json'])
@@ -367,7 +369,7 @@ def variant_images(product, variant):
 # 按选中范围汇总来源、价格和库存。
 # 先生成可审查的预览，再由创建流程写入批次和占用关系。
 # 为所有勾选商品组装目标店铺、价格、库存、子变体和问题清单。
-def build_preview(catalog, db, data, exclude_batch=None):
+def build_preview(catalog, db, data, exclude_batch=None, *, actor_id=None):
     from .listing_prerequisites import pool_lookup
     from .amazon_pricing import PRICE_RULE as AMAZON_PRICE_RULE, price_plan as amazon_price
     has_pool = bool(db.execute('SELECT 1 FROM listing_real_identifiers LIMIT 1').fetchone())
@@ -379,7 +381,7 @@ def build_preview(catalog, db, data, exclude_batch=None):
     marketplace = market_of(bound)
     if not store['sku_code']:
         raise HTTPException(409, '请先在店铺管理中设置该店铺唯一的四位 SKU 前缀')
-    rows = selected_rows(catalog, db, data)
+    rows = selected_rows(catalog, db, data, actor_id=actor_id)
     entries = active_entries(db)
     items, seen, seen_variants, conflict = [], set(), set(), False
     for row in rows:
@@ -678,21 +680,10 @@ def prelisting_routes(catalog):
     # 请求体按 SelectionInput 校验，字段包括 listing_ids、filters。
     # 显式错误：409 部分所选商品不存在，请刷新商品库；422 每批请选择 1–500 个商品；请缩小筛选范围。
     @router.post('/api/prelisting/selection')
-    def selection(data: SelectionInput):
-        if data.listing_ids is not None:
-            marks=','.join('?' for _ in data.listing_ids)
-            with catalog.connect() as db:
-                read_snapshot(db)
-                rows=db.execute(f'SELECT id,data_json FROM current_listings WHERE id IN ({marks}) ORDER BY uploaded_at DESC,id',data.listing_ids).fetchall()
-                if len(rows)!=len(data.listing_ids):
-                    raise HTTPException(409,'部分所选商品不存在，请刷新商品库')
-        else:
-            with catalog.connect() as db:
-                read_snapshot(db)
-                query,args=catalog.selection_sql(**data.filters.model_dump())
-                rows=db.execute(f'SELECT id,data_json FROM ({query}) AS listings ORDER BY uploaded_at DESC,id LIMIT 501',args).fetchall()
-        if not rows or len(rows)>500:
-            raise HTTPException(422,'每批请选择 1–500 个商品；请缩小筛选范围')
+    def selection(data: SelectionInput, request: Request):
+        with catalog.connect() as db:
+            read_snapshot(db)
+            rows = selected_rows(catalog, db, data, actor_id=catalog_actor(request))
         items=[]
         for row in rows:
             item=json.loads(row['data_json'])
@@ -716,20 +707,20 @@ def prelisting_routes(catalog):
     # HTTP 接口 POST /api/prelisting/preview。
     # 请求体按 PlanInput 校验，字段包括 listing_ids、variant_skus、filters、store_id、brand、multiplier。
     @router.post('/api/prelisting/preview')
-    def preview(data: PlanInput):
+    def preview(data: PlanInput, request: Request):
         with catalog.connect() as db:
             read_snapshot(db)
-            return build_preview(catalog, db, data)[0]
+            return build_preview(catalog, db, data, actor_id=catalog_actor(request))[0]
 
     # 查询当前商品范围可复用的刊登模板与版本。
     # HTTP 接口 POST /api/prelisting/templates。
     # 请求体按 PlanInput 校验，字段包括 listing_ids、variant_skus、filters、store_id、brand、multiplier。
     @router.post('/api/prelisting/templates')
-    def templates(data: PlanInput):
+    def templates(data: PlanInput, request: Request):
         from .listing_templates import template_options
         with catalog.connect() as db:
             read_snapshot(db)
-            return template_options(db, selected_rows(catalog, db, data), data)
+            return template_options(db, selected_rows(catalog, db, data, actor_id=catalog_actor(request)), data)
 
     # 按请求键和预览摘要创建批次，冻结来源并建立占用，重复请求可返回原结果。
     # HTTP 接口 POST /api/prelisting/batches。
@@ -745,7 +736,7 @@ def prelisting_routes(catalog):
                 if prior['request_hash'] != request_hash:
                     raise HTTPException(409, '重复请求的参数发生变化，请重新预览')
                 return batch(db, prior['id'])
-            result, rows = build_preview(catalog, db, data)
+            result, rows = build_preview(catalog, db, data, actor_id=catalog_actor(request))
             mark_preview_changes(result, data)
             if not result['can_create']:
                 raise HTTPException(409, '本次选择包含重复商品，请调整选择')
@@ -906,8 +897,20 @@ def prelisting_routes(catalog):
                 event(db,bid,request,'trash' if data.action=='delete' else 'restore',at);changed+=1
             return dict(changed=changed)
 
+    @router.get('/api/prelisting/batches/{bid}/products/{listing_id}')
+    def batch_product(bid: str, listing_id: str, request: Request):
+        # Shared editor: verify membership in the actual batch, never grant catalog access.
+        with catalog.connect() as db:
+            if not db.execute('SELECT 1 FROM prelisting_items WHERE batch_id=? AND listing_id=?',
+                              (bid, listing_id)).fetchone():
+                raise HTTPException(404, '批次商品不存在')
+            visible = can_open(db, listing_id, catalog_actor(request))
+        product = catalog.get(listing_id)
+        if not product:
+            raise HTTPException(404, '批次商品不存在')
+        return product | {'catalog_visible': visible}
+
     # 读取单个批次的设置、状态和冻结的商品资料。
-    # HTTP 接口 GET /api/prelisting/batches/{bid}。
     @router.get('/api/prelisting/batches/{bid}')
     def detail(bid: str, summary: bool = False):
         with catalog.connect() as db:

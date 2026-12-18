@@ -9,6 +9,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from .models import ImportBundle
+from .catalog_access import visibility
 from .giga_presentation import summary as giga_summary
 from .categories import CATEGORY_SQL, category_option
 from .blacklist import initialize, seller_key, BLOCKED_SQL, active_entries, matches
@@ -310,9 +311,9 @@ class Catalog:
     def category_sql(self):
         return 'category' if self.postgres else CATEGORY_SQL
 
-    def stats(self, source=""):
+    def stats(self, source="", *, actor_id=None):
         # Filter every metric and option from the same source-scoped relation.
-        where, args = self.filter_sql(source=source)
+        where, args = self.filter_sql(source=source, actor_id=actor_id)
         relation = f"(SELECT listings.* FROM current_listings AS listings WHERE {where})"
         with self.connect() as db:
             read_snapshot(db)
@@ -339,8 +340,9 @@ class Catalog:
             return counts
 
     def filter_sql(self, q="", store="", brand="", status="", date="", category="", seller_status="",
-                   listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, importer="", import_hour=""):
-        clauses, args = ["1=1"], []
+                   listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, importer="", import_hour="", *, actor_id=None):
+        scope, args = visibility(actor_id)
+        clauses = [scope]
         from .product_filters import normalize_multi
         groups = json.loads(normalize_multi(multi) or '{}')
         if source:
@@ -402,6 +404,8 @@ class Catalog:
         if listing_count_min is not None or listing_count_max is not None:
             # A nonempty (source, ASIN) identifies one product_id. Aggregate once,
             # before store/keyword filtering. Each blank-ASIN listing counts as one.
+            counted_scope, params = visibility(actor_id, "counted")
+            args.extend(params)
             limits = []
             for value, operator in ((listing_count_min, '>='), (listing_count_max, '<=')):
                 if value is not None:
@@ -411,7 +415,7 @@ class Catalog:
                 SELECT records.product_id FROM (
                     SELECT counted.product_id, CASE WHEN p.asin='' THEN 1 ELSE COUNT(*) END AS n
                     FROM listings counted JOIN products p ON p.id=counted.product_id
-                    GROUP BY counted.product_id,p.asin
+                    WHERE {counted_scope} GROUP BY counted.product_id,p.asin
                 ) AS records WHERE {' AND '.join(limits)})""")
         if multi:
             for key, values in groups.items():
@@ -450,20 +454,23 @@ class Catalog:
 
     # 在同一筛选条件下取总数与当前页摘要，并补上展示所需的商品关联。
     def find(self, q="", store="", brand="", status="", date="", page=1, page_size=24, category="", seller_status="", deduplicate=False,
-             listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, sort="", importer="", import_hour=""):
+             listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, sort="", importer="", import_hour="", *, actor_id=None):
         query, args = self.selection_sql(keys_only=True,q=q,store=store,brand=brand,status=status,date=date,
                                          category=category,seller_status=seller_status,deduplicate=deduplicate,
-                                         listing_count_min=listing_count_min,listing_count_max=listing_count_max,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,stock_min=stock_min,stock_max=stock_max,price_min=price_min,price_max=price_max,importer=importer,import_hour=import_hour)
+                                         listing_count_min=listing_count_min,listing_count_max=listing_count_max,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,stock_min=stock_min,stock_max=stock_max,price_min=price_min,price_max=price_max,importer=importer,import_hour=import_hour,actor_id=actor_id)
         with self.connect() as db:
             read_snapshot(db)
             order = 'listings.uploaded_at DESC, listings.id'
             prefix, joins, count_column = '', '', ''
+            related_scope, related_args = visibility(actor_id, 'l')
+            prefix_args = []
             if sort in ('template_stores_desc', 'published_stores_desc'):
-                # 无 ASIN 的档案独立排序，同一来源主商品的其他模板参与全库计数。
-                prefix = """WITH product_keys AS (
+                # 无 ASIN 的档案独立排序，同一来源主商品的其他可见模板参与计数。
+                prefix_args = related_args
+                prefix = f"""WITH product_keys AS (
                     SELECT l.id, CASE WHEN COALESCE(p.asin,'')='' THEN 'listing:' || l.id
                            ELSE 'product:' || l.product_id END AS group_key
-                    FROM listings l LEFT JOIN products p ON p.id=l.product_id
+                    FROM listings l LEFT JOIN products p ON p.id=l.product_id WHERE {related_scope}
                 )"""
                 if sort == 'published_stores_desc':
                     from .product_filters import published_listing_stores
@@ -483,7 +490,7 @@ class Catalog:
             page_order = ('page_rows.ranked_store_count DESC, ' if count_column else '') + 'page_rows.uploaded_at DESC,page_rows.id'
             rows = db.execute(f"{prefix}SELECT page_rows.*,listings.data_json,{self.category_sql} AS category "
                               f"FROM ({page_query}) AS page_rows JOIN current_listings AS listings ON listings.id=page_rows.id "
-                              f"ORDER BY {page_order}", [*args,page_size,(page-1)*page_size]).fetchall()
+                              f"ORDER BY {page_order}", [*prefix_args,*args,page_size,(page-1)*page_size]).fetchall()
             total = rows[0]['total'] if rows else 0
             if not rows and page > 1:
                 total = db.execute(f"SELECT COUNT(*) FROM ({query}) AS matches",args).fetchone()[0]
@@ -493,8 +500,8 @@ class Catalog:
             if asins:
                 placeholders = ','.join('?' for _ in asins)
                 for row in db.execute(f"""SELECT p.source,p.asin,l.store,COUNT(*) AS count FROM listings l
-                        JOIN products p ON p.id=l.product_id WHERE p.asin IN ({placeholders})
-                        GROUP BY p.source,p.asin,l.store ORDER BY l.store""", asins):
+                        JOIN products p ON p.id=l.product_id WHERE p.asin IN ({placeholders}) AND {related_scope}
+                        GROUP BY p.source,p.asin,l.store ORDER BY l.store""", [*asins,*related_args]):
                     coverage.setdefault((row['source'], row['asin']), []).append(dict(store=row['store'],count=row['count']))
             from .product_store_history import histories
             store_history=histories(db,[r['id'] for r in rows])
@@ -548,6 +555,10 @@ class Catalog:
         with self.connect() as db:
             return grouped_imports(db, self.postgres)
 
-    def export(self):
+    def export(self, *, actor_id=None, namespace=None):
+        where, args = visibility(actor_id)
+        if namespace is not None:
+            where += ' AND namespace=?'
+            args.append(namespace)
         with self.connect() as db:
-            return [dict(namespace=r['namespace'],id=r['id'],**json.loads(r['data_json'])) for r in db.execute("SELECT id,namespace,data_json FROM listings ORDER BY uploaded_at DESC")]
+            return [dict(namespace=r['namespace'],id=r['id'],**json.loads(r['data_json'])) for r in db.execute(f"SELECT id,namespace,data_json FROM listings WHERE {where} ORDER BY uploaded_at DESC",args)]

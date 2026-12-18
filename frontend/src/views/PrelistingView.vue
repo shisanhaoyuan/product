@@ -535,7 +535,7 @@ onBeforeUnmount(() => {
       />
       <details class="listing-original-preview" @toggle="showPreview(($event.currentTarget as HTMLDetailsElement).open)">
         <summary>查看创建批次时的来源预览</summary>
-        <PrelistingPreview v-if="previewOpen && originalPreview" :preview="originalPreview" />
+        <PrelistingPreview v-if="previewOpen && originalPreview" :preview="originalPreview" :bid="batch.id" />
         <p v-else-if="previewError" role="alert">{{ previewError }} <button class="btn small" @click="showPreview(true)">重试</button></p>
         <p v-else-if="previewLoading" role="status">正在读取来源预览…</p>
       </details>

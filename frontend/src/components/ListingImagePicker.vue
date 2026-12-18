@@ -6,6 +6,7 @@ import { listingSourceImages } from '../utils/listingSourceImages';
 import ProductImage from './ProductImage.vue';
 import AppIcon from './AppIcon.vue';
 const props = defineProps<{
+  bid: string;
   listingId: string;
   sku: string;
   label?: string;
@@ -37,7 +38,7 @@ onBeforeUnmount(() => {
 onMounted(async () => {
   dialog.value?.showModal();
   try {
-    const product = await catalogApi.product(props.listingId);
+    const product = await catalogApi.batchProduct(props.bid, props.listingId);
     if (!live) return;
     candidates.value = [
       ...new Set([

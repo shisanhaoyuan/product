@@ -18,7 +18,7 @@ TABLES = ('products','listings','variants','snapshots','imports','listing_import
           'walmart_listing_documents','walmart_listing_metadata','walmart_listing_attempts',
           'walmart_listing_claims','walmart_initial_inventory','walmart_listing_events','walmart_listing_polls','listing_generation_jobs',
           'listing_store_preparation','listing_real_identifiers','listing_preparation_rounds',
-          'listing_vision_cache','listing_result_tasks','listing_preparation_blockers','listing_image_evidence','listing_identifier_events','listing_identifier_imports','prelisting_batch_trash','amazon_import_jobs','amazon_import_items','amazon_import_execution',
+          'listing_vision_cache','listing_result_tasks','listing_preparation_blockers','listing_image_evidence','listing_identifier_events','listing_identifier_imports','prelisting_batch_trash','amazon_import_jobs','amazon_catalog_owners','amazon_import_items','amazon_import_execution',
           'monthly_sales_jobs','monthly_sales_items')
 
 
@@ -89,6 +89,8 @@ def migrate_sqlite(source, target, storage):
                     metadata = storage.put(row['digest'], row['content'], row['mime'])
                     save_metadata(db, metadata, row['actor_id'], row['created_at'])
                     images += 1
+            from .catalog_access import backfill_owners
+            backfill_owners(db)
             rebuild(db)
             if db.execute('SELECT COUNT(*) FROM current_listings').fetchone()[0] != counts['listings']:
                 raise ValueError('商品读模型数量核验失败')

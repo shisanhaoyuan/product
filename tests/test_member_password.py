@@ -6,8 +6,13 @@ from test_auth import ORIGIN, PASSWORD, login, team
 NEW_PASSWORD = 'replacement-password-12345'
 
 
+def password_admin(team):
+    team.state.auth.create_user('catalog_admin', PASSWORD, temporary=False, catalog_admin=True)
+    return login(team, 'catalog_admin')[0]
+
+
 def test_member_reset_revokes_sessions_and_requires_password_change(team):
-    operator, _ = login(team, 'viewer')
+    operator = password_admin(team)
     member, _ = login(team, 'editor')
     other_device, _ = login(team, 'editor')
     response = operator.post('/api/admin/users/2/password', json={'new_password': NEW_PASSWORD})
@@ -24,7 +29,7 @@ def test_member_reset_revokes_sessions_and_requires_password_change(team):
         assert NEW_PASSWORD not in result.text and 'pbkdf2_sha256$' not in result.text
     with team.state.catalog.connect() as db:
         event = db.execute("SELECT actor_id,target FROM audit_events WHERE action='password.reset'").fetchone()
-        assert event['actor_id'] == 3 and event['target'] == '2'
+        assert event['actor_id'] == 4 and event['target'] == '2'
 
 
 def test_reset_self_logs_out_and_accepts_new_password(team):
@@ -53,7 +58,7 @@ def test_reset_checks_session_csrf_input_and_account(team):
 
 
 def test_reset_disabled_account_does_not_enable_it(team):
-    client, _ = login(team)
+    client = password_admin(team)
     assert client.patch('/api/admin/users/2', json={'role': 'admin', 'active': False}).status_code == 200
     assert client.post('/api/admin/users/2/password', json={'new_password': NEW_PASSWORD}).status_code == 200
     member = TestClient(team, base_url=ORIGIN, headers={'Origin': ORIGIN})

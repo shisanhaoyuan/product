@@ -39,7 +39,9 @@ export async function collectSourceInBrowser(
   job?: GenerationCapture,
   options: BrowserOptions = {},
 ) {
-  const context = options.context ?? await catalogApi.sourceContext(listingId, signal);
+  const context = options.context ?? (job
+    ? await catalogApi.sourceContext(listingId, signal, job.jobId)
+    : await catalogApi.sourceContext(listingId, signal));
   signal.throwIfAborted();
   const page = await captureInBrowser(
     asin,
@@ -274,7 +276,7 @@ export async function collectListingSources(
     signal.throwIfAborted();
     // Storefront identity is persisted independently of whether a price was found.
     // A valid Canadian page may have currency=null when its offer is unavailable.
-    const context = await catalogApi.sourceContext(target.listing_id, signal);
+    const context = await catalogApi.sourceContext(target.listing_id, signal, jobId);
     signal.throwIfAborted();
     progress(`正在补采 ${target.sku || target.asin} · ${index + 1}/${remaining.length}`);
     const job = jobId ? { jobId, platformSku: target.platform_sku, ...(token ? { token } : {}) } : undefined;

@@ -13,7 +13,7 @@ import GigaSourceFacts from './GigaSourceFacts.vue';
 import AppIcon from './AppIcon.vue';
 import { useFloatingDialog } from '../composables/useFloatingDialog';
 import { listingSourceRecord } from '../utils/listingIdentity';
-const props = defineProps<{ listingId: string; row?: ListingRow; asin?: string }>();
+const props = defineProps<{ bid?: string; listingId: string; row?: ListingRow; asin?: string }>();
 const emit = defineEmits<{ close: [] }>();
 const titleId = useId();
 const dialog = ref<HTMLDialogElement>();
@@ -64,7 +64,9 @@ async function load() {
   loading.value = true;
   product.value = undefined;
   try {
-    const result = await catalogApi.product(id, controller.signal);
+    const result = props.bid
+      ? await catalogApi.batchProduct(props.bid, id, controller.signal)
+      : await catalogApi.product(id, controller.signal);
     if (token === requestId && id === props.listingId) product.value = result;
   } catch (e) {
     if (token === requestId) error.value = errorMessage(e);
@@ -260,7 +262,7 @@ onBeforeUnmount(() => {
         <span class="muted">可保持小窗打开，继续填写后方上架资料</span>
         <button class="btn small" @click="reset()">恢复默认大小</button>
         <a
-          v-if="product"
+          v-if="product && product.catalog_visible !== false"
           :href="'#' + sourceInfo(product.source).detail + encodeURIComponent(product.id)"
           target="_blank"
           rel="noopener"

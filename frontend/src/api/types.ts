@@ -145,6 +145,7 @@ export interface ProductSummary extends EvidenceStatus {
   import_history?: { importer: string; imported_at: string }[];
 }
 export interface ProductDetail extends EvidenceStatus {
+  catalog_visible?: boolean;
   store_history?: StoreHistory[];
   giga_summary?: GigaSummary | null;
   seller_blacklist: SellerBlock[];

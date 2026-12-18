@@ -76,7 +76,6 @@ async function create() {
       body: JSON.stringify({
         username: username.value,
         password: password.value,
-        role: 'admin',
       }),
     });
     username.value = '';
@@ -115,7 +114,7 @@ async function update(user: User, nextRole: string, active: boolean) {
     </div>
   </div>
   <p class="subtitle">
-    所有启用账号拥有相同的系统操作权限。这里仅管理账号状态和登录资料。
+    亚马逊链接和 ASIN 采集的商品仅导入人和商品库管理员可见。JSON 文件导入的商品全员共享。
   </p>
   <p v-if="error" class="error-box" role="alert">{{ error }}</p>
   <p v-if="notice" class="notice" role="status">{{ notice }}</p>
@@ -127,6 +126,7 @@ async function update(user: User, nextRole: string, active: boolean) {
           <thead>
             <tr>
               <th>账号</th>
+              <th>商品库权限</th>
               <th>状态</th>
               <th>操作</th>
             </tr>
@@ -135,21 +135,22 @@ async function update(user: User, nextRole: string, active: boolean) {
             <template v-for="user in users" :key="user.id">
             <tr>
               <td>{{ user.username }}</td>
+              <td>{{ user.catalog_admin ? '商品库管理员' : '团队成员' }}</td>
               <td>{{ user.active ? '启用' : '禁用' }}</td>
               <td>
                 <button
                   class="btn small"
-                  :disabled="busy || user.id === auth.user?.id"
+                  :disabled="busy || user.id === auth.user?.id || !!user.catalog_admin"
                   @click="update(user, user.role, !user.active)"
                 >
                   {{ user.active ? '禁用' : '启用' }}
                 </button>
-                <button class="btn small" :disabled="busy" :aria-expanded="editingPassword?.id === user.id"
+                <button v-if="auth.user?.catalog_admin || user.id === auth.user?.id" class="btn small" :disabled="busy" :aria-expanded="editingPassword?.id === user.id"
                   @click="editPassword(editingPassword?.id === user.id ? null : user)">重置密码</button>
               </td>
             </tr>
             <tr v-if="editingPassword?.id === user.id">
-              <td colspan="3">
+              <td colspan="4">
                 <form class="password-editor" @submit.prevent="resetPassword">
                   <label :for="`member-password-${user.id}`">{{ user.username }} 的新密码</label>
                   <div class="password-input">

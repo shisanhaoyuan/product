@@ -96,10 +96,10 @@ export const catalogApi = {
       signal,
     }),
   /** 读取指定商品的采集目标、站点与已有来源信息。 */
-  sourceContext: (id: string, signal?: AbortSignal) =>
+  sourceContext: (id: string, signal?: AbortSignal, jobId?: string) =>
     request<{ marketplace: 'US' | 'CA'; currency: string; postal_code: string; host: string }>(
       `/api/products/${encodeURIComponent(id)}/source-capture/context`,
-      { signal },
+      { signal, ...(jobId ? { headers: { 'X-Generation-Job': jobId } } : {}) },
     ),
   /** 读取某个档案或子变体的当前来源观察。 */
   sourceCapture: (id: string, sku?: string, signal?: AbortSignal) =>
@@ -226,6 +226,9 @@ export const catalogApi = {
   /** 按内部档案 ID 加载含变体与来源证据的完整商品。 */
   product: (id: string, signal?: AbortSignal) =>
     request<ProductDetail>(`/api/products/${encodeURIComponent(id)}`, { signal }),
+  /** 已有批次仍可按批次成员关系读取商品。 */
+  batchProduct: (bid: string, id: string, signal?: AbortSignal) =>
+    request<ProductDetail>(`/api/prelisting/batches/${encodeURIComponent(bid)}/products/${encodeURIComponent(id)}`, { signal }),
   /** 读取文件导入分组及各文件回执。 */
   imports: (signal?: AbortSignal) => request<ImportRecord[]>('/api/imports', { signal }),
   /** 提交导入包及可选文件上下文，保留后端返回的入库统计。POST 请求，返回 ImportResult。 */

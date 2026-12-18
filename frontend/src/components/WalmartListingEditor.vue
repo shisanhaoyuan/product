@@ -2866,6 +2866,7 @@ onBeforeUnmount(() => {
         <ProductImage :src="zoomUrl" image-class="listing-full-image" />
       </dialog>
       <ListingImagePicker
+        :bid="props.bid"
         v-if="imagePickerOpen && current && !locked"
         :key="current.platform_sku"
         :listing-id="current.listing_id"
@@ -2930,6 +2931,7 @@ onBeforeUnmount(() => {
       </dialog>
     </template>
     <ListingProductDetails
+      :bid="props.bid"
       v-if="detailRow"
       :listing-id="detailRow.listing_id"
       :row="doc?.rows.find(/* 按最新草稿刷新商品档案窗口对应的 SKU。 */ (row) => row.platform_sku === detailRow?.platform_sku) || detailRow"
