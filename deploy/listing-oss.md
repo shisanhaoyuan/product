@@ -1,4 +1,4 @@
-# 沃尔玛刊登图片：硅谷 OSS 小范围试用
+# 沃尔玛刊登图片：硅谷 OSS
 
 只在店铺提交时复制本地 JPG、PNG。商品查询、图片编辑、草稿校验和未启用的店铺继续走原路径。
 保留 CATALOG_IMAGE_STORAGE=filesystem 和原有 CATALOG_PUBLIC_ORIGIN。不要把 CATALOG_LISTING_MEDIA_ORIGIN 改成 OSS，以免回源循环或失去国内兜底。
@@ -18,7 +18,11 @@
 
 ## 部署与退出
 
-首次更新先使用默认配置关闭功能，待新脚本就位后再启用。将 jiwu.env.example 中五项 CATALOG_LISTING_OSS_ 配置写到 /etc/jiwu.env，STORES 先只填一个数字店铺 ID；多店用英文逗号分隔。开启使用单独一行 CATALOG_LISTING_OSS_DIRECT=1。
+首次配置时，按 jiwu.env.example 在 /etc/jiwu.env 设置桶名及角色，完成上面的验证后，单独一行写入 CATALOG_LISTING_OSS_DIRECT=1。
+
+开启后，美国站所有店铺（含新店）新提交和重试默认使用 OSS。已启用单店试用的服务器更新后自动生效，无需改动原名单。CATALOG_LISTING_OSS_STORES 是额外启用的数字店铺 ID，以英文逗号分隔；加拿大站只有明确列入时才使用 OSS。
+
+要恢复仅指定店铺启用，设置 CATALOG_LISTING_OSS_ALL_US=0 并在 CATALOG_LISTING_OSS_STORES 填写店铺 ID，修改配置后重启服务。
 新版 update-git.sh 在停服前下载可选 SDK 及依赖，下载失败可使用以下单次镜像命令重试：
 
 ```bash
@@ -28,4 +32,4 @@ PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ bash /www/wwwroot/jiwu/dep
 小批内优先主图，单条上传通道默认限速 6 Mbps。上传后验证匿名 HEAD、GET 和 SHA-256。每张图最多尝试 3 次，小批自入队起最多为图片等待 300 秒；届时仅对已验证的图替换域名，其他图使用原来的国内链接。沃尔玛实际收到的链接以 walmart_listing_attempts.payload_json 为准。关注日志 Listing OSS verified / Listing OSS transfer 和平台回执中的主图错误。国内原图始终保留。
 
 共用图片在所有引用发布满 7 天，且最近 7 天无新提交后清理。无发布回执的引用保护 30 天。清理后再次读取会触发镜像回源。
-暂停新店铺同步可将 STORES 留空并重启，保留 DIRECT=1 继续清理；完全停用设 DIRECT=0 并重启。已提交的北美链接仍需可读，不要在审核中撤掉其读取权限。
+暂停全部新同步需设置 ALL_US=0、将 STORES 留空并重启，保留 DIRECT=1 继续清理；完全停用设 DIRECT=0 并重启。已提交的北美链接仍需可读，不要在审核中撤掉其读取权限。

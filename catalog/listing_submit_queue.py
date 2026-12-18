@@ -2,7 +2,6 @@
 import asyncio
 import json
 import logging
-import os
 import time
 import uuid
 from types import SimpleNamespace
@@ -90,7 +89,7 @@ def enqueue(db, bid, bound, data, request_hash, chosen, groups, report, request)
         db.executemany('''INSERT INTO walmart_listing_claims VALUES(?,?,?,?)
             ON CONFLICT(store_id,platform_sku) DO UPDATE SET batch_id=excluded.batch_id,attempt_id=excluded.attempt_id''',
                        [(bound['store_id'], sku, bid, aid) for sku in skus])
-        if listing_oss.enabled(bound['store_id']):
+        if listing_oss.enabled(bound['store_id'], payload):
             listing_oss.stage(db, payload['MPItem'], aid, position + index + 1)
         event(db, bid, request, 'submit_queued', dict(attempt_id=aid, skus=skus, payload_digest=fingerprint(payload)))
         first = first or aid
@@ -106,7 +105,7 @@ def claim(db, expected=None):
     """
     timestamp = int(time.time())
     expected_sql = ' AND a.id=?' if expected else ''
-    if listing_oss.bucket() and os.getenv('CATALOG_LISTING_OSS_DIRECT') == '1':
+    if listing_oss.active():
         # A failed transfer falls back to the signed domestic route. Cap waiting
         # so a stopped worker cannot stall an entire store.
         from datetime import datetime, timezone
@@ -141,7 +140,7 @@ def claim(db, expected=None):
     db.execute("UPDATE walmart_listing_attempts SET state='sending',message=?,results_json=?,updated_at=? WHERE id=?",
                (message, encoded(outcomes), now(), entry['id']))
     entry = dict(entry)
-    if listing_oss.enabled(entry['store_id']):
+    if listing_oss.active():
         payload = json.loads(entry['payload_json'])
         if listing_oss.direct_payload(db, entry, payload):
             actual = encoded(payload)

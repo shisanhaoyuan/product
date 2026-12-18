@@ -25,9 +25,19 @@ PREFIX = '/api/listing-media/'
 PATH = re.compile(PREFIX + r'([a-f0-9]{64})/([a-f0-9]{64})\.(jpg|png)')
 
 
-def enabled(store):
-    stores = {v.strip() for v in os.getenv('CATALOG_LISTING_OSS_STORES', '').split(',')}
-    return bool(bucket() and str(store) in stores and os.getenv('CATALOG_LISTING_OSS_DIRECT') == '1')
+def active():
+    return bool(bucket() and os.getenv('CATALOG_LISTING_OSS_DIRECT') == '1')
+
+
+def enabled(store, payload):
+    """Use the same frozen feed header at enqueue and dispatch, including retries."""
+    if not active():
+        return False
+    header = payload.get('MPItemFeedHeader') or {}
+    if header.get('businessUnit') == 'WALMART_US' and os.getenv('CATALOG_LISTING_OSS_ALL_US', '1') == '1':
+        return True
+    stores = {v.strip() for v in os.getenv('CATALOG_LISTING_OSS_STORES', '').split(',') if v.strip()}
+    return str(store) in stores
 
 
 def bucket():
@@ -97,7 +107,7 @@ def stage(db, items, attempt_id, position=0):
 
 def direct_payload(db, entry, payload):
     """Only replace local image fields with verified direct URLs for this exact attempt."""
-    if not enabled(entry['store_id']):
+    if not enabled(entry['store_id'], payload):
         return False
     name = bucket()
     rows = db.execute("""SELECT r.sku,c.digest,c.mime FROM listing_media_refs r

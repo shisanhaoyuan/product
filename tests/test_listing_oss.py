@@ -35,9 +35,15 @@ def staged(publishing, monkeypatch):
     return publishing,doc,item,sku,url
 
 
-def test_private_preparation_and_store_queue(staged,monkeypatch):
+@pytest.mark.parametrize('stores', [None, '', '999999'])
+def test_private_preparation_and_store_queue(staged,monkeypatch,stores):
     env,doc,item,sku,url=staged
     c,catalog,*_,remote=env
+    monkeypatch.delenv('CATALOG_LISTING_OSS_ALL_US', raising=False)
+    if stores is None:
+        monkeypatch.delenv('CATALOG_LISTING_OSS_STORES')
+    else:
+        monkeypatch.setenv('CATALOG_LISTING_OSS_STORES', stores)
     path=urlsplit(url).path
     assert c.get(path).status_code==404
     sent=send(env,doc,skus=[sku])
@@ -60,6 +66,48 @@ def test_private_preparation_and_store_queue(staged,monkeypatch):
     assert direct.encode() in remote.posts[0].content
     assert c.head(path).status_code==200
     assert c.get(path,follow_redirects=False).content==contents[0]
+
+
+def test_us_default_respects_market_and_store_only_rollback(monkeypatch):
+    monkeypatch.setenv('CATALOG_LISTING_OSS_BUCKET','private-test-bucket')
+    monkeypatch.setenv('CATALOG_LISTING_OSS_DIRECT','1')
+    monkeypatch.setenv('CATALOG_LISTING_OSS_STORES','11, 12')
+    monkeypatch.delenv('CATALOG_LISTING_OSS_ALL_US', raising=False)
+    us = {'MPItemFeedHeader': {'businessUnit':'WALMART_US'}}
+    ca = {'MPItemFeedHeader': {'mart':'WALMART_CA'}}
+    assert relay.enabled(13, us)
+    assert not relay.enabled(13, ca) and not relay.enabled(13, {})
+    assert relay.enabled(12, ca)
+    monkeypatch.setenv('CATALOG_LISTING_OSS_ALL_US','0')
+    assert not relay.enabled(13, us) and relay.enabled(11, us)
+    monkeypatch.delenv('CATALOG_LISTING_OSS_BUCKET')
+    assert not relay.enabled(11, us)
+
+
+def test_us_retry_after_store_pilot_uses_oss_without_changing_original(staged, monkeypatch):
+    from test_walmart_review import outcome
+    env, doc, _, sku, url = staged
+    c, catalog, *_, base, remote = env
+    monkeypatch.setenv('CATALOG_WALMART_FEED_INTERVAL', '0')
+    monkeypatch.setenv('CATALOG_LISTING_OSS_STORES', '999999')
+    monkeypatch.setenv('CATALOG_LISTING_OSS_ALL_US', '0')
+    original = send(env, doc, skus=[sku])
+    assert url.encode() in remote.posts[0].content
+    outcome(catalog, original['id'], 'unpublished', errors=[
+        {'code':'ERR_EXT_DATA_0101149', 'original':'Main image URL setup failed.', 'message':'主图失败'}])
+    monkeypatch.delenv('CATALOG_LISTING_OSS_ALL_US')
+    checked = c.post(base+'/validate', json={'revision':doc['revision'], 'skus':[sku],
+        'retry_unchanged':True, 'take_over_waiting_repair':True}).json()
+    retry = send(env, checked, skus=[sku], retry_attempt_id=original['id'])
+    assert retry['state'] == 'queued' and len(remote.posts) == 1
+    monkeypatch.setattr(relay, 'upload', lambda n,d,b,m: hashlib.sha256(b).hexdigest())
+    assert relay.tick(c.app)
+    listing_submit_queue.tick(c.app)
+    direct = 'https://' + relay.endpoint(relay.bucket()) + urlsplit(url).path
+    assert len(remote.posts) == 2 and direct.encode() in remote.posts[1].content
+    with catalog.connect() as db:
+        before = db.execute('SELECT payload_json FROM walmart_listing_attempts WHERE id=?', (original['id'],)).fetchone()[0]
+    assert url in before and direct not in before
 
 
 def test_shared_and_delayed_cleaning(staged,monkeypatch):
