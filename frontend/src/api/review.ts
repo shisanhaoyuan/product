@@ -78,6 +78,7 @@ export interface ReviewRow {
   listing_id: string;
   title: string;
   image_url?: string;
+  media_note?: string;
   brand: string;
   status: string;
   status_label: string;

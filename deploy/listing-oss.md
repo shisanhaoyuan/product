@@ -29,7 +29,11 @@
 PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ bash /www/wwwroot/jiwu/deploy/update-git.sh
 ```
 
-小批内优先主图，单条上传通道默认限速 6 Mbps。上传后验证匿名 HEAD、GET 和 SHA-256。每张图最多尝试 3 次，小批自入队起最多为图片等待 300 秒；届时仅对已验证的图替换域名，其他图使用原来的国内链接。沃尔玛实际收到的链接以 walmart_listing_attempts.payload_json 为准。关注日志 Listing OSS verified / Listing OSS transfer 和平台回执中的主图错误。国内原图始终保留。
+所有待传主图优先于附图和色板图，同级按小批顺序处理。默认 3 路并发（CATALOG_LISTING_OSS_WORKERS 可设 1–4），同桶跨进程共享名额，均分 CATALOG_LISTING_OSS_MBPS 的上传限速（默认共 6 Mbps，每路至少 1 Mbps）。每张图最多尝试 3 次，上传后验证匿名 HEAD、GET 和 SHA-256。已验证的同图在上次引用后 24 小时内可直接复用。
+
+图片准备好即可发送。等待期限为入队后 300 秒；同店后续小批的主图可等至前一小批冷却结束后 120 秒，取两个截止时间中较晚者。附图不延长等待。上传失败或到期后，只替换已验证的图片，其他图片自动使用国内原链接，无需人工确认。上传任务不会自动再次提交已发出的 Feed。
+
+审核进度按 SKU 显示排队中的 OSS 图片就绪数，取得 Feed 编号后按 walmart_listing_attempts.payload_json 显示当次主图线路。日志 Listing OSS main fallback 记录原站主图的小批编号和 SKU，Listing OSS transfer 记录传输异常。国内原图始终保留。
 
 共用图片在所有引用发布满 7 天，且最近 7 天无新提交后清理。无发布回执的引用保护 30 天。清理后再次读取会触发镜像回源。
 暂停全部新同步需设置 ALL_US=0、将 STORES 留空并重启，保留 DIRECT=1 继续清理；完全停用设 DIRECT=0 并重启。已提交的北美链接仍需可读，不要在审核中撤掉其读取权限。

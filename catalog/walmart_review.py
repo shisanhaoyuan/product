@@ -154,6 +154,8 @@ def review_routes(catalog):
                     row.pop('count_' + key)
                 row.pop('spu_count')
                 rows.append(row)
+            from .listing_oss import review_media
+            review_media(db, rows)
             stores = [dict(row) for row in db.execute('''SELECT DISTINCT s.id,s.name FROM listing_stores s
                 JOIN walmart_listing_attempts a ON a.store_id=s.id ORDER BY s.name''')]
             return dict(items=[public_row(row) for row in rows], total=total, page=page,

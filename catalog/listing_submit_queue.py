@@ -4,6 +4,7 @@ import json
 import logging
 import time
 import uuid
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from fastapi import HTTPException
@@ -106,14 +107,20 @@ def claim(db, expected=None):
     timestamp = int(time.time())
     expected_sql = ' AND a.id=?' if expected else ''
     if listing_oss.active():
-        # A failed transfer falls back to the signed domestic route. Cap waiting
-        # so a stopped worker cannot stall an entire store.
-        from datetime import datetime, timezone
-        expected_sql += """ AND (a.created_at<? OR NOT EXISTS (
+        # A later feed may already be five minutes old at the end of its store's
+        # cooldown. Give only outstanding main images a bounded grace period.
+        # Both clocks are durable; polling and restarts cannot renew them.
+        expected_sql += """ AND NOT EXISTS (
             SELECT 1 FROM listing_media_refs r JOIN listing_media_copies c
             ON c.bucket=r.bucket AND c.digest=r.digest WHERE r.attempt_id=a.id
-            AND c.bucket=? AND c.state NOT IN ('ready','failed')))"""
-        extra = (datetime.fromtimestamp(timestamp-300, timezone.utc).isoformat(), listing_oss.bucket())
+            AND c.bucket=? AND c.state NOT IN ('ready','failed')
+            AND (a.created_at>=? OR (COALESCE(r.is_main,1-c.priority % 2)=1 AND EXISTS (
+                SELECT 1 FROM walmart_submit_queue prev
+                JOIN walmart_listing_attempts sent ON sent.id=prev.attempt_id
+                WHERE prev.blocked_until>? AND prev.position<q.position
+                AND sent.store_id=a.store_id))))"""
+        extra = (listing_oss.bucket(), datetime.fromtimestamp(timestamp-300, timezone.utc).isoformat(),
+                 timestamp-120)
     else:
         extra = ()
     entry = db.execute("""SELECT a.*,q.actor_id FROM walmart_submit_queue q
@@ -147,6 +154,13 @@ def claim(db, expected=None):
             if len(actual.encode()) <= 20 * 1024 * 1024:
                 db.execute('UPDATE walmart_listing_attempts SET payload_json=? WHERE id=?', (actual, entry['id']))
                 entry['payload_json'] = actual
+            else:
+                payload = json.loads(entry['payload_json'])
+        if listing_oss.enabled(entry['store_id'], payload):
+            fallback = [sku for sku, routes in listing_oss.main_routes(payload) if 'origin' in routes]
+            if fallback:
+                logging.warning('Listing OSS main fallback: attempt=%s count=%d skus=%r',
+                                entry['id'], len(fallback), fallback)
     return entry
 
 

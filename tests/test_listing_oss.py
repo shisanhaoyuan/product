@@ -1,6 +1,9 @@
 import hashlib
 import io
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from PIL import Image
@@ -10,6 +13,7 @@ import pytest
 from catalog import listing_oss as relay, listing_submit_queue
 from catalog.listing_media_diagnostics import probe
 from test_walmart_publishing import publishing, ready, send, warehouse, settings, vault, PT
+from test_walmart_review import queue
 
 
 @pytest.fixture
@@ -153,6 +157,7 @@ def test_failed_transfer_falls_back_without_duplicate_submission(staged,monkeypa
         listing_submit_queue.tick(c.app)
         assert len(remote.posts)==int(i==2)
     assert url.encode() in remote.posts[0].content
+    assert queue(c)['items'][0]['media_note']=='提交主图：国内原站'
     assert c.get(urlsplit(url).path,follow_redirects=False).status_code==200
 
 
@@ -258,3 +263,111 @@ def test_stalled_uploader_uses_domestic_after_deadline(staged):
         db.execute("UPDATE walmart_listing_attempts SET created_at='2020-01-01T00:00:00+00:00'")
     listing_submit_queue.tick(c.app)
     assert len(remote.posts)==1 and url.encode() in remote.posts[0].content
+
+
+def image_url(index):
+    return 'https://catalog.example.test/' + relay.key(f'{index:064x}', 'image/jpeg')
+
+
+def test_forty_heroes_before_galleries_across_eight_feeds(staged, monkeypatch):
+    env, _, _, _, _ = staged
+    c, catalog, _, _, batch, *_ = env
+    from catalog.walmart_publishing import binding
+    rows = [{'platform_sku': f'SKU{i}'} for i in range(40)]
+    payloads = {r['platform_sku']: {
+        'Orderable': {'sku': r['platform_sku']},
+        'Visible': {PT: {'mainImageUrl': image_url(i),
+                         'productSecondaryImageURL': [image_url(100+i), image_url(39)]}}
+    } for i, r in enumerate(rows)}
+    headers = dict.fromkeys(payloads, {'businessUnit': 'WALMART_US'})
+    with catalog.connect() as db:
+        _, bound = binding(db, batch['preview']['store']['id'])
+        listing_submit_queue.enqueue(db, batch['id'], bound, SimpleNamespace(revision=1, request_key='bulk'),
+            'hash', rows, [], dict(feed_headers=headers, payloads=payloads), SimpleNamespace(state=SimpleNamespace()))
+        assert db.execute('SELECT count(*) FROM walmart_submit_queue').fetchone()[0] == 8
+    uploaded = []
+    monkeypatch.setattr(relay, 'original', lambda *args: (b'jpeg', 'image/jpeg'))
+    def upload(name, digest, body, mime):
+        uploaded.append(int(digest, 16))
+        return hashlib.sha256(body).hexdigest()
+    monkeypatch.setattr(relay, 'upload', upload)
+    for _ in rows:
+        assert relay.tick(c.app)
+    assert uploaded == list(range(40))  # SKU39 was also an earlier feed's gallery image.
+    with catalog.connect() as db:
+        # The second feed's pending gallery is also a main image in another submission.
+        # That must not extend the gallery's wait after the store cooldown.
+        relay.stage(db, [{'Orderable': {'sku':'later', 'mainImageUrl':image_url(105)}}], 'later', 9)
+        db.execute("UPDATE walmart_listing_attempts SET created_at='2020-01-01T00:00:00+00:00'")
+        for _ in range(8):
+            entry = listing_submit_queue.claim(db)
+            assert [routes for _, routes in relay.main_routes(json.loads(entry['payload_json']))] == [{'oss'}]*5
+            db.execute('UPDATE walmart_submit_queue SET blocked_until=? WHERE attempt_id=?',
+                       (int(time.time()), entry['id']))
+
+
+def test_same_day_verified_copy_reused_without_reupload(staged, monkeypatch):
+    env, doc, item, sku, url = staged
+    c, catalog, *_, remote = env
+    with catalog.connect() as db:
+        relay.stage(db, [item], 'previous')
+    monkeypatch.setattr(relay, 'upload', lambda n,d,b,m: hashlib.sha256(b).hexdigest())
+    assert relay.tick(c.app)
+    with catalog.connect() as db:
+        db.execute('UPDATE listing_media_copies SET touched=?', (int(time.time()) - 5*3600,))
+    sent = send(env, doc, skus=[sku])
+    assert sent['feed_id'] and not relay.tick(c.app)
+    assert relay.endpoint(relay.bucket()).encode() in remote.posts[0].content
+
+
+def test_concurrent_claims_bound_unique_transfers_and_recover_expired_slot(staged, monkeypatch):
+    env, *_ = staged
+    catalog = env[1]
+    monkeypatch.setenv('CATALOG_LISTING_OSS_WORKERS','3')
+    with catalog.connect() as db:
+        relay.stage(db, [{'Orderable': {'sku':str(i), 'mainImageUrl':image_url(i)}} for i in range(5)], 'bulk')
+    def take(stamp):
+        with catalog.connect() as db:
+            return relay.claim(db, relay.bucket(), stamp)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        jobs = [job for job in pool.map(take, [1000]*8) if job]
+    assert len(jobs) == len({j['digest'] for j in jobs}) == 3
+    assert not take(1179)
+    recovered = take(1181)
+    assert recovered['digest'] in {j['digest'] for j in jobs}
+    assert recovered['token'] not in {j['token'] for j in jobs}
+
+
+@pytest.mark.parametrize('recovers', [True, False])
+def test_retry_gets_bounded_main_grace_after_store_cooldown(staged, monkeypatch, recovers):
+    from test_walmart_review import outcome
+    env, doc, _, sku, url = staged
+    c, catalog, *_, base, remote = env
+    monkeypatch.setenv('CATALOG_LISTING_OSS_DIRECT', '0')
+    original = send(env, doc, skus=[sku])
+    outcome(catalog, original['id'], 'unpublished', errors=[{'original':'This item is missing a primary image.'}])
+    monkeypatch.setenv('CATALOG_LISTING_OSS_DIRECT', '1')
+    checked = c.post(base+'/validate', json={'revision':doc['revision'], 'skus':[sku],
+        'retry_unchanged':True, 'take_over_waiting_repair':True}).json()
+    retry = send(env, checked, skus=[sku], retry_attempt_id=original['id'])
+    with catalog.connect() as db:
+        db.execute("UPDATE walmart_listing_attempts SET created_at='2020-01-01T00:00:00+00:00' WHERE id=?", (retry['id'],))
+        db.execute('UPDATE walmart_submit_queue SET blocked_until=? WHERE attempt_id=?',
+                   (int(time.time())-5, original['id']))
+    listing_submit_queue.tick(c.app)
+    assert len(remote.posts) == 1
+    assert queue(c, status='queued', history=True)['items'][0]['media_note'] == 'OSS 图片已就绪 0/1'
+    if recovers:
+        monkeypatch.setattr(relay, 'upload', lambda n,d,b,m: hashlib.sha256(b).hexdigest())
+        assert relay.tick(c.app)
+    else:
+        with catalog.connect() as db:
+            db.execute('UPDATE walmart_submit_queue SET blocked_until=? WHERE attempt_id=?',
+                       (int(time.time())-121, original['id']))
+    listing_submit_queue.tick(c.app)
+    listing_submit_queue.tick(c.app)
+    assert len(remote.posts)==2
+    assert (url.encode() in remote.posts[1].content) != recovers
+    rows = {r['attempt_id']:r['media_note'] for r in queue(c, history=True)['items']}
+    assert rows[original['id']] == '提交主图：国内原站'
+    assert rows[retry['id']] == ('提交主图：北美 OSS' if recovers else '提交主图：国内原站')

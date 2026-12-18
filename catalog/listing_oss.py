@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import io
+import json
 import logging
 import os
 import re
@@ -15,7 +16,7 @@ import httpx
 from PIL import Image, ImageOps
 
 from .concurrency import background_call, setting
-from .database import write_lock
+from .database import is_postgres, write_lock
 from .walmart_listing_schema import image_signature, IMAGE_SUFFIXES, listing_media_origin
 
 LOG = logging.getLogger(__name__)
@@ -56,6 +57,7 @@ def initialize(db):
         """CREATE TABLE IF NOT EXISTS listing_media_refs(
             bucket TEXT NOT NULL,digest TEXT NOT NULL,attempt_id TEXT NOT NULL,
             sku TEXT NOT NULL,created_at BIGINT NOT NULL,published_at BIGINT NOT NULL DEFAULT 0,
+            is_main INTEGER,
             PRIMARY KEY(bucket,digest,attempt_id,sku))""",
         'CREATE INDEX IF NOT EXISTS media_refs_attempt ON listing_media_refs(attempt_id,sku)',
         'CREATE INDEX IF NOT EXISTS media_refs_digest ON listing_media_refs(digest)',
@@ -64,6 +66,11 @@ def initialize(db):
             bucket TEXT PRIMARY KEY, token TEXT NOT NULL, until_at BIGINT NOT NULL)""",
     ):
         db.execute(sql)
+    # Old pending references have no role; only those use the legacy rank as a hint.
+    if is_postgres(db):
+        db.execute('ALTER TABLE listing_media_refs ADD COLUMN IF NOT EXISTS is_main INTEGER')
+    elif 'is_main' not in {r[1] for r in db.execute('PRAGMA table_info(listing_media_refs)')}:
+        db.execute('ALTER TABLE listing_media_refs ADD COLUMN is_main INTEGER')
 
 
 def stage(db, items, attempt_id, position=0):
@@ -73,7 +80,7 @@ def stage(db, items, attempt_id, position=0):
     if not name or not attempt_id:
         return
     origin = listing_media_origin().rstrip('/')
-    pairs = set()
+    pairs = {}
     priority = {}
     for item in items:
         for image in payload_images(item):
@@ -82,9 +89,11 @@ def stage(db, items, attempt_id, position=0):
                 continue
             match = PATH.fullmatch(url[len(origin):])
             if match and hmac.compare_digest(image_signature(match[1]), match[2]):
-                pairs.add((match[1], item['Orderable']['sku']))
-                # Avoid spreading the first few minutes of uploads over unrelated later feeds.
-                rank = position * 2 + int('mainImageUrl' not in image['path'])
+                pair = (match[1], item['Orderable']['sku'])
+                main = 'mainImageUrl' in image['path']
+                pairs[pair] = pairs.get(pair, False) or main
+                # Even ranks are main images. Keep the existing encoding for queued feeds.
+                rank = position * 2 + int(not main)
                 priority[match[1]] = min(priority.get(match[1], rank), rank)
     if not pairs:
         return
@@ -92,17 +101,19 @@ def stage(db, items, attempt_id, position=0):
     db.executemany("""INSERT INTO listing_media_copies(bucket,digest,state,touched,priority)
         VALUES(?,?,'pending',?,?) ON CONFLICT(bucket,digest) DO UPDATE SET
         touched=excluded.touched,
-        priority=CASE WHEN listing_media_copies.state='pending' AND listing_media_copies.priority<excluded.priority
+        priority=CASE WHEN listing_media_copies.state IN ('pending','uploading') AND
+            (listing_media_copies.priority % 2,listing_media_copies.priority) <
+            (excluded.priority % 2,excluded.priority)
             THEN listing_media_copies.priority ELSE excluded.priority END,
         state=CASE WHEN listing_media_copies.state='failed' OR
-            (listing_media_copies.state='ready' AND listing_media_copies.touched<excluded.touched-900)
+            (listing_media_copies.state='ready' AND listing_media_copies.touched<excluded.touched-86400)
             THEN 'pending' ELSE listing_media_copies.state END,
         failures=CASE WHEN listing_media_copies.state='failed' THEN 0 ELSE listing_media_copies.failures END,
         next_at=CASE WHEN listing_media_copies.state='failed' THEN 0 ELSE listing_media_copies.next_at END""",
         [(name, d, stamp, priority[d]) for d in sorted(priority)])
-    db.executemany("""INSERT INTO listing_media_refs(bucket,digest,attempt_id,sku,created_at)
-        VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING""",
-        [(name, d, attempt_id, sku, stamp) for d, sku in sorted(pairs)])
+    db.executemany("""INSERT INTO listing_media_refs(bucket,digest,attempt_id,sku,created_at,is_main)
+        VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+        [(name, d, attempt_id, sku, stamp, int(pairs[d, sku])) for d, sku in sorted(pairs)])
 
 
 def direct_payload(db, entry, payload):
@@ -140,6 +151,53 @@ def direct_payload(db, entry, payload):
                     changed |= updated != section[field]
                     section[field] = updated
     return changed
+
+
+def main_routes(payload):
+    """Classify the frozen URLs, never infer the route from a copy's current state."""
+    from .listing_media_diagnostics import payload_images
+    for item in payload.get('MPItem', []):
+        routes = set()
+        for image in payload_images(item):
+            if 'mainImageUrl' not in image['path']:
+                continue
+            url = image['url']
+            if re.match(r'https://[a-z0-9-]+\.oss-us-west-1\.aliyuncs\.com/api/listing-media/', url):
+                routes.add('oss')
+            elif url.startswith(listing_media_origin().rstrip('/') + PREFIX):
+                routes.add('origin')
+            elif url:
+                routes.add('external')
+        if routes:
+            yield item['Orderable']['sku'], routes
+
+
+def review_media(db, rows):
+    """Two bounded lookups for the visible page, without exposing signed links."""
+    queued = {r['attempt_id'] for r in rows if r['attempt_state'] == 'queued'}
+    sent = {r['attempt_id'] for r in rows if r['feed_id']}
+    lookup = {}
+    if queued and active():
+        marks = ','.join('?' for _ in queued)
+        for r in db.execute(f"""SELECT r.attempt_id,r.sku,count(*) AS total,
+                sum(CASE WHEN c.state='ready' THEN 1 ELSE 0 END) AS ready,
+                sum(CASE WHEN c.state='failed' THEN 1 ELSE 0 END) AS failed
+            FROM listing_media_refs r JOIN listing_media_copies c
+            ON c.bucket=r.bucket AND c.digest=r.digest
+            WHERE r.bucket=? AND r.attempt_id IN ({marks}) GROUP BY r.attempt_id,r.sku""",
+            (bucket(), *queued)):
+            note = f"OSS 图片已就绪 {r['ready']}/{r['total']}"
+            if r['failed']:
+                note += f" · {r['failed']} 张将使用原站"
+            lookup[r['attempt_id'], r['sku']] = note
+    if sent:
+        marks = ','.join('?' for _ in sent)
+        labels = {'oss': '北美 OSS', 'origin': '国内原站', 'external': '外部链接'}
+        for r in db.execute(f'SELECT id,payload_json FROM walmart_listing_attempts WHERE id IN ({marks})', tuple(sent)):
+            for sku, routes in main_routes(json.loads(r['payload_json'])):
+                lookup[r['id'], sku] = '提交主图：' + ' / '.join(labels[k] for k in sorted(routes))
+    for row in rows:
+        row['media_note'] = lookup.get((row['attempt_id'], row['platform_sku']), '')
 
 
 def record_results(db, aid, results):
@@ -194,11 +252,17 @@ def client():
         connect_timeout=5, readwrite_timeout=30, enabled_redirect=False, retry_max_attempts=1))
 
 
+def transfer_workers():
+    # Keep at least 1 Mbps per slot, including low-bandwidth installations.
+    return min(setting('CATALOG_LISTING_OSS_WORKERS', 3, maximum=4),
+               setting('CATALOG_LISTING_OSS_MBPS', 6, maximum=9))
+
+
 def upload(name, digest, data, mime):
     import alibabacloud_oss_v2 as oss
     endpoint(name)
     sha = hashlib.sha256(data).hexdigest()
-    limit = setting('CATALOG_LISTING_OSS_MBPS', 6, maximum=9) * 1_000_000
+    limit = setting('CATALOG_LISTING_OSS_MBPS', 6, maximum=9) * 1_000_000 // transfer_workers()
     client().put_object(oss.PutObjectRequest(bucket=name, key=key(digest, mime),
         body=data, content_type=mime, content_length=len(data), traffic_limit=limit,
         content_md5=base64.b64encode(hashlib.md5(data, usedforsecurity=False).digest()).decode(),
@@ -235,19 +299,24 @@ def remove(name, digest, mime):
 
 
 def claim(db, name, stamp):
-    """One leased transfer across workers. No transaction stays open during network I/O."""
+    """Bound transfers across processes; the token also protects the individual image."""
     write_lock(db, 'listing-media')
-    lease = db.execute('SELECT until_at FROM listing_media_lease WHERE bucket=?', (name,)).fetchone()
-    if lease and lease[0] > stamp:
+    # Slot zero reuses the legacy bucket lease. ':' cannot occur in a bucket name.
+    slots = [name] + [f'{name}:{i}' for i in range(1, transfer_workers())]
+    busy = {r[0] for r in db.execute('SELECT bucket FROM listing_media_lease WHERE until_at>?', (stamp,))}
+    slot = next((s for s in slots if s not in busy), None)
+    if not slot:
         return
     row = db.execute("""SELECT c.* FROM listing_media_copies c
         WHERE c.bucket=? AND c.next_at<=? AND
+        NOT EXISTS (SELECT 1 FROM listing_media_lease l WHERE l.token=c.token AND l.until_at>?) AND
         (c.state IN ('pending','uploading','deleting') OR
         (c.state IN ('ready','failed') AND c.touched<=? AND c.mime<>'' AND NOT EXISTS (
             SELECT 1 FROM listing_media_refs r WHERE r.bucket=c.bucket AND r.digest=c.digest
             AND ((r.published_at=0 AND r.created_at>?) OR r.published_at>?))))
         ORDER BY CASE WHEN c.state IN ('pending','uploading') THEN 0 ELSE 1 END,
-            c.priority,c.touched,c.digest LIMIT 1""", (name,stamp,stamp-PUBLISHED_TTL,stamp-ABANDONED_TTL,stamp-PUBLISHED_TTL)).fetchone()
+            c.priority % 2,c.priority,c.touched,c.digest LIMIT 1""",
+        (name,stamp,stamp,stamp-PUBLISHED_TTL,stamp-ABANDONED_TTL,stamp-PUBLISHED_TTL)).fetchone()
     if not row:
         return
     token = uuid.uuid4().hex
@@ -258,7 +327,7 @@ def claim(db, name, stamp):
         deleting = False
     db.execute("""INSERT INTO listing_media_lease(bucket,token,until_at) VALUES(?,?,?)
         ON CONFLICT(bucket) DO UPDATE SET token=excluded.token,until_at=excluded.until_at""",
-        (name,token,stamp+180))
+        (slot,token,stamp+180))
     db.execute('UPDATE listing_media_copies SET state=?,token=? WHERE bucket=? AND digest=?',
                ('deleting' if deleting else 'uploading',token,name,row['digest']))
     return dict(row, token=token, deleting=deleting)
@@ -325,11 +394,11 @@ def tick(app):
             db.execute("""UPDATE listing_media_copies SET state='ready',sha=?,bytes=?,mime=?,
                 failures=0,token='',next_at=0 WHERE bucket=? AND digest=? AND token=?""",
                 (sha,len(body),mime,*args))
-        db.execute('DELETE FROM listing_media_lease WHERE bucket=? AND token=?',(name,token))
+        db.execute('DELETE FROM listing_media_lease WHERE token=?',(token,))
     return True
 
 
-async def serve(app):
+async def transfer_worker(app):
     while True:
         try:
             if await background_call(tick, app):
@@ -337,6 +406,14 @@ async def serve(app):
         except Exception as exc:
             LOG.warning('Listing OSS queue: error=%s', type(exc).__name__)
         await asyncio.sleep(2)
+
+
+async def serve(app):
+    if not active():
+        return
+    async with asyncio.TaskGroup() as group:
+        for _ in range(transfer_workers()):
+            group.create_task(transfer_worker(app))
 
 
 def ready(db, digest):

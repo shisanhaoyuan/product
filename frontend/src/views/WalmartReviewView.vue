@@ -534,6 +534,7 @@ onBeforeUnmount(() => {
             <td class="review-outcome">
               <span class="review-status" :class="tone(row.status)">{{ row.status_label }}</span>
               <p>{{ row.message }}</p>
+              <small v-if="row.media_note">{{ row.media_note }}</small>
               <small v-if="row.published_status">平台原始状态：{{ row.published_status }}</small>
               <div
                 v-if="row.stock_message"
@@ -676,6 +677,10 @@ onBeforeUnmount(() => {
         <dd>{{ selected.source_sku }}</dd>
         <dt>Feed ID</dt>
         <dd>{{ selected.feed_id || '未取得，请在原批次中核对并关联' }}</dd>
+        <template v-if="selected.media_note">
+          <dt>刊登图片</dt>
+          <dd>{{ selected.media_note }}</dd>
+        </template>
         <dt>本地批次</dt>
         <dd>{{ selected.batch_id }}</dd>
         <dt>提交时间</dt>
