@@ -27,6 +27,7 @@ from .editing import editing_routes
 from .images import image_routes
 from .source_capture import source_routes
 from .object_storage import configured_storage
+from .order_integration import router as order_integration_router
 from .product_search import normalize_identifiers
 from .product_ranges import ProductRanges
 from .database import DatabaseBusy
@@ -93,6 +94,8 @@ def create_app(database=None):
     app.state.auth=auth
     app.state.request_gate=gate
     app.include_router(auth_routes(auth,secure_cookie))
+    if auth_enabled:
+        app.include_router(order_integration_router)
     app.include_router(blacklist_routes(catalog))
     app.include_router(prelisting_routes(catalog))
     app.include_router(editing_routes(catalog), dependencies=[Depends(check_product)])
