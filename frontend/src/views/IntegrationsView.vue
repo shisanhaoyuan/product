@@ -5,6 +5,8 @@ import SaleyeeIntegration from '../components/SaleyeeIntegration.vue';
 import GigaIntegration from '../components/GigaIntegration.vue';
 import ImportUploader from '../components/ImportUploader.vue';
 import StatusBadge from '../components/StatusBadge.vue';
+import { useAuth } from '../composables/useAuth';
+const { auth } = useAuth();
 </script>
 <template>
   <div class="page-heading">
@@ -12,7 +14,12 @@ import StatusBadge from '../components/StatusBadge.vue';
       <p class="eyebrow">DATA CONNECTIONS</p>
       <h1>数据接入</h1>
     </div>
-    <a class="btn" href="/docs" target="_blank" rel="noopener">API 文档 ↗</a>
+    <div class="actions">
+      <RouterLink v-if="auth.user?.catalog_admin" class="btn primary" to="/order-sync">
+        订单采购链接同步
+      </RouterLink>
+      <a class="btn" href="/docs" target="_blank" rel="noopener">API 文档 ↗</a>
+    </div>
   </div>
   <div class="integration-grid">
     <AmazonCollector />

@@ -48,11 +48,12 @@ const current = computed(() =>
               ? '云仓 Canada 价格与库存巡查'
               : route.path === '/giga-patrol'
                 ? '云仓 US 价格与库存巡查'
-                : [...catalogSources, ...navigation].find((item) => item.path === route.path)
+                : [...catalogSources, ...navigation, { path: '/order-sync', name: '数据接入 · 订单采购链接同步' }].find((item) => item.path === route.path)
                     ?.name || '商品库',
 );
 const activeCatalogPath = computed(() => catalogSources.find((item) => active(item.path))?.path);
 function active(path: string) {
+  if (path === '/integrations') return ['/integrations', '/order-sync'].includes(route.path);
   if (path === '/prelisting') return route.path.startsWith('/prelisting');
   if (path === '/listing-stores')
     return ['/listing-stores', '/walmart-accounts'].includes(route.path);

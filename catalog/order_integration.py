@@ -1,12 +1,15 @@
-"""Single-day order checks and explicit, versioned purchase URL backfills."""
-from collections import defaultdict
-from datetime import date
+"""Single-day order checks and versioned purchase URL backfills."""
+import asyncio
+from collections import defaultdict, deque
+from datetime import date, timedelta
 import json
+import logging
 import os
 import re
+from time import monotonic
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
 from starlette.concurrency import run_in_threadpool
 
@@ -14,8 +17,27 @@ from .amazon_markets import MARKETS, product_url
 from .blacklist import seller_key
 from .database import is_postgres, stored_jsonb
 from .models import safe_url
+from . import order_sync as sync
+from .concurrency import background_call
 
 router = APIRouter()
+log = logging.getLogger(__name__)
+
+
+def initialize(app):
+    sync.initialize(app.state.catalog)
+    app.state.order_api_calls = deque()
+
+
+def _limit(request):
+    # Also bound legacy preview calls, e.g. a browser repeatedly evaluating a console expression.
+    calls = request.app.state.order_api_calls
+    now = monotonic()
+    while calls and calls[0] <= now - 60:
+        calls.popleft()
+    if len(calls) >= 12:
+        raise HTTPException(429, '查询过于频繁，请稍后再试', headers={'Retry-After': '60'})
+    calls.append(now)
 
 
 class OrderLine(BaseModel):
@@ -119,6 +141,7 @@ async def _orders(client, day, model):
 @router.get('/api/admin/order-integration/check')
 async def check_orders(request: Request, order_date: date):
     _admin(request)
+    _limit(request)
     day = order_date.isoformat()
     async with _client() as client:
         result = await _orders(client, day, OrderResult)
@@ -249,8 +272,13 @@ async def _candidates(client, catalog, day, selected=None, sku=None):
 async def preview_links(request: Request, order_date: date,
                         walmartSku: str | None = Query(None, min_length=1, max_length=200)):
     _admin(request)
+    _limit(request)
     async with _client() as client:
         rows, urls = await _candidates(client, request.app.state.catalog, order_date.isoformat(), sku=walmartSku)
+    return dict(order_date=order_date, total=len(rows), ready=len(urls), items=_preview(rows, urls))
+
+
+def _preview(rows, urls):
     items = []
     for row in rows:
         if (row.purchaseUrl or '').strip():
@@ -261,7 +289,7 @@ async def preview_links(request: Request, order_date: date,
             status = '待回填' if row.id in urls else '商品库暂无数据'
         items.append(dict(id=row.id, version=row.version, shop=row.shopName, marketplace=row.marketplace,
                           sku=row.walmartSku, status=status, url=urls.get(row.id)))
-    return dict(order_date=order_date, total=len(rows), ready=len(urls), items=items)
+    return items
 
 
 async def _write(client, items):
@@ -288,6 +316,85 @@ async def _write(client, items):
     return receipt
 
 
+def _configured():
+    try:
+        _settings()
+    except HTTPException as exc:
+        return exc.detail
+    if os.getenv('ORDER_API_WRITE_ENABLED') != '1':
+        return '未启用订单采购链接写入'
+    return ''
+
+
+def automatic():
+    return os.getenv('ORDER_API_AUTO_SYNC', '1') == '1' and not _configured()
+
+
+async def _run(catalog, token, day, selected=None):
+    report = dict(total=0, existing=0, locked=0, missing=0, ready=0, succeeded=0, failed=0,
+                  unknown=0, request_ids=[], message='')
+    state = 'interrupted'
+    snapshot = None
+    result = dict(request_id=None, skipped=[], succeeded=0, failed=0, results=[])
+    pending = []
+    try:
+        async with asyncio.timeout(sync.RUN_TIMEOUT), _client() as client:
+            rows, urls = await _candidates(client, catalog, day, selected)
+            report.update(total=len(rows), existing=sum(bool((r.purchaseUrl or '').strip()) for r in rows),
+                          locked=sum(not r.manualEditable and not (r.purchaseUrl or '').strip() for r in rows))
+            report['missing'] = len(rows) - report['existing'] - report['locked'] - len(urls)
+            # Only send values resolved by the catalog, with the version just read from the order API.
+            items = [dict(id=r.id, version=r.version, fields={'purchaseUrl': urls[r.id]})
+                     for r in rows if r.id in urls and (selected is None or
+                     (selected[r.id].version == r.version and selected[r.id].url == urls[r.id]))]
+            report['ready'] = len(items)
+            if selected is not None:
+                sent = {item['id'] for item in items}
+                result['skipped'] = [i for i in selected if i not in sent]
+                report['skipped'] = len(result['skipped'])
+            else:
+                # Retain no customer data or URL, including signed links.
+                snapshot = {'items': [{k: r[k] for k in ('id', 'shop', 'sku', 'status')}
+                                      for r in _preview(rows, urls) if r['status'] != '已有采购链接']}
+            by_id = {r['id']: r for r in snapshot['items']} if snapshot else {}
+            for start in range(0, len(items), 100):
+                if start:
+                    await asyncio.sleep(1)
+                pending = items[start:start + 100]
+                receipt = await _write(client, pending)
+                pending = []
+                report['request_ids'].append(receipt.requestId)
+                result['request_id'] = receipt.requestId
+                for r in receipt.results:
+                    report['succeeded' if r.success else 'failed'] += 1
+                    if r.id in by_id:
+                        by_id[r.id]['status'] = ('已回填' if r.success else
+                            '版本冲突，已跳过' if r.status == 409 else
+                            '结果待核对' if r.status >= 500 else f'写入失败（{r.status}）')
+                    result['results'].append(dict(id=r.id, version=r.version, status=r.status,
+                                                  success=r.success, needs_check=r.status >= 500))
+            state = 'partial' if report['failed'] else 'complete'
+            result.update(succeeded=report['succeeded'], failed=report['failed'])
+            return result
+    except Exception as exc:
+        state = 'failed'
+        report['message'] = (exc.detail if isinstance(exc, HTTPException) else
+                             '同步超时' if isinstance(exc, TimeoutError) else '同步异常，请检查服务日志')
+        log.warning('Order sync %s failed: %s', token, type(exc).__name__)
+        if selected is not None:
+            if isinstance(exc, HTTPException):
+                raise
+            raise HTTPException(502, '同步异常，请重新查询核对，不要直接重发') from None
+    finally:
+        if pending:
+            report['unknown'] = len(pending)
+            report['message'] = '写入结果待核对，请先查询订单，勿直接重发'
+            for item in pending:
+                if item['id'] in by_id:
+                    by_id[item['id']]['status'] = '结果待核对'
+        await background_call(sync.finish, catalog, token, state, report, snapshot)
+
+
 @router.post('/api/admin/order-integration/purchase-links')
 async def backfill_links(request: Request, order_date: date, data: Backfill):
     _admin(request)
@@ -296,17 +403,50 @@ async def backfill_links(request: Request, order_date: date, data: Backfill):
     selected = {item.id: item for item in data.items}
     if len(selected) != len(data.items):
         raise HTTPException(422, '请勿重复选择同一订单明细')
-    async with _client() as client:
-        rows, urls = await _candidates(client, request.app.state.catalog, order_date.isoformat(), selected)
-        # Recheck both sides against the preview; never forward a client-provided link.
-        items = [dict(id=row.id, version=row.version, fields={'purchaseUrl': urls[row.id]})
-                 for row in rows if selected[row.id].version == row.version
-                 and selected[row.id].url == urls.get(row.id)]
-        sent = {item['id'] for item in items}
-        skipped = [item_id for item_id in selected if item_id not in sent]
-        if not items:
-            return dict(request_id=None, skipped=skipped, succeeded=0, failed=0, results=[])
-        receipt = await _write(client, items)
-    return dict(request_id=receipt.requestId, skipped=skipped, succeeded=receipt.succeeded,
-                failed=receipt.failed, results=[dict(id=r.id, version=r.version, status=r.status,
-                    success=r.success, needs_check=r.status >= 500) for r in receipt.results])
+    _limit(request)
+    catalog = request.app.state.catalog
+    day = order_date.isoformat()
+    token = await background_call(sync.claim, catalog, day, 'selected', request.state.user['username'])
+    return await _run(catalog, token, day, selected)
+
+
+@router.get('/api/admin/order-integration/sync')
+def sync_status(request: Request, order_date: date | None = None):
+    _admin(request)
+    today = sync.today()
+    day = (order_date or today).isoformat()
+    return dict(today=today, order_date=day, automatic=automatic(), disabled_reason=_configured(),
+                **sync.history(request.app.state.catalog, day))
+
+
+@router.post('/api/admin/order-integration/sync', status_code=202)
+async def start_sync(request: Request, order_date: date, background_tasks: BackgroundTasks):
+    _admin(request)
+    if reason := _configured():
+        raise HTTPException(403, reason)
+    if order_date > sync.today():
+        raise HTTPException(422, '不能同步未来的出单日期')
+    catalog = request.app.state.catalog
+    day = order_date.isoformat()
+    token = await background_call(sync.claim, catalog, day, 'manual', request.state.user['username'])
+    background_tasks.add_task(_run, catalog, token, day)
+    return dict(id=token, order_date=day)
+
+
+async def tick(catalog):
+    if not automatic():
+        return
+    today = sync.today()
+    for day in (today.isoformat(), (today - timedelta(days=1)).isoformat()):
+        token = await background_call(sync.claim, catalog, day, 'auto')
+        if token:
+            await _run(catalog, token, day)
+
+
+async def serve(app):
+    while True:
+        try:
+            await tick(app.state.catalog)
+        except Exception as exc:
+            log.warning('Order sync scheduler: %s', type(exc).__name__)
+        await asyncio.sleep(10)

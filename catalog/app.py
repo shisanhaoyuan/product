@@ -27,7 +27,7 @@ from .editing import editing_routes
 from .images import image_routes
 from .source_capture import source_routes
 from .object_storage import configured_storage
-from .order_integration import router as order_integration_router
+from . import order_integration
 from .product_search import normalize_identifiers
 from .product_ranges import ProductRanges
 from .database import DatabaseBusy
@@ -66,6 +66,8 @@ def create_app(database=None):
         catalog._closing=False
         from .listing_submit_queue import serve as serve_submit_queue
         tasks=[asyncio.create_task(serve_submit_queue(app))]
+        if auth_enabled and order_integration.automatic():
+            tasks.append(asyncio.create_task(order_integration.serve(app)))
         from . import listing_oss
         if listing_oss.bucket():
             tasks.append(asyncio.create_task(listing_oss.serve(app)))
@@ -95,7 +97,8 @@ def create_app(database=None):
     app.state.request_gate=gate
     app.include_router(auth_routes(auth,secure_cookie))
     if auth_enabled:
-        app.include_router(order_integration_router)
+        order_integration.initialize(app)
+        app.include_router(order_integration.router)
     app.include_router(blacklist_routes(catalog))
     app.include_router(prelisting_routes(catalog))
     app.include_router(editing_routes(catalog), dependencies=[Depends(check_product)])
