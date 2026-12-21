@@ -50,16 +50,14 @@ main() {
   [[ $(git branch --show-current) == main ]] || { printf '%s\n' '当前不是 main 分支，停止更新。' >&2; return 1; }
   [[ -z $(git status --porcelain) ]] || { printf '%s\n' '服务器有本地代码修改，请先处理，未覆盖。' >&2; return 1; }
   node -e 'const [m,n]=process.versions.node.split(".").map(Number); if(!((m===22&&n>=12)||m>=24)) {console.error("需要 Node 22.12+ 或 24+");process.exit(1)}'
-  origin=$(.venv/bin/python - <<'PY'
-import shlex
-from pathlib import Path
+  # Use the backup account and the exact same parser before any service is stopped.
+  origin=$(runuser -u jiwu -- .venv/bin/python - <<'PY'
 from urllib.parse import urlparse
-values = {}
-for line in Path('/etc/jiwu.env').read_text().splitlines():
-    tokens = shlex.split(line, comments=True)
-    if len(tokens) == 1 and '=' in tokens[0]:
-        k, v = tokens[0].split('=', 1)
-        values[k] = v
+from catalog.config import load_env_file
+try:
+    values = load_env_file('/etc/jiwu.env')
+except (OSError, ValueError) as exc:
+    raise SystemExit(f'停服前检查失败，未停止服务：{exc}') from None
 assert values.get('CATALOG_AUTH_ENABLED') == '1', '团队登录必须启用'
 assert values.get('CATALOG_COOKIE_SECURE') == '1', '需使用 HTTPS Cookie'
 assert values.get('CATALOG_DATABASE_URL','').startswith(('postgresql://','postgres://')), '先完成 PostgreSQL 首次迁移'
