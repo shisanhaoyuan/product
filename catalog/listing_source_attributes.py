@@ -16,6 +16,12 @@ _LENGTH_UNITS = {
     'ft': ('ft', 'feet', 'foot', '英尺'),
 }
 _UNIT = {alias: unit for unit, aliases in _LENGTH_UNITS.items() for alias in aliases}
+
+
+def length_unit(value):
+    return _UNIT.get(str(value).strip().casefold())
+
+
 _UNIT_PATTERN = '|'.join(re.escape(u) for u in sorted(_UNIT, key=len, reverse=True))
 _MEASURE = re.compile(rf'(\d+(?:\.\d+)?)\s*([dlwh])?\s*({_UNIT_PATTERN})?\s*([dlwh])?', re.I)
 
@@ -94,7 +100,16 @@ def product_dimension(attrs):
         if len(units) > 1 or any(m[2] and m[4] for m in matches):
             return None
         found.add((' x '.join(m[1] for m in matches), next(iter(units), '')))
-    return next(iter(found))[0] if len(found) == 1 else None
+    if len(found) != 1:
+        return None
+    dimensions, unit = next(iter(found))
+    if not unit:
+        return dimensions
+    from .listing_generation import converted
+    values = [converted(v, unit, 'in', step='.01') for v in dimensions.split(' x ')]
+    if None in values:
+        return None
+    return ' x '.join(f'{v:.2f}'.rstrip('0').rstrip('.') for v in values) + ' in'
 
 
 def unwrap(value):

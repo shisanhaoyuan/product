@@ -187,13 +187,15 @@ describe('variant review table', () => {
     expect(html).toContain('value="Blue"');
     expect(html).toContain('aria-label="颜色 1"');
   });
-  it('reads the canonical SKU value in both editors instead of a stale group snapshot', async () => {
+  it('uses the SKU color until overridden in the variant table and keeps the product color', async () => {
     const data = structuredClone(rows);
-    // The child editor and table both write to the same row.visible object.
+    // Only the variant table uses the optional override.
     data[0].visible.color = 'Child editor Brown';
     let html = await renderToString(createSSRApp(ListingVariantGroup, { ...props, rows: data }));
     expect(html).toContain('value="Child editor Brown"');
     reviewVariantValue(data, group.skus, props.editableSkus, 'red', 'color', 'Table Coffee');
+    html = await renderToString(createSSRApp(ListingVariantGroup, { ...props, rows: data }));
+    expect(html).toContain('value="Table Coffee"');
     html = await renderToString(
       createSSRApp(ListingSchemaField, {
         name: 'color',
@@ -203,7 +205,7 @@ describe('variant review table', () => {
         path: 'visible.color',
       }),
     );
-    expect(html).toContain('value="Table Coffee"');
+    expect(html).toContain('value="Child editor Brown"');
     expect(data[1].visible.color).toBe('Blue');
   });
 });

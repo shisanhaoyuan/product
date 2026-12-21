@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from catalog.app import create_app
 from catalog.models import ImportBundle
-from catalog.listing_variants import plan, group_id, submission_errors, SYSTEM_FIELDS
+from catalog.listing_variants import plan, group_id, submission_errors, SYSTEM_FIELDS, variant_value
 from catalog.walmart_listing_schema import sections, DEFAULT_VERSION, feed_item, precise_validator
 from catalog.walmart_publishing_client import WalmartPublishingClient
 from test_prelisting import product, inputs, create
@@ -220,14 +220,15 @@ def test_duplicate_and_unsupported_discriminators_do_not_silently_become_standal
     rows, basis, schemas = family(('Brown', 'Brown'))
     result = plan(rows, basis, schemas, apply=True)[0]
     assert not result['errors'] and result['axes'] == ['color']
-    assert [r['visible']['color'] for r in rows] == ['Brown', 'Brown**V02']
+    assert [r['visible']['color'] for r in rows] == ['Brown', 'Brown']
+    assert [variant_value(r, 'color') for r in rows] == ['Brown', 'Brown**V02']
     rows, basis, schemas = family(('Brown', 'Brown'))
     # The Skill keeps factual pack values in a custom field; no invented discriminator.
     for n, variant in enumerate(basis['items'][0]['variants']):
         variant['content']['attributes']['Item Package Quantity'] = str(n+1)
     result = plan(rows, basis, schemas, apply=True)[0]
     assert not result['errors'] and result['axes'] == ['color']
-    assert [r['visible']['color'] for r in rows] == ['Brown', 'Brown**2']
+    assert [variant_value(r, 'color') for r in rows] == ['Brown', 'Brown**2']
     assert 'multipackQuantity' not in result['allowed_axes']
     sections(schemas[PT], PT)['visible']['properties']['variantAttributeNames']['items']['enum'] = ['color']
     assert not plan(rows, basis, schemas, apply=True)[0]['errors']
@@ -241,7 +242,8 @@ def test_combinations_require_more_than_one_axis_and_missing_values_block():
     assert not group['errors'] and group['axes'] == ['color']
     rows[0]['visible'].pop('color')
     assert any('颜色' in e['message'] for e in plan(rows, basis, schemas)[0]['errors'])
-    rows[0]['visible']['color'] = rows[1]['visible']['color']
+    rows[0]['visible']['color'] = 'Red'
+    rows[0]['variant_values'] = {'color': variant_value(rows[1], 'color')}
     assert any('重复' in e['message'] for e in plan(rows, basis, schemas)[0]['errors'])
 
 

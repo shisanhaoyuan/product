@@ -34,5 +34,24 @@ with sync_playwright() as p:
         assert mapped_value(key, shape, details)[0] == dict(unit='in',measure=value), key
     assert amazon_source(html, ASIN)['shipping'] == '9.99'
     assert page.locator('#productDetails_expanderSectionTables .a-expander-content').first.is_hidden()
+    page.set_content('''<input id="ASIN" value="B0BM9KGHBD">
+      <div id="inline-twister-row-color_name">
+        <button aria-checked="false" aria-label="Blue"></button>
+        <button aria-checked="true" data-asin="B0BM9KGHBD" aria-label="Color: Red &amp; White"></button>
+      </div>''')
+    page.add_script_tag(path=str(ROOT/'browser-helper/product.js'))
+    def captured_color():
+        result = page.evaluate("document.querySelector('#ASIN').outerHTML + jiwuProductDetails()")
+        return mapped_value('color', {'type':'string'}, amazon_details(result, ASIN))[0]
+    assert captured_color() == 'Red / White'
+    page.locator('[aria-checked=true]').evaluate("el => el.dataset.asin='B000000002'")
+    assert captured_color() is None
+    page.locator('#inline-twister-row-color_name').evaluate("""el => {
+        el.id = 'variation_color_name';
+        el.innerHTML = '<span class="selection" data-asin="B0BM9KGHBD">Red/White</span>';
+    }""")
+    assert captured_color() == 'Red / White'
+    page.locator('.selection').evaluate("el => el.dataset.asin='B000000002'")
+    assert captured_color() is None
     print(f'{ASIN}: {len(attrs)} attributes, Grey, D/W/H=13.8/17.7/26.8 in, shipping=$9.99; original page remains collapsed')
     browser.close()

@@ -79,7 +79,8 @@ describe('manual variant review in one product table', () => {
         'Natural',
       ),
     ).toBe(true);
-    expect(data[0].visible.color).toBe('Brown');
+    expect(data[0].visible.color).toBe('Red');
+    expect(data[0].variant_values?.color).toBe('Brown');
     expect(data[1].visible.finish).toBe('Natural');
     expect(data[0].variant_reviewed_fields).toEqual(['color']);
     expect(data[1].variant_reviewed_fields).toEqual(['finish']);
@@ -97,7 +98,8 @@ describe('manual variant review in one product table', () => {
       reviewVariantValue(data, ['red', 'blue'], ['blue', 'other'], 'other', 'color', 'Changed'),
     ).toBe(false);
     expect(reviewVariantValue(data, ['red', 'blue'], ['blue'], 'blue', 'color', '')).toBe(true);
-    expect(data[1].visible.color).toBeUndefined();
+    expect(data[1].visible.color).toBe('Blue');
+    expect(data[1].variant_values?.color).toBe('');
     expect(data[0].variant_manual).toBeUndefined();
   });
   it('shows only the selected dimensions, without adding fixed color/finish/material columns', () => {

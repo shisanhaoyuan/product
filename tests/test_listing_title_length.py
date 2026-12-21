@@ -18,7 +18,8 @@ def test_exact_character_boundary_and_unbroken_unicode():
     assert limit_title_characters('床' * 200) == '床' * 199
     assert limit_title_characters('🛏' * 200) == '🛏' * 199
     assert limit_title_characters('x' * 190 + ' longword12345') == 'x' * 190
-    assert limit_title_characters('x' * 195 + ' word extra') == 'x' * 195 + ' word'
+    assert limit_title_characters('x' * 194 + ' word extra') == 'x' * 194 + ' word'
+    assert limit_title_characters('x' * 195 + ' word extra') == 'x' * 195
 
 
 def test_final_validation_rejects_overlong_unprocessed_title():

@@ -7,6 +7,11 @@ import math
 import re
 import unicodedata
 
+PROMOTION = re.compile(
+    r'(?<!\w)#\s*1\s*(?:rated|seller|best)\b|\b(?:best[- ]?seller|top[- ]rated|hot sale|'
+    r'black friday|cyber monday|free shipping|limited time offer|buy now|lowest price|'
+    r'best price|100%\s*guaranteed)\b|!{2,}', re.I)
+
 # Commands, role delimiters and serialization debris are not product specifications.
 UNSAFE = re.compile(
     r'(?:ignore|disregard|override|forget)\b.{0,50}\b(?:instructions?|prompts?|rules?|previous|above)|'

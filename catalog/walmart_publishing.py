@@ -816,9 +816,11 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None, retry_un
     if skus is not None:
         rows=[after if after['platform_sku'] in skus else before for before,after in zip(before_groups,rows)]
     group_changes=[dict(platform_sku=after['platform_sku'],before=before['visible'],after=after['visible'],
+                        before_variants=before.get('variant_values', {}),after_variants=after.get('variant_values', {}),
                         before_type=before['product_type'],after_type=after['product_type'])
                    for before,after in zip(before_groups,rows)
-                   if before['visible']!=after['visible'] or before['product_type']!=after['product_type']]
+                   if before['visible']!=after['visible'] or before['product_type']!=after['product_type']
+                   or before.get('variant_values')!=after.get('variant_values')]
     cleanup_changes=[]
     if clean_schema:
         from .listing_schema_cleanup import cleanup

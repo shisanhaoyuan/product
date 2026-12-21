@@ -78,7 +78,22 @@ globalThis.jiwuProductDetails = function () {
   for (const control of document.querySelectorAll('[id^="variation_"]')) {
     const value = (control.querySelector('.selection, option:checked')?.textContent || '').trim();
     const name = control.id.replace(/^variation_/, '');
+    if (/^colou?r(_name)?$/i.test(name)) continue;
     if (value && value.length <= 500 && !/^select|choose/i.test(value)) attributes[name] = value;
+  }
+  // Only the currently selected color, never a list of other ASIN options.
+  {
+    const selected = new Set();
+    for (const group of document.querySelectorAll('#variation_color, #variation_colour, #variation_color_name, #variation_colour_name, #inline-twister-row-color_name, #inline-twister-row-colour_name')) {
+      const label = group.querySelector('.selection, .inline-twister-dim-title-value, option:checked');
+      const choice = group.querySelector('[aria-checked="true"], [aria-selected="true"], .swatchSelect, .a-button-selected');
+      const owner = (choice || label)?.closest('[data-asin]')?.getAttribute('data-asin');
+      if (owner && owner !== current) continue;
+      const value = (label?.textContent?.trim() || choice?.getAttribute('aria-label') ||
+        choice?.getAttribute('title') || choice?.textContent || '').trim().replace(/^colou?r\s*:\s*/i, '');
+      if (value && value.length <= 500 && !/^(select|choose|click|see all)\b/i.test(value)) selected.add(value);
+    }
+    if (selected.size === 1) attributes.color_name = [...selected][0];
   }
   const metadata = (id, value) => { const node = document.createElement('div'); node.id = id; node.textContent = JSON.stringify(value); root.append(node); };
   // Amazon's current layout places the subtitle in the title differentiators block.

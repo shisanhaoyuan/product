@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import pytest
 
 from catalog.listing_source_attributes import attributes, contents
-from catalog.listing_variants import plan, preserve_manual
+from catalog.listing_variants import plan, preserve_manual, variant_value
 from catalog.listing_generation import source_facts, mapped_value, fill_row
 from catalog.listing_variant_rules import pack_count
 from catalog.models import ImportBundle
@@ -47,7 +47,8 @@ def test_six_variant_old_basis_fills_color_and_pack_difference_without_ai():
     untouched=copy.deepcopy(basis)
     group=plan(rows,basis,schemas,sources={'parent':source},apply=True)[0]
     assert not group['errors'],group['errors']
-    assert [r['visible']['color'] for r in rows]==['Dark Coffee','White','Brown**2','Black','Grey','Brown']
+    assert [r['visible']['color'] for r in rows]==colors
+    assert [variant_value(r,'color') for r in rows]==['Dark Coffee','White','Brown**2','Black','Grey','Brown']
     assert group['axes']==['color']
     assert any(m['method']=='user_rule_color_pack_quantity' for m in group['rule_mappings'])
     assert basis==untouched  # Derived data never rewrites frozen source evidence.
@@ -182,7 +183,8 @@ def test_existing_quantity_colors_are_saved_and_reach_feed_without_accumulation(
         response=client.post(base+'/prepare')
         assert response.status_code==200,response.text
         doc=response.json()
-        assert [r['visible']['color'] for r in doc['rows']]==['Brown','brown**2']
+        assert [r['visible']['color'] for r in doc['rows']]==['Brown','brown']
+        assert [variant_value(r,'color') for r in doc['rows']]==['Brown','brown**2']
         assert not doc['variant_groups'][0]['errors']
     checked=client.post(base+'/validate',json={'revision':doc['revision']})
     assert checked.status_code==200,checked.text

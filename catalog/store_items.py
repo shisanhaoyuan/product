@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import store_orders, store_page_cache, store_performance
+from . import listing_quality, store_orders, store_page_cache, store_performance
 from .credential_vault import decrypt, VaultError
 from .database import write_lock
 from .giga_presentation import number
@@ -432,6 +432,32 @@ def store_item_routes(catalog):
             with session(request, sid) as (remote, bound), catalog.connect() as db:
                 return fetch_page(db, bound, remote)
         return store_page_cache.cached_page(catalog, sid, 'items', [sku, cursor, page_key], refresh, read)
+
+    @router.get('/{sid}/quality')
+    def quality(sid: int, request: Request, sku: str = Query('', max_length=200),
+                product_type: str = Query('', max_length=200), max_score: int = Query(100, ge=0, le=100),
+                cursor: str = Query('', max_length=8192), refresh: bool = False):
+        sku, product_type = sku.strip(), product_type.strip()
+
+        def read(db, bound):
+            if bound['marketplace'] != 'US':
+                raise HTTPException(422, 'Listing 质量查询目前仅支持美国站')
+            try:
+                credentials = decrypt(sid, bound['encrypted_credentials'], 'US')
+                auth = credentials['client_id'], credentials['client_secret']
+                with request.app.state.walmart_publisher.session(credentials, bound['partner_id']) as remote:
+                    page = listing_quality.query(remote, auth, sku, product_type, max_score, cursor)
+                    if not cursor:
+                        try:
+                            page['summary'] = listing_quality.summary(remote, auth)
+                        except WalmartError as exc:
+                            page['summary_error'] = str(exc)
+                    return page
+            except (WalmartError, VaultError) as exc:
+                raise HTTPException(502, str(exc)) from None
+
+        return store_page_cache.cached_page(catalog, sid, 'listing-quality',
+                                            [sku, product_type, max_score, cursor], refresh, read)
 
     @router.get('/{sid}/orders')
     def orders(sid: int, request: Request, channel: Literal['SellerFulfilled', 'WFSFulfilled', '3PLFulfilled'],

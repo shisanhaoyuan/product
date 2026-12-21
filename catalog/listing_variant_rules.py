@@ -35,7 +35,7 @@ def name(value):
     from .listing_variants import token
     key = token(value)
     return {'colour': 'color', 'basecolor': 'color', 'colorname': 'color', 'colourname': 'color',
-            'maincolor': 'color', 'mainmaterial': 'material', '颜色': 'color',
+            'maincolor': 'color', 'maincolour': 'color', '颜色名称': 'color', '颜色分类': 'color', 'mainmaterial': 'material', '颜色': 'color',
             'sizename': 'size', '尺寸': 'size', '图案': 'pattern', '形状': 'shape',
             'finishtype': 'finish', '饰面': 'finish'}.get(key, key)
 
@@ -49,6 +49,81 @@ def text_value(value):
         text = str(value).strip()
         return text if text and text.casefold() not in {'n/a', 'unknown', 'none', 'null', '未采集', '未知', '待核验'} else None
     return None
+
+
+_COLORS = re.compile(
+    r'(?<!\w)(?:(?:light|dark|navy|sky|royal|forest|sage|wine|rose|matte)\s+)?'
+    r'(?:black|white|red|blue|green|pink|yellow|purple|gray|grey|brown|beige|gold|silver|navy|'
+    r'orange|walnut|oak|natural|cream|ivory|teal|tan|bronze|clear|espresso|charcoal|burgundy|off[- ]white|multi[- ]?color)(?!\w)', re.I)
+_SEPARATOR = re.compile(r'\s*(?:[/+&、／,，-]|\band\b)\s*', re.I)
+_ZH_COLORS = dict(zip('红白蓝黑绿黄橙紫粉灰棕金银', 'Red White Blue Black Green Yellow Orange Purple Pink Gray Brown Gold Silver'.split()))
+
+
+def color_text(raw):
+    """Read all components of a single child's explicit color attribute."""
+    from .listing_source_attributes import unwrap
+    raw = unwrap(raw)
+    if isinstance(raw, list):
+        values = [text_value(v) for v in raw]
+        if not all(values):
+            return None
+        raw = ' / '.join(dict.fromkeys(values))
+    text = text_value(raw)
+    if not text:
+        return None
+    if re.fullmatch(r'[红白蓝黑绿黄橙紫粉灰棕金银]色?(?:\s*[/+&、／,，和拼-]?\s*[红白蓝黑绿黄橙紫粉灰棕金银]色?){0,3}', text):
+        return ' / '.join(dict.fromkeys(_ZH_COLORS[c] for c in text if c in _ZH_COLORS))
+    parts = _SEPARATOR.split(text)
+    if len(parts) > 1 and all(_COLORS.fullmatch(part) for part in parts):
+        return ' / '.join(dict.fromkeys(parts))
+    return text
+
+
+def title_color(title):
+    if isinstance(title, str) and any(c in _ZH_COLORS for c in title):
+        translated = color_text(title)
+        if translated and translated != title and _COLORS.search(translated):
+            return translated
+    matches = list(_COLORS.finditer(str(title or '')))
+    if not matches:
+        return None
+    # Explicit pairs are meaningful. "Black frame with White shade" is ambiguous.
+    if len({m[0].casefold() for m in matches}) > 1 and not all(
+            _SEPARATOR.fullmatch(m.string[m.end():n.start()]) for m,n in zip(matches, matches[1:])):
+        return None
+    return ' / '.join(dict.fromkeys(m[0].title() for m in matches))
+
+
+def color_value(raw, shape):
+    from .listing_variants import valid_attribute
+    text = color_text(raw)
+    if not text:
+        return None
+    parts = [part for part in _SEPARATOR.split(text) if part]
+    if len(parts) > 1 and all(_COLORS.fullmatch(part) for part in parts):
+        if shape.get('type') == 'array':
+            values = [adapt(part, shape.get('items', {})) for part in parts]
+            if None not in values and valid_attribute(shape, values):
+                return values
+        result = adapt(text, shape)
+        if result is not None:
+            return result
+        enum = shape.get('items', shape).get('enum', [])
+        if not enum:
+            return None
+        for label in enum:
+            if isinstance(label, str) and color_text(label) and color_text(label).casefold() == text.casefold():
+                return adapt(label, shape)
+        for label in ('Multicolor', 'Multi-Color', 'Multi Color', 'Multi-coloured', 'Multicolour'):
+            if (result := adapt(label, shape)) is not None:
+                return result
+        return None
+    return adapt(text, shape)
+
+
+def size_text(value):
+    from .listing_generation import inch_copy
+    return inch_copy(text_value(value))
 
 
 def pack_count(attrs):
@@ -129,6 +204,62 @@ def merge(base, extra):
         if part and part not in parts:
             parts.append(part)
     return '**'.join(parts)
+
+
+def dimension_colors(rows, content, shape, editable):
+    """Keep the primary or locked label; resolve actual collisions with that child's size."""
+    from .listing_generation import inch_copy
+    from .listing_source_attributes import product_dimension, physical_measurement
+    from .listing_variants import value_key, variant_value
+    if not custom_field('color', shape):
+        return {}
+    buckets, sizes = {}, {}
+    for row in rows:
+        sku = row['platform_sku']
+        color = color_text(variant_value(row, 'color'))
+        if not color:
+            return {}
+        buckets.setdefault(value_key(color), []).append(row)
+        attrs = content.get(sku, {}).get('attributes') or {}
+        size = product_dimension(attrs)
+        if not size:
+            measurements = [physical_measurement(attrs, 'assembledProduct' + field, ['in'])
+                            for field in ('Length', 'Width', 'Height')]
+            if all(measurements):
+                size = ' x '.join(f"{m['measure']:.2f}".rstrip('0').rstrip('.') for m in measurements) + ' in'
+        if not size:
+            options = {text_value(v) for k, v in attrs.items() if name(k) == 'size' and text_value(v)}
+            size = next(iter(options)) if len(options) == 1 else text_value(row['visible'].get('size'))
+            if size and re.fullmatch(r'(?:pack of )?\d+\s*[- ]?(?:packs?|pcs|pieces?)', size, re.I):
+                size = None
+        if size:
+            sizes[sku] = inch_copy(size)
+    occupied, changes = set(buckets), {}
+    for siblings in buckets.values():
+        if len(siblings) < 2:
+            continue
+        ordered = sorted(siblings, key=lambda r: (editable(r), r['visible'].get('isPrimaryVariant') != 'Yes',
+                                                   r['platform_sku'] in sizes, r['platform_sku']))
+        observed = {value_key(sizes.get(r['platform_sku'])) for r in ordered}
+        if len(observed) < 2:
+            continue
+        for row in ordered[1:]:
+            sku = row['platform_sku']
+            if not editable(row) or sku not in sizes:
+                continue
+            original = variant_value(row, 'color')
+            base = color_text(original)
+            candidate = adapt(merge(base, sizes[sku]), shape)
+            if isinstance(original, list) and len(original) > 1:
+                from .listing_variants import valid_attribute
+                if not isinstance(original[-1], str):
+                    continue
+                extended = [*original[:-1], merge(original[-1], sizes[sku])]
+                candidate = extended if valid_attribute(shape, extended) else None
+            if candidate is not None and value_key(color_text(candidate)) not in occupied:
+                changes[sku] = candidate
+                occupied.add(value_key(color_text(candidate)))
+    return changes
 
 
 def distinguish_combinations(rows, axes, props, content, editable):
@@ -225,7 +356,8 @@ def mapped_source(rows, content, allowed, props):
         if physical and adapt(physical, props['size']) is not None:
             measured[row['platform_sku']] = physical
         for label, value in attrs.items() if isinstance(attrs, dict) else []:
-            key, text = name(label), text_value(value)
+            key = name(label)
+            text = color_text(value) if key == 'color' else size_text(value) if key == 'size' else text_value(value)
             if key in PRODUCT_DIMENSIONS:
                 continue
             if not key or not text or key in EXCLUDED or re.search(r'sku|asin|ean|upc|gtin|identifier|url|price|inventory|stock|brand|seller', key):
@@ -253,7 +385,8 @@ def mapped_source(rows, content, allowed, props):
 
     def assign(source, target, method, evidence=None):
         column = columns[source]
-        values = {sku: adapt(v, props[target]) for sku, v in column['values'].items()}
+        mapper = color_value if target == 'color' and source == 'color' else adapt
+        values = {sku: mapper(v, props[target]) for sku, v in column['values'].items()}
         if any(v is None for v in values.values()):
             return False
         targets[target] = values
@@ -261,7 +394,7 @@ def mapped_source(rows, content, allowed, props):
         mappings.append(dict(source=('Product Dimensions / Size' if len(measured) < len(rows) else 'Product Dimensions')
                              if measured_size else column['label'], target=target, method=method,
                              source_values=column['values'], values=values,
-                             reason='按同一子 SKU 的商品尺寸去除单位；缺少实测尺寸时沿用该子项规格' if measured_size else '来源同名属性' if method == 'exact' else '按 Skill 使用本地语义近似匹配；保留来源原值，非 AI 评分',
+                             reason='同一子 SKU 有明确单位的商品尺寸换算为英寸；缺少实测尺寸时沿用该子项规格' if measured_size else '来源同名属性' if method == 'exact' else '按 Skill 使用本地语义近似匹配；保留来源原值，非 AI 评分',
                              local_evidence=evidence or []))
         return True
 

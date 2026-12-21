@@ -13,7 +13,7 @@ from referencing.exceptions import NoSuchResource
 from .walmart_listing_schema import LABELS, sections, precise_validator
 from .walmart_publication import RETRYABLE_STATUSES, normalize_saved_result
 
-POLICY = 'source_parent_variants_unique_combinations_v7'
+POLICY = 'source_parent_variants_unique_combinations_v8'
 SYSTEM_FIELDS = ('variantGroupId', 'variantAttributeNames', 'isPrimaryVariant')
 EDITABLE = {'unsubmitted', 'failed', 'rejected', 'unpublished'}
 ALIASES = {
@@ -98,6 +98,13 @@ def variant_value(row, key):
 
 def set_variant_value(row, key, value):
     if key == 'color':
+        if value == row['visible'].get(key) and key not in row.get('variant_reviewed_fields', []):
+            # A redundant copy would mask later edits to the base color.
+            if 'variant_values' in row:
+                row['variant_values'].pop(key, None)
+                if not row['variant_values']:
+                    row.pop('variant_values')
+            return
         row.setdefault('variant_values', {})[key] = copy.deepcopy(value)
     else:
         row['visible'][key] = copy.deepcopy(value)
@@ -132,7 +139,7 @@ def source_value(content, axis, shape):
     attrs = content.get('attributes') or {}
     if not isinstance(attrs, dict):
         return None
-    from .listing_variant_rules import adapt, name
+    from .listing_variant_rules import adapt, color_text, color_value, name, size_text, title_color
     from .listing_source_attributes import product_dimension, unwrap
     if axis == 'size':
         physical = product_dimension(attrs)
@@ -146,27 +153,26 @@ def source_value(content, axis, shape):
         if name(key) not in names:
             continue
         value = unwrap(value)
+        if axis == 'color':
+            value = color_text(value)
+        elif axis == 'size' and isinstance(value, str):
+            normalized = size_text(value)
+            if normalized and adapt(normalized, shape) is not None:
+                value = normalized
         if isinstance(value, list) and len(value) == 1:
             value = unwrap(value[0])
         if value not in (None, '', [], {}):
             values.append(value)
     if not values and axis == 'color':
-        title = ((content.get('copy') or {}).get('title') or '')
-        color_names = ('light gray', 'dark gray', 'light grey', 'dark grey', 'navy blue',
-                       'off white', 'off-white', 'multicolor', 'multi color', 'black', 'white',
-                       'red', 'blue', 'green', 'yellow', 'orange', 'purple', 'pink', 'brown',
-                       'beige', 'gray', 'grey', 'ivory', 'cream', 'gold', 'silver', 'navy',
-                       'natural', 'clear', 'espresso', 'walnut', 'oak')
-        matches = [color for color in color_names
-                   if re.search(r'(?<![\w])' + re.escape(color) + r'(?![\w])', title, re.I)
-                   and not any(color != longer and color in longer and
-                               re.search(r'(?<![\w])' + re.escape(longer) + r'(?![\w])', title, re.I)
-                               for longer in color_names)]
-        if len(matches) == 1:
-            values.append(matches[0].title())
+        copy_data = content.get('copy') or {}
+        value = title_color(copy_data.get('subtitle')) or title_color(copy_data.get('title'))
+        if value:
+            values.append(value)
     if len({value_key(v) for v in values}) != 1:
         return None
     value = values[0]
+    if axis == 'color':
+        return color_value(value, shape)
     if isinstance(value,list) and len(value)==1 and shape.get('type')!='array':
         value=value[0]
     if isinstance(value, str):
@@ -234,7 +240,14 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
     for item in basis['items']:
         for variant in item['variants']:
             row = by_sku.get(variant['platform_sku'])
-            if not row or 'color' in (row.get('variant_values') or {}):
+            if not row:
+                continue
+            if ('color' in (row.get('variant_values') or {}) and apply
+                    and 'color' not in row.get('variant_reviewed_fields', [])
+                    and 'color' in row['visible'] and row['variant_values']['color'] == row['visible']['color']
+                    and latest.get(row['platform_sku'], {}).get('status', 'unsubmitted') in EDITABLE):
+                set_variant_value(row, 'color', row['visible']['color'])
+            if 'color' in (row.get('variant_values') or {}):
                 continue
             saved = row['visible'].get('color')
             if isinstance(saved, str) and '**' in saved:
@@ -349,6 +362,28 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                     source_value(content[r['platform_sku']], 'color', props['color'])) for r in current):
                 for row in current:
                     set_variant_value(row, 'color', quantity_mapping['values'][row['platform_sku']])
+        suffix_mappings = []
+        if (apply and not errors and not legacy and 'color' in allowed and
+                len(set(combinations(['color']))) < len(members) and
+                (axes == ['color'] or not axes and not manual and not historical and not choose_axes(members, allowed))):
+            from .listing_variant_rules import dimension_colors
+            def can_extend(row):
+                sku = row['platform_sku']
+                return (sku in current_skus and latest.get(sku, old.get(sku, {})).get('status', 'unsubmitted') in EDITABLE
+                        and 'color' not in row.get('variant_reviewed_fields', [])
+                        and not (row.get('variant_manual') and 'color' in (row.get('variant_values') or {})))
+            sizes = dimension_colors(members, content, props['color'], can_extend)
+            if sizes:
+                before = {r['platform_sku']: variant_value(r, 'color') for r in current}
+                proposed_colors = [value_key(sizes.get(r['platform_sku'], variant_value(r, 'color'))) for r in members]
+                if len(set(proposed_colors)) == len(members):
+                    axes = ['color']
+                    for row in current:
+                        if row['platform_sku'] in sizes:
+                            set_variant_value(row, 'color', sizes[row['platform_sku']])
+                    suffix_mappings.append(dict(source='Product Dimensions / Size', target='color',
+                        method='same_color_size', reason='同色子变体追加本 SKU 的商品尺寸，商品颜色单独保留',
+                        source_values=before, values=sizes))
         axes_valid = (bool(axes) and len(set(axes)) == len(axes) and all(k in allowed for k in axes)
                       and all(valid_value(r,k) for r in members for k in axes)
                       and len(set(combinations(axes))) == len(members))
@@ -363,7 +398,6 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                 axes = replacement_axes
         if not manual and not axes and allowed:
             axes = choose_axes(members, allowed)
-        suffix_mappings = []
         if apply and not errors and not legacy and len(members) > 1 and (not axes or len(set(combinations(axes))) < len(members)):
             # Existing families keep their axes. For a new group, prefer mapped facts
             # and add another axis only when it distinguishes more children.

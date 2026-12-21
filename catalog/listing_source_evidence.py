@@ -69,6 +69,10 @@ def amazon_details(html,asin):
             selected=json.loads(node.text())
             if isinstance(selected,dict):
                 for key,value in selected.items():
+                    if isinstance(value, list):
+                        from .listing_variant_rules import color_text, name
+                        if name(key) == 'color':
+                            value = color_text(value)
                     if isinstance(value,str) and len(key)<=160 and len(value)<=500:
                         # 选中的变体属性高于详情表的默认值，统一别名后避免 Color 与 color_name 冲突。
                         attrs=live_attributes(attrs, {key:value})

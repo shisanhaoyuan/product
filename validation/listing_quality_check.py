@@ -1,0 +1,65 @@
+"""Local UI verification only: intercept all Walmart store queries."""
+import os
+from urllib.parse import parse_qs, urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+BASE = os.environ.get('CATALOG_TEST_URL', 'http://127.0.0.1:8765')
+
+
+def check():
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel='chrome', headless=True)
+        page = browser.new_page(viewport={'width': 1440, 'height': 950})
+        errors, calls = [], []
+        page.on('pageerror', lambda error: errors.append(str(error)))
+
+        def stores(route):
+            path = urlsplit(route.request.url)
+            assert route.request.method == 'GET'
+            if path.path == '/api/store-items':
+                return route.fulfill(json=[dict(id=1, name='US 01', marketplace='US'),
+                                           dict(id=2, name='CA 02', marketplace='CA')])
+            assert path.path == '/api/store-items/1/quality'
+            query = parse_qs(path.query)
+            calls.append(query)
+            if query.get('sku'):
+                return route.fulfill(json=dict(items=[], total=0, cursor='', cached_at=1797840000))
+            second = bool(query.get('cursor'))
+            issue = dict(field='material', code='MISSING', message='Missing', editable=True)
+            row = dict(sku='CHAIR-02' if second else 'CHAIR-01', name='Office chair', product_type='Office Chairs',
+                       issues=[issue, issue], scores=dict(overall=70.1, content=0, offer=None))
+            route.fulfill(json=dict(items=[row], total=2, cursor='' if second else 'next+/=',
+                                    cached_at=1797840000, summary=dict(overall=74.3, content=62)))
+
+        page.route('**/api/store-items**', stores)
+        page.goto(BASE+'/#/listing-quality')
+        expect(page.locator('tbody')).to_contain_text('CHAIR-01')
+        expect(page.locator('select option')).to_have_count(1)
+        expect(page.locator('.metrics')).to_contain_text('74.3')
+        expect(page.locator('td').nth(3)).to_have_text('0')
+        expect(page.locator('td').nth(4)).to_have_text('—')
+        page.get_by_role('button', name='查看 · 2').click()
+        expect(page.locator('.details')).to_contain_text('Missing')
+        page.get_by_role('button', name='统计全部匹配项').click()
+        expect(page.locator('.tags')).to_contain_text('2 个 SKU')
+        assert calls[-1]['cursor'] == ['next+/=']
+        page.get_by_role('button', name='下一页').click()
+        expect(page.locator('tbody')).to_contain_text('CHAIR-02')
+        page.get_by_role('button', name='刷新评分').click()
+        expect(page.locator('tbody')).to_contain_text('CHAIR-01')
+        page.get_by_role('button', name='统计全部匹配项').click()
+        expect(page.locator('.tags')).to_contain_text('2 个 SKU')
+        assert all(query.get('refresh') == ['true'] for query in calls[-2:])
+        page.get_by_placeholder('精确查询').fill('UNKNOWN')
+        page.get_by_role('button', name='查询', exact=True).click()
+        expect(page.locator('tbody')).to_contain_text('未返回匹配')
+        assert calls[-1]['sku'] == ['UNKNOWN']
+        page.set_viewport_size({'width': 390, 'height': 844})
+        assert page.locator('.quality').evaluate('e => e.scrollWidth <= e.clientWidth + 1')
+        assert not errors, errors
+        browser.close()
+
+
+if __name__ == '__main__':
+    check()

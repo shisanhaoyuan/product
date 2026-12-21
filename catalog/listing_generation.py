@@ -4,17 +4,20 @@
 import copy
 import json
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
 from jsonschema import Draft7Validator
+from referencing import Registry
+from referencing.exceptions import NoSuchResource, Unresolvable
 
 from .listing_ai_client import ListingAIError
+from .listing_source_attributes import length_unit
 from .listing_titles import COPY_FIELDS, branded_title, source_title, source_brands, normalize_copy_brand, brand_errors, replace_brand
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, length_fallback, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v30-sku-title'
+RULES_VERSION = 'listing-generation-v32-copy-quality'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
 BLOCKED = re.compile(r'prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
@@ -402,14 +405,72 @@ def choose_type(row, item, facts, types, ai):
 
 
 # 按输入单位与目标单位转换尺寸或重量，不能确认换算时返回空值。
-def converted(value, unit, target, weight=False):
+def converted(value, unit, target, weight=False, step=None):
     factors = {'lb': Decimal('1'), 'lbs': Decimal('1'), 'kg': Decimal('2.2046226218'), 'g': Decimal('0.0022046226218')} if weight else {
-        'in': Decimal('1'), 'inch': Decimal('1'), 'inches': Decimal('1'), 'cm': Decimal('0.3937007874'), 'mm': Decimal('0.03937007874'), 'ft': Decimal('12')}
+        'in': Decimal('25.4'), 'cm': Decimal('10'), 'mm': Decimal('1'), 'm': Decimal('1000'), 'ft': Decimal('304.8')}
+    if not weight:
+        unit, target = length_unit(unit), length_unit(target)
     try:
         n = Decimal(str(value)) * factors[str(unit).strip().lower()] / factors[target]
-        return float(n.quantize(Decimal('.0001'))) if n.is_finite() and n > 0 else None
+        if not n.is_finite() or n <= 0:
+            return None
+        if step:
+            precision = Decimal(str(step))
+            n = (n / precision).quantize(Decimal('1'), rounding=ROUND_HALF_UP) * precision
+        else:
+            n = n.quantize(Decimal('.0001'))
+        return float(n) if n > 0 else None
     except (InvalidOperation, KeyError, ValueError):
         return None
+
+
+def inch_value(schema, value):
+    """Normalize generated measures only, never relabel dimensions or change non-length units."""
+    if isinstance(value, list) and isinstance(schema.get('items'), dict):
+        return [inch_value(schema['items'], v) for v in value]
+    if not isinstance(value, dict) or 'measure' not in value or not length_unit(value.get('unit')):
+        return value
+    props = schema.get('properties', {})
+    allowed = props.get('unit', {}).get('enum', [])
+    inch = next((u for u in allowed if length_unit(u) == 'in'), None)
+    if not inch or (value['unit'] == inch and precise_validator(schema).is_valid(value)):
+        return value
+    measure = props.get('measure', {})
+    step = measure.get('multipleOf') or (1 if measure.get('type') == 'integer' else None)
+    number = converted(value['measure'], value['unit'], inch, step=step)
+    if number is None:
+        return value
+    result = dict(value, measure=number, unit=inch)
+    return result if precise_validator(schema).is_valid(result) else value
+
+
+# Convert explicit linear dimensions in generated copy, not arbitrary numbers,
+# model codes, HTML attributes, area, volume, or a trailing number in a fraction.
+_DIMENSION = re.compile(
+    r'(?<![\w./,+\-])(?P<values>\d+(?:\.\d+)?[dlwh]?(?:\s*(?:[x×–-]|to)\s*\d+(?:\.\d+)?[dlwh]?){0,2})'
+    r'\s*(?P<unit>cm|mm|ft|feet|foot|(?:centi|milli)?met(?:re|er)s?|厘米|毫米|英尺|米)\b(?![²³/]|\s*(?:\^|per\b))', re.I)
+
+
+def inch_copy(value):
+    if isinstance(value, list):
+        return [inch_copy(v) for v in value]
+    if not isinstance(value, str):
+        return value
+
+    def replace(match):
+        if re.search(r'(?:\bsq\.?|\bsquare|\bcu\.?|\bcubic|\d\s*[×x/–-])\s*$', match.string[:match.start()], re.I):
+            return match[0]
+        numbers = re.split(r'(\d+(?:\.\d+)?)', match['values'])
+        for i in range(1, len(numbers), 2):
+            number = converted(numbers[i], match['unit'], 'in', step='.01')
+            if number is None:
+                return match[0]
+            numbers[i] = f'{number:.2f}'.rstrip('0').rstrip('.')
+        return ''.join(numbers) + ' in'
+
+    parts = re.split(r'(<[^>]*>)', value)
+    parts[::2] = [_DIMENSION.sub(replace, part) for part in parts[::2]]
+    return ''.join(parts)
 
 
 # 将候选值按字段定义规范化并验证，失败时不给上游一个伪有效值。
@@ -421,6 +482,7 @@ def candidate_value(schema, value):
     if schema.get('enum') and isinstance(value, str):
         matches = [v for v in schema['enum'] if norm(v) == norm(value)]
         value = matches[0] if len(matches) == 1 else value
+    value = inch_value(schema, value)
     return value if precise_validator(schema).is_valid(value) else None
 
 
@@ -433,27 +495,35 @@ def mapped_value(key, schema, facts):
         'countryOfOriginSubstantialTransformation': ['detail.placeOfOrigin'],
     }
     for ref in aliases.get(key, []):
-        v = candidate_value(schema, facts.get(ref))
+        if key == 'color':
+            from .listing_variant_rules import color_value
+            v = color_value(facts.get(ref), schema)
+        else:
+            v = candidate_value(schema, facts.get(ref))
         if v is not None:
             return v, [ref]
     attrs = facts.get('content.attributes') or facts.get('detail.attributes') or {}
     from .listing_variants import source_value
     v = source_value({'attributes': attrs, 'copy': facts.get('content.copy') or {}}, key, schema)
     if v is not None:
-        return v, ['content.attributes' if 'content.attributes' in facts else 'detail.attributes']
+        if key == 'color' and source_value({'attributes':attrs}, key, schema) is None:
+            return v, ['content.copy']
+        return inch_value(schema, v), ['content.attributes' if 'content.attributes' in facts else 'detail.attributes']
     dimensions = {'assembledProductLength':'assembledLength', 'assembledProductWidth':'assembledWidth',
                   'assembledProductHeight':'assembledHeight', 'assembledProductDepth':'assembledWidth',
                   'assembledProductWeight':'assembledWeight'}
     if key in dimensions:
         from .listing_source_attributes import physical_measurement
-        measured = physical_measurement(attrs, key, schema.get('properties', {}).get('unit', {}).get('enum', []))
-        if measured is not None and candidate_value(schema, measured) is not None:
+        units = sorted(schema.get('properties', {}).get('unit', {}).get('enum', []),
+                       key=lambda u: length_unit(u) != 'in')
+        measured = candidate_value(schema, physical_measurement(attrs, key, units))
+        if measured is not None:
             return measured, ['content.attributes' if 'content.attributes' in facts else 'detail.attributes']
         field = dimensions[key]; weight = field.endswith('Weight')
         unit_key = 'detail.assembledWeightUnit' if weight else 'detail.assembledLengthUnit'
-        units = schema.get('properties', {}).get('unit', {}).get('enum', [])
         for unit in units:
-            number = converted(facts.get('detail.'+field), facts.get(unit_key), unit, weight)
+            step = None if weight else schema['properties'].get('measure', {}).get('multipleOf')
+            number = converted(facts.get('detail.'+field), facts.get(unit_key), unit, weight, step)
             v = candidate_value(schema, {'measure':number, 'unit':unit}) if number is not None else None
             if v is not None:
                 return v, ['detail.'+field, unit_key]
@@ -522,6 +592,67 @@ def synchronize_shipping_weight(row, spec, provenance):
         reason='用户规则：运输重量与组装后重量保持一致；按沃尔玛运输重量字段单位确定换算')
 
 
+DISCOVERY_FIELDS = (
+    'material', 'size', 'colorCategory', 'countPerPack', 'pieceCount', 'gender',
+    'assembledProductLength', 'assembledProductWidth', 'assembledProductHeight',
+    'assembledProductDepth', 'assembledProductWeight', 'pattern', 'shape', 'finish',
+    'style', 'homeDecorStyle', 'recommendedRooms', 'recommendedLocations',
+    'seatingCapacity', 'frameMaterial', 'seat_material', 'numberOfShelves', 'numberOfDrawers',
+)
+
+
+def fill_discovery_attributes(row, definition, facts, provenance):
+    """Only opt in to additional fields backed by this SKU. Never ask AI to guess them."""
+    from .listing_copy_safety import unsafe_copy
+    from .listing_variant_rules import color_value
+    visible = row['visible']
+    props = definition.get('properties', {})
+    required = required_keys(definition, visible)
+    reviewed = row.get('variant_reviewed_fields') or []
+    def refuse(uri):
+        raise NoSuchResource(ref=uri)
+
+    def violations(data):
+        return {(tuple(e.path), tuple(e.schema_path), e.message) for e in validator.iter_errors(data)}
+
+    validator = baseline = None
+    for key in DISCOVERY_FIELDS:
+        path = 'visible.' + key
+        evidence = provenance.get(path, {})
+        if (key not in props or key in required or key in reviewed or not empty(visible.get(key))
+                or evidence.get('manual_locked') or evidence.get('kind') == 'manual'):
+            continue
+        shape = props[key]
+        try:
+            if key == 'colorCategory':
+                if 'color' in reviewed or provenance.get('visible.color', {}).get('manual_locked'):
+                    continue
+                color, refs = mapped_value('color', {'type':'string'}, facts)
+                if not empty(visible.get('color')) and color_value(color, props.get('color', {})) != visible['color']:
+                    continue
+                value = color_value(color, shape)
+            else:
+                value, refs = mapped_value(key, shape, facts)
+            if (empty(value) or not refs or unsafe_copy(value)
+                    or any(norm(v) in {'unknown','n/a','none','null','not specified','未知','未采集'}
+                           for v in (value if isinstance(value, list) else [value]))):
+                continue
+            # A valid scalar can still activate a dependent field or violate an exclusion.
+            if baseline is None:
+                validator = precise_validator(definition, registry=Registry(retrieve=refuse))
+                baseline = violations(visible)
+            remaining = violations({**visible, key: value})
+        except Unresolvable:
+            # Never guess what an unresolved type reference allows.
+            continue
+        if remaining - baseline:
+            continue
+        baseline = remaining
+        visible[key] = value
+        provenance[path] = dict(kind='source', value=value, refs=refs,
+                                reason='本 SKU 来源明确，按当前类目规格补齐推荐属性')
+
+
 # 除字段值外还维护其来源，后续修复可以据此判断哪些字段允许调整。
 # 逐轮填充当前 SKU 的规格字段，记录采用的来源、估算及遗留问题。
 def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewrite=None):
@@ -542,6 +673,21 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
     spec = sections(schema, row['product_type'])
     from .listing_title_generation import TitleRewrite
     title_rewrite = title_rewrite or TitleRewrite(row, facts, provenance)
+    title_rewrite.set_limits(spec['visible'].get('properties', {}).get('productName', {}))
+    from .listing_copy_generation import copy_origins, fill_missing_copy
+    source_fields = copy_origins(row, facts, provenance, title_rewrite)
+    # Only revisit an automatic measurement whose saved evidence still matches.
+    for section in ('visible', 'orderable'):
+        for key, value in row[section].items():
+            prior = provenance.get(section + '.' + key, {})
+            if (prior.get('kind') not in ('source', 'estimate', 'ai_source', 'visual_inference')
+                    or prior.get('manual_locked') or prior.get('value') != value
+                    or key in row.get('variant_reviewed_fields', [])):
+                continue
+            normalized = inch_value(spec[section].get('properties', {}).get(key, {}), value)
+            if normalized != value:
+                row[section][key] = normalized
+                prior.update(previous_value=value, value=normalized, reason=prior.get('reason', '') + '；按类目精度换算为英寸')
     brands = title_rewrite.brands
     facts = dict(facts, source_brands=brands)
     copy_data = facts.get('content.copy') or {}
@@ -599,7 +745,7 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
             needed = required_keys(spec[section], row[section])
             needed |= {k for k,s in props.items() if has_default(k,s)}
             if section == 'visible':
-                needed |= {'productName','brand','shortDescription','keyFeatures','mainImageUrl'}
+                needed |= {'productName','brand','shortDescription','keyFeatures','mainImageUrl','color'}
                 axes = row['visible'].get('variantAttributeNames') or []
                 if isinstance(axes, list):
                     needed |= {k for k in axes if isinstance(k, str)}
@@ -695,7 +841,9 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
                     problems.append(dict(path=section+'.'+key,message=error))
                     continue
                 row[section][key] = value
-                evidence = dict(action)
+                evidence = dict(action, value=value)
+                if value != action.get('value'):
+                    evidence['proposed_value'] = action.get('value')
                 if action['kind']=='estimate':
                     evidence['selection_policy']='user_authorized_highest_confidence'
                 if action['kind']=='estimate' and any(r.startswith('visual_evidence') for r in action.get('refs',[])):
@@ -726,7 +874,8 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
     prepare_copy(row,facts,provenance)
     from .listing_content import normalize, source_specifications, split_single_feature
     before_content=copy.deepcopy(row['visible'])
-    source_specifications(row['visible'],facts)
+    if 'shortDescription' in source_fields or empty(row['visible'].get('shortDescription')):
+        source_specifications(row['visible'],facts)
     normalize(row['visible'])
     before_features = copy.deepcopy(row['visible'].get('keyFeatures'))
     features_split = split_single_feature(row['visible'], spec['visible'].get('properties', {}).get('keyFeatures', {}))
@@ -739,15 +888,27 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
         provenance['visible.keyFeatures'] = dict(kind='user_rule', value=row['visible']['keyFeatures'],
             previous_value=before_features, refs=[r for r in ('content.copy.features',) if fact_reference_exists(facts,r)],
             reason='user_authorized_rule：按原 Skill 将单条长卖点按完整句子、独立分句拆分；遵守当前类目条数与字符限制，保留事实及顺序，不复制凑数')
-    from .listing_copy_generation import fill_missing_copy
     copy_problems = fill_missing_copy(row,spec['visible'].get('properties',{}),facts,ai,provenance,RULES,
-                                      compose_description=compose_description, title_rewrite=title_rewrite)
+                                      compose_description=compose_description, title_rewrite=title_rewrite,
+                                      source_fields=source_fields)
     title_rewrite.apply(ai, row['visible'], spec['visible'].get('properties', {}).get('productName', {}), provenance)
+    for field in ('productName', 'shortDescription', 'keyFeatures'):
+        record = provenance.get('visible.' + field, {})
+        value = row['visible'].get(field)
+        if (record.get('manual_locked') or record.get('kind') == 'manual' or not value
+                or (record.get('kind') != 'ai_composed' and reviewed_original['visible'].get(field) == value)):
+            continue
+        updated = inch_copy(value)
+        shape = spec['visible'].get('properties', {}).get(field)
+        if updated != value and shape and precise_validator(shape).is_valid(updated):
+            row['visible'][field] = updated
+            provenance['visible.' + field] = {**record, 'value': updated, 'unit_policy': 'in'}
     # A later conditional pass may have filled a previously missing field.
     problems = [p for p in problems if '原产国固定规则' in p['message'] or not p['path'] or
                 empty(row.get(p['path'].split('.')[0], {}).get(p['path'].split('.')[-1]))]
     from .listing_variants import preserve_manual
     preserve_manual(row,reviewed_original)
+    fill_discovery_attributes(row, spec['visible'], facts, provenance)
     synchronize_shipping_weight(row, spec, provenance)
     for key in reviewed_original.get('variant_reviewed_fields',[]):
         provenance['visible.'+key]=dict(kind='manual',value=row['visible'].get(key),refs=[],reason='保留人工复验的变体参数')
