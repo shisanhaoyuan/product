@@ -36,15 +36,18 @@ interface Page {
   summary?: Scores;
   summary_error?: string;
 }
+const markets = { US: '美国站', CA: '加拿大站' };
 interface Store {
   id: number;
   name: string;
-  marketplace: string;
+  marketplace: keyof typeof markets;
 }
 
 const route = useRoute(),
   router = useRouter();
 const stores = ref<Store[]>([]),
+  market = ref<Store['marketplace']>('US'),
+  marketStores = computed(() => stores.value.filter((s) => s.marketplace === market.value)),
   sid = ref(''),
   sku = ref(String(route.query.sku || '')),
   product = ref(String(route.query.product_type || ''));
@@ -170,16 +173,25 @@ function switchStore() {
   maxScore.value = 100;
   find();
 }
+function switchMarket() {
+  sid.value = String(marketStores.value[0].id);
+  switchStore();
+}
 onMounted(async () => {
   const own = new AbortController();
   active = own;
   try {
     const list = await request<Store[]>('/api/store-items', { signal: own.signal });
     if (own.signal.aborted) return;
-    stores.value = list.filter((s) => s.marketplace === 'US');
-    sid.value = String(
-      stores.value.find((s) => String(s.id) === route.query.sid)?.id ?? stores.value[0]?.id ?? '',
-    );
+    stores.value = list.filter((s) => s.marketplace === 'US' || s.marketplace === 'CA');
+    const initial =
+      stores.value.find((s) => String(s.id) === route.query.sid) ??
+      marketStores.value[0] ??
+      stores.value[0];
+    if (initial) {
+      market.value = initial.marketplace;
+      sid.value = String(initial.id);
+    }
     ready.value = true;
     if (sid.value) find();
   } catch (e) {
@@ -191,17 +203,31 @@ onBeforeUnmount(stop);
 <template>
   <section class="quality">
     <header>
-      <p>WALMART US</p>
+      <p>WALMART {{ sid ? market : '' }}</p>
       <h1>Listing 质量</h1>
-      <span>美国站官方评分 · 只读查询，结果缓存 15 分钟</span>
+      <span>沃尔玛官方评分 · 只读查询，结果缓存 15 分钟</span>
     </header>
     <p v-if="error" role="alert">{{ error }}</p>
-    <p v-if="ready && !stores.length">暂无已验证的美国站店铺，请先在店铺管理中绑定。</p>
+    <p v-if="ready && !stores.length">暂无已验证的美国站或加拿大站店铺，请先在店铺管理中绑定。</p>
     <template v-if="sid">
       <form @submit.prevent="find()">
         <label
+          >站点<select v-model="market" @change="switchMarket">
+            <option
+              v-for="(label, code) in markets"
+              :key="code"
+              :value="code"
+              :disabled="!stores.some((s) => s.marketplace === code)"
+            >
+              {{ label }}
+            </option>
+          </select></label
+        >
+        <label
           >店铺<select v-model="sid" @change="switchStore">
-            <option v-for="s in stores" :key="s.id" :value="String(s.id)">{{ s.name }}</option>
+            <option v-for="s in marketStores" :key="s.id" :value="String(s.id)">
+              {{ s.name }}
+            </option>
           </select></label
         >
         <label>店铺 SKU<input v-model="sku" maxlength="200" placeholder="精确查询" /></label>

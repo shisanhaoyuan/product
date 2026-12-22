@@ -1,4 +1,4 @@
-"""Read-only Walmart US Listing Quality. Keep only scores and actionable issue text."""
+"""Read-only Walmart US/CA Listing Quality. The bound store session selects the market."""
 import re
 
 from .walmart_client import WalmartError

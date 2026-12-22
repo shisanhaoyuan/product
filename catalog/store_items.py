@@ -440,12 +440,12 @@ def store_item_routes(catalog):
         sku, product_type = sku.strip(), product_type.strip()
 
         def read(db, bound):
-            if bound['marketplace'] != 'US':
-                raise HTTPException(422, 'Listing 质量查询目前仅支持美国站')
+            market = bound['marketplace']
             try:
-                credentials = decrypt(sid, bound['encrypted_credentials'], 'US')
+                credentials = decrypt(sid, bound['encrypted_credentials'], market)
                 auth = credentials['client_id'], credentials['client_secret']
-                with request.app.state.walmart_publisher.session(credentials, bound['partner_id']) as remote:
+                with request.app.state.walmart_publisher.session(
+                        credentials, bound['partner_id'], marketplace=market) as remote:
                     page = listing_quality.query(remote, auth, sku, product_type, max_score, cursor)
                     if not cursor:
                         try:

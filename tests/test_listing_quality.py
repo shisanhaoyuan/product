@@ -10,10 +10,14 @@ from test_store_items import offers, ca_offers
 from test_walmart_accounts import vault, SECRET, TOKEN
 
 
-def test_scores_filters_issues_and_cache(offers):
-    c, remote, sid, _ = offers
+@pytest.mark.parametrize('fixture,market', [('offers', 'us'), ('ca_offers', 'ca')])
+def test_scores_filters_issues_and_cache(request, fixture, market):
+    c, remote, sid, _ = request.getfixturevalue(fixture)
     seen = []
     def handler(req):
+        assert req.headers['WM_MARKET'] == market
+        if market == 'ca':
+            assert req.headers['WM_GLOBAL_VERSION'] == '3.1'
         if not req.url.path.startswith(quality.BASE):
             return remote.handler(req)
         seen.append(req)
@@ -49,8 +53,9 @@ def test_scores_filters_issues_and_cache(offers):
     assert c.get(url+'&refresh=true').status_code==200 and len(seen)==4
 
 
-def test_pagination_and_partial_summary(offers):
-    c,remote,sid,_=offers
+@pytest.mark.parametrize('fixture', ['offers', 'ca_offers'])
+def test_pagination_and_partial_summary(request, fixture):
+    c,remote,sid,_=request.getfixturevalue(fixture)
     def handler(req):
         if not req.url.path.startswith(quality.BASE):
             return remote.handler(req)
@@ -69,11 +74,20 @@ def test_pagination_and_partial_summary(offers):
     assert not second['cursor'] and 'summary_error' not in second
 
 
-def test_ca_never_calls_us_quality(ca_offers):
+def test_ca_permission_error_never_falls_back_to_us_or_caches_empty(ca_offers):
     c,remote,sid,_=ca_offers
-    before=len(remote.calls)
-    assert c.get(f'/api/store-items/{sid}/quality').status_code==422
-    assert len(remote.calls)==before
+    attempts = []
+    def handler(req):
+        assert req.headers['WM_MARKET'] == 'ca'
+        if not req.url.path.startswith(quality.BASE):
+            return remote.handler(req)
+        attempts.append(req.url.path)
+        return httpx.Response(403, text=SECRET)
+    c.app.state.walmart_publisher = WalmartPublishingClient(httpx.MockTransport(handler))
+    for _ in range(2):
+        res = c.get(f'/api/store-items/{sid}/quality')
+        assert res.status_code == 502 and '权限' in res.text and SECRET not in res.text
+    assert attempts == [quality.BASE + '/items'] * 2
 
 
 @pytest.mark.parametrize('data',[{'payload':{}},{'payload':[{}]},{'errors':[{}],'payload':[]},
