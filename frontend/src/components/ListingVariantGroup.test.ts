@@ -133,8 +133,13 @@ describe('variant review table', () => {
     for (const value of ['Red', 'Blue']) expect(table).toContain(`value="${value}"`);
     expect(table).not.toContain('disabled');
     expect(table).toContain('颜色');
-    expect(table).not.toContain('饰面');
-    expect(table).not.toContain('尺寸');
+    const header = table.slice(0, table.indexOf('</thead>'));
+    expect(header).not.toContain('饰面');
+    expect(header).not.toContain('尺寸');
+    expect(header).toContain('其他差异属性');
+    expect(table).toMatch(/饰面：<\/b>\s*Matte/);
+    expect(table).toMatch(/尺寸：<\/b>\s*Large/);
+    expect(table).not.toContain('发货仓');
     expect(table).toContain('ASIN B000000001');
     expect(table).toContain('ASIN B000000002');
     expect(table).not.toContain('Red source');

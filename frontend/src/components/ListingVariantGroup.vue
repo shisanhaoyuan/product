@@ -1,25 +1,35 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { ListingVariantGroup, ListingRow, ListingSpec } from '../api/publishing';
+import VariantSheet from './VariantSheet.vue';
+import ProductImage from './ProductImage.vue';
+import { plain } from '../utils/display';
 import ListingSchemaField from './ListingSchemaField.vue';
 import { variantEditorColumns } from '../utils/listingVariants';
 import { listingIdentityLabel } from '../utils/listingIdentity';
 import type { VariantPriceDisplay } from '../utils/listingVariantPrices';
-const props = withDefaults(defineProps<{
-  group: ListingVariantGroup;
-  rows: ListingRow[];
-  activeSku: string;
-  specs: Record<string, ListingSpec>;
-  asins: Record<string, string>;
-  labels: Record<string, string>;
-  disabled: boolean;
-  selectable?: boolean;
-  editableSkus: string[];
-  prices?: Record<string, VariantPriceDisplay>;
-  pricesOnly?: boolean;
-}>(), { selectable: true });
+const props = withDefaults(
+  defineProps<{
+    group: ListingVariantGroup;
+    rows: ListingRow[];
+    activeSku: string;
+    specs: Record<string, ListingSpec>;
+    asins: Record<string, string>;
+    labels: Record<string, string>;
+    disabled: boolean;
+    selectable?: boolean;
+    editableSkus: string[];
+    prices?: Record<string, VariantPriceDisplay>;
+    pricesOnly?: boolean;
+    fallbackStock?: Record<string, string | null>;
+  }>(),
+  { selectable: true },
+);
 const emit = defineEmits<{
   select: [sku: string];
+  inspect: [sku: string, path: string];
+  zoom: [url: string];
+  stock: [sku: string, input: HTMLInputElement];
   cost: [sku: string, key: 'original_price' | 'shipping_fee', value: string];
   resetCost: [sku: string];
   selling: [sku: string, input: HTMLInputElement];
@@ -28,22 +38,130 @@ const emit = defineEmits<{
   value: [sku: string, key: string, value: unknown];
   refresh: [];
 }>();
-const current = computed(() => props.rows.find((r) => r.platform_sku === props.activeSku));
+const rowsBySku = computed(() => new Map(props.rows.map((row) => [row.platform_sku, row])));
+const current = computed(() => rowsBySku.value.get(props.activeSku));
 const axes = computed<string[]>(() => {
   const value = current.value?.visible.variantAttributeNames;
   return Array.isArray(value)
     ? value.filter((v): v is string => typeof v === 'string')
     : props.group.axes;
 });
+function weight(value: unknown) {
+  if (value == null || value === '') return '—';
+  if (typeof value === 'object') {
+    const { measure, unit } = value as { measure?: number; unit?: string };
+    return measure == null ? '—' : [measure, unit].filter((v) => v != null).join(' ');
+  }
+  return String(value) + ' lb';
+}
+function strings(value: unknown) {
+  return Array.isArray(value)
+    ? value.filter((v): v is string => typeof v === 'string' && !!v.trim())
+    : [];
+}
 const members = computed(() =>
   props.group.members.map((m) => {
-    const row = props.rows.find((r) => r.platform_sku === m.platform_sku);
-    return { ...m, price: props.prices?.[m.platform_sku], editable: !!row && m.in_batch && canEdit(m.platform_sku), values: row ? { ...row.visible, ...(row.variant_values || {}) } : m.values };
+    const sku = m.platform_sku;
+    const row = m.in_batch ? rowsBySku.value.get(sku) : undefined;
+    const visible = row?.visible ?? m.values;
+    const code = row?.identification;
+    const swatches = Array.isArray(visible.swatchImages) ? visible.swatchImages : [];
+    const title = plain(visible.productName);
+    const description = plain(visible.shortDescription || visible.longDescription);
+    const features = strings(visible.keyFeatures).map(plain).filter(Boolean);
+    return {
+      ...m,
+      row,
+      price: row ? props.prices?.[sku] : undefined,
+      editable: !!row && canEdit(sku),
+      navigable: !!row && props.selectable,
+      values: row ? { ...visible, ...row.variant_values } : visible,
+      stock: row ? (row.target_stock ?? props.fallbackStock?.[sku]) : null,
+      images: strings([visible.mainImageUrl, ...strings(visible.productSecondaryImageURL)]),
+      hasMain: !!strings([visible.mainImageUrl]).length,
+      codeType: code?.mode === 'exemption' ? '豁免' : code?.type,
+      code: code?.mode === 'exemption' ? code.submission_id : code?.value,
+      swatch: swatches
+        .map((s) => s?.swatchVariantAttribute)
+        .filter(Boolean)
+        .join(' / '),
+      copy: [
+        { key: 'productName', text: title || '待填写', hint: '', count: title.length },
+        {
+          key:
+            visible.shortDescription || !visible.longDescription
+              ? 'shortDescription'
+              : 'longDescription',
+          text: description.length + ' 个字符',
+          hint: description,
+        },
+        { key: 'keyFeatures', text: features.length + ' 条卖点', hint: features.join('\n') },
+      ],
+      weight: weight(row?.orderable.ShippingWeight),
+      type: row?.product_type,
+    };
   }),
 );
-const columns = computed(() => props.pricesOnly ? [] : variantEditorColumns(axes.value));
+const columns = computed(() => (props.pricesOnly ? [] : variantEditorColumns(axes.value)));
+// 只比较本批次的实际草稿。专列已有的字段不再重复，缺值也算差异。
+function describe(value: unknown): string {
+  if (value == null || value === '') return '';
+  if (Array.isArray(value)) return value.map(describe).filter(Boolean).join(' / ');
+  if (typeof value !== 'object') return String(value);
+  const fields = value as Record<string, unknown>;
+  if ('measure' in fields && 'unit' in fields && Object.keys(fields).length === 2)
+    return [fields.measure, fields.unit].map(describe).filter(Boolean).join(' ');
+  return Object.keys(fields)
+    .sort()
+    .flatMap((key) => {
+      const text = describe(fields[key]);
+      return text ? [(props.labels[key] || key) + ': ' + text] : [];
+    })
+    .join('；');
+}
+const differences = computed(() => {
+  const rows = props.group.members.flatMap((member) => {
+    const row = member.in_batch && rowsBySku.value.get(member.platform_sku);
+    return row ? [row] : [];
+  });
+  if (rows.length < 2) return [];
+  const skip = new Set([
+    'productName',
+    'keyFeatures',
+    'mainImageUrl',
+    'productSecondaryImageURL',
+    'shortDescription',
+    'longDescription',
+    'variantAttributeNames',
+    'variantGroupId',
+    'isPrimaryVariant',
+    'swatchImages',
+    'sku',
+    'productIdentifiers',
+    'inventory',
+    'SkuUpdate',
+    'ProductIdUpdate',
+    'price',
+    'ShippingWeight',
+  ]);
+  const result: { path: string; label: string; values: Map<string, string> }[] = [];
+  function compare(path: string, label: string, value: (row: ListingRow) => unknown) {
+    const values = new Map(rows.map((row) => [row.platform_sku, describe(value(row))]));
+    if (new Set(values.values()).size > 1) result.push({ path, label, values });
+  }
+  for (const section of ['visible', 'orderable', 'extra'] as const) {
+    const keys = new Set(rows.flatMap((row) => Object.keys(row[section] || {})));
+    for (const key of keys) {
+      if (skip.has(key) || (section === 'visible' && columns.value.includes(key))) continue;
+      compare(section + '.' + key, props.labels[key] || key, (row) => row[section]?.[key]);
+    }
+  }
+  compare('fulfillment_center_id', '发货仓', (row) => row.fulfillment_center_id);
+  compare('ca_lag_days', '备货天数', (row) => row.ca_lag_days);
+  return result;
+});
 function fieldSchema(sku: string, key: string) {
-  const row = props.rows.find((r) => r.platform_sku === sku);
+  const row = rowsBySku.value.get(sku);
   return row ? props.specs[row.product_type]?.sections.visible?.properties?.[key] : undefined;
 }
 const manual = computed(
@@ -74,372 +192,465 @@ function display(value: unknown) {
 <template>
   <section class="variant-group" data-listing-path="visible.variantGroupId">
     <template v-if="!pricesOnly">
-      <header>
-        <div>
-          <h3>多变体上架 · {{ group.members.length }} 个规格</h3>
-          <p>同一来源商品、同一店铺共享一个变体组，各规格保留独立编码、价格和库存。</p>
+      <div class="sheet-controls">
+        <div data-listing-path="visible.variantAttributeNames" class="axis-control">
+          <strong>管理多属性组合</strong>
+          <details class="axis-menu">
+            <summary>
+              {{ axes.map((key) => labels[key] || key).join(' / ') || '选择规格属性' }}
+            </summary>
+            <div class="axis-options">
+              <label v-for="key in group.allowed_axes" :key="key"
+                ><input
+                  type="checkbox"
+                  :checked="axes.includes(key)"
+                  :disabled="disabled || group.locked"
+                  @change="toggle(key)"
+                />{{ labels[key] || key }}<small>{{ key }}</small></label
+              >
+            </div>
+          </details>
+          <button
+            type="button"
+            class="refresh-fields"
+            :disabled="disabled"
+            @click="emit('refresh')"
+          >
+            刷新类目属性
+          </button>
         </div>
-        <span class="group-badge">{{
-          group.locked ? '沿用已提交分组' : manual ? '人工复验中' : '自动分组'
-        }}</span>
-      </header>
-      <small class="group-id">组编号：{{ group.group_id }}</small>
-      <div class="skill-mapping">
-        <strong>自动匹配规则</strong>
-        <p>优先同名属性，再匹配可自定义字段；必要时用 ** 合并同一规格的原始属性值。</p>
-        <p>下表固定显示各 SKU 的价格，并显示已选规格属性；属性修改与子商品编辑区同步。</p>
-        <p v-if="manual">
-          已进入人工复验：保存、校验及再次生成保留人工修改；相同规格组合会提示修正。
-        </p>
-        <p v-else-if="!group.locked">
-          首次自动匹配后可更换差异属性和参数，人工编辑后系统不再自动替换。
-        </p>
-        <details v-if="group.rule_mappings?.length">
-          <summary>查看属性对应依据（{{ group.rule_mappings.length }} 项）</summary>
-          <div v-for="(rule, index) in group.rule_mappings" :key="index" class="mapping-row">
-            <strong>{{ rule.source }} → {{ labels[rule.target] || rule.target }}</strong>
-            <span>{{ rule.reason }}</span>
-            <small v-if="rule.source_values[activeSku]"
-              >当前规格原值：{{ rule.source_values[activeSku] }}</small
+        <label class="primary-picker" data-listing-path="visible.isPrimaryVariant"
+          >主变体<select
+            :value="primary"
+            :disabled="disabled || group.locked"
+            @change="emit('primary', ($event.target as HTMLSelectElement).value)"
+          >
+            <option
+              v-for="member in members"
+              :key="member.platform_sku"
+              :value="member.platform_sku"
             >
-          </div>
+              {{ listingIdentityLabel(member.platform_sku, asins)
+              }}<template v-if="asins[member.platform_sku]"> · {{ member.platform_sku }}</template>
+            </option>
+          </select></label
+        >
+      </div>
+      <p v-if="!group.allowed_axes.length" class="field-notice">
+        {{
+          group.spec_ready === false
+            ? '类目规格尚未加载或已过期，请刷新后选择。'
+            : '该类目没有可选的变体属性，请刷新字段或核对商品类型。'
+        }}
+      </p>
+      <div class="group-help">
+        <span
+          >{{ group.locked ? '沿用已提交分组' : manual ? '人工复验中' : '自动分组' }} ·
+          当前主变体：<b>{{ primary || '未设置' }}</b></span
+        >
+        <details>
+          <summary>分组规则与属性依据</summary>
+          <p>
+            组编号：{{ group.group_id }}。优先匹配同名属性，再匹配自定义字段；必要时用 **
+            合并原始属性值。
+          </p>
+          <p>修改后保存并重新校验，系统保留人工修改。首次提交须选中整组，失败后可重试失败项。</p>
+          <p v-for="(rule, index) in group.rule_mappings" :key="index">
+            {{ rule.source }} → {{ labels[rule.target] || rule.target }}：{{ rule.reason }}
+            <span v-if="rule.source_values[activeSku]">
+              · 当前规格原值：{{ rule.source_values[activeSku] }}</span
+            >
+          </p>
         </details>
       </div>
       <div class="group-errors" v-if="group.errors.length">
         <p v-for="(issue, index) in group.errors" :key="index">{{ issue.message }}</p>
       </div>
-      <div data-listing-path="visible.variantAttributeNames">
-        <strong>用哪些属性区分规格</strong>
-        <button type="button" class="refresh-fields" :disabled="disabled" @click="emit('refresh')">
-          刷新类目属性
-        </button>
-        <p v-if="!group.allowed_axes.length" class="field-notice">
-          {{
-            group.spec_ready === false
-              ? '类目规格尚未加载或已过期，请刷新后选择。'
-              : '该类目没有可选的变体属性，请刷新字段或核对商品类型。'
-          }}
-        </p>
-        <div class="axis-options">
-          <label v-for="key in group.allowed_axes" :key="key"
-            ><input
-              type="checkbox"
-              :checked="axes.includes(key)"
-              :disabled="disabled || group.locked"
-              @change="toggle(key)"
-            />{{ labels[key] || key }}<small>{{ key }}</small></label
-          >
-        </div>
-        <small
-          >仅显示该类目允许的变体属性。修改后保存并重新校验；首次提交须选中整组，失败后可重试失败项。</small
-        >
-      </div>
-      <label class="primary-picker" data-listing-path="visible.isPrimaryVariant"
-        >主变体<select
-          :value="primary"
-          :disabled="disabled || group.locked"
-          @change="emit('primary', ($event.target as HTMLSelectElement).value)"
-        >
-          <option v-for="member in members" :key="member.platform_sku" :value="member.platform_sku">
-            {{ listingIdentityLabel(member.platform_sku, asins)
-            }}<template v-if="asins[member.platform_sku]"> · {{ member.platform_sku }}</template>
-          </option>
-        </select></label
-      >
     </template>
-    <div class="table-heading">
-      <strong>规格参数 · 同页编辑全部子 SKU</strong
-      ><small>点击 ASIN 或 SKU 定位左侧商品。<template v-if="prices?.[activeSku]?.amazon">修改商品价或运费后，按（商品价 ＋ 运费）× 倍率计算，保留整数部分并以 .99 结尾。包邮请填 0。</template>上架价随草稿保存。</small>
-    </div>
-    <div class="variant-table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>ASIN / 店铺 SKU</th>
-            <th>{{ prices?.[activeSku]?.sourceHeading || '亚马逊价格' }}<small v-if="prices?.[activeSku]?.sourceHeading === '亚马逊价格'">优先划线原价，无原价用普通售价</small></th>
-            <th>来源运费<small>未取得明确金额须人工核实</small></th>
-            <th>倍率计算价</th>
-            <th>当前上架价<small>实际提交使用此价格</small></th>
-            <th v-for="key in columns" :key="key">
-              {{ labels[key] || key }}<small>{{ key }}</small
-              ><span v-if="axes.includes(key)" class="axis-badge">分组</span>
-            </th>
-            <th v-if="!pricesOnly">角色</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr
-            v-for="member in members"
-            :key="member.platform_sku"
-            :class="{ active: member.platform_sku === activeSku }"
+    <VariantSheet
+      :key="group.listing_id"
+      :count="members.length"
+      :differences="!!differences.length"
+    >
+      <thead>
+        <tr>
+          <th class="sheet-number">序号</th>
+          <th class="sheet-sku">平台 SKU / ASIN</th>
+          <th
+            v-for="(key, i) in columns"
+            :key="key"
+            :data-section="i === 0 ? 'variants' : undefined"
           >
-            <td>
-              <button
-                v-if="member.in_batch && selectable !== false"
-                type="button"
-                @click="emit('select', member.platform_sku)"
-              >
-                {{ listingIdentityLabel(member.platform_sku, asins) }}
-                <small v-if="asins[member.platform_sku]">{{ member.platform_sku }}</small>
-              </button>
-              <span v-else>{{ listingIdentityLabel(member.platform_sku, asins) }}{{ member.in_batch ? '' : '（历史成员）' }}
-                <small v-if="asins[member.platform_sku]">{{ member.platform_sku }}</small>
-              </span>
-            </td>
-            <td class="price-cell">
-              <label v-if="member.editable && member.price?.amazon" class="amount">
-                {{ member.price.sourceCurrency }}
-                <input inputmode="decimal" :aria-label="member.platform_sku + ' 亚马逊价格'" placeholder="未采集"
-                  :value="member.price.amount" @input="emit('cost', member.platform_sku, 'original_price', ($event.target as HTMLInputElement).value)" />
-              </label>
-              <strong v-else>{{ member.price?.sourcePrice || '未采集' }}</strong>
-              <small>{{ prices?.[member.platform_sku]?.sourceLabel || '暂无来源价格' }}</small>
-            </td>
-            <td class="price-cell">
-              <label v-if="member.editable && member.price?.amazon" class="amount">
-                {{ member.price.sourceCurrency }}
-                <input inputmode="decimal" :aria-label="member.platform_sku + ' 来源运费'" placeholder="须人工核实"
-                  :value="member.price.shipping" @input="emit('cost', member.platform_sku, 'shipping_fee', ($event.target as HTMLInputElement).value)" />
-              </label>
-              <strong v-else :class="{ 'shipping-unknown': !member.price?.shippingKnown }">{{ member.price?.shippingPrice || '须人工核实' }}</strong>
-            </td>
-            <td class="price-cell">
-              <template v-if="member.price?.invalidCost">
-                <span class="shipping-unknown">请补齐有效价格和运费</span>
-                <button type="button" @click="emit('resetCost', member.platform_sku)">撤销</button>
-              </template>
-              <strong v-else>{{ member.price?.calculatedPrice || '—' }}</strong>
-              <small>倍率 ×{{ prices?.[member.platform_sku]?.multiplier || '—' }}</small>
-            </td>
-            <td class="price-cell listing-price">
-              <label v-if="member.editable && member.price" class="amount">
-                {{ member.price.currency }}
-                <input type="number" min="0.01" step="0.01" max="10000000" :aria-label="member.platform_sku + ' 当前上架价'"
-                  :value="member.price.selling" :disabled="member.price.invalidCost"
-                  @change="emit('selling', member.platform_sku, $event.target as HTMLInputElement)" />
-              </label>
-              <strong v-else>{{ member.price?.listingPrice || '—' }}</strong>
-            </td>
-            <td
-              v-for="key in columns"
-              :key="key"
-              class="variant-edit-cell"
-              :data-listing-path="member.platform_sku === activeSku ? 'visible.' + key : undefined"
+            {{ labels[key] || key }} <small v-if="labels[key]">({{ key }})</small>
+          </th>
+          <th class="sheet-images" :data-section="!columns.length ? 'variants' : undefined">
+            图片
+          </th>
+          <th data-section="prices">当前上架价</th>
+          <th>目标库存</th>
+          <th v-if="$slots.source">商品资料</th>
+          <th v-if="differences.length" data-section="diff">其他差异属性</th>
+          <th data-section="codes">商品编码类型</th>
+          <th>商品编码</th>
+          <th>Swatch Variant Attribute</th>
+          <th data-section="copy" class="sheet-title">标题</th>
+          <th>详细描述</th>
+          <th>Key Features</th>
+          <th>ShippingWeight</th>
+          <th>商品类型</th>
+          <th data-section="cost">{{ prices?.[activeSku]?.sourceHeading || '亚马逊价格' }}</th>
+          <th>来源运费</th>
+          <th>倍率计算价</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr
+          v-for="(member, index) in members"
+          :key="member.platform_sku"
+          :class="{ active: member.platform_sku === activeSku }"
+        >
+          <td class="sheet-number">
+            {{ index + 1 }}
+            <slot v-if="member.navigable && member.row" name="selection" :row="member.row" />
+          </td>
+          <td class="sheet-sku">
+            <button
+              class="sheet-link"
+              v-if="member.navigable"
+              type="button"
+              :aria-label="'填写变体 ' + listingIdentityLabel(member.platform_sku, asins)"
+              :aria-current="member.platform_sku === activeSku ? 'true' : undefined"
+              @click="emit('select', member.platform_sku)"
             >
-              <ListingSchemaField
-                v-if="member.in_batch && fieldSchema(member.platform_sku, key)"
-                :key="member.platform_sku + '.' + key"
-                :name="key"
-                :schema="fieldSchema(member.platform_sku, key)!"
-                :labels="labels"
-                :model-value="member.values[key]"
-                :path="'variants.' + member.platform_sku + '.visible.' + key"
-                :required="axes.includes(key)"
-                :disabled="!canEdit(member.platform_sku)"
-                @update:model-value="emit('value', member.platform_sku, key, $event)"
-              />
-              <span v-else>{{ display(member.values[key]) }}</span>
-              <small v-if="!member.in_batch || !editableSkus.includes(member.platform_sku)"
-                >已提交，仅查看</small
+              {{ listingIdentityLabel(member.platform_sku, asins) }}
+              <small v-if="asins[member.platform_sku]">{{ member.platform_sku }}</small>
+            </button>
+            <span v-else
+              >{{ listingIdentityLabel(member.platform_sku, asins)
+              }}{{ member.in_batch ? '' : '（历史成员）' }}
+              <small v-if="asins[member.platform_sku]">{{ member.platform_sku }}</small>
+            </span>
+            <slot v-if="member.navigable && member.row" name="status" :row="member.row" />
+            <small class="primary-mark" v-if="!pricesOnly && member.platform_sku === primary"
+              >主变体</small
+            >
+            <small v-if="member.in_batch && !editableSkus.includes(member.platform_sku)"
+              >已提交，仅查看</small
+            >
+          </td>
+          <td
+            v-for="key in columns"
+            :key="key"
+            class="variant-edit-cell"
+            :data-listing-path="member.platform_sku === activeSku ? 'visible.' + key : undefined"
+          >
+            <ListingSchemaField
+              v-if="member.in_batch && fieldSchema(member.platform_sku, key)"
+              :key="member.platform_sku + '.' + key"
+              :name="key"
+              :schema="fieldSchema(member.platform_sku, key)!"
+              :labels="labels"
+              :model-value="member.values[key]"
+              :path="'variants.' + member.platform_sku + '.visible.' + key"
+              :required="axes.includes(key)"
+              :disabled="!canEdit(member.platform_sku)"
+              @update:model-value="emit('value', member.platform_sku, key, $event)"
+            />
+            <span v-else>{{ display(member.values[key]) }}</span>
+            <small
+              v-if="member.in_batch && member.editable && !fieldSchema(member.platform_sku, key)"
+              >请刷新类目属性后编辑</small
+            >
+          </td>
+          <td class="sheet-images">
+            <div class="variant-image-grid">
+              <button
+                v-for="(url, i) in member.images.slice(0, 9)"
+                :key="i"
+                type="button"
+                class="variant-image-button"
+                :aria-label="member.platform_sku + ' 放大图片 ' + (i + 1)"
+                @click="emit('zoom', url)"
               >
-              <small v-else-if="!fieldSchema(member.platform_sku, key)">请刷新类目属性后编辑</small>
-            </td>
-            <td v-if="!pricesOnly">{{ member.platform_sku === primary ? '主变体' : '子变体' }}</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+                <ProductImage
+                  :src="url"
+                  image-class="variant-thumb"
+                  :alt="i === 0 && member.hasMain ? '主图' : '附图'"
+                />
+              </button>
+            </div>
+            <component
+              :is="member.navigable ? 'button' : 'span'"
+              class="sheet-link image-count"
+              type="button"
+              @click="
+                member.navigable && emit('inspect', member.platform_sku, 'visible.mainImageUrl')
+              "
+            >
+              {{
+                member.in_batch
+                  ? member.hasMain
+                    ? member.images.length + ' 张图片'
+                    : '缺少主图'
+                  : '—'
+              }}
+            </component>
+          </td>
+          <td class="price-cell listing-price">
+            <label v-if="member.editable && member.price" class="amount">
+              {{ member.price.currency }}
+              <input
+                type="number"
+                min="0.01"
+                step="0.01"
+                max="10000000"
+                :aria-label="member.platform_sku + ' 当前上架价'"
+                :value="member.price.selling"
+                :disabled="member.price.invalidCost"
+                @change="emit('selling', member.platform_sku, $event.target as HTMLInputElement)"
+              />
+            </label>
+            <strong v-else>{{ member.price?.listingPrice || '—' }}</strong>
+          </td>
+          <td>
+            <input
+              v-if="member.editable"
+              type="number"
+              class="stock"
+              min="0"
+              max="999999999"
+              step="1"
+              :aria-label="member.platform_sku + ' 目标库存'"
+              :value="member.stock ?? ''"
+              placeholder="待填写"
+              @change="emit('stock', member.platform_sku, $event.target as HTMLInputElement)"
+            />
+            <span v-else>{{ member.stock ?? '—' }}</span>
+          </td>
+          <td v-if="$slots.source">
+            <slot v-if="member.navigable && member.row" name="source" :row="member.row" />
+            <span v-else>—</span>
+          </td>
+          <td v-if="differences.length" class="sheet-diff">
+            <template v-if="member.row">
+              <component
+                v-for="field in differences"
+                :key="field.path"
+                :is="member.navigable ? 'button' : 'span'"
+                type="button"
+                class="sheet-link"
+                @click="member.navigable && emit('inspect', member.platform_sku, field.path)"
+              >
+                <b>{{ field.label }}：</b>{{ field.values.get(member.platform_sku) || '未填写' }}
+              </component>
+            </template>
+            <span v-else>—</span>
+          </td>
+          <td>{{ member.codeType || '—' }}</td>
+          <td class="sheet-code">
+            <component
+              :is="member.navigable ? 'button' : 'span'"
+              type="button"
+              class="sheet-link"
+              @click="member.navigable && emit('inspect', member.platform_sku, 'identification')"
+            >
+              {{ member.code || (member.in_batch ? '待填写' : '—') }}
+            </component>
+          </td>
+          <td>{{ member.swatch || '—' }}</td>
+          <td
+            v-for="field in member.copy"
+            :key="field.key"
+            :class="{ 'sheet-title': field.key === 'productName' }"
+          >
+            <component
+              :is="member.navigable ? 'button' : 'span'"
+              type="button"
+              class="sheet-link"
+              :title="field.hint"
+              @click="
+                member.navigable && emit('inspect', member.platform_sku, 'visible.' + field.key)
+              "
+            >
+              {{ member.in_batch ? field.text : '—' }}
+            </component>
+            <span v-if="field.count" class="sheet-count">{{ field.count }} 个字符</span>
+          </td>
+          <td>{{ member.weight }}</td>
+          <td>{{ member.type || '—' }}</td>
+          <td class="price-cell">
+            <label v-if="member.editable && member.price?.amazon" class="amount">
+              {{ member.price.sourceCurrency }}
+              <input
+                inputmode="decimal"
+                :aria-label="member.platform_sku + ' 亚马逊价格'"
+                placeholder="未采集"
+                :value="member.price.amount"
+                @input="
+                  emit(
+                    'cost',
+                    member.platform_sku,
+                    'original_price',
+                    ($event.target as HTMLInputElement).value,
+                  )
+                "
+              />
+            </label>
+            <strong v-else>{{ member.price?.sourcePrice || '未采集' }}</strong>
+            <small>{{ prices?.[member.platform_sku]?.sourceLabel || '暂无来源价格' }}</small>
+          </td>
+          <td class="price-cell">
+            <label v-if="member.editable && member.price?.amazon" class="amount">
+              {{ member.price.sourceCurrency }}
+              <input
+                inputmode="decimal"
+                :aria-label="member.platform_sku + ' 来源运费'"
+                placeholder="须人工核实"
+                :value="member.price.shipping"
+                @input="
+                  emit(
+                    'cost',
+                    member.platform_sku,
+                    'shipping_fee',
+                    ($event.target as HTMLInputElement).value,
+                  )
+                "
+              />
+            </label>
+            <strong v-else :class="{ 'shipping-unknown': !member.price?.shippingKnown }">{{
+              member.price?.shippingPrice || '须人工核实'
+            }}</strong>
+          </td>
+          <td class="price-cell">
+            <template v-if="member.price?.invalidCost">
+              <span class="shipping-unknown">请补齐有效价格和运费</span>
+              <button type="button" @click="emit('resetCost', member.platform_sku)">撤销</button>
+            </template>
+            <strong v-else>{{ member.price?.calculatedPrice || '—' }}</strong>
+            <small>倍率 ×{{ prices?.[member.platform_sku]?.multiplier || '—' }}</small>
+          </td>
+        </tr>
+      </tbody>
+    </VariantSheet>
+    <p class="sheet-note">
+      <template v-if="selectable"
+        >点击 SKU 切换编辑对象，点击差异属性、标题、描述或卖点定位字段。</template
+      >
+      <template v-if="prices?.[activeSku]?.amazon"
+        >右侧核价按（商品价 ＋ 运费）× 倍率计算，保留整数部分并以 .99 结尾。包邮请填 0。</template
+      >
+      上架价和目标库存随草稿保存。
+    </p>
   </section>
 </template>
 <style scoped>
 .variant-group {
-  margin: 18px 0;
-  padding: 20px;
-  border: 1px solid #b8cddd;
-  border-radius: 16px;
-  background: #f0f6fa;
-  color: #243c51;
+  margin: 20px 0 26px;
+  min-width: 0;
+  color: #313539;
+  font-size: 14px;
 }
-header {
+.sheet-controls,
+.axis-control,
+.primary-picker,
+.axis-options,
+.axis-options label,
+.group-help {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
+  align-items: center;
+  gap: 8px;
 }
-h3 {
-  margin: 0 0 6px;
-  font-size: 18px;
+.sheet-controls {
+  gap: 12px 22px;
 }
-p {
-  margin: 4px 0;
-  line-height: 1.6;
-}
-.group-badge {
-  padding: 6px 12px;
-  border-radius: 20px;
-  background: #d9e8f4;
-  white-space: nowrap;
-}
-.group-id {
-  display: block;
-  margin: 10px 0 16px;
-  overflow-wrap: anywhere;
-}
-.skill-mapping {
-  margin: 12px 0;
-  padding: 12px 14px;
-  background: #e4eff6;
-  border-radius: 10px;
-}
-.skill-mapping summary {
+.axis-menu summary,
+.refresh-fields,
+.variant-group .primary-picker select {
+  background: white;
+  padding: 7px 12px;
+  border: 1px solid #d6d8db;
+  border-radius: 4px;
   cursor: pointer;
-  margin-top: 8px;
+  font-size: 13px;
+  color: inherit;
+  line-height: 1.4;
 }
-.mapping-row {
-  display: grid;
-  gap: 4px;
-  padding: 10px 0;
-  border-top: 1px solid #c6d9e6;
-  margin-top: 8px;
-}
-.group-errors {
-  padding: 10px 14px;
-  margin-bottom: 16px;
-  background: #fff1ed;
-  color: #9b3e28;
-  border-radius: 10px;
+.axis-menu summary {
+  min-width: 138px;
 }
 .axis-options {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  margin: 10px 0;
+  padding: 10px;
+  border: 1px solid #ddd;
+  max-height: 175px;
+  overflow: auto;
 }
 .axis-options label {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 8px 12px;
-  background: white;
-  border: 1px solid #cad9e4;
-  border-radius: 10px;
+  padding: 4px;
   cursor: pointer;
 }
-.axis-options input {
-  width: 17px;
-  height: 17px;
-}
-small {
-  color: #506879;
-}
-.primary-picker {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin: 16px 0;
-}
 .primary-picker select {
-  min-width: 0;
+  width: auto;
   max-width: 100%;
-  padding: 8px;
-  border: 1px solid #bacddd;
-  border-radius: 8px;
-  background: white;
 }
-.variant-table-wrap {
-  overflow-x: auto;
+.group-help {
+  margin-top: 12px;
+  font-size: 13px;
+  color: #6e737c;
+  justify-content: space-between;
 }
-table {
+.group-help details[open] {
   width: 100%;
-  border-collapse: collapse;
-  background: white;
 }
-th,
-td {
-  text-align: left;
-  padding: 10px;
-  border-bottom: 1px solid #d9e3eb;
+.group-help summary {
+  cursor: pointer;
+  color: #ae4c06;
+}
+.group-help b,
+.primary-mark,
+.group-errors {
+  color: #bd3f23;
+}
+.group-errors {
+  padding: 5px 12px;
+  margin-top: 10px;
+  background: #fff3ee;
+}
+.sheet-note,
+.field-notice {
+  margin: 8px 0;
+  color: #666e7b;
+  line-height: 1.6;
+  font-size: 12px;
 }
 td small {
   display: block;
-  margin-top: 3px;
-}
-.table-heading {
-  display: grid;
-  gap: 5px;
-  margin: 20px 0 10px;
-}
-.refresh-fields {
-  margin-left: 14px;
-  padding: 7px 12px;
-  border: 1px solid #b6cddd;
-  border-radius: 8px;
-  background: white;
-  color: #245f8b;
-  cursor: pointer;
-}
-.field-notice {
-  padding: 10px 0;
-  color: #865020;
-}
-th small {
-  display: block;
-  font-weight: normal;
-  color: #617889;
   margin-top: 4px;
 }
-.axis-badge {
-  display: inline-block;
+.sheet-sku small {
+  font-size: 12px;
+}
+.sheet-sku button small {
+  color: #51565d;
+}
+td .image-count {
+  color: #a64908;
+  font-size: 12px;
+  margin: 4px auto 0;
+}
+.sheet-grid .sheet-diff {
+  min-width: 215px;
+}
+.sheet-diff .sheet-link + .sheet-link {
   margin-top: 5px;
-  border-radius: 5px;
-  padding: 2px 6px;
-  background: #dfedf7;
-  color: #315e7c;
-  font-size: 11px;
 }
-.variant-edit-cell {
-  min-width: 220px;
-  vertical-align: top;
+.sheet-diff b {
+  color: #61584d;
+  font-weight: 500;
 }
-.price-cell {
-  min-width: 140px;
-  vertical-align: top;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
+.sheet-grid .variant-edit-cell {
+  min-width: 185px;
 }
-.price-cell small {
-  color: #617889;
-  font-size: 12px;
-}
-.amount {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: #526e84;
-}
-.amount input {
-  box-sizing: border-box;
-  width: 106px;
-  min-width: 0;
-  border: 1px solid #c3d4e0;
-  border-radius: 7px;
-  padding: 7px 8px;
-  background: white;
-  font-size: 14px;
-  font-weight: 600;
-  color: #243c51;
-  font-variant-numeric: tabular-nums;
-}
-.amount input:focus { outline: 2px solid #397bb6; }
-.amount input::placeholder { color: #986024; font-size: 12px; }
-td:first-child button { text-align: left; padding: 0; }
-.listing-price .amount input,
-.listing-price strong {
-  color: #176546;
-}
-.shipping-unknown { color: #986024; font-size: 13px; }
 .variant-edit-cell :deep(.listing-field) {
   display: block;
   margin: 0;
@@ -449,50 +660,42 @@ td:first-child button { text-align: left; padding: 0; }
 .variant-edit-cell :deep(.listing-field-label) {
   display: none;
 }
-.variant-edit-cell :deep(input),
-.variant-edit-cell :deep(select),
-.variant-edit-cell :deep(textarea) {
-  min-width: 0;
-  width: 100%;
-  padding: 10px;
-  font-size: 15px;
-  border: 1px solid #b8ccdb;
-  border-radius: 7px;
-  background: white;
-  box-sizing: border-box;
-}
 .variant-edit-cell :deep(.listing-field-control) {
+  gap: 5px;
+}
+.sheet-grid .price-cell {
+  min-width: 146px;
+}
+.price-cell small,
+.amount {
+  font-size: 12px;
+  color: #606974;
+}
+.amount {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.sheet-grid .amount input,
+.sheet-grid input.stock {
+  width: 94px;
+}
+.sheet-grid td :deep(input:not([type='checkbox'])),
+.sheet-grid td :deep(select),
+.sheet-grid td :deep(textarea) {
+  font: inherit;
+  padding: 6px;
+  color: #30343b;
+  border: 1px solid #e0e2e4;
+  border-radius: 3px;
+  box-sizing: border-box;
   min-width: 0;
 }
-td:first-child {
-  min-width: 185px;
-  vertical-align: top;
+.sheet-grid td :deep(input:focus) {
+  border-color: #ed8629;
+  box-shadow: none;
 }
-td .listing-array-row button {
-  text-decoration: none;
-}
-td button {
-  background: none;
-  border: 0;
-  color: #245f8b;
-  cursor: pointer;
-  text-decoration: underline;
-  font: inherit;
-}
-tr.active {
-  background: #e1eef7;
-}
-.axis-fields {
-  display: grid;
-  gap: 12px;
-  margin-top: 18px;
-}
-@media (max-width: 640px) {
-  .variant-group {
-    padding: 12px;
-  }
-  .axis-options label {
-    flex-wrap: wrap;
-  }
+.shipping-unknown {
+  color: #995518;
 }
 </style>

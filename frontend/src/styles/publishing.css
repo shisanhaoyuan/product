@@ -123,13 +123,13 @@
   align-items: stretch;
   gap: 8px;
   width: 100%;
-  padding: 13px 10px;
-  margin-bottom: 7px;
+  box-sizing: border-box;
+  padding: 10px;
+  margin-bottom: 10px;
   text-align: left;
-  background: transparent;
-  border: 1px solid transparent;
+  background: white;
+  border: 1px solid #cbdbe7;
   border-radius: 8px;
-  cursor: pointer;
   color: inherit;
 }
 .listing-group-hint {
@@ -138,33 +138,28 @@
   font-size: 12px;
   line-height: 1.6;
 }
-.listing-product-group {
-  margin-bottom: 16px;
-  border: 1px solid #cbdbe7;
-  border-radius: 10px;
-  overflow: hidden;
-  background: #fff;
-}
-.listing-product-group-heading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  width: 100%;
-  padding: 12px 10px;
-  border: 0;
+.listing-sku-card .listing-review-selection {
+  padding: 3px 0 8px;
+  background: transparent;
   border-bottom: 1px solid #dce6ef;
-  background: #e7eff6;
-  color: #365571;
-  font: inherit;
-  text-align: left;
+  border-radius: 0;
   cursor: pointer;
 }
-.listing-product-group-heading span { font-size: 12px; }
-.listing-product-group .listing-sku-card { margin-bottom: 0; }
-.listing-product-group .listing-sku-card + .listing-sku-card { border-top-color: #e2e9ef; }
-.listing-product-group-heading:focus-visible { outline: 2px solid #557da1; outline-offset: -3px; }
+.listing-sku-card .listing-review-selection span { margin-left: auto; }
+.listing-sku-card small.group-warning { color: #af4626; }
+.sheet-grid .variant-select {
+  display: block;
+  width: 17px;
+  height: 17px;
+  margin: 8px auto 0;
+  accent-color: #2b9060;
+}
+.sheet-grid td.sheet-sku small {
+  display: block;
+  font-size: 12px;
+  margin-top: 3px;
+}
+.sheet-grid .variant-match { color: #18734c; font-weight: 600; }
 .listing-sku-select {
   display: flex;
   align-items: flex-start;
@@ -185,8 +180,6 @@
   border-radius: 5px;
 }
 .listing-sku-detail-link {
-  align-self: flex-start;
-  margin-left: 58px;
   padding: 3px 0;
   border: 0;
   background: transparent;

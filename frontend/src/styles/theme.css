@@ -1216,20 +1216,6 @@ h3 {
 .variant-row {
   cursor: pointer;
 }
-.variant-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding: 16px 20px;
-  color: var(--muted);
-  font-size: 12px;
-  border-bottom: 1px solid var(--line);
-}
-.variant-catalog-table {
-  min-width: 2100px;
-}
 .variant-image-grid {
   display: grid;
   grid-template-columns: repeat(3, 48px);
@@ -1253,11 +1239,6 @@ h3 {
 }
 .preview-variant-images {
   grid-template-columns: repeat(auto-fill, 48px);
-}
-.variant-title-cell {
-  min-width: 320px;
-  max-width: 400px;
-  white-space: normal;
 }
 .variant-image-button {
   display: block;
@@ -1411,18 +1392,8 @@ h3 {
   line-height: 1.8;
   overflow-wrap: anywhere;
 }
-.variant-copy-link {
-  background: transparent;
-  border: 0;
-  padding: 0;
-  white-space: nowrap;
-  font: inherit;
-}
 #variant-detail {
   scroll-margin-top: calc(var(--header-height) + 70px);
-}
-.variant-row.selected td {
-  background: #eaf2fc;
 }
 .variant-row:focus-visible {
   outline-offset: -2px;

@@ -64,7 +64,7 @@ async def main():
             await row.click()
             await expect(row.locator('td').nth(columns.index('售价 USD')).locator('.price')).to_have_text('$0.00' if index == 0 else '—')
             assert (await row.locator('td').nth(columns.index('库存')).inner_text()).split('\n')[0] == ('0' if index == 0 else '—')
-            await expect(row.locator('td').nth(columns.index('商品编码类型 / 编码'))).to_contain_text(variant['ean'])
+            await expect(row.locator('td').nth(columns.index('商品编码'))).to_contain_text(variant['ean'])
             await expect(page.locator('#variant-detail .variant-detail-head h3')).to_have_text(variant['copy']['title'])
             await expect(page.locator('#variant-detail .features')).to_have_text(variant['copy']['features'][0])
             await expect(page.locator('#variant-detail .description')).to_have_text(variant['copy']['description'])

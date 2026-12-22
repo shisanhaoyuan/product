@@ -69,11 +69,6 @@ onBeforeUnmount(closePreview);
 <template>
   <div class="card-source" @click.stop @mouseleave="scheduleClose"
     @focusout="!($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node | null) && scheduleClose()">
-    <dl class="prices">
-      <div><dt>{{ details.sourceLabel }}</dt><dd>{{ details.sourcePrice }}</dd></div>
-      <div><dt>来源运费</dt><dd :class="{ 'shipping-unknown': !details.shippingKnown }">{{ details.shippingPrice }}</dd></div>
-      <div><dt>上架价格</dt><dd class="selling-price">{{ details.listingPrice }}</dd></div>
-    </dl>
     <a v-if="details.url" ref="anchor" :href="details.url" target="_blank" rel="noopener noreferrer"
       @mouseenter="showPreview" @focus="!opened && showPreview()">{{ details.amazon ? '亚马逊原链接' : '商品原链接' }}</a>
     <span v-else class="muted">来源链接未采集</span>
@@ -100,7 +95,7 @@ onBeforeUnmount(closePreview);
 </template>
 
 <style scoped>
-.card-source { margin-left: 58px; font-size: 12px; }
+.card-source { font-size: 12px; }
 .card-source > a { display: inline-block; margin-top: 8px; color: #426d91; text-underline-offset: 3px; }
 .prices { display: grid; gap: 6px; margin: 0; }
 .prices > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; }
