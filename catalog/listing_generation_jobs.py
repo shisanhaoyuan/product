@@ -16,6 +16,8 @@ from concurrent.futures import FIRST_COMPLETED, wait
 from fastapi import APIRouter, HTTPException, Request
 
 from .generation_dispatch import GenerationExecutor, sku_pool, row_capacity
+from . import listing_copy_registry as copy_registry
+from .listing_copy_diversity import differentiate
 from .database import write_lock, DatabaseBusy, is_postgres
 from .concurrency import WorkQueueFull, background_call, setting
 from .walmart_markets import session as market_session
@@ -188,6 +190,7 @@ async def serve_generation(app):
 
 # 建立生成任务、前置条件及恢复所需的数据结构。
 def initialize(db):
+    copy_registry.initialize(db)
     db.execute('''CREATE TABLE IF NOT EXISTS listing_generation_jobs(
         id TEXT PRIMARY KEY,batch_id TEXT NOT NULL REFERENCES prelisting_batches(id),
         state TEXT NOT NULL,revision INTEGER NOT NULL,store_id INTEGER NOT NULL,partner_id TEXT NOT NULL,
@@ -240,7 +243,7 @@ def public_job(row, db=None, *, detail_sku=None):
             if sku == detail_sku:
                 continue
             light = {key: entry[key] for key in (
-                'state', 'preparation_state', 'stage_started_at', 'estimated', 'brand_warning') if key in entry}
+                'state', 'preparation_state', 'stage_started_at', 'estimated', 'brand_warning', 'copy_warning') if key in entry}
             for key in ('collection', 'source_collection'):
                 value = entry.get(key)
                 if isinstance(value, dict):
@@ -432,7 +435,8 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         if (not targets and same_scope and prior and prior['state']=='complete'
                 and prior_report.get('source_mode') == source_mode and prior['input_hash']==identity
                 and validation_current(db,stored,bound,json.loads(stored['validation_json']))
-                and all(r['state'] in ('complete','skipped') for r in prior_report['rows'].values())):
+                and all(r['state'] in ('complete','skipped') for r in prior_report['rows'].values())
+                and copy_registry.reusable(db, bid, basis, json.loads(stored['rows_json']), scope)):
             return public_job(prior)
         previous_fields = {}
         if prior:
@@ -631,7 +635,7 @@ def run_job(catalog, publisher, jid, ai):
 
         # 先准备本批草稿和进度，写锁内只复核版本、依赖和提交状态，并原子写入。
         # 对照原行保护人工库存、售价、真实编码和豁免。落库前再次读取平台状态，已开始提交的行必须停止写入。
-        def save_row(updated, expected_identity, entry, blockers=None):
+        def save_row(updated, expected_identity, entry, blockers=None, *, reservation=None):
             with job_lock:
                 sku=updated['platform_sku']
                 original=rows[positions[sku]]
@@ -679,6 +683,8 @@ def run_job(catalog, publisher, jid, ai):
                     if not editable(statuses,sku) or any(
                             editable(latest,r['platform_sku']) != editable(statuses,r['platform_sku']) for r in siblings):
                         raise ListingAIError('商品提交状态已变化，停止写入生成资料')
+                    if reservation:
+                        registered_history = copy_registry.register(db, job, updated, *reservation)
                     if blockers is not None:
                         db.execute('''INSERT INTO listing_preparation_blockers VALUES(?,?,?) ON CONFLICT(batch_id,platform_sku)
                             DO UPDATE SET data_json=excluded.data_json''',(job['batch_id'],sku,encoded(blockers)))
@@ -700,6 +706,8 @@ def run_job(catalog, publisher, jid, ai):
                 # A rolled-back checkpoint must not invalidate a sibling's revision guard.
                 job['revision'] = revision
                 report['rows'][sku] = checkpoint
+                if reservation:
+                    return registered_history
 
         from .listing_preparation_source import collect_before_generation
         stored=collect_before_generation(catalog,job,report,progress,checked_context)
@@ -713,6 +721,9 @@ def run_job(catalog, publisher, jid, ai):
             from .listing_variants import context
             families=context(db,rows,basis,stored['version'])
             sources, family_history = families['sources'], families['history']
+            copy_ids, copy_history, incomplete = copy_registry.history(db, job['batch_id'], basis, scope)
+            manual_copy = copy_registry.manual_fields(db, job['batch_id'])
+        copy_registry.recheck_saved(rows, report['rows'], copy_ids, copy_history, incomplete)
         with market_session(publisher,bound) as upstream:
             remote=SerializedRemote(upstream)
             refresh_types, refresh_nodes = types is None, nodes is None
@@ -786,6 +797,12 @@ def run_job(catalog, publisher, jid, ai):
                     if evidence.get('value')==value:
                         provenance[path]=copy.deepcopy(evidence)
                 entry['fields']=provenance
+                for field in manual_copy.get(sku, ()):
+                    provenance['visible.' + field] = dict(kind='manual', manual_locked=True,
+                        value=original['visible'].get(field), refs=[], reason='保留运营人工编辑的文案')
+                entry.pop('copy_audit', None)
+                entry.pop('copy_warning', None)
+                copy_ready = False
                 issues=[];blockers=[];schema=None;facts={};expected_identity=copy.deepcopy(original['identification'])
                 try:
                     # Amazon quote collection is already complete and persisted above.
@@ -920,6 +937,7 @@ def run_job(catalog, publisher, jid, ai):
                                          extra_brands=[*item.get('source_brands', []), template.get('brand', '')],
                                          frozen_copy=(variant.get('content') or {}).get('copy'), template=bool(template))
                     updated,issues=fill_row(updated,schema,facts,ai,provenance,family_tax=family_tax,title_rewrite=title)
+                    copy_ready = not blockers and not any(i['path'] in ('visible.productName','visible.keyFeatures') for i in issues)
                     warning = title.warning(updated['visible'])
                     if warning:
                         entry['brand_warning'] = warning
@@ -932,7 +950,44 @@ def run_job(catalog, publisher, jid, ai):
                         issues=[dict(path='',message=str(exc) if isinstance(exc,ListingAIError) else '资料生成失败，请检查来源和官方规格')]
                 entry['issues']=issues
                 entry['generation_issues']=copy.deepcopy(issues)
-                save_row(updated,expected_identity,entry,blockers)
+                if copy_ready:
+                    key = copy_registry.matched(updated, copy_ids)
+                    past = set(copy_history[key])
+                    digest = fingerprint({k:v for k,v in facts.items() if k.startswith(('content.', 'detail.'))})
+                    attempts = 0
+                    pending_fields = set()
+                    while True:
+                        if key in incomplete:
+                            audit = dict(policy=copy_registry.POLICY, status='review', attempts=0,
+                                         fields=list(copy_registry.FIELDS), reason='历史记录与来源 SKU 对应关系不一致，无法核对文案')
+                        else:
+                            audit = differentiate(updated, schema, facts, ai, title.excluded, provenance, past,
+                                                  budget=2-attempts)
+                        attempts += audit['attempts']
+                        pending_fields.update(audit.get('fields', ()))
+                        if audit['status'] == 'review':
+                            for field in pending_fields:
+                                path = 'visible.' + field
+                                if provenance.get(path, {}).get('kind') == 'ai_composed':
+                                    if field in original['visible']:
+                                        updated['visible'][field] = original['visible'][field]
+                                    else:
+                                        updated['visible'].pop(field, None)
+                                    provenance.pop(path)
+                        audit.update(attempts=attempts, snapshot=copy_registry.snapshot_hash(updated), identity=key)
+                        entry['copy_audit'] = audit
+                        reservation = (key, digest) if audit['status'] != 'review' else None
+                        try:
+                            registered_history = save_row(updated,expected_identity,entry,blockers,reservation=reservation)
+                            # Compare concurrent acceptances outside the database lock.
+                            past.update(registered_history or ())
+                            copy_registry.update_warning(entry, updated['visible'], past)
+                            break
+                        except copy_registry.ConcurrentCopy as collision:
+                            # Rolled back: retry only copy, without the job/batch/identity locks.
+                            past.update(collision.args[0])
+                else:
+                    save_row(updated,expected_identity,entry,blockers)
                 seen=set()
                 for round_number in range(MAX_REPAIR_ROUNDS+1):
                     row_progress('validating',f'正在校验 {sku} 的上架资料')
@@ -1047,12 +1102,16 @@ def run_job(catalog, publisher, jid, ai):
             # validator returns the exact guarded revision it persisted.
             job['revision']=validation['revision']
             with generation_connection(catalog, stopped, batch_id=job['batch_id']) as db:
-                checked_context(db,job)
+                saved, _ = checked_context(db,job)
+                persisted = {r['platform_sku']:r for r in json.loads(saved['rows_json'])}
                 db.execute('UPDATE listing_generation_jobs SET revision=? WHERE id=?',(job['revision'],jid))
             for sku,entry in report['rows'].items():
                 if entry['state']=='skipped' or entry.get('source_collection', {}).get('state') == 'deferred':
                     continue
-                errors=validation['rows'][sku]['errors']
+                errors=list(validation['rows'][sku]['errors'])
+                audit = entry.get('copy_audit')
+                if audit:
+                    copy_registry.readback(persisted.get(sku), copy_ids, entry, errors)
                 paths={i['path'] for i in summarize_generation_issues(errors)}
                 explanations=[i for i in entry.get('generation_issues',[]) if i['path'] in paths]
                 entry['issues']=explanations+errors

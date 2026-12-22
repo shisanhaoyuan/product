@@ -19,7 +19,7 @@ TABLES = ('products','listings','variants','snapshots','imports','listing_import
           'walmart_listing_claims','walmart_initial_inventory','walmart_listing_events','walmart_listing_polls','listing_generation_jobs',
           'listing_store_preparation','listing_real_identifiers','listing_preparation_rounds',
           'listing_vision_cache','listing_result_tasks','listing_preparation_blockers','listing_image_evidence','listing_identifier_events','listing_identifier_imports','prelisting_batch_trash','amazon_import_jobs','amazon_catalog_owners','amazon_import_items','amazon_import_execution',
-          'monthly_sales_jobs','monthly_sales_items')
+          'monthly_sales_jobs','monthly_sales_items','listing_copy_registry')
 
 
 def migrate_sqlite(source, target, storage):

@@ -1746,6 +1746,9 @@ onBeforeUnmount(() => {
         <p v-if="!generationStale && generationRow?.brand_warning" class="notice" role="status">
           {{ generationRow.brand_warning }}
         </p>
+        <p v-if="!generationStale && generationRow?.copy_warning" class="notice" role="status">
+          {{ generationRow.copy_warning }}
+        </p>
         <p v-if="generationRow?.collection?.message" class="muted">
           来源补全：{{ generationRow.collection.message }}
           <RouterLink
@@ -1977,6 +1980,8 @@ onBeforeUnmount(() => {
                 }}</span
                 ><small v-if="!generationStale && generation?.report.rows[row.platform_sku]?.brand_warning"
                   class="seller-risk-label">疑似原品牌，请核对</small
+                ><small v-if="!generationStale && generation?.report.rows[row.platform_sku]?.copy_warning"
+                  class="muted">标题相似 · 仅提醒</small
                 ><small
                   :class="{
                     'seller-risk-label':
