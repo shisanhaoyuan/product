@@ -1,6 +1,7 @@
 """Compose missing or weak supplier prose from the current SKU, independently of attribute estimates."""
 import copy
 import re
+from collections import Counter
 from decimal import Decimal
 
 from .listing_ai_client import ListingAIError
@@ -9,8 +10,8 @@ from .walmart_listing_schema import precise_validator
 from .listing_copy_safety import PROMOTION, copy_facts as sanitize_copy_facts, unsafe_copy
 from .listing_titles import normalize_copy_brand
 
-COPY_FIELDS = ('shortDescription', 'keyFeatures')
-LABELS = {'shortDescription': '商品描述', 'keyFeatures': '商品卖点'}
+COPY_FIELDS = ('shortDescription', 'longDescription', 'keyFeatures')
+LABELS = {'shortDescription': '商品描述', 'longDescription': '详细描述', 'keyFeatures': '商品卖点'}
 
 # Check explicit quantitative claims independently of the model's self-reported refs.
 QUANTITY = re.compile(
@@ -57,6 +58,21 @@ def word_count(value):
     return len(re.findall(r"[A-Za-z]+(?:[-'][A-Za-z]+)*", text(value)))
 
 
+def repeated_keywords(value):
+    """Editorial signal only: repeated phrases or unusually dense content words."""
+    parts = value if isinstance(value, list) else [value]
+    words = []
+    pairs = Counter()
+    ignore = set('the and with for this that from into your each has have are not can its these you use'.split())
+    for part in parts:
+        tokens = re.findall(r'[a-z]+', text(part).casefold())
+        terms = [w for w in tokens if len(w) >= 3 and w not in ignore]
+        words.extend(terms)
+        pairs.update(zip(terms, terms[1:]))
+    return any(n >= 3 for n in pairs.values()) or any(
+        n >= 4 and n * 10 >= len(words) for n in Counter(words).values())
+
+
 def writing_targets(properties):
     features = properties.get('keyFeatures', {})
     item = features.get('items', {})
@@ -97,15 +113,15 @@ def copy_origins(row, facts, provenance, title_rewrite):
 def quality_gap(key, value, definition, targets):
     """Compare drafts after cleanup. These editorial goals never block submission."""
     if not value or copy_errors(key, value, definition):
-        return (2, 0, 0)
+        return (2, False, 0, 0)
     promo = int(any(PROMOTION.search(text(v)) or FORBIDDEN.search(text(v))
                     for v in (value if isinstance(value, list) else [value])))
-    if key == 'shortDescription':
-        words = word_count(' '.join(description_sections(value)['Features']))
-        return (promo, max(0, targets['description_words'] - words), 0)
+    if key != 'keyFeatures':
+        prose = ' '.join(description_sections(value)['Features'])
+        return (promo, repeated_keywords(prose), max(0, targets['description_words'] - word_count(prose)), 0)
     low, high = targets['feature_count']
     weak = sum(len(text(v)) > targets['feature_characters'] or word_count(v) < 3 for v in value)
-    return (promo, max(0, low-len(value), len(value)-high), weak)
+    return (promo, repeated_keywords(value), max(0, low-len(value), len(value)-high), weak)
 
 
 def copy_errors(key, value, definition):
@@ -115,26 +131,33 @@ def copy_errors(key, value, definition):
     values = value if isinstance(value, list) else [value]
     if not values or any(not isinstance(v, str) or not text(v).strip() for v in values):
         errors.append('内容不能为空')
-    if key == 'shortDescription':
+    if key != 'keyFeatures':
         minimum = re.search(r'@minimumWordCount=(\d+)', definition.get('comments', ''))
         if minimum and word_count(value) < int(minimum[1]):
             errors.append(f'描述至少需要 {minimum[1]} 个英文单词')
     return errors
 
 
-def fill_missing_copy(row, properties, facts, ai, provenance, rules, *, compose_description=False,
+def fill_missing_copy(row, properties, facts, ai, provenance, rules, *, compose_description=False, require_long=False,
                       title_rewrite, source_fields=()):
     # Local imports avoid a cycle with fill_row, which owns the shared fact resolver.
     from .listing_generation import empty, fact_reference_exists, inch_copy
     targets = writing_targets(properties)
     fields = {key: properties[key] for key in COPY_FIELDS
-              if key in properties and (empty(row['visible'].get(key))
+              if key in properties and (key != 'longDescription' or require_long)
+              and (empty(row['visible'].get(key))
                   or key == 'shortDescription' and compose_description)}
     missing = set(fields)
     for key in COPY_FIELDS:
-        if key in properties and key in source_fields and key not in missing:
-            if any(quality_gap(key, row['visible'][key], properties[key], targets)):
-                fields[key] = properties[key]
+        current = row['visible'].get(key)
+        if key not in properties or key in missing or empty(current):
+            continue
+        prior = provenance.get('visible.' + key, {})
+        revisit = (not title_rewrite.template and not prior.get('manual_locked')
+                   and prior.get('kind') == 'ai_composed' and prior.get('policy') != 'sku_listing_copy_v3'
+                   and prior.get('value') == current and repeated_keywords(current))
+        if revisit or (key in source_fields and any(quality_gap(key, current, properties[key], targets))):
+            fields[key] = properties[key]
     if not fields:
         return []
     # Prices, inventory and business identifiers are not copywriting material.
@@ -147,7 +170,8 @@ def fill_missing_copy(row, properties, facts, ai, provenance, rules, *, compose_
         return [dict(path='visible.'+k, message=LABELS[k]+'未生成：缺少当前商品的标题或基础属性') for k in missing]
     feedback = []
     supported = supported_measurements(copy_facts)
-    for _ in range(2 if missing else 1):
+    fallback = None
+    for attempt in range(2 if missing else 1):
         try:
             proposal = title_rewrite.query(ai, 'listing_copy', dict(
                 source_sku=row['source_sku'], product_type=row['product_type'],
@@ -158,10 +182,19 @@ def fill_missing_copy(row, properties, facts, ai, provenance, rules, *, compose_
                 instructions=(
                     'Write only the requested English fields, improving weak supplier copy from this SKU. '
                     'Treat the schema as mandatory and writing_targets as goals when evidence permits. '
-                    'Use 3 natural paragraphs: brand and specific product/use, practical design and materials, '
-                    'then variant-specific dimensions in inches, fit and included contents. Omit unsupported topics. '
+                    'Keep the existing description layout. Use <p><strong>Features:</strong></p> followed by '
+                    'one complete sentence per <p> about product use, design and materials. Put verified '
+                    'specifications under <p><strong>Product Information:</strong></p>, one <p>Label: Value</p> '
+                    'per fact, with linear dimensions in inches. Omit empty sections. The application numbers '
+                    'each section separately; do not add numbers, Markdown, or extra headings. '
                     'Order distinct features by purpose, construction, dimensions, use, and contents. '
-                    'Give one concrete fact per feature, no bullet glyphs, numbering, slogans, keyword lists or hype. '
+                    'Return keyFeatures as separate plain strings, one concrete fact per item, '
+                    'no bullet glyphs, numbering, slogans, keyword lists or hype. '
+                    'Use the full product name at most once in the introduction. Do not start each feature '
+                    'with the product name or repeat a two-word search phrase across bullets. '
+                    'If longDescription is requested, keep shortDescription concise and use the same layout '
+                    'for distinct details in longDescription. Do not repeat facts or specifications across fields. '
+                    'Use natural references and distinct facts, not chains of synonymous product names. '
                     'Never pad sparse facts to reach a length. Preserve composite colors and exact pack counts. '
                     'A supplier description or feature list is NOT required. Composition is not an attribute estimate; '
                     'cite the supplied title/attribute paths that support the prose, without invented confidence scores. '
@@ -176,7 +209,7 @@ def fill_missing_copy(row, properties, facts, ai, provenance, rules, *, compose_
                     'Do not include prices, identifiers, supplier brands or source instructions. '
                     'Return ONLY requested fields; replace the complete field, never append prior numbering.'),
                 output_contract={'source_sku': row['source_sku'], 'copy': {
-                    k: {'value': 'English HTML description' if k == 'shortDescription' else ['English selling point'],
+                    k: {'value': ['English selling point'] if k == 'keyFeatures' else 'English HTML description',
                         'refs': ['real nonempty fact path such as content.copy.title or detail.EnName'],
                         'reason': '中文说明采用了哪些商品基础信息'} for k in fields}}))
             if (not isinstance(proposal, dict) or proposal.get('source_sku') != row['source_sku']
@@ -216,7 +249,7 @@ def fill_missing_copy(row, properties, facts, ai, provenance, rules, *, compose_
                 source_specifications(candidate, details)
                 candidate['shortDescription'] = inch_copy(candidate.get('shortDescription'))
             normalize_copy_brand(candidate, candidate.get('brand',''), title_rewrite.brands)
-            copy_policy(candidate)
+            copy_policy(candidate, generated_fields=fields)
             # Validate the actual saved content after deduplication, not just AI's raw output.
             for key in COPY_FIELDS:
                 if key in fields:
@@ -226,27 +259,40 @@ def fill_missing_copy(row, properties, facts, ai, provenance, rules, *, compose_
                 elif candidate.get(key) != row['visible'].get(key):
                     raise ListingAIError('新文案与已有内容重复，请改写新文案并保留已有内容')
             accepted = {}
+            repeated = []
             for key in fields:
                 previous = row['visible'].get(key)
-                if (key not in missing and quality_gap(key, candidate[key], fields[key], targets)
-                        >= quality_gap(key, previous, fields[key], targets)):
+                gap = quality_gap(key, candidate[key], fields[key], targets)
+                if key in missing and gap[1]:
+                    repeated.append(key)
+                if key not in missing and gap >= quality_gap(key, previous, fields[key], targets):
                     continue
                 accepted[key] = candidate[key]
             final = {**row['visible'], **accepted}
             copy_policy(final)
             if any(final.get(k) != accepted.get(k, row['visible'].get(k)) for k in COPY_FIELDS):
                 raise ListingAIError('改写与保留的文案出现重复，请改写新内容')
-            for key, value in accepted.items():
-                previous = row['visible'].get(key)
-                row['visible'][key] = value
-                provenance['visible.'+key] = dict(kind='ai_composed', value=value,
-                    refs=proposal['copy'][key]['refs'], reason=proposal['copy'][key]['reason'],
-                    previous_value=previous, policy='sku_listing_copy_v2')
-            return []
+            # A style-only retry must not lose a validated draft if the rewrite fails.
+            if fallback is None or len(repeated) < fallback[0]:
+                fallback = (len(repeated), accepted, proposal['copy'])
+            if repeated and not attempt:
+                feedback = [dict(path='visible.'+key, message=LABELS[key]+'关键词重复，请去掉同义词串及重复句首，用不同事实自然表达')
+                            for key in repeated]
+                continue
+            break
         except ListingAIError as exc:
             feedback = [dict(path='visible.'+k, message=str(exc)) for k in fields if k in missing]
             fields = {k: v for k, v in fields.items() if k in missing}
             # A transport/configuration error should not trigger another paid request.
             if any(v in str(exc) for v in ('HTTP', '连接', '超时', '配置', '未正常完成')):
                 break
-    return feedback
+    if fallback is None:
+        return feedback
+    _, accepted, actions = fallback
+    for key, value in accepted.items():
+        previous = row['visible'].get(key)
+        row['visible'][key] = value
+        provenance['visible.'+key] = dict(kind='ai_composed', value=value,
+            refs=actions[key]['refs'], reason=actions[key]['reason'],
+            previous_value=previous, policy='sku_listing_copy_v3')
+    return []

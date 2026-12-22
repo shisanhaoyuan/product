@@ -67,6 +67,19 @@ def complete_row():
     return row, facts
 
 
+def test_rewrite_drops_secondary_phrases_before_variant_facts():
+    row, facts = complete_row()
+    facts['content.copy']['title'] += ' for Kitchen and Dining Room Upholstered Seating'
+    row['visible']['productName'] = source_title(facts['content.copy'], 'NewBrand')
+    rewrite = TitleRewrite(row, facts, {})
+    rewrite.set_limits({'maxLength': 120})
+    rewrite.requested = True
+    rewrite.result = dict(product='Chair', features='Wood Frame, Kitchen and Dining Room Upholstered Seating',
+                          variant='24.5 Inch White')
+    rewrite.apply(None, row['visible'], {'maxLength': 120}, {})
+    assert row['visible']['productName'] == 'NewBrand Chair, Wood Frame, 24.5 Inch White'
+
+
 def test_rewrite_with_copy_or_as_single_optional_request():
     for missing in (True, False):
         ai = Writer()

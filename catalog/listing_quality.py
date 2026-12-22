@@ -104,11 +104,18 @@ def query(remote, auth, sku, product_type, max_score, cursor):
     if filters:
         body['filters'] = filters
     params = {'limit': LIMIT}
-    if cursor:
+    canada = remote.marketplace == 'CA'
+    if canada:
+        # Walmart's item insights API accepts nextCursor only in the US.
+        if cursor and not re.fullmatch(r'[1-9][0-9]{0,11}', cursor):
+            raise WalmartError('加拿大站评分分页位置无效，请重新查询')
+        offset = int(cursor or 0)
+        params['offset'] = offset
+    elif cursor:
         params['nextCursor'] = cursor
     result = remote.call('POST', BASE + '/items', auth=auth, params=params, json=body)
     rows = payload(result)
-    following = result.get('nextCursor') or ''
+    following = '' if canada else result.get('nextCursor') or ''
     if (not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows)
             or not isinstance(following, str) or len(following) > 8192):
         raise WalmartError('沃尔玛评分分页格式异常，请稍后重试')
@@ -117,7 +124,17 @@ def query(remote, auth, sku, product_type, max_score, cursor):
     items = [item(r) for r in rows]
     if sku and any(i['sku'] != sku for i in items):
         raise WalmartError('沃尔玛返回的 SKU 与查询不一致，请核对大小写')
-    if not rows or (not cursor and total is not None and total <= len(items)):
+    if canada:
+        end = offset + len(items)
+        # A full page reporting its own size does not establish a catalog total.
+        # Keep the next offset available until a short/empty page confirms the end.
+        if total == len(items) and (offset or len(items) == LIMIT):
+            total = None
+        if items and (end < total if total is not None else len(items) == LIMIT):
+            following = str(end)
+        elif total is None:
+            total = end
+    elif not rows or (not cursor and total is not None and total <= len(items)):
         following = ''
     elif following and following == cursor:
         raise WalmartError('沃尔玛重复返回同一分页，已停止读取')

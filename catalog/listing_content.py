@@ -161,7 +161,7 @@ def split_single_feature(visible, definition):
     return True
 
 
-def copy_policy(visible):
+def copy_policy(visible, *, generated_fields=()):
     original = visible.get('keyFeatures')
     features, seen = [], set()
     for feature in original if isinstance(original, list) else []:
@@ -178,7 +178,7 @@ def copy_policy(visible):
     if isinstance(original, list) and features != original:
         visible['keyFeatures'] = features
     for field in ('shortDescription', 'longDescription'):
-        description_policy(visible, field, seen)
+        description_policy(visible, field, seen, generated=field in generated_fields)
 
 
 def strip_numbering(value):
@@ -253,7 +253,7 @@ def render_sections(sections, seen):
     return '\n'.join(output)
 
 
-def description_policy(visible, field, seen):
+def description_policy(visible, field, seen, *, generated=False):
     description = visible.get(field, '')
     sections = description_sections(description)
     points = [p for values in sections.values() for p in values]
@@ -261,7 +261,7 @@ def description_policy(visible, field, seen):
     if not rendered:
         if description:
             visible[field] = ''
-    elif len(points) == 1 and points[0] == description and '\n' not in description:
+    elif not generated and len(points) == 1 and points[0] == description and '\n' not in description:
         return
     else:
         visible[field] = rendered

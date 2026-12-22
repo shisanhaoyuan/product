@@ -17,9 +17,9 @@ from .listing_titles import COPY_FIELDS, branded_title, source_title, source_bra
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, length_fallback, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v32-copy-quality'
+RULES_VERSION = 'listing-generation-v33-listing-insights'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
-BLOCKED = re.compile(r'prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode', re.I)
+BLOCKED = re.compile(r'prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode|^count_?per_?pack$', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
 CONTENT_FIELDS = {'productName','brand','shortDescription','keyFeatures','mainImageUrl','productSecondaryImageURL'}
 
@@ -486,8 +486,52 @@ def candidate_value(schema, value):
     return value if precise_validator(schema).is_valid(value) else None
 
 
+def count_per_pack(schema, facts):
+    """Only unambiguous units per pack, never number of packages or inventory."""
+    from .listing_copy_safety import copy_text
+    from .listing_variant_rules import adapt, name, text_value
+    counts = set()
+    refs = []
+    def collect(value, ref, direct=False):
+        value = copy_text(text_value(value) or '')
+        if not value:
+            return
+        if re.search(r'\b\d+[\s-]*packs?\s+of\s+\d+|\b\d+\s*[x×]\s*\d+[\s-]*packs?\b', value, re.I):
+            counts.add(None)  # Multiple packaging levels need manual confirmation.
+            return
+        if direct:
+            match = re.fullmatch(r'([1-9]\d{0,5})(?:\.0+)?(?:\s*(?:count|pcs?|pieces?|units?|件))?', value, re.I)
+            if match:
+                counts.add(match[1])
+                refs.append(ref)
+                return
+        for match in re.finditer(
+                r'(?<![\w./-])(?:pack\s+of\s+([1-9]\d{0,5})(?![\w./-])|'
+                r'([1-9]\d{0,5})[\s-]*pack\b|([1-9]\d{0,5})\s*件装)', value, re.I):
+            counts.add(next(v for v in match.groups() if v))
+            refs.append(ref)
+
+    for ref in ('content.attributes', 'detail.attributes'):
+        attrs = facts.get(ref)
+        if isinstance(attrs, dict):
+            for label, raw in attrs.items():
+                field = name(label)
+                if field in ('countperpack', 'unitsperpack', 'itemsperpack', '每包数量', '每包件数'):
+                    collect(raw, ref, True)
+                elif field == 'size':
+                    collect(raw, ref)
+    for key in ('title', 'subtitle'):
+        collect((facts.get('content.copy') or {}).get(key), 'content.copy.' + key)
+    if None in counts or len(counts) != 1:
+        return None, []
+    value = adapt(counts.pop(), schema)
+    return (value, list(dict.fromkeys(refs))) if value is not None else (None, [])
+
+
 # 为规格字段查找确定性的来源映射，返回字段值和对应的证据引用。
 def mapped_value(key, schema, facts):
+    if key in ('countPerPack', 'count_per_pack'):
+        return count_per_pack(schema, facts)
     aliases = {
         'color': ['detail.mainColor'], 'material': ['detail.mainMaterial'],
         'manufacturerPartNumber': ['detail.mpn'],
@@ -593,7 +637,7 @@ def synchronize_shipping_weight(row, spec, provenance):
 
 
 DISCOVERY_FIELDS = (
-    'material', 'size', 'colorCategory', 'countPerPack', 'pieceCount', 'gender',
+    'material', 'size', 'colorCategory', 'countPerPack', 'count_per_pack', 'pieceCount', 'gender',
     'assembledProductLength', 'assembledProductWidth', 'assembledProductHeight',
     'assembledProductDepth', 'assembledProductWeight', 'pattern', 'shape', 'finish',
     'style', 'homeDecorStyle', 'recommendedRooms', 'recommendedLocations',
@@ -782,7 +826,7 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
                 else:
                     if not empty(current):
                         continue
-                    if section == 'visible' and key in ('shortDescription', 'keyFeatures', 'brand', 'productName'):
+                    if section == 'visible' and key in ('shortDescription', 'longDescription', 'keyFeatures', 'brand', 'productName'):
                         # Copywriting has its own source-backed contract, not confidence-ranked attributes.
                         continue
                     if BLOCKED.search(key):
@@ -889,10 +933,11 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
             previous_value=before_features, refs=[r for r in ('content.copy.features',) if fact_reference_exists(facts,r)],
             reason='user_authorized_rule：按原 Skill 将单条长卖点按完整句子、独立分句拆分；遵守当前类目条数与字符限制，保留事实及顺序，不复制凑数')
     copy_problems = fill_missing_copy(row,spec['visible'].get('properties',{}),facts,ai,provenance,RULES,
+                                      require_long='longDescription' in required_keys(spec['visible'], row['visible']),
                                       compose_description=compose_description, title_rewrite=title_rewrite,
                                       source_fields=source_fields)
     title_rewrite.apply(ai, row['visible'], spec['visible'].get('properties', {}).get('productName', {}), provenance)
-    for field in ('productName', 'shortDescription', 'keyFeatures'):
+    for field in ('productName', 'shortDescription', 'longDescription', 'keyFeatures'):
         record = provenance.get('visible.' + field, {})
         value = row['visible'].get(field)
         if (record.get('manual_locked') or record.get('kind') == 'manual' or not value

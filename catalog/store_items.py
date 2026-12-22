@@ -436,7 +436,8 @@ def store_item_routes(catalog):
     @router.get('/{sid}/quality')
     def quality(sid: int, request: Request, sku: str = Query('', max_length=200),
                 product_type: str = Query('', max_length=200), max_score: int = Query(100, ge=0, le=100),
-                cursor: str = Query('', max_length=8192), refresh: bool = False):
+                cursor: str = Query('', max_length=8192), refresh: bool = False,
+                scope: Literal['full', 'summary', 'items'] = 'full'):
         sku, product_type = sku.strip(), product_type.strip()
 
         def read(db, bound):
@@ -446,8 +447,10 @@ def store_item_routes(catalog):
                 auth = credentials['client_id'], credentials['client_secret']
                 with request.app.state.walmart_publisher.session(
                         credentials, bound['partner_id'], marketplace=market) as remote:
+                    if scope == 'summary':
+                        return {'summary': listing_quality.summary(remote, auth)}
                     page = listing_quality.query(remote, auth, sku, product_type, max_score, cursor)
-                    if not cursor:
+                    if scope == 'full' and not cursor:
                         try:
                             page['summary'] = listing_quality.summary(remote, auth)
                         except WalmartError as exc:
@@ -456,8 +459,8 @@ def store_item_routes(catalog):
             except (WalmartError, VaultError) as exc:
                 raise HTTPException(502, str(exc)) from None
 
-        return store_page_cache.cached_page(catalog, sid, 'listing-quality',
-                                            [sku, product_type, max_score, cursor], refresh, read)
+        key = [scope] if scope == 'summary' else [scope, sku, product_type, max_score, cursor]
+        return store_page_cache.cached_page(catalog, sid, 'listing-quality', key, refresh, read)
 
     @router.get('/{sid}/orders')
     def orders(sid: int, request: Request, channel: Literal['SellerFulfilled', 'WFSFulfilled', '3PLFulfilled'],

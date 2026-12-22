@@ -10,6 +10,27 @@ from test_store_items import offers, ca_offers
 from test_walmart_accounts import vault, SECRET, TOKEN
 
 
+def test_store_overview_does_not_read_skus_and_expansion_reuses_summary(ca_offers):
+    c, remote, sid, _ = ca_offers
+    paths = []
+    def handler(req):
+        if not req.url.path.startswith(quality.BASE):
+            return remote.handler(req)
+        paths.append(req.url.path)
+        if req.url.path.endswith('/score'):
+            return httpx.Response(200, json={'payload': {'listingQuality': 32.13, 'score': {'ratingReviewScore': 0}}})
+        return httpx.Response(200, json={'payload': [{'sku': 'CA01'}]})
+    c.app.state.walmart_publisher = WalmartPublishingClient(httpx.MockTransport(handler))
+    url = f'/api/store-items/{sid}/quality'
+    overview = c.get(url, params={'scope':'summary'}).json()
+    assert overview['summary']['reviews'] == 0 and 'items' not in overview
+    assert c.get(url, params={'scope':'summary'}).json() == overview
+    assert paths == [quality.BASE + '/score']
+    details = c.get(url, params={'scope':'items'}).json()
+    assert 'summary' not in details and details['items'][0]['sku'] == 'CA01'
+    assert paths == [quality.BASE + '/score', quality.BASE + '/items']
+
+
 @pytest.mark.parametrize('fixture,market', [('offers', 'us'), ('ca_offers', 'ca')])
 def test_scores_filters_issues_and_cache(request, fixture, market):
     c, remote, sid, _ = request.getfixturevalue(fixture)
@@ -61,8 +82,16 @@ def test_pagination_and_partial_summary(request, fixture):
             return remote.handler(req)
         if req.url.path.endswith('/score'):
             return httpx.Response(403,text=SECRET)
-        cursor=req.url.params.get('nextCursor')
-        assert cursor in (None, 'A+/==') and json.loads(req.content)=={}
+        assert json.loads(req.content)=={}
+        if fixture == 'ca_offers':
+            assert 'nextCursor' not in req.url.params
+            cursor = req.url.params['offset']
+            assert cursor in ('0', '1')
+            cursor = cursor == '1'
+        else:
+            assert 'offset' not in req.url.params
+            cursor=req.url.params.get('nextCursor')
+            assert cursor in (None, 'A+/==')
         return httpx.Response(200,json={'totalItems':2,'nextCursor':'' if cursor else 'A+/==',
             'payload':[{'sku':'B' if cursor else 'A','qualityScore':{'score':'0','values':[]}}]})
     c.app.state.walmart_publisher=WalmartPublishingClient(httpx.MockTransport(handler))
@@ -72,6 +101,31 @@ def test_pagination_and_partial_summary(request, fixture):
     second=c.get(url,params={'cursor':first['cursor']}).json()
     assert second['items'][0]['sku']=='B' and second['items'][0]['scores']['overall']==0
     assert not second['cursor'] and 'summary_error' not in second
+
+
+@pytest.mark.parametrize('remaining', [0, 17, 200])
+def test_ca_full_page_count_is_not_catalog_total(remaining):
+    class Remote:
+        marketplace = 'CA'
+
+        def call(self, method, path, *, auth, params, json):
+            assert 'nextCursor' not in params
+            offset = params['offset']
+            assert offset in (0, 200, 400)
+            rows = [{'sku': str(i)} for i in range(offset, min(offset + params['limit'], 200 + remaining))]
+            return {'payload': rows, 'totalItems': len(rows)}
+
+    def page(cursor):
+        return quality.query(Remote(), None, '', '', 100, cursor)
+
+    first = page('')
+    assert first['total'] is None and first['cursor'] == '200'
+    second = page(first['cursor'])
+    assert len(second['items']) == remaining
+    last = page(second['cursor']) if remaining == 200 else second
+    assert last['total'] == 200 + remaining and not last['cursor']
+    with pytest.raises(quality.WalmartError, match='分页位置'):
+        page('A+/==')
 
 
 def test_ca_permission_error_never_falls_back_to_us_or_caches_empty(ca_offers):
@@ -94,6 +148,8 @@ def test_ca_permission_error_never_falls_back_to_us_or_caches_empty(ca_offers):
     {'payload':[{'sku':'OTHER'}]},{'payload':[{'sku':'A'}],'nextCursor':'same'}])
 def test_malformed_or_wrong_result_not_cached_as_empty(data):
     class Remote:
+        marketplace = 'US'
+
         def call(self,*args,**kwargs):
             return data
     with pytest.raises(quality.WalmartError):
