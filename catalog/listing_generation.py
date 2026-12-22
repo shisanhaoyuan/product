@@ -17,7 +17,7 @@ from .listing_titles import COPY_FIELDS, branded_title, source_title, source_bra
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, length_fallback, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v33-listing-insights'
+RULES_VERSION = 'listing-generation-v34-source-attributes'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
 BLOCKED = re.compile(r'prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode|^count_?per_?pack$', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
@@ -486,10 +486,11 @@ def candidate_value(schema, value):
     return value if precise_validator(schema).is_valid(value) else None
 
 
-def count_per_pack(schema, facts):
+def count_per_pack(schema, facts, *, index=None):
     """Only unambiguous units per pack, never number of packages or inventory."""
     from .listing_copy_safety import copy_text
-    from .listing_variant_rules import adapt, name, text_value
+    from .listing_optional_attributes import source_index
+    from .listing_variant_rules import adapt, text_value
     counts = set()
     refs = []
     def collect(value, ref, direct=False):
@@ -511,17 +512,15 @@ def count_per_pack(schema, facts):
             counts.add(next(v for v in match.groups() if v))
             refs.append(ref)
 
-    for ref in ('content.attributes', 'detail.attributes'):
-        attrs = facts.get(ref)
-        if isinstance(attrs, dict):
-            for label, raw in attrs.items():
-                field = name(label)
-                if field in ('countperpack', 'unitsperpack', 'itemsperpack', '每包数量', '每包件数'):
-                    collect(raw, ref, True)
-                elif field == 'size':
-                    collect(raw, ref)
-    for key in ('title', 'subtitle'):
-        collect((facts.get('content.copy') or {}).get(key), 'content.copy.' + key)
+    if index is None:
+        index = source_index(facts)
+    for field in ('countperpack', 'unitsperpack', 'itemsperpack', '每包数量', '每包件数', 'size'):
+        for raw, ref in index.get(field, ()):
+            collect(raw, ref, field != 'size')
+    original = facts.get('content.copy')
+    if isinstance(original, dict):
+        for key in ('title', 'subtitle'):
+            collect(original.get(key), 'content.copy.' + key)
     if None in counts or len(counts) != 1:
         return None, []
     value = adapt(counts.pop(), schema)
@@ -636,23 +635,19 @@ def synchronize_shipping_weight(row, spec, provenance):
         reason='用户规则：运输重量与组装后重量保持一致；按沃尔玛运输重量字段单位确定换算')
 
 
-DISCOVERY_FIELDS = (
-    'material', 'size', 'colorCategory', 'countPerPack', 'count_per_pack', 'pieceCount', 'gender',
-    'assembledProductLength', 'assembledProductWidth', 'assembledProductHeight',
-    'assembledProductDepth', 'assembledProductWeight', 'pattern', 'shape', 'finish',
-    'style', 'homeDecorStyle', 'recommendedRooms', 'recommendedLocations',
-    'seatingCapacity', 'frameMaterial', 'seat_material', 'numberOfShelves', 'numberOfDrawers',
-)
-
-
-def fill_discovery_attributes(row, definition, facts, provenance):
-    """Only opt in to additional fields backed by this SKU. Never ask AI to guess them."""
+def fill_discovery_attributes(row, definition, facts, provenance, *, section='visible', index=None):
+    """Select only supported empty fields with unambiguous evidence for this SKU."""
     from .listing_copy_safety import unsafe_copy
+    from .listing_optional_attributes import descriptive_field, optional_value, source_index
     from .listing_variant_rules import color_value
-    visible = row['visible']
+    from .listing_variants import token, value_key
+    if index is None:
+        index = source_index(facts)
+    values = row[section]
     props = definition.get('properties', {})
-    required = required_keys(definition, visible)
+    required = required_keys(definition, values)
     reviewed = row.get('variant_reviewed_fields') or []
+    brands = facts.get('source_brands') or []
     def refuse(uri):
         raise NoSuchResource(ref=uri)
 
@@ -660,23 +655,40 @@ def fill_discovery_attributes(row, definition, facts, provenance):
         return {(tuple(e.path), tuple(e.schema_path), e.message) for e in validator.iter_errors(data)}
 
     validator = baseline = None
-    for key in DISCOVERY_FIELDS:
-        path = 'visible.' + key
+    for key, shape in props.items():
+        path = section + '.' + key
         evidence = provenance.get(path, {})
-        if (key not in props or key in required or key in reviewed or not empty(visible.get(key))
-                or evidence.get('manual_locked') or evidence.get('kind') == 'manual'):
+        if (key in required or key in reviewed or not empty(values.get(key))
+                or key in PROTECTED or key in CONTENT_FIELDS or key == 'longDescription'
+                or evidence.get('manual_locked') or evidence.get('kind') == 'manual'
+                or not isinstance(shape, dict) or not descriptive_field(section, key, shape)):
             continue
-        shape = props[key]
         try:
-            if key == 'colorCategory':
+            if token(key) == 'countperpack':
+                value, refs = count_per_pack(shape, facts, index=index)
+            elif has_default(key, shape):
+                continue
+            elif key == 'colorCategory':
                 if 'color' in reviewed or provenance.get('visible.color', {}).get('manual_locked'):
                     continue
                 color, refs = mapped_value('color', {'type':'string'}, facts)
-                if not empty(visible.get('color')) and color_value(color, props.get('color', {})) != visible['color']:
+                if color is not None and not empty(values.get('color')) and color_value(color, props.get('color', {})) != values['color']:
                     continue
                 value = color_value(color, shape)
-            else:
+                if index.get('colorcategory'):
+                    explicit, evidence_refs = optional_value(key, shape, index, brands)
+                    if value is None and not empty(values.get('color')):
+                        value = color_value(values['color'], shape)
+                    if value is not None and value_key(explicit) != value_key(value):
+                        continue
+                    value, refs = explicit, evidence_refs
+            elif key in ('size', 'assembledProductLength', 'assembledProductWidth',
+                         'assembledProductHeight', 'assembledProductDepth', 'assembledProductWeight'):
                 value, refs = mapped_value(key, shape, facts)
+                if value is None:
+                    value, refs = optional_value(key, shape, index, brands)
+            else:
+                value, refs = optional_value(key, shape, index, brands)
             if (empty(value) or not refs or unsafe_copy(value)
                     or any(norm(v) in {'unknown','n/a','none','null','not specified','未知','未采集'}
                            for v in (value if isinstance(value, list) else [value]))):
@@ -684,17 +696,17 @@ def fill_discovery_attributes(row, definition, facts, provenance):
             # A valid scalar can still activate a dependent field or violate an exclusion.
             if baseline is None:
                 validator = precise_validator(definition, registry=Registry(retrieve=refuse))
-                baseline = violations(visible)
-            remaining = violations({**visible, key: value})
+                baseline = violations(values)
+            remaining = violations({**values, key: value})
         except Unresolvable:
             # Never guess what an unresolved type reference allows.
             continue
         if remaining - baseline:
             continue
         baseline = remaining
-        visible[key] = value
+        values[key] = value
         provenance[path] = dict(kind='source', value=value, refs=refs,
-                                reason='本 SKU 来源明确，按当前类目规格补齐推荐属性')
+                                reason='本 SKU 来源明确，按当前类目规格补齐选填属性')
 
 
 # 除字段值外还维护其来源，后续修复可以据此判断哪些字段允许调整。
@@ -953,7 +965,10 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
                 empty(row.get(p['path'].split('.')[0], {}).get(p['path'].split('.')[-1]))]
     from .listing_variants import preserve_manual
     preserve_manual(row,reviewed_original)
-    fill_discovery_attributes(row, spec['visible'], facts, provenance)
+    from .listing_optional_attributes import source_index
+    index = source_index(facts)
+    for section in ('visible', 'orderable'):
+        fill_discovery_attributes(row, spec[section], facts, provenance, section=section, index=index)
     synchronize_shipping_weight(row, spec, provenance)
     for key in reviewed_original.get('variant_reviewed_fields',[]):
         provenance['visible.'+key]=dict(kind='manual',value=row['visible'].get(key),refs=[],reason='保留人工复验的变体参数')
