@@ -609,12 +609,12 @@ function applyVariantEdit(value: string | string[]) {
   if (!props.reviewTarget) void save().catch(e => { error.value = errorMessage(e); });
 }
 const groupEvents = { edit: openVariantEditor, refresh: refreshVariantFields, select: locateSku, cost: changeCost, resetCost, selling: changeSelling,
-  zoom: enlarge, inspect: inspectVariant, stock: changeVariantStock,
+  zoom: enlarge, inspect: inspectVariant, stock: changeVariantStock, groupStock: fillGroupStock,
   axes: setVariantAxes, primary: setPrimaryVariant, value: setVariantValue };
 
 /** 更新变体组的实际维度集合，按组维护相关行。 */
 function setVariantAxes(axes: string[]) {
-  if (!doc.value || !variantGroup.value || locked.value || variantGroup.value.locked) return;
+  if (!doc.value || !variantGroup.value || groupEditorProps.value.disabled || locked.value || variantGroup.value.locked) return;
   for (const row of doc.value.rows.filter(/* 只同步同组平台 SKU 的变体维度。 */ (r) => variantGroup.value!.skus.includes(r.platform_sku))) {
     row.variant_manual = true;
     row.visible.variantAttributeNames = [...axes];
@@ -622,7 +622,7 @@ function setVariantAxes(axes: string[]) {
 }
 /** 把指定成员设为组内主变体并同步可编辑成员。 */
 function setPrimaryVariant(sku: string) {
-  if (!doc.value || !variantGroup.value || locked.value || variantGroup.value.locked) return;
+  if (!doc.value || !variantGroup.value || groupEditorProps.value.disabled || locked.value || variantGroup.value.locked) return;
   for (const row of doc.value.rows.filter(/* 只更新当前家族受该操作影响的草稿行。 */ (r) => variantGroup.value!.skus.includes(r.platform_sku))) {
     row.variant_manual = true;
     row.visible.isPrimaryVariant = row.platform_sku === sku ? 'Yes' : 'No';
@@ -665,14 +665,25 @@ const stockEditDisabled = computed(() => busy.value || saving.value || generatin
 async function fillSelectedStock(scope: 'all' | 'missing') {
   if (stockEditDisabled.value) return;
   const rows = scope === 'missing' ? missingSelectedStock.value : selectedStockRows.value;
+  await applyStockQuantity(rows, batchStockQuantity.value);
+}
+async function fillGroupStock(quantity: number) {
+  if (!doc.value || groupEditorProps.value.disabled || draftConflict.value) return;
+  const group = displayedVariantGroup.value;
+  const skus = new Set(group.members.filter(m => m.in_batch).map(m => m.platform_sku));
+  const rows = eligible.value.filter(row => row.listing_id === group.listing_id && skus.has(row.platform_sku));
+  await applyStockQuantity(rows, quantity);
+}
+async function applyStockQuantity(rows: ListingRow[], value: number | string) {
   if (!rows.length) return;
-  const quantity = Number(batchStockQuantity.value);
-  if (batchStockQuantity.value === '' || !Number.isInteger(quantity) || quantity < 0 || quantity > 999999999) {
+  const quantity = Number(value);
+  if (value === '' || !Number.isInteger(quantity) || quantity < 0 || quantity > 999999999) {
     error.value = '请输入 0 到 999999999 之间的整数库存';
     return;
   }
   await run(async () => {
     for (const row of rows) row.target_stock = quantity;
+    if (props.reviewTarget) return;
     await save();
     message.value = `已保存 ${rows.length} 个 SKU 的草稿库存，每个 ${quantity} 件。请再点击“校验选中”。`;
   });

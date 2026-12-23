@@ -33,6 +33,7 @@ def main():
         client, catalog, _, _, batch, base, remote = fixture
         shape = sections(remote.schema, PT)['visible']
         shape['properties'].update(finish={'type': 'string'}, size={'type': 'string'})
+        shape['properties']['variantAttributeNames']['items']['enum'].append('size')
         shape['required'].append('color')
         other_type = 'End Tables'
         original_handler = remote.handler
@@ -375,6 +376,38 @@ def main():
                 assert updated['mainImageUrl'].startswith('/api/products/images/assets/')
                 assert updated['productSecondaryImageURL'] == [external, saved['rows'][1]['visible']['mainImageUrl']]
                 assert all(row['visible'] == saved['rows'][i]['visible'] for i, row in enumerate(after) if i != 1)
+                menu = table.locator('.axis-menu')
+                menu.locator('summary').click()
+                size_option = menu.locator('label').filter(has_text='尺寸').get_by_role('checkbox')
+                size_option.check()
+                expect(table.locator('[data-variant-key="size"]')).to_have_count(6)
+                expect(page.locator('.listing-save-state')).to_have_text('资料已保存')
+                page.reload()
+                menu.locator('summary').click()
+                expect(size_option).to_be_checked()
+                size_option.uncheck()
+                expect(table.locator('[data-variant-key="size"]')).to_have_count(0)
+                expect(page.locator('.listing-save-state')).to_have_text('资料已保存')
+                menu.locator('summary').click()
+                bulk = table.get_by_role('button', name='批量修改', exact=True)
+                dialog = page.get_by_role('dialog', name='批量修改目标库存')
+                amount = dialog.get_by_role('spinbutton')
+                apply_all = dialog.get_by_role('button', name='应用到 6 个 SKU')
+                bulk.click()
+                for invalid in ('', '-1', '1.5', '1000000000'):
+                    amount.fill(invalid)
+                    apply_all.click()
+                    expect(dialog).to_be_visible()
+                amount.fill('15')
+                dialog.get_by_text('取消', exact=True).click()
+                expect(stock).to_have_value('37')
+                bulk.click()
+                amount.fill('0')
+                apply_all.click()
+                expect(page.locator('.listing-save-state')).to_have_text('资料已保存')
+                updated_rows = client.get(base).json()['rows']
+                assert all(r['target_stock'] == 0 and r['visible']['variantAttributeNames'] == ['color']
+                           for r in updated_rows)
                 # Simulate unsaved platform and local anomalies on partially overlapping SKUs.
                 def with_anomalies(route):
                     response = route.fetch()
@@ -400,6 +433,9 @@ def main():
                 expect(table.locator('tr.active')).to_contain_text(second['platform_sku'])
                 condition('缺价格').check()
                 expect(table.locator('tbody tr')).to_have_count(3)
+                bulk.click()
+                expect(dialog.get_by_role('button', name='应用到 5 个 SKU')).to_be_visible()
+                dialog.get_by_text('取消', exact=True).click()
                 expect(table.locator('.variant-match')).to_have_count(3)
                 expect(cards).to_contain_text('筛选命中 3 / 6')
                 expect(table.locator('th.optional-column').filter(has_text='尺寸')).to_contain_text('整组缺 5')

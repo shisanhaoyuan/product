@@ -318,7 +318,8 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         def issue(message, path='visible.variantAttributeNames'):
             errors.append(dict(path=path, message=message, code='variant_group'))
         pt = current[0]['product_type']
-        allowed, props = allowed_axes(schemas.get(pt), pt)
+        menu_axes, props = allowed_axes(schemas.get(pt), pt)
+        allowed = menu_axes
         gid = group_id(basis['store']['id'], lid)
         if len({r['product_type'] for r in members}) != 1:
             issue('同组子 SKU 的沃尔玛商品类型不一致，请统一真实类目', 'product_type')
@@ -334,7 +335,18 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         fixed_ids = {r['visible']['variantGroupId'] for r in historical}
         if fixed_ids and fixed_ids != {gid}:
             issue('历史变体组编号与当前店铺／来源商品不符，请核对历史记录', 'visible.variantGroupId')
-        prior_axes = [r['visible'].get('variantAttributeNames', []) for r in historical]
+        # A failed attempt alone does not make the entire family read-only.
+        # Keep the original group ID and retry history, but allow an explicit
+        # edit when every member can be updated by this batch.
+        fixed_skus = {sku for sku, h in old.items() if h['status'] not in EDITABLE}
+        fixed_skus.update(sku for sku in current_skus
+                          if latest.get(sku, {}).get('status', 'unsubmitted') not in EDITABLE)
+        fixed_skus.update(r['platform_sku'] for r in others)
+        locked = bool(legacy or fixed_skus)
+        # When only one corrected SKU has been resubmitted, its new routing
+        # takes precedence over the siblings' earlier rejected attempts.
+        fixed_rows = [r for r in historical if not manual or r['platform_sku'] in fixed_skus]
+        prior_axes = [r['visible'].get('variantAttributeNames', []) for r in fixed_rows]
         choices = [r['visible'].get('variantAttributeNames') for r in current if r['visible'].get('variantAttributeNames')]
         axes = (prior_axes or choices or [[]])[0]
         if not isinstance(axes, list) or not all(isinstance(k, str) for k in axes):
@@ -347,6 +359,8 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         content = {v['platform_sku']: source_content.get(v['platform_sku'], {}) for v in item['variants']}
         def valid_value(row, key):
             value = variant_value(row, key)
+            if manual and isinstance(value, (dict, bool)):
+                return value != {} and valid_attribute(props[key], value)
             return usable_axis_value(value) and valid_attribute(props[key], value)
         def combinations(keys):
             return [tuple(value_key(variant_value(r, k)) for k in keys) for r in members]
@@ -516,7 +530,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             if len(set(combos)) != len(combos):
                 issue('同组子 SKU 的差异属性组合重复，请直接在规格表中修改；人工编辑值会保留，不再自动替换' if manual else
                       '同组子 SKU 的差异属性组合重复，请核对真实规格；系统将按 Skill 匹配来源规格；请核对是否保留了原始颜色、尺寸等差异')
-        previous_primary = {r['platform_sku'] for r in historical if r['visible'].get('isPrimaryVariant') == 'Yes'}
+        previous_primary = {r['platform_sku'] for r in fixed_rows if r['visible'].get('isPrimaryVariant') == 'Yes'}
         chosen_primary = [r['platform_sku'] for r in members if r['visible'].get('isPrimaryVariant') == 'Yes']
         primary = next(iter(previous_primary)) if len(previous_primary) == 1 else (chosen_primary[0] if len(chosen_primary) == 1 else min(current_skus))
         if len(previous_primary) > 1 or len(chosen_primary) > 1:
@@ -550,12 +564,12 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                       and old[sku]['row']['visible'].get('variantGroupId') == gid
                       and old[sku]['status'] in RETRYABLE_STATUSES
                       and latest.get(sku, old[sku]).get('status') in RETRYABLE_STATUSES]
-        groups.append(dict(submission_mode=submission_mode, retry_skus=sorted(retry_skus), listing_id=lid, group_id=gid, axes=axes, allowed_axes=allowed, primary_sku=primary,
+        groups.append(dict(submission_mode=submission_mode, retry_skus=sorted(retry_skus), listing_id=lid, group_id=gid, axes=axes, allowed_axes=menu_axes, primary_sku=primary,
                            skus=[r['platform_sku'] for r in current],
                            members=[dict(platform_sku=r['platform_sku'], source_sku=r['source_sku'],
                                          values={k:variant_value(r, k) for k in axes},
                                          primary=r['platform_sku']==primary, in_batch=r['platform_sku'] in current_skus)
-                                    for r in members], errors=errors, manual=manual, spec_ready=bool(schemas.get(pt)), rule_mappings=rule_mappings, locked=bool(historical or legacy)))
+                                    for r in members], errors=errors, manual=manual, spec_ready=bool(schemas.get(pt)), rule_mappings=rule_mappings, locked=locked))
     if apply:
         protected = ('platform_sku', 'source_sku', 'listing_id', 'identification', 'target_stock',
                      'extra', 'fulfillment_center_id', 'ca_lag_days')

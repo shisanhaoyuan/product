@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { attributeText, type ComparisonField } from '../utils/listingOptionalComparison';
 import type { ListingVariantGroup, ListingRow, ListingSpec } from '../api/publishing';
 import type { VariantEditorField } from './ListingVariantDialog.vue';
@@ -36,6 +36,7 @@ const emit = defineEmits<{
   edit: [sku: string, field: VariantEditorField];
   zoom: [url: string];
   stock: [sku: string, input: HTMLInputElement];
+  groupStock: [quantity: number];
   cost: [sku: string, key: 'original_price' | 'shipping_fee', value: string];
   resetCost: [sku: string];
   selling: [sku: string, input: HTMLInputElement];
@@ -111,6 +112,21 @@ const members = computed(() =>
   }),
 );
 const columns = computed(() => (props.pricesOnly ? [] : variantEditorColumns(axes.value)));
+const stockDialog = ref<HTMLDialogElement>();
+const stockInput = ref<HTMLInputElement>();
+const stockCount = computed(() => members.value.filter(m => m.editable).length);
+watch(() => props.group.listing_id, () => stockDialog.value?.close());
+function openStockDialog() {
+  if (!stockCount.value || !stockInput.value) return;
+  stockInput.value.value = '';
+  stockDialog.value?.showModal();
+}
+function applyStock() {
+  const input = stockInput.value;
+  if (!input || !stockCount.value || !input.reportValidity()) return;
+  emit('groupStock', input.valueAsNumber);
+  stockDialog.value?.close();
+}
 const visibleMembers = computed(() => {
   const matches = props.matching;
   return matches ? members.value.filter(m => m.in_batch && matches.has(m.platform_sku)) : members.value;
@@ -186,9 +202,11 @@ const primary = computed(
     )?.platform_sku || props.group.primary_sku,
 );
 function toggle(key: string) {
+  if (props.disabled || props.group.locked) return;
+  const selected = axes.value.filter(axis => props.group.allowed_axes.includes(axis));
   emit(
     'axes',
-    axes.value.includes(key) ? axes.value.filter((v) => v !== key) : [...axes.value, key],
+    selected.includes(key) ? selected.filter((v) => v !== key) : [...selected, key],
   );
 }
 function display(value: unknown) {
@@ -284,7 +302,7 @@ function editCalculation(event: MouseEvent) {
       </p>
       <div class="group-help">
         <span
-          >{{ group.locked ? '沿用已提交分组' : manual ? '人工复验中' : '自动分组' }}</span
+          >{{ group.locked ? '同组有不可编辑或批次外的提交记录，无法更换属性组合和主变体' : manual ? '人工复验中' : '自动分组' }}</span
         >
         <details>
           <summary>分组规则与属性依据</summary>
@@ -328,7 +346,10 @@ function editCalculation(event: MouseEvent) {
             图片
           </th>
           <th data-section="prices">当前上架价</th>
-          <th>目标库存</th>
+          <th>目标库存
+            <button v-if="group.skus.length > 1" type="button" class="stock-batch"
+              aria-haspopup="dialog" :disabled="!stockCount" @click="openStockDialog">批量修改</button>
+          </th>
           <th v-if="$slots.source">商品资料</th>
           <th v-if="differences.length" data-section="diff">其他差异属性</th>
           <th v-for="field in shown" :key="field.path" class="optional-column" data-section="optional" :title="field.path">
@@ -626,6 +647,19 @@ function editCalculation(event: MouseEvent) {
         </tr>
       </tbody>
     </VariantSheet>
+    <dialog ref="stockDialog" class="listing-confirm-dialog stock-dialog" aria-label="批量修改目标库存">
+      <form @submit.prevent="applyStock">
+        <h3>批量修改目标库存</h3>
+        <p>将覆盖当前商品全部 <strong>{{ stockCount }}</strong> 个可编辑 SKU 的草稿库存，包含筛选隐藏的行。</p>
+        <label>每个 SKU 的目标库存
+          <input ref="stockInput" type="number" min="0" max="999999999" step="1" required autofocus />
+        </label>
+        <div class="actions">
+          <button type="button" class="btn" @click="stockDialog?.close()">取消</button>
+          <button type="submit" class="btn primary" :disabled="!stockCount">应用到 {{ stockCount }} 个 SKU</button>
+        </div>
+      </form>
+    </dialog>
     <p class="sheet-note">
       <template v-if="selectable"
         >点击单元格空白处即可编辑或查看该行资料。点击 SKU 切换商品。</template
@@ -785,6 +819,20 @@ td .image-count {
 .sheet-grid input.stock {
   width: 94px;
 }
+.stock-batch {
+  margin-left: 6px;
+  border: 0;
+  padding: 2px;
+  background: none;
+  color: #b24a06;
+  font: inherit;
+  cursor: pointer;
+}
+.stock-batch:hover { text-decoration: underline; }
+.stock-batch:disabled { color: #858b93; cursor: default; }
+.stock-dialog { width: min(410px, 92vw); }
+.stock-dialog label { display: grid; gap: 6px; }
+.stock-dialog input { width: 100%; padding: 8px; }
 .sheet-grid td :deep(input:not([type='checkbox'])),
 .sheet-grid td :deep(select),
 .sheet-grid td :deep(textarea) {

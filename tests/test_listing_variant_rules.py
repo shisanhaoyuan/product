@@ -164,10 +164,56 @@ def test_previously_submitted_multipack_group_needs_review_without_rewriting_his
     latest = {s: {'status': 'failed'} for s in history}
     before = copy.deepcopy(rows)
     group = plan(rows, basis, schemas, history=history, latest=latest, apply=True)[0]
-    assert group['locked'] and group['axes'] == ['multipackQuantity']
+    assert not group['locked'] and group['axes'] == ['multipackQuantity']
     assert 'multipackQuantity' not in group['allowed_axes']
     assert any('Multipack Quantity' in e['message'] for e in group['errors'])
     assert rows == before
+    for row in rows:
+        row['variant_manual'] = True
+        row['visible']['variantAttributeNames'] = ['color']
+    corrected, = plan(rows, basis, schemas, history=history, latest=latest, apply=True)
+    assert corrected['axes'] == ['color'] and not corrected['errors']
+    assert all(item['row']['visible']['variantAttributeNames'] == ['multipackQuantity']
+               for item in history.values())
+    # Only the first child has been retried. The sibling's old failed payload
+    # must not lock the group back onto Multipack Quantity.
+    sku = rows[0]['platform_sku']
+    history[sku] = dict(row=copy.deepcopy(rows[0]), status='processing')
+    latest[sku] = {'status': 'processing'}
+    retry, = plan(rows, basis, schemas, history=history, latest=latest)
+    assert retry['locked'] and not retry['errors'] and retry['axes'] == ['color']
+
+
+def test_manual_group_changes_after_failed_attempt_survive_api_save_and_reopen(variant_publishing):
+    from test_walmart_publishing import send
+    client, catalog, _, _, _, base, remote = variant_publishing
+    props = sections(remote.schema, PT)['visible']['properties']
+    props['canopyColor'] = {'type': 'string'}
+    props['variantAttributeNames']['items']['enum'].append('canopyColor')
+    doc = ready(variant_publishing)
+    original, = doc['variant_groups']
+    assert original['axes'] == ['color'] and 'canopyColor' in original['allowed_axes']
+    attempt = send(variant_publishing, doc)
+    assert client.get(base).json()['variant_groups'][0]['locked']
+    results = {r['platform_sku']: dict(status=status, errors=[], message='测试回执')
+               for r, status in zip(doc['rows'], ('rejected', 'unpublished'))}
+    with catalog.connect() as db:
+        db.execute('UPDATE walmart_listing_attempts SET results_json=? WHERE id=?',
+                   (json.dumps(results), attempt['id']))
+    draft = client.get(base).json()
+    assert not draft['variant_groups'][0]['locked']
+    for row in draft['rows']:
+        row.update(variant_manual=True, target_stock=0)
+        row['visible'].update(variantAttributeNames=['canopyColor'], canopyColor=row['visible']['color'],
+                              isPrimaryVariant='No' if row['platform_sku'] == original['primary_sku'] else 'Yes')
+    response = client.patch(base, json={k: draft[k] for k in ('revision', 'version', 'rows')})
+    assert response.status_code == 200, response.text
+    saved = client.get(base).json()
+    group, = saved['variant_groups']
+    assert not group['errors'] and group['manual'] and group['axes'] == ['canopyColor']
+    assert group['group_id'] == original['group_id'] and group['primary_sku'] != original['primary_sku']
+    assert set(group['retry_skus']) == set(results)
+    assert all(row['target_stock'] == 0 for row in saved['rows'])
 
 
 def test_manual_review_blocks_auto_replacement_and_keeps_explicit_blank_values():
