@@ -13,7 +13,7 @@ from referencing.exceptions import NoSuchResource
 from .walmart_listing_schema import LABELS, sections, precise_validator
 from .walmart_publication import RETRYABLE_STATUSES, normalize_saved_result
 
-POLICY = 'source_parent_variants_factual_combinations_v10'
+POLICY = 'source_parent_variants_factual_combinations_v11'
 SYSTEM_FIELDS = ('variantGroupId', 'variantAttributeNames', 'isPrimaryVariant')
 EDITABLE = {'unsubmitted', 'failed', 'rejected', 'unpublished'}
 ALIASES = {

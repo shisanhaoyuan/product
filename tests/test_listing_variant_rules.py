@@ -1,6 +1,8 @@
 import copy
 import json
 
+import pytest
+
 from catalog.listing_variant_rules import mapped_source
 from catalog.listing_variants import plan, variant_value
 from catalog.walmart_listing_schema import sections
@@ -506,6 +508,72 @@ def test_stale_model_selection_is_repaired_without_changing_product_fields():
     original = copy.deepcopy(rows)
     plan(rows, basis, schemas, apply=True)
     assert original == rows
+
+
+@pytest.mark.parametrize('fields', [
+    ('barcode', 'bar_code_number', 'EAN-8', 'ean13', 'itemEANCode', 'EAN 编码', 'UPC-A', 'upcean编码', 'EANUPC',
+     'gtin_14', 'ISBN-10', 'isbn13', 'JAN Code', 'Universal Product Code',
+     'European Article Number', 'Global Trade Item Number', 'International Standard Book Number',
+     '条形码', '商品条码', '产品编码', '编码类型', '商品编码', '编码', 'ＩＳＢＮ－１３'),
+    ('productId', 'product_id_type', 'externalProductId', 'externalProductIdType', 'identification',
+     'productIdentifiers', 'sellerSKU', 'platform_sku', 'FNSKU', 'parentAsin', 'childASIN',
+     'manufacturer', 'manufacturerName', 'manufacturerPartNumber', 'Mfr Part No.', 'part_no',
+     'MPN', 'itemMPN', 'serialNumber', 'model', 'modelName', 'model_number', 'itemModel',
+     '型号', '制造商名称', '零件编号', '货号', '外部产品标识'),
+    ('stock', 'target_stock', 'inventory', 'availableQty', 'quantity', 'multipackQuantity',
+     'countPerPack', 'pieceCount', 'unitCount', 'numberOfItems', 'numberOfPieces', 'numberOfUnits', 'packCount',
+     'price', 'salePrice', 'msrp', '库存', '可用库存', '每包数量', '件数', '售价', '价格'),
+])
+def test_business_aliases_are_never_axes_even_with_distinct_matching_source_values(fields):
+    # Official schemas can carry the business name on the key or just on the label.
+    props = {key: {'type': 'string'} for key in fields}
+    props.update({f'field{i}': {'type': 'string', 'title': key} for i, key in enumerate(fields)})
+    rows, basis, schemas = setup_rules([dict.fromkeys(fields, v) for v in ('A', 'B')], props)
+    for row, value in zip(rows, ('A', 'B')):
+        row['visible'].update(dict.fromkeys(fields, value), variantAttributeNames=[fields[0]])
+    group, = plan(rows, basis, schemas, apply=True)
+    assert group['allowed_axes'] == []
+    assert group['errors'] and not group['axes'] and not group['rule_mappings']
+    for row, value in zip(rows, ('A', 'B')):
+        assert not row['visible']['variantAttributeNames']
+        assert all(row['visible'][key] == value for key in fields)
+
+
+def test_business_aliases_cannot_be_semantic_targets_or_manual_group_axes():
+    from catalog.listing_variant_rules import semantic_preferences
+    rows, basis, schemas = setup_rules([{'Style': v} for v in ('Striped', 'Dotted')], {
+        'pattern': {'type': 'string'}, 'barcode': {'type': 'string', 'title': 'Color'},
+        'theme': {'type': 'string', 'title': '商品条形码'},
+        'externalProductId': {'type': 'string', 'title': 'Size'}})
+    content = {v['platform_sku']: v['content'] for v in basis['items'][0]['variants']}
+    class AI:
+        def query(self, purpose, payload):
+            assert set(payload['fields']['style']['candidates']) == {'pattern'}
+            return dict(listing_id='parent', rankings=[
+                dict(source='style', target='barcode', score=1, reason='invalid'),
+                dict(source='style', target='pattern', score=.8, reason='图案')])
+    preferences = semantic_preferences(rows, content, schemas[PT], PT, AI())
+    assert preferences['style']['target'] == 'pattern'
+    local, = plan(copy.deepcopy(rows), basis, schemas, apply=True, variant_preferences={'parent': {}})
+    assert local['axes'] == ['pattern']
+    assert local['rule_mappings'][0]['method'] == 'user_authorized_custom_fallback'
+    assert [item['target'] for item in local['rule_mappings'][0]['local_evidence']] == ['pattern']
+    for row, code in zip(rows, ('123', '456')):
+        row['variant_manual'] = True
+        row['visible'].update(barcode=code, variantAttributeNames=['barcode'])
+    group, = plan(rows, basis, schemas, apply=True)
+    assert group['allowed_axes'] == ['pattern']
+    assert any('允许范围' in error['message'] for error in group['errors'])
+    assert [r['visible']['barcode'] for r in rows] == ['123', '456']
+
+
+def test_identifier_substrings_do_not_hide_legitimate_category_attributes():
+    fields = ('basinColor', 'casingMaterial', 'jeansSize', 'threadCount')
+    for key in fields:
+        rows, basis, schemas = setup_rules([{key: value} for value in ('A', 'B')],
+                                          {key: {'type': 'string'}})
+        group, = plan(rows, basis, schemas, apply=True)
+        assert group['axes'] == [key] and not group['errors']
 
 
 def test_blank_or_unconfirmed_axes_do_not_replace_model_without_a_source():

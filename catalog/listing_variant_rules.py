@@ -6,6 +6,7 @@ or network operation runs inside a document save transaction.
 """
 import copy
 import re
+import unicodedata
 from difflib import SequenceMatcher
 
 
@@ -24,13 +25,25 @@ SIGNALS = {
     'shape': r'shape|round|square|rectang|oval|triangle|hexagon',
 }
 # Identity, commerce and prose are not variant dimensions.
-EXCLUDED = {'sku', 'asin', 'ean', 'upc', 'gtin', 'brand', 'seller', 'sellername',
-            'price', 'stock', 'quantity', 'inventory', 'description', 'title',
-            'productname', 'manufacturer', 'manufacturername', 'model', 'modelname', 'modelnumber',
-            'manufacturerpartnumber', 'partnumber', 'mpn', 'url', 'sourceurl', 'count',
-            '型号', '型号名称', '型号编号', '多件装数量',
+EXCLUDED = {'description', 'title', 'productname', 'identification', 'id', 'itemid', 'itemnumber',
+            'serialno', 'serialnumber', 'part', 'pn', 'mfr', 'mfrname', 'msrp', 'cost',
+            'count', 'piececount', 'unitcount', 'itemcount', 'packagecount', 'numberofpieces', 'numberofunits',
+            'universalproductcode', 'europeanarticlenumber', 'internationalarticlenumber',
+            'globaltradeitemnumber', 'internationalstandardbooknumber', 'amazonstandardidentificationnumber',
+            '编码', '编码类型', '货号', '货品编号', '商品编号', '产品编号', '零件号', '零件编号',
+            '序列号', '总数', '件数', '单价', '成本价',
             'category', 'categories', 'categorypath', 'breadcrumb', 'breadcrumbs', 'bestsellersrank',
             'customerreviews', 'customerrating', 'unspsccode', 'datefirstavailable'}
+BUSINESS_FIELD = re.compile(
+    r'barcode|productid|productcode|identifier|url|price|inventory|stock|brand|seller|'
+    r'manufacturer|model|partnumber|partno$|quantity|weight|'
+    r'条形?码|商品编码|产品编码|商品标识|产品标识|型号|制造商|品牌|库存|数量|售价|价格|重量')
+# Keep short codes separate from ordinary words such as basin, casing and jeans.
+CODE_NAMES = r'(?:sku|fnsku|asin|ean|upc|upcean|eanupc|gtin|isbn|jan|mpn|qty|msrp)'
+BUSINESS_TOKEN = re.compile(r'(?<![a-z])' + CODE_NAMES + r'(?![a-z])')
+COMPACT_CODE = re.compile(
+    r'(?:item|product|external|parent|child|platform|amazon|walmart|supplier|vendor|store|source|mfr)?'
+    + CODE_NAMES + r'\d*(?:code|number|no|id|type|value|码|编码)?')
 
 
 def name(value):
@@ -62,10 +75,12 @@ def usable_axis_value(value):
 
 
 def excluded(label):
+    label = unicodedata.normalize('NFKC', str(label))
     key = name(label)
-    return (not key or key in EXCLUDED or key in COUNT_NAMES
-            or bool(re.search(r'sku|asin|upc|gtin|identifier|url|price|inventory|stock|brand|seller|'
-                              r'model|partnumber|quantity|weight|型号|重量', key)))
+    if not key or key in EXCLUDED or key in COUNT_NAMES or BUSINESS_FIELD.search(key) or COMPACT_CODE.fullmatch(key):
+        return True
+    words = re.sub(r'(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])', ' ', label)
+    return bool(BUSINESS_TOKEN.search(words.casefold()))
 
 
 def available(key, shape):
@@ -484,7 +499,7 @@ def mapped_source(rows, content, allowed, props, *, preferences=None, suggest=No
                 continue
             if key == 'size':
                 text = size_suffix(text)
-            if excluded(key) or not usable_axis_value(text):
+            if excluded(label) or not usable_axis_value(text):
                 continue
             # 常规详情不能因数值不同就被当成变体轴，例如排名、安装说明或抽屉数量。
             exact = any(name(a) == key or name(props[a].get('title', '')) == key for a in eligible)
