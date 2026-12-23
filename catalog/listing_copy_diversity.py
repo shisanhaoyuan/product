@@ -8,7 +8,7 @@ from .listing_copy_generation import copy_errors, measurements, supported_measur
 from .listing_copy_registry import FIELDS, POLICY, THRESHOLD, conflicts, normalize, title_similarity
 from .listing_copy_safety import PROMOTION, copy_text, unsafe_copy
 from .listing_generation import inch_copy
-from .listing_title_generation import COLORS, CONNECTORS, tokens
+from .listing_title_generation import COLORS, CONNECTORS, tokens, unchanged_title
 from .listing_titles import MAX_TITLE_CHARACTERS, branded_title, replace_brand
 from .listing_variant_rules import name, text_value
 from .walmart_listing_schema import precise_validator, sections
@@ -115,6 +115,8 @@ def validate(proposal, row, fields, lines, brands, props, count, past):
             words = tokens(body)
             original = lines.get('content.copy.title') or lines.get('detail.productName') or lines.get('detail.EnName', '')
             subtitle = lines.get('content.copy.subtitle', '')
+            if unchanged_title(body, original, subtitle, [brand, *brands]):
+                raise ListingAIError('标题仅替换品牌、标点或截短，请根据本 SKU 的真实特点重新组织标题')
             core = tokens(original) - COLORS - CONNECTORS
             category = {w.rstrip('s') for w in tokens(row['product_type'])}
             nouns = {w for w in core if w.rstrip('s') in category}

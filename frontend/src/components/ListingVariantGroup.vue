@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import { attributeText, type ComparisonField } from '../utils/listingOptionalComparison';
 import type { ListingVariantGroup, ListingRow, ListingSpec } from '../api/publishing';
+import type { VariantEditorField } from './ListingVariantDialog.vue';
 import VariantSheet from './VariantSheet.vue';
 import ProductImage from './ProductImage.vue';
 import { plain } from '../utils/display';
@@ -18,16 +20,20 @@ const props = withDefaults(
     labels: Record<string, string>;
     disabled: boolean;
     selectable?: boolean;
+    comparison?: ComparisonField[];
+    matching?: Set<string>;
     editableSkus: string[];
     prices?: Record<string, VariantPriceDisplay>;
     pricesOnly?: boolean;
     fallbackStock?: Record<string, string | null>;
   }>(),
-  { selectable: true },
+  { selectable: true, comparison: () => [] },
 );
 const emit = defineEmits<{
   select: [sku: string];
+  attribute: [sku: string, path: string];
   inspect: [sku: string, path: string];
+  edit: [sku: string, field: VariantEditorField];
   zoom: [url: string];
   stock: [sku: string, input: HTMLInputElement];
   cost: [sku: string, key: 'original_price' | 'shipping_fee', value: string];
@@ -86,39 +92,40 @@ const members = computed(() =>
         .filter(Boolean)
         .join(' / '),
       copy: [
-        { key: 'productName', text: title || '待填写', hint: '', count: title.length },
+        { key: 'productName', missing: !title, text: title || '未填写', hint: '', count: title.length },
         {
           key:
-            visible.shortDescription || !visible.longDescription
+            visible.shortDescription ||
+            (!visible.longDescription &&
+              (fieldSchema(sku, 'shortDescription') || !fieldSchema(sku, 'longDescription')))
               ? 'shortDescription'
               : 'longDescription',
-          text: description.length + ' 个字符',
+          missing: !description, text: description ? description.length + ' 个字符' : '未填写',
           hint: description,
         },
-        { key: 'keyFeatures', text: features.length + ' 条卖点', hint: features.join('\n') },
-      ],
+        { key: 'keyFeatures', missing: !features.length, text: features.length ? features.length + ' 条卖点' : '未填写', hint: features.join('\n') },
+      ] as const,
       weight: weight(row?.orderable.ShippingWeight),
       type: row?.product_type,
     };
   }),
 );
 const columns = computed(() => (props.pricesOnly ? [] : variantEditorColumns(axes.value)));
-// 只比较本批次的实际草稿。专列已有的字段不再重复，缺值也算差异。
-function describe(value: unknown): string {
-  if (value == null || value === '') return '';
-  if (Array.isArray(value)) return value.map(describe).filter(Boolean).join(' / ');
-  if (typeof value !== 'object') return String(value);
-  const fields = value as Record<string, unknown>;
-  if ('measure' in fields && 'unit' in fields && Object.keys(fields).length === 2)
-    return [fields.measure, fields.unit].map(describe).filter(Boolean).join(' ');
-  return Object.keys(fields)
-    .sort()
-    .flatMap((key) => {
-      const text = describe(fields[key]);
-      return text ? [(props.labels[key] || key) + ': ' + text] : [];
-    })
-    .join('；');
-}
+const visibleMembers = computed(() => {
+  const matches = props.matching;
+  return matches ? members.value.filter(m => m.in_batch && matches.has(m.platform_sku)) : members.value;
+});
+const shown = computed(() => props.comparison.filter(field => field.different));
+const optionalPaths = computed(() => new Set(props.comparison.map(f => f.path)));
+const missingBySku = computed(() => {
+  const counts = new Map<string, number>();
+  for (const field of shown.value) {
+    for (const [sku, cell] of field.cells)
+      if (!cell.text) counts.set(sku, (counts.get(sku) || 0) + 1);
+  }
+  return counts;
+});
+// 已有独立列的选填字段不再重复列入其他差异。
 const differences = computed(() => {
   const rows = props.group.members.flatMap((member) => {
     const row = member.in_batch && rowsBySku.value.get(member.platform_sku);
@@ -146,13 +153,13 @@ const differences = computed(() => {
   ]);
   const result: { path: string; label: string; values: Map<string, string> }[] = [];
   function compare(path: string, label: string, value: (row: ListingRow) => unknown) {
-    const values = new Map(rows.map((row) => [row.platform_sku, describe(value(row))]));
+    const values = new Map(rows.map((row) => [row.platform_sku, attributeText(value(row), props.labels)]));
     if (new Set(values.values()).size > 1) result.push({ path, label, values });
   }
   for (const section of ['visible', 'orderable', 'extra'] as const) {
     const keys = new Set(rows.flatMap((row) => Object.keys(row[section] || {})));
     for (const key of keys) {
-      if (skip.has(key) || (section === 'visible' && columns.value.includes(key))) continue;
+      if (skip.has(key) || optionalPaths.value.has(section + '.' + key) || (section === 'visible' && columns.value.includes(key))) continue;
       compare(section + '.' + key, props.labels[key] || key, (row) => row[section]?.[key]);
     }
   }
@@ -212,6 +219,7 @@ function display(value: unknown) {
           </details>
           <button
             type="button"
+            v-if="!selectable"
             class="refresh-fields"
             :disabled="disabled"
             @click="emit('refresh')"
@@ -245,14 +253,12 @@ function display(value: unknown) {
       </p>
       <div class="group-help">
         <span
-          >{{ group.locked ? '沿用已提交分组' : manual ? '人工复验中' : '自动分组' }} ·
-          当前主变体：<b>{{ primary || '未设置' }}</b></span
+          >{{ group.locked ? '沿用已提交分组' : manual ? '人工复验中' : '自动分组' }}</span
         >
         <details>
           <summary>分组规则与属性依据</summary>
           <p>
-            组编号：{{ group.group_id }}。优先匹配同名属性，再匹配自定义字段；必要时用 **
-            合并原始属性值。
+            组编号：{{ group.group_id }}。优先匹配同名属性，再匹配类目允许的自定义字段。仅用单个 * 追加本 SKU 的尺寸或带单位的数量；仍重复时提示复核，不追加重量或编号。
           </p>
           <p>修改后保存并重新校验，系统保留人工修改。首次提交须选中整组，失败后可重试失败项。</p>
           <p v-for="(rule, index) in group.rule_mappings" :key="index">
@@ -269,9 +275,13 @@ function display(value: unknown) {
     </template>
     <VariantSheet
       :key="group.listing_id"
-      :count="members.length"
+      :count="visibleMembers.length"
+      :single="pricesOnly && members.length === 1"
       :differences="!!differences.length"
+      :optional="!!shown.length"
+      :expandable="selectable"
     >
+      <template #actions v-if="$slots.scope"><slot name="scope" /></template>
       <thead>
         <tr>
           <th class="sheet-number">序号</th>
@@ -290,6 +300,13 @@ function display(value: unknown) {
           <th>目标库存</th>
           <th v-if="$slots.source">商品资料</th>
           <th v-if="differences.length" data-section="diff">其他差异属性</th>
+          <th v-for="field in shown" :key="field.path" class="optional-column" data-section="optional" :title="field.path">
+            {{ field.label }} <small>选填差异</small>
+            <div class="column-markers">
+              <span v-if="field.missing" class="missing-label">整组缺 {{ field.missing }}</span>
+              <span v-if="field.flagged" class="check-label">待核对</span>
+            </div>
+          </th>
           <th data-section="codes">商品编码类型</th>
           <th>商品编码</th>
           <th>Swatch Variant Attribute</th>
@@ -305,7 +322,7 @@ function display(value: unknown) {
       </thead>
       <tbody>
         <tr
-          v-for="(member, index) in members"
+          v-for="(member, index) in visibleMembers"
           :key="member.platform_sku"
           :class="{ active: member.platform_sku === activeSku }"
         >
@@ -331,6 +348,9 @@ function display(value: unknown) {
               <small v-if="asins[member.platform_sku]">{{ member.platform_sku }}</small>
             </span>
             <slot v-if="member.navigable && member.row" name="status" :row="member.row" />
+            <small v-if="missingBySku.get(member.platform_sku)" class="missing-label">
+              选填缺 {{ missingBySku.get(member.platform_sku) }} 项
+            </small>
             <small class="primary-mark" v-if="!pricesOnly && member.platform_sku === primary"
               >主变体</small
             >
@@ -342,6 +362,7 @@ function display(value: unknown) {
             v-for="key in columns"
             :key="key"
             class="variant-edit-cell"
+            :class="{ 'missing-cell': member.row && !attributeText(member.values[key], labels) }"
             :data-listing-path="member.platform_sku === activeSku ? 'visible.' + key : undefined"
           >
             <ListingSchemaField
@@ -362,15 +383,19 @@ function display(value: unknown) {
               >请刷新类目属性后编辑</small
             >
           </td>
-          <td class="sheet-images">
+          <td class="sheet-images" :class="{ 'missing-cell': member.row && !member.hasMain }">
             <div class="variant-image-grid">
               <button
                 v-for="(url, i) in member.images.slice(0, 9)"
                 :key="i"
                 type="button"
                 class="variant-image-button"
-                :aria-label="member.platform_sku + ' 放大图片 ' + (i + 1)"
-                @click="emit('zoom', url)"
+                :aria-label="
+                  member.platform_sku + (member.navigable ? ' 打开图片 ' : ' 放大图片 ') + (i + 1)
+                "
+                @click="
+                  member.navigable ? emit('edit', member.platform_sku, 'images') : emit('zoom', url)
+                "
               >
                 <ProductImage
                   :src="url"
@@ -383,20 +408,18 @@ function display(value: unknown) {
               :is="member.navigable ? 'button' : 'span'"
               class="sheet-link image-count"
               type="button"
-              @click="
-                member.navigable && emit('inspect', member.platform_sku, 'visible.mainImageUrl')
-              "
+              @click="member.navigable && emit('edit', member.platform_sku, 'images')"
             >
               {{
                 member.in_batch
                   ? member.hasMain
-                    ? member.images.length + ' 张图片'
+                    ? member.images.length + ' 张 · ' + (member.editable ? '编辑图片' : '查看图片')
                     : '缺少主图'
                   : '—'
               }}
             </component>
           </td>
-          <td class="price-cell listing-price">
+          <td class="price-cell listing-price" :class="{ 'missing-cell': member.row && !(Number(member.price?.selling) > 0) }" :data-listing-path="member.platform_sku === activeSku ? 'orderable.price' : undefined">
             <label v-if="member.editable && member.price" class="amount">
               {{ member.price.currency }}
               <input
@@ -412,7 +435,7 @@ function display(value: unknown) {
             </label>
             <strong v-else>{{ member.price?.listingPrice || '—' }}</strong>
           </td>
-          <td>
+          <td :class="{ 'missing-cell': member.row && (member.stock == null || member.stock === '') }" :data-listing-path="member.platform_sku === activeSku ? 'target_stock' : undefined">
             <input
               v-if="member.editable"
               type="number"
@@ -439,6 +462,7 @@ function display(value: unknown) {
                 :is="member.navigable ? 'button' : 'span'"
                 type="button"
                 class="sheet-link"
+                :class="{ 'missing-label': !field.values.get(member.platform_sku) }"
                 @click="member.navigable && emit('inspect', member.platform_sku, field.path)"
               >
                 <b>{{ field.label }}：</b>{{ field.values.get(member.platform_sku) || '未填写' }}
@@ -446,8 +470,20 @@ function display(value: unknown) {
             </template>
             <span v-else>—</span>
           </td>
+          <td v-for="field in shown" :key="field.path" class="optional-column" :data-attribute="field.path"
+            :class="{ 'missing-cell': field.cells.has(member.platform_sku) && !field.cells.get(member.platform_sku)?.text }">
+            <button v-if="field.cells.has(member.platform_sku)" type="button" class="sheet-link attribute-value"
+              aria-haspopup="dialog" :aria-label="member.platform_sku + ' ' + field.label"
+              :title="field.cells.get(member.platform_sku)?.text || '未填写'"
+              @click="emit('attribute', member.platform_sku, field.path)">
+              <span>{{ field.cells.get(member.platform_sku)?.text || '未填写' }}</span>
+              <small v-for="warning in field.cells.get(member.platform_sku)?.warnings" :key="warning"
+                :title="warning" class="check-label">{{ warning }}</small>
+            </button>
+            <span v-else class="muted">—</span>
+          </td>
           <td>{{ member.codeType || '—' }}</td>
-          <td class="sheet-code">
+          <td class="sheet-code" :class="{ 'missing-cell': member.row && !member.code }">
             <component
               :is="member.navigable ? 'button' : 'span'"
               type="button"
@@ -461,23 +497,24 @@ function display(value: unknown) {
           <td
             v-for="field in member.copy"
             :key="field.key"
-            :class="{ 'sheet-title': field.key === 'productName' }"
+            :class="{ 'sheet-title': field.key === 'productName', 'missing-cell': member.row && field.missing }"
           >
             <component
               :is="member.navigable ? 'button' : 'span'"
               type="button"
               class="sheet-link"
               :title="field.hint"
-              @click="
-                member.navigable && emit('inspect', member.platform_sku, 'visible.' + field.key)
-              "
+              :data-field="field.key"
+              @click="member.navigable && emit('edit', member.platform_sku, field.key)"
             >
               {{ member.in_batch ? field.text : '—' }}
             </component>
-            <span v-if="field.count" class="sheet-count">{{ field.count }} 个字符</span>
+            <span v-if="field.key === 'productName' && field.count" class="sheet-count"
+              >{{ field.count }} 个字符</span
+            >
           </td>
-          <td>{{ member.weight }}</td>
-          <td>{{ member.type || '—' }}</td>
+          <td :class="{ 'missing-cell': member.row && member.weight === '—' }">{{ member.weight }}</td>
+          <td :class="{ 'missing-cell': member.row && !member.type }">{{ member.type || '—' }}</td>
           <td class="price-cell">
             <label v-if="member.editable && member.price?.amazon" class="amount">
               {{ member.price.sourceCurrency }}
@@ -534,7 +571,8 @@ function display(value: unknown) {
     </VariantSheet>
     <p class="sheet-note">
       <template v-if="selectable"
-        >点击 SKU 切换编辑对象，点击差异属性、标题、描述或卖点定位字段。</template
+        >点击图片、标题、详细描述或卖点打开当前行的编辑窗口。点击 SKU
+        切换商品，点击差异属性定位字段。</template
       >
       <template v-if="prices?.[activeSku]?.amazon"
         >右侧核价按（商品价 ＋ 运费）× 倍率计算，保留整数部分并以 .99 结尾。包邮请填 0。</template
@@ -638,6 +676,9 @@ td .image-count {
   font-size: 12px;
   margin: 4px auto 0;
 }
+.variant-image-button {
+  cursor: pointer;
+}
 .sheet-grid .sheet-diff {
   min-width: 215px;
 }
@@ -695,6 +736,18 @@ td .image-count {
   border-color: #ed8629;
   box-shadow: none;
 }
+.sheet-grid .optional-column { min-width: 155px; max-width: 210px; }
+.optional-column small { display: inline; color: #687b8c; }
+.column-markers { display: flex; gap: 6px; font-size: 12px; color: #325f92; }
+.sheet-grid .attribute-value { width: 100%; min-height: 48px; color: #24567e; }
+.attribute-value span, .attribute-value small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.sheet-grid .check-label { color: #a55206; font-weight: 600; }
+.sheet-grid .missing-cell { background: #fff0f0; box-shadow: inset 3px 0 #e36767; }
+.sheet-grid .missing-label, .sheet-grid .missing-cell, .sheet-grid .missing-cell .sheet-link {
+  color: #bb252e; font-weight: 600;
+}
+.sheet-grid td.missing-cell :deep(input:not([type=checkbox])),
+.sheet-grid td.missing-cell :deep(select) { border-color: #e48080; background: #fff8f8; }
 .shipping-unknown {
   color: #995518;
 }

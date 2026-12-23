@@ -48,7 +48,7 @@ def test_six_variant_old_basis_fills_color_and_pack_difference_without_ai():
     group=plan(rows,basis,schemas,sources={'parent':source},apply=True)[0]
     assert not group['errors'],group['errors']
     assert [r['visible']['color'] for r in rows]==colors
-    assert [variant_value(r,'color') for r in rows]==['Dark Coffee','White','Brown**2','Black','Grey','Brown']
+    assert [variant_value(r,'color') for r in rows]==['Dark Coffee','White','Brown*2 Pack','Black','Grey','Brown']
     assert group['axes']==['color']
     assert any(m['method']=='user_rule_color_pack_quantity' for m in group['rule_mappings'])
     assert basis==untouched  # Derived data never rewrites frozen source evidence.
@@ -184,13 +184,13 @@ def test_existing_quantity_colors_are_saved_and_reach_feed_without_accumulation(
         assert response.status_code==200,response.text
         doc=response.json()
         assert [r['visible']['color'] for r in doc['rows']]==['Brown','brown']
-        assert [variant_value(r,'color') for r in doc['rows']]==['Brown','brown**2']
+        assert [variant_value(r,'color') for r in doc['rows']]==['Brown','brown*2 Pack']
         assert not doc['variant_groups'][0]['errors']
     checked=client.post(base+'/validate',json={'revision':doc['revision']})
     assert checked.status_code==200,checked.text
     assert checked.json()['validation']['valid_count']==2,json.dumps(checked.json()['validation']['rows'],ensure_ascii=False)
     attempt=send(variant_publishing,checked.json())
     wire=remote.feeds[attempt['feed_id']]['MPItem']
-    assert [r['Visible'][PT]['color'] for r in wire]==['Brown','brown**2']
+    assert [r['Visible'][PT]['color'] for r in wire]==['Brown','brown*2 Pack']
     assert all(r['Visible'][PT]['variantAttributeNames']==['color'] for r in wire)
     assert len({r['Visible'][PT]['variantGroupId'] for r in wire})==1

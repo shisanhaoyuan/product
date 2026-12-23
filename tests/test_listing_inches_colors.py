@@ -90,7 +90,7 @@ def test_duplicate_manual_axis_gets_child_size_in_wire_but_product_color_is_pure
     assert not group['errors'] and group['axes']==['color']
     assert [r['visible']['color'] for r in rows]==['Red / White','Red / White','Black']
     labels=[variant_value(r,'color') for r in rows]
-    assert labels==['Red / White','Red / White**20 x 10 x 30 in','Black']
+    assert labels==['Red / White','Red / White*20 x 10 x 30 in','Black']
     saved=copy.deepcopy(rows)
     assert not plan(rows,basis,schemas,apply=True)[0]['errors'] and rows==saved
     for row,label in zip(rows,labels):

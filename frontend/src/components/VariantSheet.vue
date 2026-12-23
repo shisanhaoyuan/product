@@ -1,7 +1,17 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { nextTick, ref } from 'vue';
 
-defineProps<{ count: number; catalog?: boolean; differences?: boolean }>();
+defineProps<{
+  count: number; single?: boolean; catalog?: boolean; differences?: boolean;
+  optional?: boolean; expandable?: boolean;
+}>();
+const wide = ref(false);
+const sheet = ref<HTMLDivElement>();
+async function toggleSize() {
+  wide.value = !wide.value;
+  await nextTick();
+  sheet.value?.scrollIntoView({ block: 'start', inline: 'nearest' });
+}
 const viewport = ref<HTMLDivElement>();
 
 // Start each section just beyond the pinned identity columns, without changing rows.
@@ -15,32 +25,37 @@ function moveTo(section: string) {
 </script>
 
 <template>
-  <div class="variant-sheet">
+  <div ref="sheet" class="variant-sheet" :class="{ 'sheet-wide': wide }">
     <div class="sheet-tools">
-      <strong
+      <strong v-if="single">单规格商品</strong>
+      <strong v-else
         >子商品 <span>{{ count }}</span></strong
       >
-      <nav aria-label="子商品列定位">
+      <nav :aria-label="single ? '商品列定位' : '子商品列定位'">
         <button type="button" @click="moveTo('variants')">规格与图片</button>
         <button type="button" @click="moveTo('prices')">价格与库存</button>
-        <button v-if="differences" type="button" @click="moveTo('diff')">差异属性</button>
+        <button v-if="optional" type="button" @click="moveTo('optional')">选填差异</button>
+        <button v-if="differences" type="button" @click="moveTo('diff')">其他差异</button>
         <button type="button" @click="moveTo('codes')">商品编码</button>
         <button type="button" @click="moveTo('copy')">标题与卖点</button>
         <button v-if="!catalog" type="button" @click="moveTo('cost')">来源核价</button>
       </nav>
       <slot name="actions" />
+      <button v-if="expandable" type="button" class="btn small sheet-expand" :aria-pressed="wide" @click="toggleSize">
+        {{ wide ? '还原表格' : '放大表格' }}
+      </button>
     </div>
     <div
       ref="viewport"
       class="sheet-viewport"
       tabindex="0"
       role="region"
-      aria-label="子商品核对表，可横向滚动"
+      :aria-label="single ? '商品核对表，可横向滚动' : '子商品核对表，可横向滚动'"
     >
       <table
         class="sheet-grid"
         :class="{ 'variant-catalog-table': catalog }"
-        aria-label="子商品明细"
+        :aria-label="single ? '商品明细' : '子商品明细'"
       >
         <slot />
       </table>
@@ -59,6 +74,12 @@ function moveTo(section: string) {
   color: #30343b;
   font-size: 13px;
 }
+.variant-sheet { scroll-margin-top: calc(var(--header-height) + 50px); }
+.listing-workspace:has(.sheet-wide) { grid-template-columns: minmax(0, 1fr); }
+.listing-workspace:has(.sheet-wide) > .listing-sku-sidebar { display: none; }
+.sheet-wide .sheet-viewport { max-height: 74vh; }
+.sheet-wide .sheet-grid { font-size: 15px; }
+.sheet-wide .sheet-grid td { padding-block: 12px; }
 .sheet-tools,
 .sheet-tools nav {
   display: flex;
@@ -88,6 +109,7 @@ function moveTo(section: string) {
   font: inherit;
   cursor: pointer;
 }
+.sheet-tools nav button[aria-pressed="true"],
 .sheet-tools nav button:hover,
 .sheet-tools nav button:focus-visible {
   background: #fff2e3;

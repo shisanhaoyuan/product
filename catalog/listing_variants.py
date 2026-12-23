@@ -13,7 +13,7 @@ from referencing.exceptions import NoSuchResource
 from .walmart_listing_schema import LABELS, sections, precise_validator
 from .walmart_publication import RETRYABLE_STATUSES, normalize_saved_result
 
-POLICY = 'source_parent_variants_unique_combinations_v8'
+POLICY = 'source_parent_variants_factual_combinations_v9'
 SYSTEM_FIELDS = ('variantGroupId', 'variantAttributeNames', 'isPrimaryVariant')
 EDITABLE = {'unsubmitted', 'failed', 'rejected', 'unpublished'}
 ALIASES = {
@@ -31,7 +31,7 @@ ALIASES = {
     'frameColor': ('frameColor', 'frame color', '框架颜色'),
 }
 SHARED_ATTRIBUTES = ('color', 'finish', 'size', 'sizeDescriptor', 'pattern', 'shape',
-                     'material', 'frameColor', 'bedSize')
+                     'material', 'frameColor', 'cabinetColor', 'cabinetMaterial', 'bedSize')
 
 
 def synchronize_types(rows, latest=None, history=None, preferred=None, product_types=None):
@@ -225,7 +225,7 @@ def fill_shared_attributes(rows, basis, schemas, latest, content=None, history=N
 
 
 def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, product_types=None, apply=False,
-         previous=None):
+         previous=None, variant_preferences=None):
     """Pure planner. Apply only to editable rows; validate locked/history members too.
 
     History is latest attempted row per store SKU, scoped to these source parents.
@@ -234,23 +234,40 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
     sources, history, latest = sources or {}, history or {}, latest or {}
     original = rows
     rows = copy.deepcopy(rows)
+    from .listing_variant_rules import legacy_label, custom_field
+    if len({r['platform_sku'] for r in rows}) != len(rows):
+        raise ValueError('同批次平台 SKU 重复，无法安全匹配变体')
     from .listing_source_attributes import contents
     source_content = contents(basis, sources)
     by_sku = {r['platform_sku']: r for r in rows}
     for item in basis['items']:
         for variant in item['variants']:
             row = by_sku.get(variant['platform_sku'])
-            if not row:
+            if not row or row['listing_id'] != item['listing_id']:
                 continue
-            if ('color' in (row.get('variant_values') or {}) and apply
-                    and 'color' not in row.get('variant_reviewed_fields', [])
-                    and 'color' in row['visible'] and row['variant_values']['color'] == row['visible']['color']
-                    and latest.get(row['platform_sku'], {}).get('status', 'unsubmitted') in EDITABLE):
-                set_variant_value(row, 'color', row['visible']['color'])
+            sku = row['platform_sku']
+            if latest.get(sku, history.get(sku, {})).get('status', 'unsubmitted') not in EDITABLE:
+                continue
+            if (apply and not row.get('variant_manual') and sku not in history
+                    and ('*' in str(row.get('variant_values', {})) or
+                         any('*' in str(v) for k, v in row['visible'].items() if k in SHARED_ATTRIBUTES))):
+                attrs = source_content.get(sku, {}).get('attributes') or {}
+                allowed, props = allowed_axes(schemas.get(row['product_type']), row['product_type'])
+                for key in allowed:
+                    if key in row.get('variant_reviewed_fields', []) or not custom_field(key, props[key]):
+                        continue
+                    value = variant_value(row, key)
+                    cleaned = legacy_label(value, attrs)
+                    if cleaned != value and valid_attribute(props[key], cleaned):
+                        if key == 'color' and key not in (row.get('variant_values') or {}):
+                            row['visible'][key] = cleaned
+                        else:
+                            set_variant_value(row, key, cleaned)
             if 'color' in (row.get('variant_values') or {}):
                 continue
             saved = row['visible'].get('color')
-            if isinstance(saved, str) and '**' in saved:
+            if (apply and isinstance(saved, str) and '*' in saved and not row.get('variant_manual')
+                    and 'color' not in row.get('variant_reviewed_fields', []) and sku not in history):
                 own_color = source_value(source_content.get(row['platform_sku'], {}), 'color', {'type': 'string'})
                 if own_color is not None:
                     row['visible']['color'] = own_color
@@ -260,6 +277,13 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             from .canada_tax_codes import synchronize_tax_codes
             synchronize_tax_codes(rows, latest, schemas, previous)
         fill_shared_attributes(rows, basis, schemas, latest, source_content, history)
+        for row in rows:
+            if (not row.get('variant_manual') and row['platform_sku'] not in history
+                    and latest.get(row['platform_sku'], {}).get('status', 'unsubmitted') in EDITABLE
+                    and 'color' not in row.get('variant_reviewed_fields', [])
+                    and 'color' in (row.get('variant_values') or {})
+                    and row['variant_values']['color'] == row['visible'].get('color')):
+                set_variant_value(row, 'color', row['visible']['color'])
     groups = []
     families = {}
     for row in rows:
@@ -346,12 +370,16 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                     if len(reduced) <= limit:
                         selected = reduced
             return selected
-        from .listing_variant_rules import custom_field, distinguish_combinations, mapped_source, name as rule_name, FORBIDDEN
+        from .listing_variant_rules import distinguish_combinations, mapped_source, name as rule_name, FORBIDDEN
         # Existing submitted families retain their original routing. New families
         # use the user's latest Skill rule: Multipack Quantity is not a group axis.
         if not historical:
             allowed = [k for k in allowed if rule_name(k) not in FORBIDDEN]
-        proposals, mappings = mapped_source(current, content, allowed, props)
+        preferences = (variant_preferences or {}).get(lid)
+        proposals, mappings = mapped_source(current, content, allowed, props, preferences=preferences)
+        proposed_by_sku = {r['platform_sku']: r for r in proposals}
+        if set(proposed_by_sku) != current_skus:
+            raise ValueError('多属性方案与当前子 SKU 不一致')
         quantity_mapping = next((m for m in mappings if m['method'] == 'user_rule_color_pack_quantity'), None)
         if (apply and quantity_mapping and not historical and not legacy and
                 all(latest.get(r['platform_sku'], {}).get('status', 'unsubmitted') in EDITABLE for r in current) and
@@ -387,12 +415,15 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         axes_valid = (bool(axes) and len(set(axes)) == len(axes) and all(k in allowed for k in axes)
                       and all(valid_value(r,k) for r in members for k in axes)
                       and len(set(combinations(axes))) == len(members))
-        if apply and not manual and not historical and not legacy and not errors and not axes_valid and len(members) > 1 and all(
+        if apply and not manual and not historical and not legacy and not errors and (
+                not axes_valid or any(m['method'] == 'ai_semantic' for m in mappings)) and len(members) > 1 and all(
                 latest.get(r['platform_sku'],{}).get('status','unsubmitted') in EDITABLE for r in current):
             mapped_keys = list(dict.fromkeys(m['target'] for m in mappings))
             replacement_axes = choose_axes(proposals, mapped_keys)
-            if replacement_axes:
-                for row, proposed in zip(current,proposals):
+            if replacement_axes and not any(k in r.get('variant_reviewed_fields', [])
+                                            for r in current for k in replacement_axes):
+                for row in current:
+                    proposed = proposed_by_sku[row['platform_sku']]
                     for key in replacement_axes:
                         set_variant_value(row, key, proposed['visible'][key])
                 axes = replacement_axes
@@ -428,8 +459,8 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                 if changes and all(writable(r, k) for r in current for k in keys):
                     axes = keys
                     for target in dict.fromkeys(key for key, _ in changes.values()):
-                        suffix_mappings.append(dict(source='同组变体标签', target=target, method='unique_variant_suffix',
-                            reason='整组属性重复时，优先附加该子项的差异规格，其次使用稳定排序的变体编号',
+                        suffix_mappings.append(dict(source='同组变体标签', target=target, method='unique_variant_fact',
+                            reason='仅用 * 追加本 SKU 的真实尺寸或带单位的数量，不追加重量或编号',
                             source_values={r['platform_sku']: r['visible'][target] for r in candidates},
                             values={sku: value for sku, (key, value) in changes.items() if key == target}))
                     candidates_by_sku = {r['platform_sku']: r for r in candidates}
@@ -445,9 +476,10 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                             set_variant_value(row, key, value)
         # Show only provenance for values actually retained, never a proposal
         # that failed official type/enum/length checks or a later manual edit.
-        applied_targets = {k for k in axes if all(variant_value(r, k) == p['visible'].get(k)
-                           for r,p in zip(current,proposals)) and any(m['target']==k for m in mappings)}
-        rule_mappings = [m for m in mappings if m['target'] in applied_targets] + suffix_mappings
+        applied_targets = {k for k in axes if all(variant_value(r, k) == proposed_by_sku[r['platform_sku']]['visible'].get(k)
+                           for r in current) and any(m['target']==k for m in mappings)}
+        overridden = {m['target'] for m in suffix_mappings}
+        rule_mappings = [m for m in mappings if m['target'] in applied_targets - overridden] + suffix_mappings
         if not axes:
             issue('无法用当前类目允许的属性区分子 SKU；请补齐真实颜色、尺寸或包装数量等差异，不能直接作为独立商品提交')
         elif any(k not in allowed for k in axes) or len(set(axes)) != len(axes):
@@ -502,6 +534,17 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                                          primary=r['platform_sku']==primary, in_batch=r['platform_sku'] in current_skus)
                                     for r in members], errors=errors, manual=manual, spec_ready=bool(schemas.get(pt)), rule_mappings=rule_mappings, locked=bool(historical or legacy)))
     if apply:
+        protected = ('platform_sku', 'source_sku', 'listing_id', 'identification', 'target_stock',
+                     'extra', 'fulfillment_center_id', 'ca_lag_days')
+        for before, after in zip(original, rows, strict=True):
+            if (any(before.get(k) != after.get(k) for k in protected)
+                    or any(before['visible'].get(k) != after['visible'].get(k) for k in
+                           ('productName', 'brand', 'keyFeatures', 'shortDescription', 'longDescription',
+                            'mainImageUrl', 'productSecondaryImageURL'))
+                    or any(before.get('orderable', {}).get(k) != after.get('orderable', {}).get(k)
+                           for k in set(before.get('orderable', {})) | set(after.get('orderable', {}))
+                           if k != 'productTaxCode' or basis['store'].get('marketplace') != 'CA')):
+                raise ValueError('多属性处理改变了子 SKU 身份、文案、图片、编码、价格或库存，未采用')
         original[:] = rows
     return groups
 

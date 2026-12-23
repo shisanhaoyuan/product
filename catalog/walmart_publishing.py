@@ -799,7 +799,7 @@ def normalize_titles(db, rows, basis, latest, version=None, *, schemas=None, sou
 
 
 # 在文档级统一执行标题规范及可选的规格清理，按选择限制处理范围。
-def normalize_document_titles(db, doc, *, clean_schema=True, skus=None, retry_unchanged=False):
+def normalize_document_titles(db, doc, *, clean_schema=True, skus=None, retry_unchanged=False, variant_preferences=None):
     """Caller holds write lock. Explicit user rule also applies to existing drafts."""
     basis=validation_basis(db,doc,retry_unchanged)
     rows=json.loads(doc['rows_json'])
@@ -812,7 +812,7 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None, retry_un
     changes=normalize_titles(db,[r for r in rows if skus is None or r['platform_sku'] in skus],
                              basis,latest,doc['version'],schemas=schemas,sources=families['sources'])
     before_groups=copy.deepcopy(rows)
-    variant_groups=plan(rows,basis,latest=latest,apply=True,**families)
+    variant_groups=plan(rows,basis,latest=latest,apply=True,variant_preferences=variant_preferences,**families)
     if skus is not None:
         rows=[after if after['platform_sku'] in skus else before for before,after in zip(before_groups,rows)]
     group_changes=[dict(platform_sku=after['platform_sku'],before=before['visible'],after=after['visible'],
@@ -857,7 +857,7 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None, retry_un
 # 写回结果时再检查草稿版本，防止校验结论落到后来编辑过的资料上。
 # 按请求版本校验文档，远端或图片检查结束后再次校验版本再保存。
 def validate_document(catalog, bid, revision, remote, bound, *, allow_generation=True, skus=None,
-                      take_over_waiting_repair=False, retry_unchanged=False, progress=None):
+                      take_over_waiting_repair=False, retry_unchanged=False, progress=None, variant_preferences=None):
     """Shared, read-only upstream validation with guarded persistence afterward."""
     with catalog.connect() as db:
         write_lock(db, batch_id=bid if allow_generation else None);batch(db,bid);doc=document(db,bid);revision_check(doc,revision)
@@ -875,7 +875,8 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
         if not allow_generation:
             from .listing_retry_takeover import release_waiting_repair
             release_waiting_repair(db, bid, skus, enabled=take_over_waiting_repair)
-        doc=normalize_document_titles(db,doc,skus=skus,retry_unchanged=retry_unchanged)
+        doc=normalize_document_titles(db,doc,skus=skus,retry_unchanged=retry_unchanged,
+                                      variant_preferences=variant_preferences)
         revision=doc['revision']
     from .listing_media_diagnostics import recheck_failed_images
     image_rechecks={**{sku:proof for sku,proof in json.loads(doc['validation_json']).get('image_rechecks',{}).items()

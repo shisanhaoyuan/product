@@ -67,6 +67,23 @@ def complete_row():
     return row, facts
 
 
+def test_rebrand_punctuation_or_truncation_does_not_count_as_rewrite():
+    from catalog.listing_title_generation import unchanged_title
+    assert unchanged_title('NewBrand RED Chair', 'Old Red Chair, Wood Frame', brands=['NewBrand','Old'])
+    row, facts = complete_row()
+    old = row['visible']['productName']
+    audit = {'visible.productName':dict(kind='ai_composed', value=old, policy='sku_listing_title_v2')}
+    rewrite = TitleRewrite(row, facts, audit)
+    assert rewrite.source
+    rewrite.requested = True
+    rewrite.result = dict(product='WHITE 24.5 Inch Chair', features='Wood Frame')
+    rewrite.apply(None, row['visible'], {'maxLength':199}, audit)
+    assert row['visible']['productName'] == old and rewrite.needs_rewrite(row['visible'])
+    result, _ = fill_row(row, spec(), facts, Writer(), audit)
+    assert result['visible']['productName'] == 'NewBrand Chair, Wood Frame, 24.5 Inch White'
+    assert not rewrite.needs_rewrite(result['visible'])
+
+
 def test_rewrite_drops_secondary_phrases_before_variant_facts():
     row, facts = complete_row()
     facts['content.copy']['title'] += ' for Kitchen and Dining Room Upholstered Seating'

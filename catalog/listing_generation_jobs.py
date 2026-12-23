@@ -224,7 +224,8 @@ def public_job(row, db=None, *, detail_sku=None):
                     entry['preparation_state']='needs_validation'
     for result in report.get('rows', {}).values():
         result['issues'] = summarize_generation_issues(result.get('issues') or [])
-        result['fields'] = result.get('fields') or {}
+        if not isinstance(result.get('fields'), dict):
+            result['fields'] = {}
     # Older workers left successfully checked rows at "validating" while
     # waiting for the final batch check. They have finished and hold no worker.
     for entry in report.get('rows', {}).values():
@@ -243,13 +244,20 @@ def public_job(row, db=None, *, detail_sku=None):
             if sku == detail_sku:
                 continue
             light = {key: entry[key] for key in (
-                'state', 'preparation_state', 'stage_started_at', 'estimated', 'brand_warning', 'copy_warning') if key in entry}
-            for key in ('collection', 'source_collection'):
+                'state', 'preparation_state', 'stage_started_at', 'estimated', 'brand_warning', 'copy_warning', 'title_warning') if key in entry}
+            for key in ('collection', 'source_collection', 'image_collection'):
                 value = entry.get(key)
                 if isinstance(value, dict):
                     light[key] = {field: value[field] for field in ('state', 'method', 'message', 'listing_id')
                                   if field in value}
             light.update(issues=[], fields={})
+            # Let the variant table flag uncertain cells without shipping evidence for every SKU.
+            review_fields = {
+                path: field['kind'] for path, field in entry['fields'].items()
+                if isinstance(field, dict) and field.get('kind') in ('estimate', 'visual_inference')
+            }
+            if review_fields:
+                light['review_fields'] = review_fields
             if entry.get('issues'):
                 light['issues'] = [{field: issue[field][:500] if isinstance(issue.get(field), str) else issue[field]
                                     for field in ('path', 'message') if field in issue}
@@ -741,6 +749,12 @@ def run_job(catalog, publisher, jid, ai):
                         cache_put(db,bound,'nodes',nodes)
             by_sku={v['platform_sku']:(i,v) for i in basis['items'] for v in i['variants']}
             family_types={}
+            from .listing_source_attributes import contents
+            from .listing_variant_rules import semantic_preferences
+            group_rows = {}
+            for member in rows:
+                group_rows.setdefault(member['listing_id'], []).append(member)
+            preferences = {}
             # 类目按父商品协调。
             # 两个子项可并行生成属性，但首次确定共享类目时需要在同族内同步。
             family_locks={r['listing_id']:threading.Lock() for r in rows}
@@ -802,6 +816,7 @@ def run_job(catalog, publisher, jid, ai):
                         value=original['visible'].get(field), refs=[], reason='保留运营人工编辑的文案')
                 entry.pop('copy_audit', None)
                 entry.pop('copy_warning', None)
+                entry.pop('title_warning', None)
                 copy_ready = False
                 issues=[];blockers=[];schema=None;facts={};expected_identity=copy.deepcopy(original['identification'])
                 try:
@@ -907,6 +922,19 @@ def run_job(catalog, publisher, jid, ai):
                             schema=normalize_spec(remote.spec(pt,stored['version']),pt,stored['version'])
                             with job_lock, generation_connection(catalog, stopped, locked=True) as db:
                                 guarded_context(db,job);cache_put(db,bound,'spec',schema,stored['version'],pt)
+                    # Only the first worker of a fully selected new family asks the model.
+                    # Its siblings need not wait: the guarded final planner consumes the choice.
+                    members = group_rows[lid]
+                    with job_lock:
+                        rank_family = len(members) > 1 and lid not in preferences
+                        if rank_family:
+                            preferences[lid] = {}
+                    if rank_family and all(not m.get('variant_manual') and m['platform_sku'] not in family_history
+                            and (scope is None or m['platform_sku'] in scope) for m in members):
+                        group_content = contents({'items': [item]}, sources)
+                        preferences[lid] = semantic_preferences(members, group_content, schema, pt, ai)
+                        if preferences[lid]:
+                            entry['variant_preferences'] = preferences[lid]
                     try:
                         if image_collection['images']:
                             visual,vision=image_evidence(catalog,updated,variant,ai,schema)
@@ -938,6 +966,8 @@ def run_job(catalog, publisher, jid, ai):
                                          frozen_copy=(variant.get('content') or {}).get('copy'), template=bool(template))
                     updated,issues=fill_row(updated,schema,facts,ai,provenance,family_tax=family_tax,title_rewrite=title)
                     copy_ready = not blockers and not any(i['path'] in ('visible.productName','visible.keyFeatures') for i in issues)
+                    if title.needs_rewrite(updated['visible']):
+                        entry['title_warning'] = '标题正文与来源相同或仅被截短，已保留草稿，请核对后改写。'
                     warning = title.warning(updated['visible'])
                     if warning:
                         entry['brand_warning'] = warning
@@ -976,6 +1006,8 @@ def run_job(catalog, publisher, jid, ai):
                                     provenance.pop(path)
                         audit.update(attempts=attempts, snapshot=copy_registry.snapshot_hash(updated), identity=key)
                         entry['copy_audit'] = audit
+                        if not title.needs_rewrite(updated['visible']):
+                            entry.pop('title_warning', None)
                         reservation = (key, digest) if audit['status'] != 'review' else None
                         try:
                             registered_history = save_row(updated,expected_identity,entry,blockers,reservation=reservation)
@@ -1097,7 +1129,8 @@ def run_job(catalog, publisher, jid, ai):
                     logger.warning('Generation validation progress delayed: job=%s', jid)
 
             validation=validate_document(catalog,job['batch_id'],job['revision'],remote,bound,
-                                         skus=report.get('selected_skus'), progress=validation_progress)
+                                         skus=report.get('selected_skus'), progress=validation_progress,
+                                         variant_preferences=preferences)
             # Final group normalization can advance the document revision. The
             # validator returns the exact guarded revision it persisted.
             job['revision']=validation['revision']

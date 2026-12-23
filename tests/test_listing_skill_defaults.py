@@ -121,7 +121,7 @@ def test_net_content_real_units_and_preserved_quantities(units,current,expected)
 
 
 # 运输重量与组装后重量保持一致，并按正式运输重量单位转换。
-def test_shipping_weight_tracks_assembled_product_weight():
+def test_shipping_weight_wins_and_missing_shipping_can_use_assembled_weight():
     schema={'visible':{'properties':{'assembledProductWeight':{'type':'object','properties':{
         'measure':{'type':'number'},'unit':{'type':'string','enum':['kg','lb']}},'required':['measure','unit']}}},
         'orderable':{'properties':{'ShippingWeight':{'type':'object','properties':{
@@ -132,8 +132,23 @@ def test_shipping_weight_tracks_assembled_product_weight():
 
     synchronize_shipping_weight(row,schema,audit)
 
+    assert row['orderable']['ShippingWeight']=={'measure':3,'unit':'lb'}
+    assert row['visible']['assembledProductWeight']=={'measure':3,'unit':'lb'}
+    assert audit['visible.assembledProductWeight']['refs']==['orderable.ShippingWeight']
+
+    row['orderable'].clear()
+    row['visible']['assembledProductWeight']={'measure':2,'unit':'kg'}
+    synchronize_shipping_weight(row,schema,audit)
     assert row['orderable']['ShippingWeight']=={'measure':4.4092,'unit':'lb'}
     assert audit['orderable.ShippingWeight']['kind']=='user_rule'
+    schema['orderable']['properties']['ShippingWeight']={'type':'number'}
+    row['orderable']['ShippingWeight']=7
+    synchronize_shipping_weight(row,schema,audit)
+    assert row['visible']['assembledProductWeight']=={'measure':7,'unit':'lb'}
+    row['orderable']['ShippingWeight']=8
+    audit['visible.assembledProductWeight']['manual_locked']=True
+    synchronize_shipping_weight(row,schema,audit)
+    assert row['visible']['assembledProductWeight']['measure']==7
 
 
 def test_fixed_origin_overrides_source_but_other_values_and_ids_are_protected():

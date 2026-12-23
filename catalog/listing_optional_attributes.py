@@ -6,14 +6,15 @@ from decimal import Decimal
 from .listing_content import FORBIDDEN
 from .listing_copy_safety import PROMOTION, copy_text, unsafe_copy
 from .listing_source_attributes import length_unit, unwrap
-from .listing_titles import brand_pattern
+from .listing_titles import brand_pattern, replace_brand
 from .listing_variant_rules import adapt, name
 from .listing_variants import token, valid_attribute, value_key
 from .walmart_listing_schema import LABELS
 
 # Different spellings of the same fact, not a list of allowed category fields.
 ALIASES = {
-    'material': ('Material Type',),
+    'material': ('Material Type', 'Materials', '材质', '材料'),
+    'manufacturerName': ('Manufacturer', 'Manufacturer Name', '制造商', '制造商名称'),
     'frameMaterial': ('Frame Material Type',),
     'style': ('Style Name', '款式'),
     'homeDecorStyle': ('Decor Style',),
@@ -52,6 +53,9 @@ def source_pairs(facts):
     verified = facts.get('verified_source')
     verified = verified if isinstance(verified, dict) else {}
     saved_copy = verified.get('copy')
+    for label in ('manufacturerName', 'manufacturer'):
+        if facts.get('detail.' + label):
+            yield 'Manufacturer Name', facts['detail.' + label], 'detail.' + label
     if facts.get('detail.mainMaterial'):
         yield 'Material', facts['detail.mainMaterial'], 'detail.mainMaterial'
     for root, attrs in (
@@ -68,7 +72,7 @@ def source_pairs(facts):
         if isinstance(attr, dict):
             yield (attr.get('AttributeNameEn') or attr.get('AttributeName'),
                    attr.get('AttributeValue'), f'detail.ProductAttributeList.{i}.AttributeValue')
-    # Accept only explicit label/value lines, not guesses from narrative or generated copy.
+    # Structured manufacturer names only; a narrative mention isn't confirmation.
     original = facts.get('content.copy')
     original = original if isinstance(original, dict) else {}
     for root, raw in (('content.copy.description', original.get('description')),
@@ -81,7 +85,7 @@ def source_pairs(facts):
             ref = root + (f'.{i}' if isinstance(raw, list) else '')
             for line in copy_text(part).splitlines():
                 match = re.fullmatch(r'([^:：]{1,70})[:：]\s*([^:：]{1,250})', line)
-                if match:
+                if match and not manufacturer_field(match[1], {}):
                     yield match[1], match[2].strip(), ref
 
 
@@ -183,4 +187,186 @@ def descriptive_field(section, key, shape):
     # CA keeps Additional Features alongside commercial fields, outside Visible.
     if section == 'orderable':
         return token(key) in ('features', 'additionalfeatures')
-    return not (RESERVED.search(token(key)) or RESERVED.search(token(shape.get('title', ''))))
+    return not (manufacturer_field(key, shape) or RESERVED.search(token(key)) or RESERVED.search(token(shape.get('title', ''))))
+
+
+MATERIALS = {
+    '不锈钢': 'Stainless Steel', '实木': 'Solid Wood', '人造木': 'Engineered Wood',
+    '木质': 'Wood', '木制': 'Wood', '木材': 'Wood', '金属': 'Metal', '铝合金': 'Aluminum Alloy',
+    '铝制': 'Aluminum', '钢制': 'Steel', '塑料': 'Plastic', '聚酯纤维': 'Polyester',
+    '涤纶': 'Polyester', '棉质': 'Cotton', '纯棉': 'Cotton', '亚麻': 'Linen', '竹制': 'Bamboo',
+    '玻璃': 'Glass', '皮革': 'Leather', '人造革': 'Faux Leather', '亚克力': 'Acrylic',
+    'wooden': 'Wood', 'aluminium': 'Aluminum', 'mdf': 'MDF', 'pvc': 'PVC', 'abs': 'ABS',
+    'pu leather': 'PU Leather', 'polyethylene terephthalate': 'PET',
+}
+MATERIAL_PATTERN = re.compile(
+    '|'.join(k for k in MATERIALS if not k.isascii()) +
+    r'|(?<![a-z0-9])(?:stainless steel|carbon steel|alloy steel|powder[ -]coated steel|solid wood|'
+    r'engineered wood|rubberwood|hardwood|plywood|particle ?board|bamboo|rattan|wicker|wooden|wood|'
+    r'alumin[i]?um alloy|alumin[i]?um|steel|iron|copper|brass|metal|tempered glass|glass|ceramic|'
+    r'porcelain|silicone|rubber|polyester|cotton|linen|velvet|canvas|nylon|wool|fabric|microfiber|'
+    r'polypropylene|polyethylene terephthalate|polyethylene|polycarbonate|polyurethane|plastic|'
+    r'mdf|pvc|abs|acrylic|faux leather|pu leather|genuine leather|leather|memory foam|foam|resin)'
+    r'(?![a-z0-9])', re.I)
+
+
+def manufacturer_field(key, shape):
+    return any(token(label) in {'manufacturer', 'manufacturername', '制造商', '制造商名称'}
+               for label in (key, shape.get('title', '')))
+
+
+def material_lines(row, facts):
+    source = facts.get('content.copy') or {}
+    brands = [row['visible'].get('brand'), facts.get('source_brand'), *(facts.get('source_brands') or [])]
+    for root, data in [('content.copy.', source), ('detail.', {k[7:]: v for k, v in facts.items()
+                        if k.startswith('detail.')}), ('visible.', row['visible'])]:
+        for key in ('title', 'subtitle', 'features', 'description', 'productName', 'shortDescription',
+                    'longDescription', 'keyFeatures', 'characteristics', 'EnName', 'CnName'):
+            raw = data.get(key)
+            for n, value in enumerate(raw if isinstance(raw, list) else [raw]):
+                if isinstance(value, str) and value:
+                    yield root + key + (f'.{n}' if isinstance(raw, list) else ''), replace_brand(copy_text(value), brands, '')
+
+
+def material_from_text(shape, lines):
+    matches = {}
+    scalar = shape.get('items', shape)
+    if scalar.get('type', 'string') != 'string':
+        return None, []
+    extras = [re.escape(v) for v in scalar.get('enum', []) if isinstance(v, str) and len(v) > 2
+              and not PLACEHOLDER.fullmatch(v) and v.casefold() not in ('other','mixed','multi','various')]
+    pattern = MATERIAL_PATTERN
+    if extras:
+        pattern = re.compile(r'(?<!\w)(?:' + '|'.join(sorted(extras, key=len, reverse=True))
+                             + r')(?!\w)|' + MATERIAL_PATTERN.pattern, re.I)
+    for ref, text in lines:
+        if unsafe_copy(text):
+            continue
+        for match in pattern.finditer(text):
+            before, after = text[:match.start()], text[match.end():]
+            if (re.search(r'(?:\b(?:not|no|without|for|unlike|imitation|fits|on|non)[ -]+|非|不含)$', before, re.I)
+                    or re.match(r'[- ]?(?:look|style|like|finish|effect|grain|free|print|color|pattern|tone|'
+                                r'compatible|floors?|surfaces?)\b|纹|色', after, re.I)):
+                continue
+            label = MATERIALS.get(match[0].lower(), match[0].title())
+            if 'Aluminium' in label:
+                label = label.replace('Aluminium', 'Aluminum')
+            if label == 'ABS' and match[0] != 'ABS':
+                continue
+            options = [label]
+            if label.endswith((' Steel', ' Wood', ' Glass')):
+                options.append(label.split()[-1])
+            for option in options:
+                candidate = adapt(option, scalar)
+                if candidate is not None:
+                    matches.setdefault(value_key(candidate), (candidate, ref))
+                    break
+    if not matches:
+        return None, []
+    pairs = list(matches.values())
+    if shape.get('type') == 'array':
+        pairs = pairs[:shape.get('maxItems', len(pairs))]
+        result = [v for v, _ in pairs]
+    else:
+        result = ' / '.join(v for v, _ in pairs)
+        if not valid_attribute(shape, result):
+            pairs, result = pairs[:1], pairs[0][0]
+    return (result, list(dict.fromkeys(ref for _, ref in pairs))) if valid_attribute(shape, result) else (None, [])
+
+
+def fill_copy_material(row, definition, facts, audit, index):
+    from .listing_generation import empty
+    for key, shape in definition.get('properties', {}).items():
+        path = 'visible.' + key
+        if (token(key) not in ('material', 'materials', 'materialtype') and token(shape.get('title', '')) != 'material'
+                or not empty(row['visible'].get(key)) or key in row.get('variant_reviewed_fields', [])
+                or audit.get(path, {}).get('manual_locked') or audit.get(path, {}).get('kind') == 'manual'):
+            continue
+        value, refs = optional_value('material', shape, index, facts.get('source_brands') or [])
+        if value is None:
+            explicit = [(ref, part) for label in ('material', 'materials', 'materialtype')
+                        for raw, ref in index.get(label, ())
+                        for part in (raw if isinstance(raw, list) else [raw]) if isinstance(part, str)]
+            value, refs = material_from_text(shape, explicit)
+        if value is None:
+            lines = list(material_lines(row, facts))
+            value, refs = material_from_text(shape, ((r, s) for r, s in lines if not r.startswith('visible.')))
+            if value is None:
+                value, refs = material_from_text(shape, ((r, s) for r, s in lines if r.startswith('visible.')))
+        if value:
+            row['visible'][key] = value
+            audit[path] = dict(kind='source' if not any(r.startswith('visible.') for r in refs) else 'user_rule',
+                               value=value, refs=refs, reason='按本 SKU 明确材质属性或标题、卖点和描述中的材质填写')
+
+
+def enrich_attributes(row, spec, facts, ai, audit, index):
+    """One optional semantic pass before required fields are resolved. Never run inside a DB lock."""
+    from .listing_generation import (BLOCKED, PROTECTED, CONTENT_FIELDS, empty, required_keys,
+                                     fill_discovery_attributes, ranked_action, candidate_value, semantic_patch_error, RULES)
+    from .listing_ai_client import ListingAIError
+    from .listing_repair import valid_evidence
+    from .listing_skill_defaults import has_default, fixed_origin
+    fill_copy_material(row, spec['visible'], facts, audit, index)
+    fields = {}
+    for section in ('visible', 'orderable'):
+        definition = spec[section]
+        fill_discovery_attributes(row, definition, facts, audit, section=section, index=index)
+        required = required_keys(definition, row[section])
+        for key, shape in definition.get('properties', {}).items():
+            path = section + '.' + key
+            if (not empty(row[section].get(key)) or key in row.get('variant_reviewed_fields', [])
+                    or audit.get(path, {}).get('manual_locked') or audit.get(path, {}).get('kind') == 'manual'
+                    or key in PROTECTED | CONTENT_FIELDS or key == 'longDescription'):
+                continue
+            if manufacturer_field(key, shape):
+                value, refs = optional_value('manufacturerName', shape, index, [])
+                if value and isinstance(value, str) and not value.isnumeric():
+                    row[section][key] = value
+                    audit[path] = dict(kind='source', value=value, refs=refs, reason='同 SKU 来源明确标注的制造商，未以品牌代填')
+                continue
+            material = token(key) in ('material','materials','materialtype')
+            if (not material and not re.search(r'@group\s*=\s*Recommended\b', str(shape.get('comments', '')), re.I)
+                    or key in required or not descriptive_field(section, key, shape)
+                    or BLOCKED.search(key) or fixed_origin(key, shape) or has_default(key, shape)):
+                continue
+            fields[path] = shape
+    if not fields:
+        return
+    try:
+        reply = ai.query('recommended_attributes', dict(source_sku=row['source_sku'], product_type=row['product_type'],
+            facts=facts, fields=fields, rules=RULES,
+            instructions='Use only this SKU. Extract materials from title, features and description. '
+            'Match evidenced features to category options by meaning. Cite exact factual leaf paths. '
+            'For ordinary style or use only, mark defensible inferences as estimate. Omit unsupported facts.',
+            output_contract={'source_sku':row['source_sku'], 'actions':[dict(field='exact path', value='schema value',
+                kind='source or estimate', refs=['actual leaf path'], confidence='0..1', reason='中文依据')]}))
+    except ListingAIError:
+        return
+    if not isinstance(reply, dict) or reply.get('source_sku') != row['source_sku'] or not isinstance(reply.get('actions'), list):
+        return
+    for action in reply['actions']:
+        path = action.get('field') if isinstance(action, dict) else None
+        if not isinstance(path, str) or path not in fields:
+            continue
+        section, key = path.split('.', 1)
+        shape = fields[path]
+        action = ranked_action(action, shape, facts)
+        if not valid_evidence(action, facts) or not action.get('refs') or not empty(row[section].get(key)):
+            continue
+        if action['kind'] == 'estimate' and not re.search(r'style|theme|recommended|occasion|room|usage', key, re.I):
+            continue
+        value = candidate_value(shape, action.get('value'))
+        if (empty(value) or unsafe_copy(value) or PROMOTION.search(str(value)) or FORBIDDEN.search(str(value))
+                or semantic_patch_error(path, value, facts, estimated=action['kind'] == 'estimate')):
+            continue
+        if token(key) in ('material', 'materials', 'materialtype'):
+            lines = dict(material_lines(row, facts))
+            cited = ' '.join(lines.get(ref, '') for ref in action['refs']).casefold()
+            parts = value if isinstance(value, list) else [value]
+            if any(not isinstance(part, str) or not re.search(r'(?<!\w)' + re.escape(part.casefold()) + r'(?!\w)', cited)
+                   or MATERIAL_PATTERN.fullmatch(part) for part in parts):
+                continue
+        if any(PLACEHOLDER.fullmatch(str(v).strip()) for v in (value if isinstance(value, list) else [value])):
+            continue
+        row[section][key] = value
+        audit[path] = {**action, 'value':value, 'selection_policy':'sku_recommended_semantic'}

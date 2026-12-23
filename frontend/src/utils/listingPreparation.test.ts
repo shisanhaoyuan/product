@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { GenerationJob, ListingDocument } from '../api/publishing';
-import { pendingFilledReview, shouldPrepareOnEntry } from './listingPreparation';
+import { listingRowFlags, pendingFilledReview, shouldPrepareOnEntry } from './listingPreparation';
 
 function document(): ListingDocument {
   return {
-    rows: [{ listing_id: 'a', platform_sku: 'sku', orderable: { price: 0 } }],
+    rows: [{ listing_id: 'a', platform_sku: 'sku', orderable: { price: 0 }, product_type: 'Chair',
+      identification: { mode: 'identifier', value: '123' }, target_stock: 0,
+      visible: { mainImageUrl: '/photo', productName: 'Chair', shortDescription: 'Wood', keyFeatures: ['Light'] } }],
+    revision: 4, validation: { rows: {} },
     results: {},
     basis: {
       items: [
@@ -96,4 +99,44 @@ it('handles compact reports missing issues while a completed batch is reopened',
   expect(pendingFilledReview(doc, job, 'sku')).toBe(true);
   job.report.rows.sku!.issues = [{path:'visible.color', message:'缺少颜色'}];
   expect(pendingFilledReview(doc, job, 'sku')).toBe(false);
+});
+
+describe('batch anomaly filters', () => {
+  it('distinguishes zero stock, zero price, empty HTML, and a missing exemption', () => {
+    const doc = document(), row = doc.rows[0]!;
+    row.identification.mode = 'exemption';
+    row.visible.shortDescription = '<p><br/></p>';
+    expect(listingRowFlags(doc, null, row)).toMatchObject({
+      missingStock: false, missingPrice: true, missingCopy: true, missingCode: true, issues: true,
+    });
+    row.target_stock = null;
+    expect(listingRowFlags(doc, null, row, '0').missingStock).toBe(false);
+    expect(listingRowFlags(doc, null, row).missingStock).toBe(true);
+  });
+  it('preserves a failed receipt alongside a corrected draft, but never counts old validation', () => {
+    const doc = document(), row = doc.rows[0]!;
+    row.orderable.price = 28;
+    doc.results.sku = {status: 'unpublished', message: '', errors: []};
+    doc.validation = { revision: 4, current: true, rows: {
+      sku: { valid: false, diagnostic_only: true, errors: [] },
+    }};
+    expect(listingRowFlags(doc, null, row)).toMatchObject({
+      platformFailed: true, failed: true, pending_validation: true, issues: false, passed: false,
+    });
+    doc.revision++;
+    expect(listingRowFlags(doc, null, row)).toMatchObject({ pending_validation: false, unchecked: true });
+    doc.results.sku.status = 'unknown';
+    expect(listingRowFlags(doc, null, row)).toMatchObject({ failed: true, unchecked: false });
+  });
+  it('includes interrupted work and compact AI warnings only for the matching revision', () => {
+    const doc = document(), row = doc.rows[0]!;
+    const job = { state: 'interrupted', revision: 4, report: { rows: {
+      sku: { state: 'running', review_fields: { 'visible.finish': 'estimate' } },
+    } } } as unknown as GenerationJob;
+    expect(listingRowFlags(doc, job, row)).toMatchObject({ failed: true, generationFailed: true, review: true });
+    job.report.rows.sku!.state = 'review';
+    expect(listingRowFlags(doc, job, row)).toMatchObject({ issues: true, failed: true });
+    doc.revision++;
+    expect(listingRowFlags(doc, job, row)).toMatchObject({ failed: false, review: false });
+  });
 });

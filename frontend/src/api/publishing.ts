@@ -271,6 +271,7 @@ export interface GenerationJob {
         preparation_state?: string;
         brand_warning?: string;
         copy_warning?: string;
+        title_warning?: string;
         collection?: { state: string; message?: string; listing_id?: string };
         source_collection?: { state: string; message?: string };
         image_collection?: import('./types').ImageCollection;
@@ -283,6 +284,7 @@ export interface GenerationJob {
         }[];
         issues: Issue[];
         estimated?: number;
+        review_fields?: Record<string, 'estimate' | 'visual_inference'>;
         fields: Record<
           string,
           {

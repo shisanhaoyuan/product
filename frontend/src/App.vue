@@ -71,7 +71,7 @@ onErrorCaptured((error) => {
 });
 </script>
 <template>
-  <header class="site-header">
+  <header class="site-header" :class="{ 'listing-header': route.path.startsWith('/prelisting/') }">
     <div class="header-inner">
       <RouterLink class="logo" to="/products" title="集物 · 商品库"
         ><span class="logo-symbol"><AppIcon name="Layers" /></span

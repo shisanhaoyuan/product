@@ -427,10 +427,10 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <div class="page-heading">
+  <div v-if="!route.params.id" class="page-heading">
     <div>
       <p class="eyebrow">LISTING / 上架准备</p>
-      <h1>{{ route.params.id ? '批次详情' : '预上架批次' }}</h1>
+      <h1>预上架批次</h1>
     </div>
     <div class="actions">
       <RouterLink class="btn" to="/walmart-review">沃尔玛审核进度</RouterLink>
@@ -508,6 +508,7 @@ onBeforeUnmount(() => {
   <section v-else-if="batch" class="section">
     <div class="prelisting-detail-meta">
       <div>
+        <h1>商品刊登资料</h1>
         <p>
           {{ batch.deleted_at ? '已移入回收站 · ' : ''
           }}{{ batch.status === 'cancelled' ? '已取消 · ' : '' }}批次 {{ batch.id }} ·
@@ -539,8 +540,8 @@ onBeforeUnmount(() => {
         <p v-else-if="previewError" role="alert">{{ previewError }} <button class="btn small" @click="showPreview(true)">重试</button></p>
         <p v-else-if="previewLoading" role="status">正在读取来源预览…</p>
       </details>
-      <div v-if="canEdit && !batch.deleted_at" class="plan-footer">
-        <button class="btn" :disabled="busy || bulkRunning" @click="confirmBulk([batch.id])">
+      <div v-if="canEdit && !batch.deleted_at" class="batch-delete">
+        <button class="btn small" :disabled="busy || bulkRunning" @click="confirmBulk([batch.id])">
           删除记录
         </button>
       </div>
@@ -872,6 +873,7 @@ onBeforeUnmount(() => {
     grid-column: 1 / -1;
   }
 }
+.batch-delete { padding-top: 12px; border-top: 1px solid var(--line); }
 .batch-actions {
   display: flex;
   flex-wrap: wrap;

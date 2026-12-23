@@ -29,7 +29,7 @@ import { errorMessage, plain, money as formatMoney } from '../utils/display';
 import { listingSourceImages } from '../utils/listingSourceImages';
 import { listingAsins, listingIdentityLabel } from '../utils/listingIdentity';
 import { listingProductGroups } from '../utils/listingProductGroups';
-import { pendingFilledReview } from '../utils/listingPreparation';
+import { listingFilters, listingRowFlags, type ListingFilter } from '../utils/listingPreparation';
 import { filterProductTypes } from '../utils/productTypes';
 import { completeGroupCandidates, toggleVariantSelection, reviewVariantValue, reviewedVariantAttributes } from '../utils/listingVariants';
 import { collectMissingPrices, preferLocalSourceBrowser } from '../utils/sourceCollection';
@@ -37,6 +37,8 @@ import { applyBatchLag, applyListingDefaults, setFamilyProductType, setFamilyTax
 import { listingIssuePath } from '../utils/reviewIssues';
 import ListingSchemaField from './ListingSchemaField.vue';
 import ListingVariantGroup from './ListingVariantGroup.vue';
+import ListingAttributeDialog from './ListingAttributeDialog.vue';
+import { basic, copyKeys, groupFields, hiddenOrderable, compareOptional, optionalGaps } from '../utils/listingOptionalComparison';
 import ListingPriceRecovery from './ListingPriceRecovery.vue';
 import CanadaTaxCodeField from './CanadaTaxCodeField.vue';
 import ListingStatusNotices from './ListingStatusNotices.vue';
@@ -47,7 +49,7 @@ import { listingCardSource } from '../utils/listingCardSource';
 import { amazonSellingPrice, listingVariantPrices, priceOnlyGroup } from '../utils/listingVariantPrices';
 import { assertTargetStockPreserved } from '../utils/listingStock';
 import ProductStoreHistory from './ProductStoreHistory.vue';
-import ListingImagePicker from './ListingImagePicker.vue';
+import ListingVariantDialog, { type VariantEditorField } from './ListingVariantDialog.vue';
 import ListingImageDiagnostics from './ListingImageDiagnostics.vue';
 import WalmartResultReasons from './WalmartResultReasons.vue';
 /** 按字段名与规格标题识别需套用固定原产国规则的字段。 */
@@ -114,7 +116,9 @@ const doc = ref<ListingDocument | null>(null),
 const saved = ref(''),
   activeSku = ref(''),
   tab = ref('basic'),
-  statusFilter = ref('all');
+  statusFilters = ref<ListingFilter[]>([]);
+const filterActive = computed(() => !!statusFilters.value.length);
+const showFamily = ref(false);
 const taxonomy = ref<ProductType[]>([]),
   nodes = ref<ShipNode[]>([]),
   typeQuery = ref('');
@@ -128,93 +132,20 @@ const canShowValidationFailure = computed(() => !!validationFailureSku.value &&
   doc.value?.validation.rows?.[validationFailureSku.value]?.valid === false);
 /** 仅在用户明确点击后定位未通过商品，避免把另一 SKU 的空库存误认为当前值被清空。 */
 function showValidationFailure() {
-  if (canShowValidationFailure.value) activeSku.value = validationFailureSku.value;
+  if (canShowValidationFailure.value) {
+    tab.value = 'basic';
+    statusFilters.value = [];
+    activeSku.value = validationFailureSku.value;
+  }
 }
 const selected = ref<string[]>([]),
   confirmDialog = ref<HTMLDialogElement>();
 const optionalQuery = ref('');
-const activeOptional = ref<Set<string>>(new Set());
+
 const zoomDialog = ref<HTMLDialogElement>();
 const zoomUrl = ref('');
-const imagePickerOpen = ref(false);
-/** 判断可选字段是否符合当前搜索词。 */
-const optionalMatches = (key: string) =>
-  `${key} ${doc.value?.labels[key] || ''} ${visibleProperties.value[key]?.title || ''} ${currentSpec.value?.sections.orderable.properties?.[key]?.title || ''}`
-    .toLowerCase()
-    .includes(optionalQuery.value.trim().toLowerCase());
-/** 将可选字段与所属规格区段及推荐信息绑定，以决定编辑控件和保存路径。 */
-type OptionalAttribute = {
-  key: string;
-  section: 'visible' | 'orderable';
-  schema: JsonSchema;
-  recommended: boolean;
-};
-// 整理可选规格属性。
-const optionalAttributes = computed<OptionalAttribute[]>(() => {
-  const visible = optionalKeys.value.map(/* 给可见属性附上对应规格与推荐状态。 */ (key) => ({
-    key,
-    section: 'visible' as const,
-    schema: visibleProperties.value[key],
-    recommended: /@group=Recommended/i.test(visibleProperties.value[key]?.comments || ''),
-  }));
-  const orderable = optionalOrderableKeys.value.map(/* 给可订购属性附上所属区段与规格。 */ (key) => ({
-    key,
-    section: 'orderable' as const,
-    schema: currentSpec.value?.sections.orderable.properties?.[key] || {},
-    recommended: /@group=Recommended/i.test(
-      currentSpec.value?.sections.orderable.properties?.[key]?.comments || '',
-    ),
-  }));
-  return [...visible, ...orderable];
-});
-// 按当前草稿筛出推荐填充属性。
-const recommendedAttributes = computed(() =>
-  optionalAttributes.value.filter(
-    // 保留推荐且命中搜索或已选的字段。
-    (item) =>
-      item.recommended &&
-      (optionalMatches(item.key) || optionalIsSelected(item)),
-  ),
-);
-// 取推荐项以外的其余可选属性。
-const otherOptionalAttributes = computed(() =>
-  optionalAttributes.value.filter(
-    // 对未推荐字段应用同一搜索及已选条件。
-    (item) =>
-      !item.recommended &&
-      (optionalMatches(item.key) || optionalIsSelected(item)),
-  ),
-);
-/** 给某组可选字段生成稳定标识以便管理勾选。 */
-function optionalId(item: OptionalAttribute) {
-  return `${item.section}.${item.key}`;
-}
-/** 判断某一可选字段是否已进入本行编辑范围。 */
-function optionalIsSelected(item: OptionalAttribute) {
-  return (
-    current.value?.[item.section][item.key] !== undefined ||
-    activeOptional.value.has(optionalId(item))
-  );
-}
-/** 切换一个可选字段的勾选状态。 */
-function toggleOptional(item: OptionalAttribute) {
-  if (locked.value || fixedOrigin(item.key, item.schema)) return;
-  const next = new Set(activeOptional.value);
-  const id = optionalId(item);
-  if (optionalIsSelected(item)) {
-    next.delete(id);
-    update(item.section, item.key, undefined);
-  } else next.add(id);
-  activeOptional.value = next;
-}
-/** 将勾选的可选字段组加入当前编辑范围。 */
-function addOptionalGroup(items: OptionalAttribute[]) {
-  activeOptional.value = new Set([
-    ...activeOptional.value,
-    ...items.map(optionalId),
-  ]);
-}
-watch(activeSku, /* 切换上下文后清空临时展开的可选字段。 */ () => (activeOptional.value = new Set()));
+const variantEditor = ref<{ sku: string; field: VariantEditorField }>();
+const editorRow = computed(() => doc.value?.rows.find(row => row.platform_sku === variantEditor.value?.sku));
 // 定位当前 SKU 的图片集合。
 const photos = computed(() =>
   [
@@ -224,14 +155,12 @@ const photos = computed(() =>
 );
 const draggingPhotoIndex = ref<number | null>(null);
 /** 把有序图片列表拆成当前行主图和附图。 */
-function setPhotos(urls: string[]) {
-  update('visible', 'mainImageUrl', urls[0]);
-  update('visible', 'productSecondaryImageURL', [...new Set(urls)].slice(1));
-}
-function applyPhotos(urls: string[]) {
-  if (locked.value || !current.value) return;
-  setPhotos(urls);
-  if (!props.reviewTarget) void run(save);
+function setPhotos(urls: string[], row = current.value) {
+  if (!row) return;
+  const [main, ...secondary] = new Set(urls);
+  if (main) row.visible.mainImageUrl = main;
+  else delete row.visible.mainImageUrl;
+  row.visible.productSecondaryImageURL = secondary;
 }
 /** 在本行图库中把图片移动到目标位置并同步主附图。 */
 function reorderPhoto(from: number, to: number) {
@@ -305,7 +234,6 @@ const sourceCards = computed(() => {
 });
 /** 用当前行的平台 SKU 和可确认 ASIN 生成身份标签。 */
 const identityLabel = (row: ListingRow) => listingIdentityLabel(row.platform_sku, asins.value);
-watch(/* 监听当前行商品类型。 */ () => current.value?.product_type, /* 类目改变时收起旧规格的可选项。 */ () => (activeOptional.value = new Set()));
 const generation = ref<GenerationJob | null>(null);
 const aiReady = ref(false);
 const aiChannels = ref<AIModelOption[]>([]);
@@ -409,12 +337,7 @@ function preparationLabel(sku: string) {
     return '需重新校验';
   return preparationLabels[entry?.preparation_state || ''] || '等待处理';
 }
-// 统计已准备就绪的商品行。
-const readyCount = computed(() =>
-  validationCurrent.value
-    ? Object.values(doc.value?.validation.rows || {}).filter(/* 仅计入单项校验通过的行。 */ (r) => r.valid).length
-    : 0,
-);
+const issueCount = computed(() => counts.value.issues);
 let resultTimer: ReturnType<typeof setTimeout> | undefined;
 /** 定时查询平台处理尝试并更新结果页。 */
 async function pollResults() {
@@ -553,6 +476,46 @@ const source = computed(() => parentItems.value.get(current.value?.listing_id ||
 const variantGroup = computed(() => doc.value?.variant_groups?.find(/* 按父商品定位本行所属变体组。 */ (g) => g.listing_id === current.value?.listing_id));
 // 价格展示独立于分组是否生成及属性是否勾选；未生成分组时也展示当前商品的所有 SKU。
 const displayedVariantGroup = computed(() => variantGroup.value || priceOnlyGroup(doc.value?.rows || [], current.value?.listing_id || ''));
+const comparison = computed(() => {
+  if (!doc.value || !current.value || props.reviewTarget) return [];
+  const group = displayedVariantGroup.value;
+  const members = new Set(group.members.filter(m => m.in_batch).map(m => m.platform_sku));
+  const axes = current.value.visible.variantAttributeNames;
+  return compareOptional(doc.value.rows.filter(row => members.has(row.platform_sku)), doc.value, specs.value,
+    generationStale.value ? null : generation.value, variantGroup.value ? (Array.isArray(axes) ? axes : group.axes) : []);
+});
+const sharedAttributes = computed(() => {
+  const query = optionalQuery.value.trim().toLowerCase();
+  return comparison.value.flatMap(field => {
+    const cell = field.cells.get(activeSku.value);
+    if (!cell || field.different || (query &&
+      ![field.label, field.key, field.schema.title, cell.text].some(s => s?.toLowerCase().includes(query)))) return [];
+    return [{ field, cell }];
+  }).sort((a, b) => +b.field.flagged - +a.field.flagged || +!!b.cell.text - +!!a.cell.text ||
+    +b.field.recommended - +a.field.recommended);
+});
+watch(() => current.value?.listing_id, () => { optionalQuery.value = ''; });
+const attributeEditor = ref<{ sku: string; path: string }>();
+const attributeRow = computed(() => doc.value?.rows.find(row => row.platform_sku === attributeEditor.value?.sku));
+const attributeField = computed(() => {
+  const row = attributeRow.value;
+  const field = comparison.value.find(item => item.path === attributeEditor.value?.path);
+  if (!row || !field?.cells.has(row.platform_sku)) return;
+  const schema = specs.value[row.product_type]?.sections[field.section]?.properties?.[field.key];
+  if (schema) return { ...field, schema };
+});
+const attributeReadOnly = computed(() => {
+  const row = attributeRow.value, field = attributeField.value;
+  return !row || !field || groupEditorProps.value.disabled || !!draftConflict.value ||
+    !eligibleSkus.value.has(row.platform_sku) || fixedOrigin(field.key, field.schema);
+});
+function applyAttribute(value: unknown) {
+  const row = attributeRow.value, field = attributeField.value;
+  if (!row || !field || attributeReadOnly.value) return;
+  update(field.section, field.key, value, row);
+  attributeEditor.value = undefined;
+  void save().catch(cause => { error.value = errorMessage(cause); });
+}
 const variantPrices = computed(() => doc.value ? listingVariantPrices(doc.value, costEdits.value) : {});
 // 问题侧栏与完整表单共用组级编辑和逐行版本保存逻辑。
 const groupEditorProps = computed(() => ({
@@ -613,7 +576,25 @@ async function inspectVariant(sku: string, path: string) {
   await locateSku(sku);
   if (current.value?.platform_sku === sku) await jump({ path, message: '' });
 }
-const groupEvents = { refresh: refreshVariantFields, select: locateSku, cost: changeCost, resetCost, selling: changeSelling,
+const editorReadOnly = computed(() => groupEditorProps.value.disabled || !!draftConflict.value ||
+  !eligibleSkus.value.has(variantEditor.value?.sku || ''));
+function openVariantEditor(sku: string, field: VariantEditorField) {
+  if (busy.value || (props.reviewTarget && sku !== activeSku.value)) return;
+  variantEditor.value = { sku, field };
+}
+function applyVariantEdit(value: string | string[]) {
+  const row = editorRow.value;
+  const field = variantEditor.value?.field;
+  if (!row || !field || editorReadOnly.value) return;
+  if (field === 'images') {
+    if (!Array.isArray(value)) return;
+    setPhotos(value, row);
+  } else if (value === '') delete row.visible[field];
+  else row.visible[field] = value;
+  variantEditor.value = undefined;
+  if (!props.reviewTarget) void save().catch(e => { error.value = errorMessage(e); });
+}
+const groupEvents = { edit: openVariantEditor, refresh: refreshVariantFields, select: locateSku, cost: changeCost, resetCost, selling: changeSelling,
   zoom: enlarge, inspect: inspectVariant, stock: changeVariantStock,
   axes: setVariantAxes, primary: setPrimaryVariant, value: setVariantValue };
 
@@ -642,16 +623,11 @@ function setVariantValue(sku: string, key: string, value: unknown) {
 async function refreshVariantFields() {
   await run(/* 先保存再刷新正式规格，重载当前草稿。 */ async () => {
     await save();
+    await loadMetadata();
     await getSpec();
     await load();
     message.value = '类目属性已刷新，可以在规格表中逐项复验修改';
   });
-}
-/** 将库存编辑应用到当前目标行并标记待保存。 */
-function setTargetStock(event: Event) {
-  if (!current.value || locked.value) return;
-  const value = (event.target as HTMLInputElement).value;
-  current.value.target_stock = value === '' ? null : Number(value);
 }
 const batchLagDays = ref<number | string>(1);
 const lagNotice = ref('');
@@ -757,13 +733,25 @@ const locked = computed(
     (!!result.value && !['failed', 'rejected', 'unpublished'].includes(result.value.status)),
 );
 // 取得当前 SKU 的本地校验错误。
-const issues = computed(() => (doc.value?.validation.rows?.[activeSku.value]?.errors || []).map(/* 在本轮结果有效时补充税码错误的详细原因。 */ issue => {
+const validationIssues = computed(() => (doc.value?.validation.rows?.[activeSku.value]?.errors || []).map(/* 在本轮结果有效时补充税码错误的详细原因。 */ issue => {
   if (generationStale.value || !issue.path.toLowerCase().includes('producttaxcode')) return issue;
   const reasons = generationRow.value?.issues?.filter(/* 排除其他字段及已重复展示的税码提示。 */ detail =>
     detail.path.toLowerCase().includes('producttaxcode') && detail.message !== issue.message &&
     !detail.message.includes('缺少必填项')).map(/* 只展示各诊断的可读原因。 */ detail => detail.message) || [];
   return reasons.length ? { ...issue, message: [issue.message, ...new Set(reasons)].join('；') } : issue;
 }));
+// 合并同字段的校验和生成提示，税码的详细原因已并入校验提示。
+const issues = computed(() => {
+  const merged: Issue[] = [...validationIssues.value];
+  if (generationStale.value) return merged;
+  const path = (issue: Issue) => listingIssuePath(issue.path, doc.value?.marketplace).toLowerCase();
+  for (const issue of generationRow.value?.issues || []) {
+    if (!merged.some(item => path(item) === path(issue) &&
+      (item.message === issue.message || (path(issue).includes('producttaxcode') && item.message.split('；').includes(issue.message)))))
+      merged.push(issue);
+  }
+  return merged;
+});
 // 取得当前 SKU 的价格复核记录。
 const priceReview = computed(() => {
   const verified = doc.value?.source_price_reviews?.[activeSku.value];
@@ -807,16 +795,6 @@ async function verifySourcePrice(originalPrice?: string) {
     message.value = '当前售价已人工验证，已解除来源原价缺失限制；其他要求仍按校验结果显示';
   });
 }
-const basic = ['productName', 'brand', 'condition', 'condition_notes'];
-const copyKeys = [
-  'shortDescription',
-  'longDescription',
-  'keyFeatures',
-  'mainImageUrl',
-  'productSecondaryImageURL',
-];
-const groupFields = ['variantGroupId', 'variantAttributeNames', 'isPrimaryVariant'];
-const hiddenOrderable = ['sku', 'productIdentifiers', 'inventory', 'SkuUpdate', 'ProductIdUpdate'];
 // 取得当前类目的可见属性定义。
 const visibleProperties = computed(() => currentSpec.value?.sections.visible?.properties || {});
 // 合并当前可见属性的必填要求。
@@ -840,13 +818,6 @@ const mandatoryKeys = computed(() =>
     (k) => required.value.includes(k) && !basic.includes(k) && !copyKeys.includes(k) && !groupFields.includes(k),
   ),
 );
-// 从规格中取可选可见字段。
-const optionalKeys = computed(() =>
-  Object.keys(visibleProperties.value).filter(
-    // 保留未进入专用编辑区的可选可见字段。
-    (k) => !required.value.includes(k) && !basic.includes(k) && !copyKeys.includes(k) && !groupFields.includes(k),
-  ),
-);
 // 筛出须展示的可订购字段。
 const orderableKeys = computed(() =>
   Object.keys(currentSpec.value?.sections.orderable.properties || {}).filter(
@@ -854,13 +825,6 @@ const orderableKeys = computed(() =>
     (k) =>
       !hiddenOrderable.includes(k) &&
       (requiredOrderable.value.includes(k) || ['price', 'msrp'].includes(k)),
-  ),
-);
-// 筛出可选的可订购字段。
-const optionalOrderableKeys = computed(() =>
-  Object.keys(currentSpec.value?.sections.orderable.properties || {}).filter(
-    // 列出未在常用区显示的可订购字段。
-    (k) => !hiddenOrderable.includes(k) && !orderableKeys.value.includes(k),
   ),
 );
 // 按输入关键词筛选官方商品类型。
@@ -876,13 +840,13 @@ const eligible = computed(
 );
 const eligibleSkus = computed(() => new Set(eligible.value.map(row => row.platform_sku)));
 // 从勾选中保留仍有资格复核的 SKU。
-const reviewSkus = computed(() => reviewSelection.value.filter(/* 从勾选中剔除当前不再可审核的 SKU。 */ sku => eligibleSkus.value.has(sku)));
+const reviewSkus = computed(() => reviewSelection.value.filter(/* 从勾选中剔除当前不再可审核的 SKU。 */ sku => eligibleSkus.value.has(sku) && matchingSkus.value.has(sku)));
 const reviewSkuSet = computed(() => new Set(reviewSkus.value));
 // 取当前可见且可复核的 SKU。
 const visibleReviewSkus = computed(() => rowsToShow.value.filter(/* 仅保留当前可见且可审核的草稿行。 */ r => eligibleSkus.value.has(r.platform_sku)).map(/* 提取当前页可审核的平台 SKU。 */ r => r.platform_sku));
 /** 更新本次准备校验的 SKU 选择。 */
 function selectReview(skus: string[], event: Event) {
-  const allowed = skus.filter(/* 只联动具备审核资格的成员。 */ sku => eligibleSkus.value.has(sku));
+  const allowed = skus.filter(/* 只联动具备审核资格的成员。 */ sku => eligibleSkus.value.has(sku) && matchingSkus.value.has(sku));
   reviewSelection.value = (event.target as HTMLInputElement).checked
     ? [...new Set([...reviewSkus.value, ...allowed])]
     : reviewSkus.value.filter(/* 取消勾选时仅移除本次操作涉及的行。 */ sku => !allowed.includes(sku));
@@ -902,21 +866,25 @@ function toggleSubmission(sku: string, event: Event) {
 }
 // 勾选范围仅保留当前可提交项。
 const selectedValid = computed(() => selected.value.filter(/* 取已勾选与当前可提交集合的交集。 */ (s) => validSkus.value.includes(s)));
-// 列表筛选和行标签共享同一份已保存草稿的判定。
-const filledPendingSkus = computed(() => new Set(dirty.value || !doc.value ? [] :
-  doc.value.rows.filter(row => pendingFilledReview(doc.value!, generation.value, row.platform_sku)).map(row => row.platform_sku)));
-// 按状态和筛选项决定本页展示行。
-const rowsToShow = computed(() =>
-  (doc.value?.rows || []).filter(/* 按选择的状态筛出可见行，问题项检查对应 SKU 的反馈。 */ (r) => {
-    if (statusFilter.value === 'pending_validation') return filledPendingSkus.value.has(r.platform_sku);
-    if (statusFilter.value === 'issues') return !!doc.value?.validation.rows?.[r.platform_sku]?.errors.length;
-    if (statusFilter.value === 'failed')
-      return ['failed', 'rejected', 'unpublished', 'stock_pending'].includes(
-        doc.value?.results[r.platform_sku]?.status || '',
-      );
-    return true;
-  }),
-);
+// Keep the last saved classification while typing; a cell must not disappear mid-edit.
+type RowFlags = ReturnType<typeof listingRowFlags>;
+const optionalMissing = computed(() => doc.value ? optionalGaps(doc.value, specs.value) : new Set<string>());
+const flags = computed<Map<string, RowFlags>>(previous => {
+  const draft = doc.value;
+  if (!draft) return new Map();
+  if (dirty.value && previous?.size) return previous;
+  const stock = new Map(draft.basis.items.flatMap(item => item.variants.map(v => [v.platform_sku, v.stock] as const)));
+  return new Map(draft.rows.map(row => [row.platform_sku, listingRowFlags(draft, generation.value, row, stock.get(row.platform_sku), optionalMissing.value.has(row.platform_sku))]));
+});
+const counts = computed(() => {
+  const keys = Object.keys(listingFilters) as ListingFilter[];
+  const totals = Object.fromEntries(keys.map(key => [key, 0])) as Record<ListingFilter, number>;
+  for (const state of flags.value.values())
+    for (const key of keys) if (state[key]) totals[key]++;
+  return totals;
+});
+const rowsToShow = computed(() => (doc.value?.rows || []).filter(row =>
+  !filterActive.value || statusFilters.value.some(key => flags.value.get(row.platform_sku)?.[key])));
 // 把可见行归回各自来源父商品。
 const productGroups = computed(() => listingProductGroups(doc.value?.rows || [], rowsToShow.value));
 // 每页仅挂载当前的卡片和结果行；筛选、整组勾选仍使用完整集合。
@@ -924,7 +892,7 @@ const pageSize = 50;
 const skuPage = ref(1);
 const resultPage = ref(1);
 const skuPages = computed(() => Math.max(1, Math.ceil(productGroups.value.length / pageSize)));
-const resultPages = computed(() => Math.max(1, Math.ceil((doc.value?.rows.length || 0) / pageSize)));
+const resultPages = computed(() => Math.max(1, Math.ceil(rowsToShow.value.length / pageSize)));
 // 封面与主体标识不随状态筛选或当前编辑的 SKU 变化。
 const covers = computed(() => {
   const primary = new Set(doc.value?.variant_groups?.map(group => group.primary_sku));
@@ -953,14 +921,34 @@ const visibleGroups = computed(() => {
       image: String(cover?.visible.mainImageUrl || ''),
       identity: item?.asin ? 'ASIN ' + item.asin : item?.sku,
       title: plain(item?.title || (group.total === 1 ? cover?.visible.productName : '')),
-      issues: group.rows.filter(row => doc.value?.validation.rows?.[row.platform_sku]?.errors.length ||
-        ['failed', 'rejected', 'unpublished', 'stock_pending'].includes(doc.value?.results[row.platform_sku]?.status || '')).length,
-      pending: group.rows.filter(row => filledPendingSkus.value.has(row.platform_sku)).length,
+      issues: group.rows.filter(row => {
+        const state = flags.value.get(row.platform_sku);
+        return state?.issues || state?.failed || state?.review;
+      }).length,
+      pending: group.rows.filter(row => flags.value.get(row.platform_sku)?.pending_validation).length,
     };
   });
 });
-const resultRows = computed(() => doc.value?.rows.slice((resultPage.value - 1) * pageSize, resultPage.value * pageSize) || []);
-watch(statusFilter, () => { skuPage.value = 1; });
+const resultRows = computed(() => rowsToShow.value.slice((resultPage.value - 1) * pageSize, resultPage.value * pageSize));
+watch(statusFilters, () => {
+  showFamily.value = false;
+  skuPage.value = 1;
+  resultPage.value = 1;
+  if (matchingSkus.value.has(activeSku.value)) showSkuPage(activeSku.value);
+});
+watch(matchingSkus, matches => {
+  reviewSelection.value = reviewSelection.value.filter(sku => matches.has(sku));
+  if (!filterActive.value || props.reviewTarget || matches.has(activeSku.value) || showFamily.value) return;
+  const first = rowsToShow.value[0];
+  if (first) activeSku.value = first.platform_sku;
+});
+watch(showFamily, whole => {
+  if (!whole && filterActive.value && !matchingSkus.value.has(activeSku.value) && rowsToShow.value.length) {
+    const target = rowsToShow.value.find(row => row.listing_id === current.value?.listing_id) || rowsToShow.value[0]!;
+    activeSku.value = target.platform_sku;
+  }
+});
+const sheetMatches = computed(() => filterActive.value && !showFamily.value ? matchingSkus.value : undefined);
 watch(skuPages, pages => { skuPage.value = Math.min(skuPage.value, pages); });
 watch(resultPages, pages => { resultPage.value = Math.min(resultPage.value, pages); });
 async function locateSku(sku: string) {
@@ -977,28 +965,27 @@ watch(activeSku, showSkuPage);
 function showSkuPage(sku: string) {
   const index = productGroups.value.findIndex(group => group.listingId === current.value?.listing_id);
   if (index >= 0) skuPage.value = Math.floor(index / pageSize) + 1;
-  const resultIndex = doc.value?.rows.findIndex(row => row.platform_sku === sku) ?? -1;
+  const resultIndex = rowsToShow.value.findIndex(row => row.platform_sku === sku);
   if (resultIndex >= 0) resultPage.value = Math.floor(resultIndex / pageSize) + 1;
 }
 // 按来源商品 ID 去重计数。
 const productCount = computed(() => new Set(doc.value?.rows.map(/* 按来源父商品 ID 进行去重。 */ (row) => row.listing_id)).size);
 function rowStatus(sku: string) {
   const result = doc.value?.results[sku];
-  const check = doc.value?.validation.rows?.[sku];
-  const pending = filledPendingSkus.value.has(sku);
-  if (result) {
-    const status = statusLabels[result.status] || '待确认';
-    if (pending) return status + ' · 填写完整待校验';
-    if (eligibleSkus.value.has(sku) && validationCurrent.value && check && !check.diagnostic_only)
-      return status + (check.valid ? ' · 本次校验通过' : ' · 本次校验未通过');
-    return status;
-  }
-  if (pending) return '填写完整待校验';
-  if (!check) return '未校验';
-  if (!check.valid) return check.errors.length ? '资料待补齐' : '待校验';
-  return validationCurrent.value ? '校验通过' : '缺项已补齐 · 待最终校验';
+  const state = flags.value.get(sku);
+  const labels: string[] = [];
+  if (result) labels.push(statusLabels[result.status] || '待确认');
+  if (state?.generationFailed) labels.push('生成或采集异常');
+  if (state?.issues) labels.push('资料待补齐');
+  if (state?.pending_validation) labels.push('填写完整待校验');
+  if (state?.passed) labels.push('校验通过');
+  if (state?.review) labels.push('AI 待核对');
+  if (state?.processing && !result) labels.push('处理中');
+  return labels.join(' · ') || '未校验';
 }
 const statusLabels: Record<string, string> = {
+  queued: '排队中',
+  sending: '提交中',
   processing: '处理中',
   unknown: '结果待确认',
   failed: '失败 · 可修正',
@@ -1125,7 +1112,7 @@ async function loadMetadata(background = false) {
 }
 /** 提交当前草稿版本及可编辑行，采用服务器保存结果。 */
 async function save() {
-  if (root.value?.querySelector('[data-invalid-json="true"]'))
+  if (root.value?.querySelector('[data-invalid-json="true"]:not(.attribute-dialog *)'))
     throw new Error('有属性结构格式错误，请先修正标红字段');
   clearTimeout(saveTimer);
   if (draftConflict.value) throw new Error(draftConflict.value);
@@ -1197,23 +1184,23 @@ function fieldIssues(key: string, section = 'Visible') {
     .map(/* 提取字段错误的可读原因。 */ (i) => i.message);
 }
 /** 将单字段修改写入草稿并触发后续保存或校验反馈。 */
-function update(section: 'visible' | 'orderable', key: string, value: unknown) {
-  if (!current.value) return;
-  if (section === 'orderable' && key === 'price' && costEdits.value[activeSku.value]) resetCost(activeSku.value);
+function update(section: 'visible' | 'orderable', key: string, value: unknown, row = current.value) {
+  if (!row) return;
+  if (section === 'orderable' && key === 'price' && costEdits.value[row.platform_sku]) resetCost(row.platform_sku);
   if (section === 'orderable' && key === 'productTaxCode' && doc.value?.marketplace === 'CA') {
     if (value === undefined || typeof value === 'number')
-      setFamilyTaxCode(doc.value, current.value.platform_sku, value);
+      setFamilyTaxCode(doc.value, row.platform_sku, value);
     return;
   }
-  if (section === 'visible' && key !== 'color' && variantGroup.value && (reviewedVariantAttributes.includes(key) || variantGroup.value.axes.includes(key) || (current.value.visible.variantAttributeNames as string[] || []).includes(key))) {
-    setVariantValue(current.value.platform_sku,key,value);
+  if (section === 'visible' && key !== 'color' && variantGroup.value && (reviewedVariantAttributes.includes(key) || variantGroup.value.axes.includes(key) || (row.visible.variantAttributeNames as string[] || []).includes(key))) {
+    setVariantValue(row.platform_sku,key,value);
     return;
   }
   if (section === 'visible' && key === 'productSecondaryImageURL' && Array.isArray(value)) {
-    value = [...new Set(value)].filter(/* 附图列表排除当前主图。 */ (u) => u !== current.value?.visible.mainImageUrl);
+    value = [...new Set(value)].filter(/* 附图列表排除当前主图。 */ (u) => u !== row?.visible.mainImageUrl);
   }
-  if (value === undefined || value === '') delete current.value[section][key];
-  else current.value[section][key] = value;
+  if (value === undefined || value === '') delete row[section][key];
+  else row[section][key] = value;
 }
 /** 缺少正式字段定义时为现有值构造编辑用的展示结构。 */
 function fallbackSchema(key: string): JsonSchema {
@@ -1262,8 +1249,8 @@ async function selectProductType(type: string) {
   });
 }
 watch(activeSku, /* 切换子项时关闭旧图片窗口并重置编辑视图。 */ async () => {
-  imagePickerOpen.value = false;
-  tab.value = 'basic';
+  variantEditor.value = undefined;
+  attributeEditor.value = undefined;
   typeQuery.value = '';
   if (openingEditor) return;
   if (generation.value) void pollGeneration().catch(e => { if (live) error.value = errorMessage(e); });
@@ -1437,30 +1424,28 @@ async function reconcile(a: Attempt) {
     message.value = '已关联并查询原沃尔玛批次';
   });
 }
+async function goSection(section: string) {
+  tab.value = section === 'results' ? section : 'basic';
+  await nextTick();
+  const target = section === 'results' ? '.listing-results' : '#listing-' + section;
+  root.value?.querySelector(target)?.scrollIntoView({ block: 'start' });
+}
+
 /** 从校验或诊断提示跳到所属 SKU 与目标字段。 */
 async function jump(issue: Issue) {
   if (needsSourcePrice.value && !hasSellingPrice.value && (canVerifySourceIssue(issue) || issue.path === "orderable.price")) {
     await openPriceRecovery();
     return;
   }
-  const segments = issue.path.split('.');
-  if (
-    issue.path === 'ca_lag_days' || segments.some(/* 判断错误路径是否落在可选属性区。 */ (k) => optionalOrderableKeys.value.includes(k) || optionalKeys.value.includes(k))
-  ) {
-    tab.value = 'optional';
-    optionalQuery.value = '';
-    addOptionalGroup(optionalAttributes.value.filter(/* 打开与错误路径匹配的可选属性。 */ (item) => segments.includes(item.key)));
-  } else if (
-    issue.path === 'product_type' ||
-    issue.path === 'identification' ||
-    issue.path === 'fulfillment_center_id' ||
-    issue.path.toLowerCase().includes('orderable') ||
-    segments.some(/* 判断错误是否属于基础信息区。 */ (k) => basic.includes(k))
-  )
-    tab.value = 'basic';
-  else tab.value = 'basic';
+  tab.value = 'basic';
   await nextTick();
   const normalizedPath = listingIssuePath(issue.path, doc.value?.marketplace).toLowerCase();
+  const field = comparison.value.find(f => f.cells.has(activeSku.value) &&
+    (normalizedPath === f.path.toLowerCase() || normalizedPath.startsWith(f.path.toLowerCase() + '.')));
+  if (field) {
+    attributeEditor.value = { sku: activeSku.value, path: field.path };
+    return;
+  }
   const controls = [...(root.value?.querySelectorAll<HTMLElement>('[data-listing-path]') || [])]
     .filter(el => el.getClientRects().length);
   const pathOf = (el: HTMLElement) => el.dataset.listingPath!.toLowerCase();
@@ -1570,24 +1555,6 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="root" class="walmart-listing" :class="{'review-editing': reviewTarget}" @focusout="queueSave">
-    <header v-if="!reviewTarget" class="listing-module-header">
-      <div>
-        <p class="eyebrow">WALMART {{ doc?.marketplace || 'US' }} · {{ doc?.currency || 'USD' }}</p>
-        <h2>商品刊登资料</h2>
-        <p>系统自动整理同 SKU 来源资料；检查生成结果，校验后提交到本批次指定店铺。</p>
-        <p v-if="reusedTemplate" class="muted">
-          已复用历史模板并替换目标品牌；本批次资料独立保存，修改不会影响原店铺。请核对本店发货仓与编码后重新校验。
-        </p>
-      </div>
-      <button v-if="doc && canSubmit" type="button" class="btn primary"
-        :disabled="busy || saving || generating || !doc.stock_binding || !doc.rows.length" @click="syncBatchStock"
-        title="逐个核对本批全部 SKU，将沃尔玛实际库存调整到已保存的目标数量">
-        一键同步本批次库存
-      </button>
-      <span v-if="doc" class="listing-save-state">{{
-        saving ? '正在保存…' : dirty ? '有未保存修改' : '资料已保存'
-      }}</span>
-    </header>
     <section v-if="!reviewTarget && stockSync" class="notice notice-space" aria-label="批次库存同步结果">
       <p role="status">{{ stockSync.done === stockSync.total ? '本轮库存同步结束' : '正在同步库存' }} · 已处理
         {{ stockSync.done }} / {{ stockSync.total }} 个 SKU · 调整已核验 {{ stockSync.verified }} · 库存已一致 {{ stockSync.unchanged }}
@@ -1598,12 +1565,8 @@ onBeforeUnmount(() => {
         <ul><li v-for="issue in stockSync.issues" :key="issue.label">{{ issue.label }} · {{ issue.reason }}</li></ul>
       </details>
     </section>
-    <div v-if="!reviewTarget && doc?.marketplace === 'CA'" class="notice notice-space">
-      <strong>加拿大站刊登 · CAD</strong>
-      <p>
-        系统自动加载加拿大 MP_ITEM_INTL 官方规格，按加拿大类目自动填充并校验。目前支持英文资料与默认库存。
-        原产国沿用默认规则；商品税码按已导入的加拿大税码表自动匹配，生成后可查看依据并人工修改。
-      </p>
+    <details v-if="!reviewTarget && doc?.marketplace === 'CA'" class="listing-tools" :open="!doc.canada_specs_ready">
+      <summary>加拿大官方规格{{ doc.canada_specs_ready ? '' : ' · 读取失败' }}</summary>
       <p v-if="doc.canada_specification">
         {{ doc.canada_specification.source.kind === 'bundled_official' ? '已自动加载官方内置规格' : '使用店铺导入规格' }}：
         {{ doc.canada_specification.version }} · {{ doc.canada_specification.product_types }} 个商品类型
@@ -1621,7 +1584,7 @@ onBeforeUnmount(() => {
           替换加拿大官方规格
         </button>
       </template>
-    </div>
+    </details>
     <div v-if="draftConflict" class="error-box" role="alert">
       <strong>刊登草稿有冲突</strong>
       <p>{{ draftConflict }}</p>
@@ -1629,10 +1592,10 @@ onBeforeUnmount(() => {
       <p v-if="error && error !== draftConflict">{{ error }}</p>
       <button class="btn small" :disabled="busy || saving" @click="recoverDraft">读取服务器版本</button>
     </div>
-    <p v-else-if="error" class="error-box" role="alert">
+    <p v-else-if="error && !doc" class="error-box" role="alert">
       {{ error }} <button v-if="dirty" class="btn small" @click="run(save)">重试保存</button>
     </p>
-    <p v-if="message" class="notice notice-space" role="status">{{ message }}
+    <p v-if="message && (!doc || reviewTarget)" class="notice notice-space" role="status">{{ message }}
       <button v-if="canShowValidationFailure" type="button" class="btn small" @click="showValidationFailure">查看未通过商品</button>
     </p>
     <p v-if="reviewTarget && !doc" role="status">{{ busy ? '读取商品资料…' : '商品资料暂不可用' }}</p>
@@ -1646,87 +1609,56 @@ onBeforeUnmount(() => {
     </div>
     <template v-else>
       <PrelistingChangeNotice :changes="doc.creation_changes" />
-      <div v-if="!reviewTarget" class="listing-context-bar">
-        <div>
-          <span>目标店铺</span><strong>{{ doc.store.name }}</strong>
-        </div>
-        <div>
-          <span>目标品牌</span><strong>{{ doc.brand }}</strong>
-        </div>
-        <div>
-          <span>资料校验</span
-          ><strong>{{
-            dirty
-              ? '修改后需重新校验'
-              : !validationCurrent
-                ? '需重新校验'
-                : `${doc.validation.valid_count ?? 0} / ${doc.rows.length} SKU`
-          }}</strong>
-        </div>
-        <div>
-          <span>已发布</span><strong>{{ completed }} / {{ doc.rows.length }}</strong>
-        </div>
-        <button
-          class="btn small"
-          :disabled="busy || saving || generating || !canEdit"
-          @click="refreshSource"
-        >
-          刷新来源价格库存
-        </button>
-      </div>
-      <form v-if="!reviewTarget && canEdit" class="batch-lag" @submit.prevent="fillBatchLag">
-        <label>整批备货天数 <input v-model.number="batchLagDays" type="number" min="0" max="99" step="1" required
-          :disabled="busy || generating || allocatingCodes" @input="lagNotice = ''" /> 天</label>
-        <button class="btn small" :disabled="busy || saving || generating || allocatingCodes || !eligible.length || !!draftConflict">
-          应用到整批（{{ eligible.length }} 个可编辑 SKU）
-        </button>
-        <small class="muted">包含全部子变体，覆盖已有天数。2 天及以上需先获沃尔玛批准。</small>
-        <span v-if="lagNotice" role="status">{{ lagNotice }}</span>
-      </form>
-      <section v-if="!reviewTarget" class="listing-generation notice-space" aria-label="自动生成状态" aria-live="polite">
-        <div class="listing-subheading">
-          <div>
-            <strong>{{
-              awaitingSources && !otherSourceSession && !collectingSources
-                ? '等待继续补采'
-                : awaitingSources ? '正在采集来源资料'
-                : collectionOnly ? '来源资料采集'
-                : generating
-                ? '正在准备刊登资料'
-                : generation
-                  ? '刊登资料生成结果'
-                  : '生成刊登资料'
-            }}</strong>
-            <p>
-              {{
-                collectionMessage || (awaitingSources && !otherSourceSession && !collectingSources
-                  ? '可继续当前批次，已处理的来源资料会保留。' : generation?.message) ||
-                (aiReady
-                  ? (aiChannels.length ? '选择模型后开始 AI 填充' : '可手动开始 AI 填充')
-                  : 'AI 未配置，来源资料仍可正常查看和编辑')
-              }}
-            </p>
-            <p v-if="optionsLoading && !generating" class="muted">正在后台加载类目、发货仓和规格。<template v-if="aiChannels.length">可先选择模型开始填充。</template></p>
-            <p class="muted">采集只补齐缺失的来源资料，不会启动 AI。填充直接使用已有资料，完成后校验。可在左侧勾选指定 SKU。</p>
-            <small v-if="generation && !collectionOnly"
-              >本轮模型：{{ generation.report.model }} · {{ generation.report.selected_skus ? '选中 ' + generation.report.total + ' 个 SKU' : '整批' }}
-              <template v-if="generation.state === 'running' && generation.report.sku_parallel">
-                · 生成或校验中 {{ fillingCount }} 个 · 本批并发上限 {{ generation.report.sku_parallel }}
-              </template></small
-            >
+      <header v-if="!reviewTarget" class="listing-context-bar">
+        <strong>Walmart {{ doc.marketplace || 'US' }} · {{ doc.currency || 'USD' }}</strong>
+        <span>店铺 <strong>{{ doc.store.name }}</strong></span>
+        <span>品牌 <strong>{{ doc.brand }}</strong></span>
+        <span>可提交 <strong>{{ validSkus.length }} / {{ doc.rows.length }}</strong></span>
+        <span>已发布 <strong>{{ completed }}</strong></span>
+        <details v-if="canEdit || canSubmit" class="listing-tools">
+          <summary>批量设置与同步</summary>
+          <div class="batch-tools">
+            <form v-if="canEdit" class="batch-lag" @submit.prevent="fillBatchLag">
+              <label>整批备货天数 <input v-model.number="batchLagDays" type="number" min="0" max="99" step="1" required
+                :disabled="busy || generating || allocatingCodes" @input="lagNotice = ''" /> 天</label>
+              <button class="btn small" :disabled="busy || saving || generating || allocatingCodes || !eligible.length || !!draftConflict">
+              应用到整批（{{ eligible.length }} 个可编辑 SKU）
+              </button>
+              <small class="muted">包含全部子变体，覆盖已有天数。2 天及以上需先获沃尔玛批准。</small>
+              <span v-if="lagNotice" role="status">{{ lagNotice }}</span>
+            </form>
+            <form v-if="canEdit" class="batch-lag" aria-label="批量设置目标库存" @submit.prevent="fillSelectedStock('all')">
+              <p v-if="!eligibleSkus.size" class="muted">本批没有可编辑的 SKU。已发布商品请使用“一键同步本批次库存”。</p>
+              <p v-else-if="!reviewSkus.length" class="muted">请先在商品分组或表格中勾选 SKU。</p>
+              <p v-else class="muted">统一设置会覆盖选中 SKU 的草稿库存，不会直接修改店铺库存。</p>
+              <label>选中 SKU 库存 <input v-model="batchStockQuantity" type="number" min="0" max="999999999" step="1" required :disabled="stockEditDisabled" /></label>
+              <button type="submit" class="btn small" :disabled="stockEditDisabled">统一设置并保存（{{ selectedStockRows.length }}）</button>
+              <button v-if="missingSelectedStock.length && missingSelectedStock.length < selectedStockRows.length"
+                type="button" class="btn small" :disabled="stockEditDisabled" @click="fillSelectedStock('missing')">仅补空值并保存（{{ missingSelectedStock.length }}）</button>
+            </form>
+            <div class="batch-lag">
+              <button v-if="canEdit" type="button" class="btn small" :disabled="busy || saving || generating" @click="refreshSource">
+                刷新来源价格库存
+              </button>
+              <button v-if="canSubmit" type="button" class="btn small"
+                :disabled="busy || saving || generating || !doc.stock_binding || !doc.rows.length" @click="syncBatchStock"
+                title="逐个核对本批全部 SKU，将沃尔玛实际库存调整到已保存的目标数量">
+                一键同步本批次库存
+              </button>
+            </div>
           </div>
-        </div>
-        <div v-if="canEdit" class="listing-model-actions">
-          <ListingModelPicker v-if="aiChannels.length" v-model="pickerChannel" :channels="aiChannels" :disabled="busy || generating" />
+        </details>
+      </header>
+      <p v-if="!reviewTarget && reusedTemplate" class="notice">已复用模板并替换品牌，请核对发货仓与编码后重新校验。</p>
+      <section v-if="!reviewTarget" class="listing-generation" aria-label="自动生成状态">
+        <div v-if="canEdit" class="listing-model-actions" id="listing-models">
+          <ListingModelPicker compact v-if="aiChannels.length" v-model="pickerChannel" :channels="aiChannels" :disabled="busy || generating" />
           <button type="button" class="btn"
             :disabled="busy || (generating && !awaitingSources) || otherSourceSession" @click="collectSources()">
             {{ collectingSources ? '正在采集…' : awaitingSources ? '继续补采' : '采集缺失资料' }}
           </button>
           <button type="button" class="btn primary" :disabled="busy || generating || !canStartAI || !eligibleSkus.size" @click="fillAI()">
             {{ resumingGeneration && !resumeSelection ? '继续整批生成' : '整批 AI 填充' }}
-          </button>
-          <button type="button" class="btn primary" :disabled="busy || generating || !canStartAI || !reviewSkus.length" @click="fillAI(reviewSkus)">
-            AI 填充选中（{{ reviewSkus.length }}）
           </button>
           <button v-if="resumeSelection" type="button" class="btn" :disabled="busy || generating || !canStartAI" @click="fillAI(resumeSelection)">
             继续上次选中（{{ resumeSelection.length }}）
@@ -1736,12 +1668,24 @@ onBeforeUnmount(() => {
             停止 AI 生成
           </button>
         </div>
+        <div v-if="generation || collectionMessage || optionsLoading || !aiReady || awaitingSources" class="generation-status" role="status">
+          <span v-if="collectionMessage || awaitingSources || generation">{{ collectionMessage ||
+            (awaitingSources && !otherSourceSession && !collectingSources ? '等待继续补采，已处理的资料会保留。' : generation?.message) }}</span>
+          <span v-if="generation && !collectionOnly">
+            {{ generation.report.model }} · {{ generation.report.selected_skus ? '选中 ' + generation.report.total + ' 个 SKU' : '整批' }}
+            <template v-if="generation.state === 'running' && generation.report.sku_parallel">
+              · 生成或校验中 {{ fillingCount }} 个 · 本批并发上限 {{ generation.report.sku_parallel }}
+            </template>
+          </span>
+          <span v-if="optionsLoading && !generating">正在加载类目、发货仓和规格…</span>
+          <span v-if="!aiReady && !generating">AI 未配置，可手动编辑。</span>
+        </div>
         <p v-if="resumingGeneration" class="muted">继续生成会保留已完成数量和资料，只处理未完成项；已生成的商品直接进入最终校验。</p>
         <p v-for="change in generation?.report.source_replacements" :key="change.old_sku">
           {{ change.old_asin }} → {{ change.asin }} · {{ change.merged ? '已合并到批次已有行' : '已按新变体替换' }} · {{ change.platform_sku }}
         </p>
         <ListingGenerationProgress
-          v-if="generation || !aiChannels.length"
+          v-if="generation"
           :job="generation"
           :row-count="doc.rows.length"
           :local-sources="activeSourceJob === generation?.id ? localSources : new Set<string>()"
@@ -1753,170 +1697,10 @@ onBeforeUnmount(() => {
           <button class="btn" :disabled="otherSourceSession" @click="cancelSourceCollection">停止本轮采集</button>
           <CollectorPluginLinks />
         </div>
-        <div class="preparation-summary">
-          <span
-            >可提交 <strong>{{ readyCount }}</strong></span
-          ><span
-            >前提待补足
-            <strong>{{
-              Object.values(generation?.report.rows || {}).filter(
-                /* 统计缺店铺设置或编码前置条件的行。 */ (r) => r.preparation_state === 'needs_prerequisite',
-              ).length
-            }}</strong></span
-          ><span
-            >异常待处理
-            <strong>{{
-              Object.values(generation?.report.rows || {}).filter(
-                /* 统计仍需员工复核的商品行。 */ (r) => r.preparation_state === 'needs_review',
-              ).length
-            }}</strong></span
-          ><button class="btn small" @click="statusFilter = 'issues'">查看异常商品</button>
-        </div>
-        <p v-if="generationRow" class="notice">
-          当前 SKU：<strong>{{ preparationLabel(activeSku) }}</strong
-          ><span v-if="generationRow.rounds?.length">
-            · 已尝试 {{ generationRow.rounds.length }} / 3 轮定向修复</span
-          >
-        </p>
+        <button v-if="issueCount" class="btn small" @click="tab = 'basic'; statusFilters = ['issues']">查看待补齐商品（{{ issueCount }}）</button>
         <p v-if="doc.validation.id && !validationCurrent" class="seller-risk-label">
           资料、来源、规格或店铺配置已变化，请重新校验后提交。
         </p>
-        <p v-if="!generationStale && generationRow?.brand_warning" class="notice" role="status">
-          {{ generationRow.brand_warning }}
-        </p>
-        <p v-if="!generationStale && generationRow?.copy_warning" class="notice" role="status">
-          {{ generationRow.copy_warning }}
-        </p>
-        <p v-if="generationRow?.collection?.message" class="muted">
-          来源补全：{{ generationRow.collection.message }}
-          <RouterLink
-            v-if="generationRow.collection.listing_id"
-            :to="
-              sourceInfo(source?.source).detail +
-              generationRow.collection.listing_id
-            "
-            >前往商品档案处理来源</RouterLink
-          >
-        </p>
-        <p v-if="generationRow?.image_collection" class="notice" role="status">
-          图片采集：{{ generationRow.image_collection.message }}
-        </p>
-        <details v-if="generationRow?.image_collection?.failures?.length">
-          <summary>查看图片采集失败原因</summary>
-          <p
-            v-for="failure in generationRow.image_collection.failures"
-            :key="failure.index"
-            class="muted"
-          >
-            第 {{ failure.index }} 张：{{ failure.reason }}
-          </p>
-        </details>
-        <p
-          v-if="
-            generationRow?.vision && !['disabled', 'complete'].includes(generationRow.vision.state)
-          "
-          class="muted"
-        >
-          图片理解：{{ generationRow.vision.message || '未取得可用图片证据' }}
-        </p>
-        <p v-for="(warning, index) in generationRow?.vision?.warnings" :key="index" class="muted">
-          {{ warning }}
-        </p>
-        <details v-if="generationRow?.rounds?.length">
-          <summary>查看定向修复记录</summary>
-          <article v-for="(round, index) in generationRow.rounds" :key="index" class="notice">
-            <strong
-              >第 {{ index + 1 }} 轮 ·
-              {{
-                round.state === 'changed'
-                  ? '已保存修改'
-                  : round.state === 'no_progress'
-                    ? '无进展，停止重复请求'
-                    : '未能安全修复'
-              }}</strong
-            >
-            <p v-if="round.message">{{ round.message }}</p>
-            <p v-for="change in round.changes" :key="change.path">
-              {{ doc.labels[change.path.split('.').at(-1)!] || change.path }}：{{
-                JSON.stringify(change.before)
-              }}
-              → {{ JSON.stringify(change.after) }}
-            </p>
-          </article>
-        </details>
-        <p v-if="generationRow?.estimated" class="notice">
-          当前 SKU 有 {{ generationRow.estimated }} 项 AI 估算，具体依据见下方生成记录。
-        </p>
-        <p v-if="generationStale" class="muted">
-          资料已修改，生成记录为修改前的结果。请重新校验；仍有缺项时可重新生成。
-        </p>
-        <p v-if="!generationStale && generationRow?.issues?.length">
-          当前 SKU 还有 {{ generationRow.issues.length }} 项需要处理，同一字段的重复提示已合并。
-        </p>
-        <div
-          v-if="!generationStale && generationRow?.issues?.length"
-          class="listing-generation-issues"
-        >
-          <button
-            v-for="(issue, index) in generationRow.issues"
-            :key="index"
-            class="btn small"
-            @click="jump(issue)"
-          >
-            {{ doc.labels[issue.path.split('.').at(-1)!] || issue.path || '生成异常' }}：{{
-              issue.message
-            }}
-          </button>
-        </div>
-        <details
-          v-if="
-            !generationStale &&
-            generationRow?.issues?.some(/* 多条字段诊断时才提供展开入口。 */ (issue) => (issue.details?.length || 0) > 1)
-          "
-        >
-          <summary>查看原始校验详情</summary>
-          <dl class="listing-generation-fields">
-            <template v-for="(issue, index) in generationRow.issues" :key="index">
-              <dt>{{ doc.labels[issue.path.split('.').at(-1)!] || issue.path || '生成异常' }}</dt>
-              <dd v-for="(detail, detailIndex) in issue.details" :key="detailIndex">
-                {{ detail.message }}
-              </dd>
-            </template>
-          </dl>
-        </details>
-        <details v-if="generationRow && Object.keys(generationRow.fields || {}).length">
-          <summary>查看当前 SKU 的生成依据</summary>
-          <dl class="listing-generation-fields">
-            <template v-for="(field, path) in generationRow.fields" :key="path"
-              ><dt>
-                {{ doc.labels[String(path).split('.').at(-1)!] || path }} ·
-                {{
-                  field.kind === 'visual_inference'
-                    ? '视觉推断'
-                    : field.kind === 'verified_prerequisite'
-                      ? '已核验前提'
-                      : field.kind === 'estimate'
-                        ? 'AI 估算'
-                        : field.kind === 'user_rule'
-                          ? '用户规则'
-                          : field.kind === 'schema_cleanup'
-                            ? '旧类目字段已移除'
-                            : field.kind === 'ai_composed'
-                              ? 'AI 根据商品基础信息编写'
-                              : '来源映射'
-                }}
-              </dt>
-              <dd>
-                {{ field.reason
-                }}<span v-if="field.refs?.length"> · {{ field.refs.join('、') }}</span>
-                <details v-if="field.kind === 'schema_cleanup'">
-                  <summary>查看保留的原值</summary>
-                  <pre>{{ JSON.stringify(field.previous_value, null, 2) }}</pre>
-                </details>
-              </dd></template
-            >
-          </dl>
-        </details>
       </section>
       <section v-if="reviewField && current" class="focused-field" aria-label="修改审核字段">
         <CanadaTaxCodeField v-if="doc.marketplace === 'CA' && reviewField.key === 'productTaxCode'"
@@ -1936,33 +1720,34 @@ onBeforeUnmount(() => {
           <div class="listing-sku-heading">
             <strong>商品分组</strong><span>{{ productCount }} 件 · {{ doc.rows.length }} 个 SKU</span>
           </div>
-          <select v-model="statusFilter" aria-label="筛选批次商品">
-            <option value="all">全部商品</option>
-            <option value="pending_validation">填写完整待校验</option>
-            <option value="issues">资料待补齐</option>
-            <option value="failed">处理异常</option>
-          </select>
+          <details class="sku-filters">
+            <summary aria-label="筛选批次商品">
+              {{ filterActive ? '已选 ' + statusFilters.length + ' 个条件' : '全部商品' }} · {{ rowsToShow.length }} 个 SKU
+            </summary>
+            <div class="filter-header">
+              <small>满足任一条件</small>
+              <button type="button" :disabled="!filterActive" @click="statusFilters = []">清空筛选</button>
+            </div>
+            <div class="filter-options">
+              <label v-for="(label, key) in listingFilters" :key="key">
+                <input v-model="statusFilters" :value="key" type="checkbox" :aria-label="label" />
+                {{ label }} <span>{{ counts[key] }}</span>
+              </label>
+            </div>
+          </details>
+          <div v-if="filterActive" class="active-filters">
+            <button v-for="key in statusFilters" :key="key" type="button"
+              :aria-label="'移除筛选 ' + listingFilters[key]" @click="statusFilters = statusFilters.filter(k => k !== key)">
+              {{ listingFilters[key] }} ×
+            </button>
+          </div>
           <label class="listing-review-selection"><input type="checkbox" aria-label="全选当前筛选商品进行校验"
             :checked="visibleReviewSkus.length > 0 && visibleReviewSkus.every(/* 可见范围非空且全部可复核项已选中时显示全选。 */ s => reviewSkuSet.has(s))"
             :indeterminate="visibleReviewSkus.some(/* 可见范围内既有已选又有未选项时显示半选。 */ s => reviewSkuSet.has(s)) && !visibleReviewSkus.every(s => reviewSkuSet.has(s))"
             :disabled="busy || generating || !canEdit || !visibleReviewSkus.length" @change="selectReview(visibleReviewSkus, $event)" />
             全选当前筛选 · 已选 {{ reviewSkus.length }} 个
           </label>
-          <button v-if="canEdit" type="button" class="btn primary" :disabled="busy || generating || !canStartAI || !reviewSkus.length"
-            @click="fillAI(reviewSkus)">AI 填充选中（{{ reviewSkus.length }}）</button>
-          <p class="listing-group-hint">{{ statusFilter === 'all' ? '勾选主商品可整组选取，单选请在多属性表操作。' : '整组勾选仅选中筛选命中的 SKU，右侧保留同组其他行以便对照。' }}</p>
-          <details class="listing-stock-panel">
-            <summary>批量设置目标库存</summary>
-          <form class="listing-stock-fill" aria-label="批量设置目标库存" @submit.prevent="fillSelectedStock('all')">
-            <p v-if="!eligibleSkus.size" class="muted">本批没有可编辑的 SKU。已发布商品请使用“一键同步本批次库存”。</p>
-            <p v-else-if="!reviewSkus.length" class="muted">请先勾选待校验商品。</p>
-            <p v-else class="muted">统一设置会覆盖选中 SKU 的草稿库存，不会直接修改店铺库存。</p>
-            <label>每个 SKU 库存 <input v-model="batchStockQuantity" type="number" min="0" max="999999999" step="1" required :disabled="stockEditDisabled" /></label>
-            <button type="submit" class="btn primary" :disabled="stockEditDisabled">统一设置并保存（{{ selectedStockRows.length }}）</button>
-            <button v-if="missingSelectedStock.length && missingSelectedStock.length < selectedStockRows.length"
-              type="button" class="btn" :disabled="stockEditDisabled" @click="fillSelectedStock('missing')">仅补空值并保存（{{ missingSelectedStock.length }}）</button>
-          </form>
-          </details>
+          <p class="listing-group-hint">{{ filterActive ? '仅勾选命中且可编辑的 SKU。' : '勾选整组，或在表格中单选 SKU。' }}</p>
           <nav v-if="skuPages > 1" class="actions" aria-label="商品分组分页">
               <button type="button" class="btn small" :disabled="skuPage <= 1" @click="skuPage--">上一页</button>
               <span>{{ skuPage }} / {{ skuPages }}</span>
@@ -1996,34 +1781,150 @@ onBeforeUnmount(() => {
           </section>
           <p v-if="!rowsToShow.length" class="muted">没有符合条件的商品</p>
         </aside>
-        <main v-if="current" class="listing-form-main">
-          <ProductStoreHistory :entries="source?.store_history" />
+        <div v-if="filterActive && !rowsToShow.length" class="listing-start">
+          <p>没有符合条件的 SKU</p>
+          <button type="button" class="btn" @click="statusFilters = []">查看全部商品</button>
+        </div>
+        <main v-else-if="current" class="listing-form-main">
           <div class="listing-product-heading">
-            <div>
-              <span class="muted"
-                >{{ sourceInfo(source?.source || 'Amazon').label }} ·
-                {{ identityLabel(current) }}</span
-              >
-              <h3>{{ plain(String(current.visible.productName || '请填写商品标题')) }}</h3>
-              <span v-if="doc.creation_changed_ids?.includes(current.listing_id)" class="preview-change-badge">预览后有变化 · 已使用建批时的最新资料</span>
-              <p>
-                店铺 SKU <strong>{{ current.platform_sku }}</strong>
-              </p>
-            </div>
-            <div class="listing-price-overview">
-              <strong>{{ money(String(current.orderable.price ?? '')) }}</strong
-              >
-              <label class="listing-stock-input" data-listing-path="target_stock" :title="'仅修改当前 SKU：' + current.platform_sku">目标库存
-                <input type="number" min="0" max="999999999" step="1" aria-label="目标库存"
-                  :value="current.target_stock ?? sourceVariant?.stock ?? ''"
-                  :disabled="locked || busy" @input="setTargetStock" />
-              </label>
-            </div>
+            <span>{{ sourceInfo(source?.source || 'Amazon').label }} · {{ identityLabel(current) }}</span>
+            <strong>SKU {{ current.platform_sku }}</strong>
+            <h3 :title="plain(String(current.visible.productName || ''))">{{ plain(String(current.visible.productName || '请填写商品标题')) }}</h3>
+            <ProductStoreHistory v-if="source?.store_history?.length" :entries="source.store_history" />
+            <span v-if="doc.creation_changed_ids?.includes(current.listing_id)" class="preview-change-badge">预览后有变化</span>
           </div>
+          <template v-if="!reviewTarget && generationRow">
+            <p v-if="!generationStale && generationRow?.brand_warning" class="notice" role="status">
+              {{ generationRow.brand_warning }}
+            </p>
+            <p v-if="!generationStale && generationRow?.title_warning" class="notice" role="status">
+              {{ generationRow.title_warning }}
+            </p>
+            <p v-if="!generationStale && generationRow?.copy_warning" class="notice" role="status">
+              {{ generationRow.copy_warning }}
+            </p>
+            <details class="generation-record" :key="activeSku">
+              <summary>生成记录与依据 · {{ preparationLabel(activeSku) }}
+                <template v-if="generationStale">（修改前）</template>
+                <template v-else-if="generationRow.estimated"> · {{ generationRow.estimated }} 项估算</template>
+              </summary>
+              <p v-if="generationRow?.collection?.message" class="muted">
+                来源补全：{{ generationRow.collection.message }}
+                <RouterLink
+                  v-if="generationRow.collection.listing_id"
+                  :to="
+                    sourceInfo(source?.source).detail +
+                    generationRow.collection.listing_id
+                  "
+                  >前往商品档案处理来源</RouterLink
+                >
+              </p>
+              <p v-if="generationRow?.image_collection" class="notice" role="status">
+                图片采集：{{ generationRow.image_collection.message }}
+              </p>
+              <details v-if="generationRow?.image_collection?.failures?.length">
+                <summary>查看图片采集失败原因</summary>
+                <p
+                  v-for="failure in generationRow.image_collection.failures"
+                  :key="failure.index"
+                  class="muted"
+                >
+                  第 {{ failure.index }} 张：{{ failure.reason }}
+                </p>
+              </details>
+              <p
+                v-if="
+                  generationRow?.vision && !['disabled', 'complete'].includes(generationRow.vision.state)
+                "
+                class="muted"
+              >
+                图片理解：{{ generationRow.vision.message || '未取得可用图片证据' }}
+              </p>
+              <p v-for="(warning, index) in generationRow?.vision?.warnings" :key="index" class="muted">
+                {{ warning }}
+              </p>
+              <details v-if="generationRow?.rounds?.length">
+                <summary>查看定向修复记录</summary>
+                <article v-for="(round, index) in generationRow.rounds" :key="index" class="notice">
+                  <strong
+                    >第 {{ index + 1 }} 轮 ·
+                    {{
+                      round.state === 'changed'
+                        ? '已保存修改'
+                        : round.state === 'no_progress'
+                          ? '无进展，停止重复请求'
+                          : '未能安全修复'
+                    }}</strong
+                  >
+                  <p v-if="round.message">{{ round.message }}</p>
+                  <p v-for="change in round.changes" :key="change.path">
+                    {{ doc.labels[change.path.split('.').at(-1)!] || change.path }}：{{
+                      JSON.stringify(change.before)
+                    }}
+                    → {{ JSON.stringify(change.after) }}
+                  </p>
+                </article>
+              </details>
+              <p v-if="generationRow?.estimated" class="notice">
+                当前 SKU 有 {{ generationRow.estimated }} 项 AI 估算，具体依据见下方生成记录。
+              </p>
+              <p v-if="generationStale" class="muted">
+                资料已修改，生成记录为修改前的结果。请重新校验；仍有缺项时可重新生成。
+              </p>
+              <details
+                v-if="
+                  !generationStale &&
+                  generationRow?.issues?.some(/* 多条字段诊断时才提供展开入口。 */ (issue) => (issue.details?.length || 0) > 1)
+                "
+              >
+                <summary>查看原始校验详情</summary>
+                <dl class="listing-generation-fields">
+                  <template v-for="(issue, index) in generationRow.issues" :key="index">
+                    <dt>{{ doc.labels[issue.path.split('.').at(-1)!] || issue.path || '生成异常' }}</dt>
+                    <dd v-for="(detail, detailIndex) in issue.details" :key="detailIndex">
+                      {{ detail.message }}
+                    </dd>
+                  </template>
+                </dl>
+              </details>
+              <details v-if="generationRow && Object.keys(generationRow.fields || {}).length">
+                <summary>查看当前 SKU 的生成依据</summary>
+                <dl class="listing-generation-fields">
+                  <template v-for="(field, path) in generationRow.fields" :key="path"
+                    ><dt>
+                      {{ doc.labels[String(path).split('.').at(-1)!] || path }} ·
+                      {{
+                        field.kind === 'visual_inference'
+                          ? '视觉推断'
+                          : field.kind === 'verified_prerequisite'
+                            ? '已核验前提'
+                            : field.kind === 'estimate'
+                              ? 'AI 估算'
+                              : field.kind === 'user_rule'
+                                ? '用户规则'
+                                : field.kind === 'schema_cleanup'
+                                  ? '旧类目字段已移除'
+                                  : field.kind === 'ai_composed'
+                                    ? 'AI 根据商品基础信息编写'
+                                    : '来源映射'
+                      }}
+                    </dt>
+                    <dd>
+                      {{ field.reason
+                      }}<span v-if="field.refs?.length"> · {{ field.refs.join('、') }}</span>
+                      <details v-if="field.kind === 'schema_cleanup'">
+                        <summary>查看保留的原值</summary>
+                        <pre>{{ JSON.stringify(field.previous_value, null, 2) }}</pre>
+                      </details>
+                    </dd></template
+                  >
+                </dl>
+              </details>
+            </details>
+          </template>
           <p v-if="doc.validation.refresh_error" class="error-box" role="alert">缺项检查暂未更新，已保留原提示：{{ doc.validation.refresh_error }}</p>
           <div v-if="!reviewTarget && issues.length" class="listing-issue-list">
-            <strong>此 SKU 有 {{ issues.length }} 项需要处理</strong>
-            <p class="muted" role="status">{{ dirty || saving ? '正在保存并更新缺项，其他提示继续保留…' : '缺项随填写自动更新；提交前仍需最终校验。' }}</p>
+            <strong>此 SKU 有 {{ issues.length }} 项需要处理 <small v-if="dirty || saving" role="status">· 正在更新缺项…</small></strong>
             <div v-for="(issue, index) in issues.slice(0, 3)" :key="index" class="listing-issue-row">
               <button v-if="issue.path" @click="jump(issue)">{{ issue.message }} <span>定位 →</span></button>
               <a v-else-if="source" :href="'#' + sourceInfo(source.source).detail + source.listing_id" target="_blank" rel="noopener">{{ issue.message }} <span>查看商品库记录 ↗</span></a>
@@ -2057,72 +1958,30 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <nav class="listing-tabs" aria-label="刊登资料分组">
-            <button
-              v-for="[key, label] in [
-                ['basic', '商品刊登资料'],
-                ['optional', '选择属性'],
-                ...(!reviewTarget ? [['results', '处理结果']] : []),
-              ]"
-              :key="key"
-              :class="{ active: tab === key }"
-              @click="tab = key"
-            >
-              {{ label }}
-              <span v-if="key === 'basic' && mandatoryKeys.length">{{ mandatoryKeys.length }}</span>
-            </button>
-          </nav>
-          <nav v-if="tab === 'basic'" class="listing-section-links" aria-label="资料分区定位">
-            <a
-              href="#listing-basic"
-              @click.prevent="
-                root?.querySelector('#listing-basic')?.scrollIntoView({ behavior: 'smooth' })
-              "
-              >基本信息</a
-            >
-            <a
-              href="#listing-content"
-              @click.prevent="
-                root?.querySelector('#listing-content')?.scrollIntoView({ behavior: 'smooth' })
-              "
-              >图片与文案</a
-            >
-            <a
-              href="#listing-required"
-              @click.prevent="
-                root?.querySelector('#listing-required')?.scrollIntoView({ behavior: 'smooth' })
-              "
-              >必填属性 {{ mandatoryKeys.length }}</a
-            >
+            <button :class="{ active: tab === 'basic' }" @click="goSection('basic')">商品刊登资料</button>
+            <button @click="goSection('fulfillment')">发货与编码</button>
+            <button @click="goSection('content')">图片与文案</button>
+            <button @click="goSection('required')">必填属性 <span>{{ mandatoryKeys.length }}</span></button>
+            <button v-if="!reviewTarget" :class="{ active: tab === 'results' }" @click="goSection('results')">处理结果</button>
           </nav>
           <section v-if="tab === 'basic'" id="listing-basic" class="listing-form-section">
-            <div class="listing-subheading"><h3>基本信息与价格</h3></div>
             <div class="listing-field" data-listing-path="product_type">
               <label class="listing-field-label"
                 ><span><i class="listing-required">*</i>沃尔玛商品类型</span
                 ><small>Product Type</small></label
               >
               <div class="listing-field-control">
-                <input
-                  v-model="typeQuery"
-                  placeholder="搜索类目或商品类型"
-                  :disabled="locked || busy"
-                  aria-label="搜索沃尔玛商品类型"
-                  aria-autocomplete="list"
-                  :aria-expanded="!!typeQuery.trim()"
-                  @keydown.enter.prevent="visibleTypeOptions[0] && selectProductType(visibleTypeOptions[0].name)"
-                  @keydown.esc="typeQuery = ''"
-                />
-                <div v-if="typeQuery.trim()" class="product-type-matches" role="listbox" aria-label="筛选后的商品类型">
-                  <button v-for="type in visibleTypeOptions" :key="type.name" type="button" role="option"
-                    :aria-selected="type.name === current.product_type" :disabled="busy || generating"
-                    @click="selectProductType(type.name)">
-                    <strong>{{ type.name }}</strong>
-                    <small>{{ type.category }} / {{ type.group }}</small>
-                  </button>
-                  <p v-if="!typeOptions.length">没有匹配的商品类型</p>
-                  <p v-else-if="typeOptions.length > visibleTypeOptions.length">匹配 {{ typeOptions.length }} 项，仅显示前 50 项；继续输入缩小结果</p>
-                </div>
-                <div class="listing-inline-controls">
+                <div class="listing-inline-controls category-controls">
+                  <input
+                    v-model="typeQuery"
+                    placeholder="搜索类目或商品类型"
+                    :disabled="locked || busy"
+                    aria-label="搜索沃尔玛商品类型"
+                    aria-autocomplete="list"
+                    :aria-expanded="!!typeQuery.trim()"
+                    @keydown.enter.prevent="visibleTypeOptions[0] && selectProductType(visibleTypeOptions[0].name)"
+                    @keydown.esc="typeQuery = ''"
+                  />
                   <select
                     :value="current.product_type"
                     :disabled="locked || busy"
@@ -2144,37 +2003,65 @@ onBeforeUnmount(() => {
                     </option></select
                   ><button
                     class="btn small"
-                    :disabled="busy || generating"
-                    @click="
-                      run(/* 先加载店铺元数据，再取得当前类型的字段规格。 */ async () => {
-                        await loadMetadata();
-                        await getSpec();
-                      })
-                    "
+                    :disabled="busy || saving || generating || !!draftConflict"
+                    @click="refreshVariantFields"
                   >
-                    获取字段
+                    刷新类目属性
                   </button>
                 </div>
+                <div v-if="typeQuery.trim()" class="product-type-matches" role="listbox" aria-label="筛选后的商品类型">
+                  <button v-for="type in visibleTypeOptions" :key="type.name" type="button" role="option"
+                    :aria-selected="type.name === current.product_type" :disabled="busy || generating"
+                    @click="selectProductType(type.name)">
+                    <strong>{{ type.name }}</strong>
+                    <small>{{ type.category }} / {{ type.group }}</small>
+                  </button>
+                  <p v-if="!typeOptions.length">没有匹配的商品类型</p>
+                  <p v-else-if="typeOptions.length > visibleTypeOptions.length">匹配 {{ typeOptions.length }} 项，仅显示前 50 项；继续输入缩小结果</p>
+                </div>
                 <small v-if="source?.category" class="muted">来源类目：{{ source.category }}</small>
-                <small class="muted"
-                  >同一商品的所有子变体共用此类目，选择一次即可同步整组。</small
-                >
+                <small v-if="variantGroup" class="muted">变更类目将同步整组。</small>
               </div>
             </div>
-            <ListingVariantGroup v-bind="groupEditorProps" :group="displayedVariantGroup" :prices-only="!variantGroup" v-on="groupEvents">
+            <section v-if="optionalQuery || sharedAttributes.length" class="shared-attributes" aria-label="商品选填属性">
+              <header>
+                <strong>选填属性</strong>
+                <small v-if="displayedVariantGroup.skus.length > 1">同组相同的属性只显示一次，差异见下表</small>
+                <input v-model="optionalQuery" type="search" placeholder="搜索名称或属性值" aria-label="搜索选填属性" />
+              </header>
+              <div class="shared-values">
+                <button v-for="{ field, cell } in sharedAttributes" type="button" :key="field.path"
+                  :data-attribute="field.path" :title="field.label + ' · ' + (cell.text || '未填写')"
+                  :class="{ flagged: field.flagged }" aria-haspopup="dialog"
+                  @click="attributeEditor = { sku: activeSku, path: field.path }">
+                  <span>{{ field.label }}</span>
+                  <b v-if="cell.text">{{ cell.text }}</b>
+                  <b v-else class="empty">未填写</b>
+                  <small v-if="field.flagged">待核对</small>
+                </button>
+                <span v-if="!sharedAttributes.length" class="muted">没有匹配的选填属性</span>
+              </div>
+            </section>
+            <ListingVariantGroup v-bind="groupEditorProps" :group="displayedVariantGroup" :prices-only="!variantGroup"
+              :comparison="comparison" :matching="sheetMatches" @attribute="(sku, path) => attributeEditor = { sku, path }" v-on="groupEvents">
+              <template #scope v-if="filterActive">
+                <button type="button" class="btn small" @click="showFamily = !showFamily">
+                  {{ showFamily ? '只看命中' : '对照整组' }}
+                </button>
+              </template>
               <template #selection="{ row }">
                 <input type="checkbox" class="variant-select" :aria-label="'选择填充或校验 ' + identityLabel(row)"
                   :checked="reviewSkuSet.has(row.platform_sku)"
-                  :disabled="busy || generating || !canEdit || !eligibleSkus.has(row.platform_sku)"
+                  :disabled="busy || generating || !canEdit || !eligibleSkus.has(row.platform_sku) || !matchingSkus.has(row.platform_sku)"
                   @change="selectReview([row.platform_sku], $event)" />
               </template>
               <template #status="{ row }">
-                <small v-if="statusFilter !== 'all' && matchingSkus.has(row.platform_sku)" class="variant-match">筛选命中</small>
-                <small :class="{ 'seller-risk-label': doc.validation.rows?.[row.platform_sku]?.errors.length ||
-                  ['failed', 'unpublished', 'rejected', 'stock_pending'].includes(doc.results[row.platform_sku]?.status || '') }">
+                <small v-if="filterActive && matchingSkus.has(row.platform_sku)" class="variant-match">筛选命中</small>
+                <small :class="{ 'seller-risk-label': flags.get(row.platform_sku)?.issues || flags.get(row.platform_sku)?.failed }">
                   {{ rowStatus(row.platform_sku) }}
                 </small>
                 <small v-if="!generationStale && generation?.report.rows[row.platform_sku]?.brand_warning" class="seller-risk-label">疑似原品牌，请核对</small>
+                <small v-if="!generationStale && generation?.report.rows[row.platform_sku]?.title_warning" class="seller-risk-label">标题待改写</small>
                 <small v-if="!generationStale && generation?.report.rows[row.platform_sku]?.copy_warning" class="muted">标题相似 · 仅提醒</small>
               </template>
               <template #source="{ row }">
@@ -2183,7 +2070,7 @@ onBeforeUnmount(() => {
                 <ListingCardSource v-if="sourceCards[row.platform_sku]" :details="sourceCards[row.platform_sku]!" :listing-id="row.listing_id" />
               </template>
             </ListingVariantGroup>
-            <div class="listing-field" data-listing-path="fulfillment_center_id">
+            <div id="listing-fulfillment" class="listing-field" data-listing-path="fulfillment_center_id">
               <label class="listing-field-label"
                 ><span><i class="listing-required">*</i>沃尔玛发货仓</span
                 ><small>Fulfillment Center</small></label
@@ -2205,6 +2092,12 @@ onBeforeUnmount(() => {
                 ><small class="muted">此处为沃尔玛店铺发货仓，与供应商分仓不同。</small>
               </div>
             </div>
+            <ListingSchemaField v-if="doc.marketplace === 'CA' && (!locked || current.ca_lag_days != null)"
+              name="fulfillmentLagTime" path="ca_lag_days" :labels="doc.labels"
+              :schema="{ title: 'Fulfillment Lag Time', type: 'integer', minimum: 0, maximum: 99,
+                description: '默认 1 天，0 表示当天备好，留空则不修改平台设置。商品接收后单独同步，2 天及以上需先获沃尔玛批准。' }"
+              :model-value="current.ca_lag_days" :disabled="busy || locked"
+              @update:model-value="current!.ca_lag_days = typeof $event === 'number' ? $event : null" />
             <div class="listing-field" data-listing-path="identification">
               <label class="listing-field-label"
                 ><span><i class="listing-required">*</i>商品编码 / 豁免</span
@@ -2283,7 +2176,7 @@ onBeforeUnmount(() => {
             </div>
             <ListingSchemaField
               v-for="key in basic.filter(
-                /* 仅渲染类目支持的基础字段和固定身份字段。 */ (k) => visibleProperties[k] || ['productName', 'brand'].includes(k),
+                /* 仅渲染类目支持的基础字段和固定身份字段。 */ (k) => visibleProperties[k] || k === 'brand',
               )"
               :key="key"
               :name="key"
@@ -2291,78 +2184,21 @@ onBeforeUnmount(() => {
               :labels="doc.labels"
               :model-value="current.visible[key]"
               :disabled="locked || key === 'brand'"
-              :required="required.includes(key) || key === 'productName' || key === 'brand'"
+              :required="required.includes(key) || key === 'brand'"
               :path="'visible.' + key"
               :issues="fieldIssues(key)"
               @update:model-value="update('visible', key, $event)"
             />
-            <div class="listing-subheading">
-              <h4>价格与履约</h4>
-              <p>原产国（实质性转变）固定 China（中国），按用户规则填写，非来源核验结论。</p>
-              <template v-if="['GigaB2B', 'GigaB2B_CA'].includes(source?.source || '')">
-                <p v-if="sourceVariant?.shipping_fee != null">
-                  来源单价 {{ money(sourceVariant?.unit_price) }} ＋ 运费（含打包费）
-                  {{ money(sourceVariant?.shipping_fee) }} ＝ 含运费基准
-                  {{ money(sourceVariant?.base) }}
-                </p>
-                <p v-else>
-                  来源单价 {{ money(sourceVariant?.unit_price) }} ·
-                  运费未单列，请展开“来源价格及库存依据”核对。
-                </p>
-                <p>
-                  含运费基准 {{ money(sourceVariant?.base) }} × 倍率 {{ doc.basis.multiplier }} ＝
-                  <strong>计算售价 {{ money(sourceVariant?.price) }}</strong>
-                </p>
-              </template>
-              <p v-else-if="costEdits[activeSku]">
-                商品价 {{ variantPrices[activeSku]?.sourcePrice }} ＋ 运费 {{ variantPrices[activeSku]?.shippingPrice }}
-                · 倍率 ×{{ doc.basis.multiplier }} · 计算售价 {{ variantPrices[activeSku]?.calculatedPrice }}
-              </p>
-              <p v-else-if="priceReview?.original_price">
-                人工核对原价 {{ variantPrices[activeSku]?.sourcePrice }}
-                <template v-if="priceReview.shipping_fee != null">＋ 运费 {{ variantPrices[activeSku]?.shippingPrice }}</template>
-                · 倍率 ×{{ priceReview.multiplier }} · <strong>确认售价 {{ money(priceReview.price) }}</strong>
-                <span v-if="priceReview.shipping_fee === null"> · 运费须人工核实</span>
-              </p>
-              <template v-else-if="sourceVariant?.price_basis?.startsWith('amazon_')">
-                <p v-if="sourceVariant.price_basis.endsWith('_v1') && sourceVariant.price != null" class="seller-risk-label">
-                  此草稿使用旧计价规则。点击“刷新来源价格库存”按含运费的新规则重算。
-                </p>
-                <p v-else>
-                  商品价 {{ money(sourceVariant.original ?? sourceVariant.source_price) }}
-                  <template v-if="sourceVariant.shipping_fee != null">＋ 运费 {{ money(sourceVariant.shipping_fee) }}</template>
-                  · 倍率 ×{{ doc.basis.multiplier }} · 计算售价 {{ money(sourceVariant.price) }}
-                  <span v-if="sourceVariant.shipping_fee == null"> · 运费须人工核实</span>
-                </p>
-              </template>
-              <p v-else>
-                倍率 ×{{ doc.basis.multiplier }} · 已核验计价基准 {{ money(sourceVariant?.base) }} ·
-                计算售价 {{ money(sourceVariant?.price) }}
-              </p>
-              <p>
-                <strong
-                  >当前填写售价 {{ money(current.orderable.price as number | undefined) }}</strong
-                >
-                · 目标库存 {{ current.target_stock ?? sourceVariant?.stock ?? '未核验' }}
-                <span
-                  v-if="
-                    !priceReview && !costEdits[activeSku] && sourceVariant?.price != null &&
-                    current.orderable.price != null &&
-                    Number(sourceVariant.price) !== Number(current.orderable.price)
-                  "
-                  class="seller-risk-label"
-                >
-                  · 当前填写售价与计算售价不同，可点击“刷新来源价格库存”重新计算
-                </span>
-              </p>
-            </div>
-            <label class="field" data-field="target_stock">
-              <span>目标库存（可手动修改）</span>
-              <input type="number" min="0" max="999999999" step="1"
-                :value="current.target_stock ?? sourceVariant?.stock ?? ''"
-                :disabled="locked || busy" @input="setTargetStock" />
-              <small class="muted">仅修改当前 SKU {{ current.platform_sku }}。填写非负整数，0 表示暂无库存；勾选多个商品校验不会把此数量复制给其他 SKU。</small>
-            </label>
+            <p v-if="!priceReview && !costEdits[activeSku] && sourceVariant?.price_basis?.endsWith('_v1') && sourceVariant.price != null" class="seller-risk-label">
+              旧计价规则，请在“批量设置与同步”中刷新来源价格库存。
+            </p>
+            <p v-if="!costEdits[activeSku] && (priceReview ? priceReview.shipping_fee === null : sourceVariant && sourceVariant.shipping_fee == null)" class="seller-risk-label">
+              运费未单列，请核对来源价格及库存依据。
+            </p>
+            <p v-if="!priceReview && !costEdits[activeSku] && sourceVariant?.price != null && current.orderable.price != null &&
+              Number(sourceVariant.price) !== Number(current.orderable.price)" class="seller-risk-label">
+              当前上架价与计算售价 {{ money(sourceVariant.price) }} 不同，请核对。
+            </p>
             <ListingPriceRecovery
               v-if="needsSourcePrice"
               :key="activeSku"
@@ -2375,7 +2211,7 @@ onBeforeUnmount(() => {
               @confirm="verifySourcePrice"
             />
             <template v-if="currentSpec">
-              <template v-for="key in orderableKeys" :key="key">
+              <template v-for="key in orderableKeys.filter(k => k !== 'price')" :key="key">
                 <CanadaTaxCodeField
                   v-if="doc.marketplace === 'CA' && key === 'productTaxCode'"
                   :key="current.platform_sku"
@@ -2404,17 +2240,16 @@ onBeforeUnmount(() => {
             </template>
             <p v-else class="notice">先选择商品类型，加载该类目的价格、运输重量和原产国等要求。</p>
             <details class="listing-raw">
-              <summary>来源价格及库存依据</summary>
+              <summary>来源价格及库存依据 · 倍率 ×{{ doc.basis.multiplier }}</summary>
+              <p>商品价 {{ variantPrices[activeSku]?.sourcePrice }} ＋ 运费 {{ variantPrices[activeSku]?.shippingPrice }}
+                · 计算售价 {{ variantPrices[activeSku]?.calculatedPrice }}</p>
               <pre>{{ sourceVariant }}</pre>
             </details>
           </section>
           <section v-if="tab === 'basic'" id="listing-content" class="listing-form-section">
-            <div class="listing-subheading"><h3>图片与文案</h3></div>
-            <div class="listing-subheading">
-              <h4>商品图片</h4>
-              <p>
-                草稿已选 {{ photos.length }} 张 · 默认优选 8 张，可自由增减。拖动图片可调整顺序，第一张为主图。
-              </p>
+            <div class="listing-subheading image-heading">
+              <h4>商品图片（{{ photos.length }}）</h4>
+              <small class="muted">首张为主图，可拖动排序。</small>
               <div v-if="!locked" class="listing-image-actions">
                 <label class="btn listing-image-action upload-action" :class="{ disabled: busy }">
                   <AppIcon name="Upload" />本地添加图片
@@ -2430,27 +2265,18 @@ onBeforeUnmount(() => {
                 <button
                   class="btn listing-image-action edit-action"
                   :disabled="busy || syncingImages"
-                  @click="imagePickerOpen = true"
+                  @click="openVariantEditor(current.platform_sku, 'images')"
                 >
                   <AppIcon name="LayoutGrid" />编辑图片
                 </button>
+                <button class="btn" :disabled="busy || sourceImagesLoading || syncingImages" @click="syncCurrentImages">
+                  {{ syncingImages ? '正在同步图片…' : '从商品库同步图片' }}
+                </button>
               </div>
-            </div>
-            <div v-if="!locked" class="actions">
-              <button
-                class="btn"
-                :disabled="busy || sourceImagesLoading || syncingImages"
-                @click="syncCurrentImages"
-              >
-                {{ syncingImages ? '正在同步图片…' : '从商品库同步图片' }}
-              </button>
-              <small v-if="!photos.length && latestSourceImages.length" class="notice" role="status">
-                商品库中该 SKU 有 {{ latestSourceImages.length }} 张图片。可直接同步，或在“编辑图片”中勾选后点击“应用选择”。
+              <small v-if="!locked && !photos.length && latestSourceImages.length" class="notice" role="status">
+                商品库有 {{ latestSourceImages.length }} 张可用图片，可同步或手动勾选。
               </small>
-              <small v-else class="muted"
-                >按当前 SKU／ASIN 读取最新图库，替换当前选择并默认保留前 8
-                张；编辑图片可自由增减。</small
-              >
+              <small v-else-if="!locked" class="muted">同步将用当前 SKU 图库的前 8 张替换已选图片。</small>
             </div>
             <ListingImageDiagnostics
               :bid="bid" :sku="current.platform_sku" :revision="doc.revision"
@@ -2509,10 +2335,10 @@ onBeforeUnmount(() => {
               </p>
             </div>
             <ListingSchemaField
-              v-for="key in ['shortDescription', 'longDescription', 'keyFeatures'].filter(
+              v-for="key in ['productName', 'shortDescription', 'longDescription', 'keyFeatures'].filter(
                 /* 按当前类目可用性展示文案字段。 */ (k) =>
                   visibleProperties[k] ||
-                  ['mainImageUrl', 'shortDescription', 'keyFeatures'].includes(k),
+                  ['productName', 'shortDescription', 'keyFeatures'].includes(k),
               )"
               :key="key"
               :name="key"
@@ -2520,109 +2346,30 @@ onBeforeUnmount(() => {
               :labels="doc.labels"
               :model-value="current.visible[key]"
               :disabled="locked"
-              :required="required.includes(key)"
+              :required="key === 'productName' || required.includes(key)"
               :path="'visible.' + key"
               :issues="fieldIssues(key)"
               @update:model-value="update('visible', key, $event)"
             />
           </section>
           <section
-            v-if="tab === 'basic' || tab === 'optional'"
+            v-if="tab === 'basic'"
             id="listing-required"
             class="listing-form-section"
           >
             <p v-if="!currentSpec" class="notice">
-              请先在“基本信息”中选择沃尔玛商品类型并获取字段。
+              请先在“商品刊登资料”中选择沃尔玛商品类型并刷新类目属性。
             </p>
             <template v-else
               ><div class="listing-subheading">
-                <h3>{{ tab === 'basic' ? '该类目必填属性' : '选择商品属性' }}</h3>
+                <h3>该类目必填属性</h3>
                 <p>
                   单位、数值及选项均以沃尔玛当前规格为准。原产国（实质性转变）按用户规则固定为
                   China（中国），保存时自动应用，不由 AI 改写。
                 </p>
               </div>
-              <div v-if="tab === 'optional'" class="listing-inline-controls">
-                <input
-                  v-model="optionalQuery"
-                  class="listing-optional-search"
-                  placeholder="搜索属性名称 / 中文含义，选择要补充的商品信息"
-                  aria-label="搜索选填属性"
-                />
-              </div>
-              <template v-if="tab === 'optional'">
-                <div class="optional-attribute-group">
-                  <div class="optional-attribute-heading">
-                    <div>
-                      <h4>推荐属性</h4>
-                      <p>沃尔玛建议补充的信息，有助于商品搜索和浏览。点击加号添加填写框。</p>
-                    </div>
-                    <button
-                      v-if="recommendedAttributes.length"
-                      class="optional-add-all"
-                      type="button"
-                      :disabled="locked || recommendedAttributes.every(optionalIsSelected)"
-                      @click="addOptionalGroup(recommendedAttributes)"
-                    >{{ recommendedAttributes.every(optionalIsSelected) ? '已全部添加' : '添加全部' }}</button>
-                  </div>
-                  <div v-if="recommendedAttributes.length" class="optional-attribute-chips">
-                    <button
-                      v-for="item in recommendedAttributes"
-                      :key="optionalId(item)"
-                      type="button"
-                      class="optional-attribute-chip"
-                      :class="{ selected: optionalIsSelected(item) }"
-                      :disabled="locked || fixedOrigin(item.key, item.schema)"
-                      :aria-pressed="optionalIsSelected(item)"
-                      @click="toggleOptional(item)"
-                    ><span class="optional-chip-icon">{{ optionalIsSelected(item) ? '✓' : '+' }}</span>
-                      <span>{{ doc.labels[item.key] || item.schema.title || item.key }}</span>
-                      <small v-if="item.schema.title && item.schema.title !== doc.labels[item.key]">{{ item.schema.title }}</small>
-                    </button>
-                  </div>
-                  <p v-else class="muted">当前类目没有单独标记的推荐属性。</p>
-                </div>
-                <div class="optional-attribute-group">
-                  <div class="optional-attribute-heading">
-                    <div>
-                      <h4>其他选填属性</h4>
-                      <p>按商品实际情况补充；中文名称帮助理解字段，提交值仍遵循沃尔玛要求。</p>
-                    </div>
-                    <button
-                      v-if="otherOptionalAttributes.length"
-                      class="optional-add-all"
-                      type="button"
-                      :disabled="locked || otherOptionalAttributes.every(optionalIsSelected)"
-                      @click="addOptionalGroup(otherOptionalAttributes)"
-                    >{{ otherOptionalAttributes.every(optionalIsSelected) ? '已全部添加' : '添加全部' }}</button>
-                  </div>
-                  <div v-if="otherOptionalAttributes.length" class="optional-attribute-chips">
-                    <button
-                      v-for="item in otherOptionalAttributes"
-                      :key="optionalId(item)"
-                      type="button"
-                      class="optional-attribute-chip"
-                      :class="{ selected: optionalIsSelected(item) }"
-                      :disabled="locked || fixedOrigin(item.key, item.schema)"
-                      :aria-pressed="optionalIsSelected(item)"
-                      @click="toggleOptional(item)"
-                    ><span class="optional-chip-icon">{{ optionalIsSelected(item) ? '✓' : '+' }}</span>
-                      <span>{{ doc.labels[item.key] || item.schema.title || item.key }}</span>
-                      <small v-if="item.schema.title && item.schema.title !== doc.labels[item.key]">{{ item.schema.title }}</small>
-                    </button>
-                  </div>
-                  <p v-else class="muted">没有匹配的其他选填属性。</p>
-                </div>
-                <div class="optional-selected-fields">
-                  <h4>已选择的属性 <span>{{ optionalAttributes.filter(optionalIsSelected).length }}</span></h4>
-                  <p class="muted">再次点击已选标签可移除属性及已填内容，修改会自动保存。未填写的空白框不会提交。</p>
-                  <p v-if="!optionalAttributes.some(optionalIsSelected)" class="notice">从上方选择需要的属性，填写框会显示在这里。</p>
-                </div>
-              </template>
               <ListingSchemaField
-                v-for="key in tab === 'basic'
-                  ? mandatoryKeys
-                  : optionalKeys.filter(/* 可选资料区只显示员工已启用的可见属性。 */ (k) => optionalAttributes.some((item) => item.section === 'visible' && item.key === k && optionalIsSelected(item)))"
+                v-for="key in mandatoryKeys"
                 :key="key"
                 :name="key"
                 :schema="visibleProperties[key]"
@@ -2633,28 +2380,6 @@ onBeforeUnmount(() => {
                 :path="'visible.' + key"
                 :issues="fieldIssues(key)"
                 @update:model-value="update('visible', key, $event)" />
-              <template v-if="tab === 'optional'"
-                ><div class="listing-subheading"><h4>选填履约信息</h4></div>
-                <ListingSchemaField v-if="doc.marketplace === 'CA' && (!locked || current.ca_lag_days != null)"
-                  name="fulfillmentLagTime" path="ca_lag_days" :labels="doc.labels"
-                  :schema="{ title: 'Fulfillment Lag Time', type: 'integer', minimum: 0, maximum: 99,
-                    description: '默认 1 天，0 表示当天备好，留空则不修改平台设置。商品接收后单独同步，2 天及以上需先获沃尔玛批准。' }"
-                  :model-value="current.ca_lag_days" :disabled="busy || locked"
-                  @update:model-value="current!.ca_lag_days = typeof $event === 'number' ? $event : null" />
-                <ListingSchemaField
-                  v-for="key in optionalOrderableKeys.filter(/* 可选履约区只显示员工已启用的可订购属性。 */ (k) => optionalAttributes.some((item) => item.section === 'orderable' && item.key === k && optionalIsSelected(item)))"
-                  :key="key"
-                  :name="key"
-                  :schema="currentSpec.sections.orderable.properties![key]"
-                  :labels="doc.labels"
-                  :model-value="current.orderable[key]"
-                  :disabled="
-                    locked || fixedOrigin(key, currentSpec.sections.orderable.properties![key])
-                  "
-                  :path="'orderable.' + key"
-                  :issues="fieldIssues(key, 'Orderable')"
-                  @update:model-value="update('orderable', key, $event)"
-              /></template>
               <template v-for="(schema, key) in currentSpec.sections" :key="key"
                 ><ListingSchemaField
                   v-if="!['visible', 'orderable'].includes(String(key))"
@@ -2688,22 +2413,13 @@ onBeforeUnmount(() => {
                   <td>
                     <template v-if="asins[row.platform_sku]">ASIN {{ asins[row.platform_sku] }}<br /></template><strong>{{ row.platform_sku }}</strong>
                   </td>
-                  <td
-                    :class="{
-                      'seller-risk-label': [
-                        'failed',
-                        'unpublished',
-                        'rejected',
-                        'stock_pending',
-                      ].includes(doc.results[row.platform_sku]?.status || ''),
-                    }"
-                  >
+                  <td :class="{ 'seller-risk-label': flags.get(row.platform_sku)?.platformFailed }">
                     {{ statusLabels[doc.results[row.platform_sku]?.status] || '尚未提交' }}
                   </td>
                   <td>
                     {{ doc.results[row.platform_sku]?.message || '填写资料并校验后可提交' }}
                     <WalmartResultReasons
-                      v-if="doc.results[row.platform_sku]?.errors.length"
+                      v-if="doc.results[row.platform_sku]?.errors?.length"
                       :errors="doc.results[row.platform_sku].errors"
                     />
                     <button
@@ -2716,7 +2432,6 @@ onBeforeUnmount(() => {
                       @click="
                         activeSku = row.platform_sku;
                         tab = 'basic';
-                        statusFilter = 'all';
                       "
                     >
                       修改此商品后重试
@@ -2800,25 +2515,28 @@ onBeforeUnmount(() => {
         <button class="btn primary" :disabled="busy || saving || locked" @click="saveReview">保存并复核</button>
       </footer>
       <footer v-else class="listing-action-bar">
-        <div v-if="validationStage || error || message" class="listing-action-feedback" role="status">
+        <div v-if="validationStage || (error && !draftConflict) || (message && message !== '资料已保存') || canShowValidationFailure" class="listing-action-feedback" role="status">
           <span v-if="validationStage">{{ validationStage }}</span>
           <template v-else>
-            <span v-if="error" class="seller-risk-label">{{ error }}</span>
-            <span v-if="message">{{ message }}</span>
+            <span v-if="error && !draftConflict" class="seller-risk-label">{{ error }}
+              <button v-if="dirty" class="btn small" :disabled="saving || busy" @click="run(save)">重试保存</button>
+            </span>
+            <span v-if="message && message !== '资料已保存'">{{ message }}</span>
             <button v-if="canShowValidationFailure" type="button" class="btn small" @click="showValidationFailure">查看未通过商品</button>
           </template>
         </div>
-        <div class="listing-selection">
+        <span class="listing-save-state" role="status">{{ saving ? '正在保存…' : dirty ? '有未保存修改' : '资料已保存' }}</span>
+        <div v-if="canSubmit && validSkus.length" class="listing-selection">
           <label
             ><input
               type="checkbox"
               :checked="validSkus.length > 0 && selectedValid.length === validSkus.length"
               :disabled="dirty || !validSkus.length"
               @change="selected = ($event.target as HTMLInputElement).checked ? [...validSkus] : []"
-            />选择校验通过且可提交的 {{ validSkus.length }} 个 SKU</label
+            />全选可提交的 {{ validSkus.length }} 个 SKU</label
           >
           <details v-if="validSkus.length">
-            <summary>已选 {{ selectedValid.length }} 个 · 调整选择</summary>
+            <summary>调整提交范围</summary>
             <label
               v-for="row in eligible.filter(/* 按当前完整校验过滤可用于提交选择的商品。 */ (r) => validSkus.includes(r.platform_sku))"
               :key="row.platform_sku"
@@ -2836,14 +2554,19 @@ onBeforeUnmount(() => {
             :disabled="busy || saving || generating || !dirty"
             @click="run(save)"
           >
-            保存资料</button
-          ><button
+            保存资料
+          </button>
+          <button v-if="canEdit && reviewSkus.length && aiReady && !generating && !canStartAI" class="btn"
+            @click="root?.querySelector('#listing-models')?.scrollIntoView({ block: 'center' })">先选择填充模型</button>
+          <button v-else-if="canEdit" type="button" class="btn" :disabled="busy || generating || !canStartAI || !reviewSkus.length"
+            @click="fillAI(reviewSkus)">AI 填充选中（{{ reviewSkus.length }}）</button>
+          <button
             v-if="canEdit"
             class="btn"
             :disabled="busy || saving || generating || !reviewSkus.length"
             @click="validate"
           >
-            {{ validationStage ? '正在校验…' : `1. 校验选中（${reviewSkus.length}）` }}</button
+            {{ validationStage ? '正在校验…' : `校验选中（${reviewSkus.length}）` }}</button
           ><button
             v-if="canSubmit"
             class="btn primary"
@@ -2852,13 +2575,7 @@ onBeforeUnmount(() => {
             "
             @click="openSubmit"
           >
-            2. 提交沃尔玛</button
-          ><button
-            class="btn"
-            :disabled="busy"
-            @click="canSubmit ? refreshResults() : (tab = 'results')"
-          >
-            3. 查看处理结果
+            提交沃尔玛（{{ selectedValid.length }}）
           </button>
         </div>
       </footer>
@@ -2872,18 +2589,23 @@ onBeforeUnmount(() => {
         </button>
         <ProductImage :src="zoomUrl" image-class="listing-full-image" />
       </dialog>
-      <ListingImagePicker
+      <ListingAttributeDialog v-if="attributeEditor && attributeRow && attributeField" :bid="bid"
+        :key="attributeEditor.sku + ':' + attributeEditor.path" :row="attributeRow" :field="attributeField"
+        :asin="asins[attributeRow.platform_sku]" :canada="doc.marketplace === 'CA'" :labels="doc.labels"
+        :readonly="attributeReadOnly" @close="attributeEditor = undefined" @apply="applyAttribute" />
+      <ListingVariantDialog
+        v-if="variantEditor && editorRow"
+        :key="variantEditor.sku + ':' + variantEditor.field"
         :bid="props.bid"
-        v-if="imagePickerOpen && current && !locked"
-        :key="current.platform_sku"
-        :listing-id="current.listing_id"
-        :sku="current.source_sku"
-        :label="identityLabel(current)"
-        :asin="sourceVariant?.asin || ''"
-        :existing="photos"
-        :source-images="latestSourceImages"
-        @close="imagePickerOpen = false"
-        @apply="applyPhotos"
+        :row="editorRow"
+        :field="variantEditor.field"
+        :schema="specs[editorRow.product_type]?.sections.visible?.properties?.[variantEditor.field]"
+        :asin="asins[editorRow.platform_sku] || ''"
+        :source-images="editorRow === current ? latestSourceImages : []"
+        :readonly="editorReadOnly"
+        @zoom="enlarge"
+        @close="variantEditor = undefined"
+        @apply="applyVariantEdit"
       />
       <dialog
         ref="confirmDialog"
@@ -2962,13 +2684,29 @@ onBeforeUnmount(() => {
   color: #81540a;
   font-size: 12px;
 }
+.sku-filters { margin-bottom: 8px; background: #fff; border: 1px solid #d2deea; border-radius: 7px; font-size: 13px; }
+.sku-filters summary { padding: 10px; color: #294c69; cursor: pointer; font-weight: 600; }
+.filter-header, .filter-options label { display: flex; align-items: center; padding: 6px 9px; gap: 6px; }
+.filter-header { border-block: 1px solid #e7eef4; color: #65788d; justify-content: space-between; }
+.filter-options { max-height: min(44vh, 340px); overflow-y: auto; }
+.filter-options label { cursor: pointer; }
+.filter-options label:hover, .filter-options label:has(:checked) { background: #edf5fc; }
+.filter-options span { margin-left: auto; font-variant-numeric: tabular-nums; }
+.active-filters { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
+.active-filters button, .filter-header button { background: #e4eef9; color: #315c89; font-size: 12px; border-radius: 4px; border: 0; padding: 4px 6px; }
+.listing-product-heading .store-history { margin: 0; padding: 0; border: 0; background: none; min-height: 0; }
+.listing-product-heading .store-history:has(details[open]) { flex-basis: 100%; }
+.image-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.image-heading h4 { margin: 0; }
 .listing-model-actions {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-end;
-  gap: 10px;
-  margin: 8px 0 12px;
+  align-items: center;
+  gap: 8px 12px;
 }
+.listing-model-actions :deep(.model-picker) { margin-right: auto; }
+.category-controls input { flex: 1 1 180px; }
+.category-controls select { flex: 2 1 280px; }
 .product-type-matches {
   display: grid;
   gap: 2px;
@@ -3002,12 +2740,8 @@ onBeforeUnmount(() => {
 .batch-lag label { display: flex; align-items: center; gap: 8px; font-weight: 600; }
 .batch-lag input { width: 76px; padding: 7px 10px; border: 1px solid #cbdbe7; border-radius: 8px; }
 .batch-lag [role=status] { color: #16624f; }
-.listing-stock-panel { margin: 10px 0 14px; padding: 10px; border: 1px solid #cbdbe7; border-radius: 8px; background: #f1f6fa; }
-.listing-stock-panel summary { cursor: pointer; font-size: 13px; font-weight: 600; color: #365571; }
-.listing-stock-fill { display: grid; gap: 10px; margin-top: 10px; }
-.listing-stock-fill p { margin: 0; font-size: 12px; line-height: 1.6; }
-.listing-stock-fill label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-.listing-stock-fill input { width: 85px; min-width: 0; padding: 8px 10px; border: 1px solid #cbdbe7; border-radius: 8px; background: white; }
+.batch-lag p { margin: 0; order: 1; font-size: 12px; }
+.batch-tools .batch-lag input[type="number"] { width: 95px; padding: 6px 8px; }
 .focused-field { padding: 18px; }
 .review-editing .listing-workspace { display: block; border: 0; border-radius: 0; }
 .review-actions { position: sticky; bottom: 0; z-index: 3; background: white; padding: 12px 16px; border-top: 1px solid var(--line); display: flex; gap: 10px; align-items: center; justify-content: flex-end; }
@@ -3020,24 +2754,5 @@ onBeforeUnmount(() => {
 }
 .identifier-pool-empty {
   color: #ab5b36;
-}
-.preparation-summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-  margin: 16px 0;
-}
-.preparation-summary > span {
-  padding: 10px 14px;
-  background: #f1f6fa;
-  border: 1px solid #dde7ef;
-  border-radius: 10px;
-  color: #536b7e;
-}
-.preparation-summary strong {
-  margin-left: 10px;
-  font-size: 20px;
-  color: #2e516c;
 }
 </style>

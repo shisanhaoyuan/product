@@ -29,7 +29,7 @@ def test_duplicate_count_repaired_from_raw_size_without_touching_business_fields
     group = plan(rows, basis, schemas, apply=True)[0]
     assert not group['errors'] and group['axes'] == ['color']
     assert [r['visible']['color'] for r in rows] == ['Brown', 'Brown']
-    assert [variant_value(r, 'color') for r in rows] == ['Brown', 'Brown**5-Tier (1 Pack)']
+    assert [variant_value(r, 'color') for r in rows] == ['Brown', 'Brown*5-Tier (1 Pack)']
     assert group['rule_mappings'][0]['method'] == 'combined_into_existing'
     assert group['rule_mappings'][0]['source'] == 'Size'
     for old, row in zip(before, rows):
@@ -62,7 +62,7 @@ def test_overflow_merges_own_values_and_never_doubles_separator_or_loses_units()
     group = plan(rows, basis, schemas, apply=True)[0]
     assert not group['errors'] and group['axes'] == ['color']
     assert [r['visible']['color'] for r in rows] == ['Black', 'Black']
-    assert [variant_value(r, 'color') for r in rows] == ['Black', 'Black**32 Inch']
+    assert [variant_value(r, 'color') for r in rows] == ['Black', 'Black*32 Inch']
     assert {m['method'] for m in group['rule_mappings']} == {'same_color_size'}
     snapshot = copy.deepcopy(rows)
     plan(rows, basis, schemas, apply=True)
@@ -78,7 +78,7 @@ def test_explicit_primary_color_is_not_changed_by_child_overflow():
     assert not group['errors'] and group['primary_sku'] == rows[1]['platform_sku']
     assert rows[1]['visible']['color'] == 'Black'
     assert rows[0]['visible']['color'] == 'Black'
-    assert variant_value(rows[0], 'color') == 'Black**24 Inch'
+    assert variant_value(rows[0], 'color') == 'Black*24 Inch'
 
 
 def test_restricted_api_fields_and_missing_or_identical_sources_never_fabricate_difference():
@@ -101,7 +101,7 @@ def test_multipack_not_selected_but_valid_independent_quantity_preserved():
     group = plan(rows, basis, schemas, apply=True)[0]
     assert not group['errors'] and group['allowed_axes'] == ['color'] and group['axes'] == ['color']
     assert [r['visible']['color'] for r in rows] == ['Brown', 'Brown']
-    assert [variant_value(r, 'color') for r in rows] == ['Brown**2', 'Brown']
+    assert [variant_value(r, 'color') for r in rows] == ['Brown*2 Pack', 'Brown']
     assert all(r['visible']['multipackQuantity'] == 7 for r in rows)
 
 
@@ -142,7 +142,7 @@ def test_api_repairs_legacy_duplicate_selection_and_records_skill_provenance(var
     checked_colors = {r['platform_sku']: variant_value(r, 'color') for r in checked['rows']}
     for n, variant in enumerate(basis['items'][0]['variants']):
         sku = variant['platform_sku']
-        assert checked_colors[sku] == ('Brown' if sku == primary_sku else f'Brown**{10*(n+1)} x 20 x 30 in')
+        assert checked_colors[sku] == ('Brown' if sku == primary_sku else f'Brown*{10*(n+1)} x 20 x 30 in')
     assert not checked['variant_groups'][0]['errors']
     with catalog.connect() as db:
         events = db.execute("SELECT details_json FROM walmart_listing_events WHERE batch_id=? AND action='variant_group_rule'", (b['id'],)).fetchall()
@@ -295,14 +295,15 @@ def test_dimensions_do_not_supply_packaging_sibling_or_invalid_size():
     rows, basis, schemas = setup_rules([attrs, dict(attrs, Size='Medium')], {'size': {'type': 'string'}})
     group = plan(rows, basis, schemas, apply=True)[0]
     assert not group['errors'] and group['axes'] == ['size']
-    assert [r['visible']['size'] for r in rows] == ['10 x 20 x 30 in', '10 x 20 x 30 in**Medium']
+    assert [r['visible']['size'] for r in rows] == ['10 x 20 x 30 in', '10 x 20 x 30 in*Medium']
     before = copy.deepcopy(rows)
     plan(rows, basis, schemas, apply=True)
     assert rows == before
 
 
-def test_only_conflicting_combinations_receive_stable_suffixes():
-    rows, basis, schemas = family(('Black', 'Black', 'Black', 'Black**V02', 'Black'))
+def test_conflicting_combinations_do_not_receive_serial_numbers():
+    rows, basis, schemas = family(('Black', 'Black', 'Black', 'Black', 'Black'))
+    rows[3]['variant_values'] = {'color': 'Black**V02'}
     props = sections(schemas[PT], PT)['visible']['properties']
     props['shape'] = {'type': 'array', 'items': {'type': 'string'}}
     props['variantAttributeNames']['items']['enum'].append('shape')
@@ -310,9 +311,9 @@ def test_only_conflicting_combinations_receive_stable_suffixes():
         row['visible'].update(variantAttributeNames=['color', 'shape'], shape=['Long' if n == 4 else 'Short'])
     before = copy.deepcopy(rows)
     group = plan(rows, basis, schemas, apply=True)[0]
-    assert not group['errors'] and group['axes'] == ['color', 'shape']
-    assert [variant_value(r, 'color') for r in rows] == ['Black', 'Black**V03', 'Black**V04', 'Black**V02', 'Black']
-    assert any(m['method'] == 'unique_variant_suffix' for m in group['rule_mappings'])
+    assert group['errors'] and group['axes'] == ['color', 'shape']
+    assert [variant_value(r, 'color') for r in rows] == ['Black'] * 5
+    assert rows[4]['visible']['shape'] == ['Long']
     expected = copy.deepcopy(rows)
     plan(rows, basis, schemas, apply=True)
     assert rows == expected
@@ -330,9 +331,9 @@ def test_suffix_respects_locked_member_and_restricted_fields():
     history = {locked['platform_sku']: dict(row=locked, status='published')}
     before = copy.deepcopy(history)
     group = plan(rows, basis, schemas, history=history, apply=True)[0]
-    assert not group['errors'] and history == before
+    assert group['errors'] and history == before
     assert rows[0]['visible']['color'] == 'Blue'
-    assert variant_value(rows[0], 'color') == 'Blue**V02'
+    assert variant_value(rows[0], 'color') == 'Blue'
     for shape in ({'type': 'string', 'enum': ['Blue']}, {'type': 'string', 'maxLength': 5}):
         rows, basis, schemas = setup_rules([{'Color': 'Blue'}] * 2, {'color': shape})
         assert plan(rows, basis, schemas, apply=True)[0]['errors']
@@ -346,8 +347,8 @@ def test_validation_and_feed_use_the_same_disambiguated_values(variant_publishin
     with catalog.connect() as db:
         basis = json.loads(db.execute('SELECT basis_json FROM walmart_listing_documents WHERE batch_id=?',
                                       (batch['id'],)).fetchone()[0])
-        for variant in basis['items'][0]['variants']:
-            variant['content']['attributes'] = {'Color': 'Black'}
+        for i, variant in enumerate(basis['items'][0]['variants']):
+            variant['content']['attributes'] = {'Color': 'Black', 'Item Package Quantity': str(i+1)}
         for row in doc['rows']:
             row['visible']['color'] = 'Black'
         db.execute('UPDATE walmart_listing_documents SET rows_json=?,basis_json=?,validation_json=? WHERE batch_id=?',
@@ -359,19 +360,78 @@ def test_validation_and_feed_use_the_same_disambiguated_values(variant_publishin
     reopened = client.get(base).json()['rows']
     assert {r['visible']['color'] for r in reopened} == {'Black'}
     saved = {row['platform_sku']: variant_value(row, 'color') for row in reopened}
-    assert set(saved.values()) == {'Black', 'Black**V02'}
+    assert set(saved.values()) == {'Black', 'Black*2 Pack'}
     response = client.post(base+'/submit', json=submission(checked))
     assert response.status_code == 200, response.text
     feed = remote.feeds[response.json()['feed_id']]['MPItem']
     assert {item['Orderable']['sku']: item['Visible'][PT]['color'] for item in feed} == saved
 
 
-def test_identical_source_dimensions_can_share_a_custom_shape_axis():
+def test_identical_dimensions_do_not_invent_shape_or_append_weight():
     rows, basis, schemas = setup_rules([{'Size': '24 in', 'Weight': '55 lbs'}] * 2,
                                        {'shape': {'type': 'array', 'items': {'type': 'string'}}})
     group = plan(rows, basis, schemas, apply=True)[0]
-    assert group['axes'] == ['shape'] and not group['errors']
-    assert [row['visible']['shape'] for row in rows] == [['24 in**55 lbs'], ['24 in**55 lbs**V02']]
+    assert not group['axes'] and group['errors']
+    assert all('shape' not in row['visible'] for row in rows)
     snapshot = copy.deepcopy(rows)
     plan(rows, basis, schemas, apply=True)
     assert rows == snapshot
+
+
+def test_explicit_quantity_unit_survives_removal_of_legacy_weight():
+    rows, basis, schemas = setup_rules([{'Color': 'Brown', 'Item Package Quantity': v}
+                                       for v in ('1 Piece', '2 Pcs')], {'color': {'type':'string'}})
+    rows[1]['variant_values'] = {'color':'Brown**2**13 lbs'}
+    group, = plan(rows, basis, schemas, apply=True)
+    assert not group['errors']
+    assert [variant_value(r, 'color') for r in rows] == ['Brown', 'Brown*2 Pcs']
+
+
+def test_weight_alone_or_in_size_never_becomes_a_variant_suffix():
+    for label in ('Weight', 'Item Weight', 'Size'):
+        rows, basis, schemas = setup_rules([{'Color': 'Red', label: w} for w in ('10 lbs', '6kg')],
+                                           {'color': {'type': 'string'}, 'shape': {'type':'string'}})
+        rows[1]['variant_values'] = {'color': 'Red**6kg**V02'}
+        assert plan(rows, basis, schemas, apply=True)[0]['errors']
+        assert [variant_value(r, 'color') for r in rows] == ['Red', 'Red']
+        assert all('shape' not in row['visible'] for row in rows)
+
+
+def test_combined_supplier_size_strips_only_the_trailing_weight():
+    rows, basis, schemas = setup_rules([{'Color':'Black', 'Size': s}
+                                       for s in ('24 Inch / 55 lbs', '32 Inch (Weight: 6 kg)')],
+                                       {'color': {'type':'string'}})
+    group, = plan(rows, basis, schemas, apply=True)
+    assert not group['errors']
+    assert [variant_value(r, 'color') for r in rows] == ['Black','Black*32 Inch']
+    assert all('kg' not in str(m['values']) for m in group['rule_mappings'])
+
+
+def test_primary_with_identical_size_cannot_hide_a_real_collision():
+    rows, basis, schemas = family(('Red',) * 3)
+    for v, size in zip(basis['items'][0]['variants'], ('24 Inch', '24 Inch', '36 Inch')):
+        v['content']['attributes']['Size'] = size
+    props = sections(schemas[PT], PT)['visible']['properties']
+    props['variantAttributeNames']['items']['enum'] = ['color']
+    assert plan(rows, basis, schemas, apply=True)[0]['errors']
+    assert all(variant_value(r, 'color') == 'Red' for r in rows)
+
+
+def test_semantic_choice_is_limited_to_free_axes_and_cannot_change_values():
+    from catalog.listing_variant_rules import semantic_preferences
+    rows, basis, schemas = setup_rules([{'Colour': 'Brown', 'Material': m} for m in ('Wood','Steel')],
+        {k: {'type': 'string'} for k in ('color','cabinetColor','cabinetMaterial','multipackQuantity')})
+    content = {v['platform_sku']: v['content'] for v in basis['items'][0]['variants']}
+    class AI:
+        def query(self, purpose, payload):
+            assert purpose == 'variant_axis_selection'
+            assert set(payload['fields']) == {'material'}
+            assert set(payload['fields']['material']['candidates']) == {'cabinetMaterial', 'cabinetColor'}
+            return dict(listing_id='parent', rankings=[
+                dict(source='material', target='color', score=1, reason='occupied'),
+                dict(source='material', target='cabinetMaterial', score=.95, reason='柜体材质', value='Fake')])
+    prefs = semantic_preferences(rows, content, schemas[PT], PT, AI())
+    group, = plan(rows, basis, schemas, apply=True, variant_preferences={'parent':prefs})
+    assert group['axes'] == ['cabinetMaterial'] and not group['errors']
+    assert [r['visible']['cabinetMaterial'] for r in rows] == ['Wood','Steel']
+    assert any(m['method']=='ai_semantic' for m in group['rule_mappings'])

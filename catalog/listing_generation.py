@@ -17,9 +17,9 @@ from .listing_titles import COPY_FIELDS, branded_title, source_title, source_bra
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, length_fallback, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v35-copy-diversity'
+RULES_VERSION = 'listing-generation-v36-factual-variants'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
-BLOCKED = re.compile(r'prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode|^count_?per_?pack$', re.I)
+BLOCKED = re.compile(r'^manufacturer(?:_?name)?$|prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode|^count_?per_?pack$', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
 CONTENT_FIELDS = {'productName','brand','shortDescription','keyFeatures','mainImageUrl','productSecondaryImageURL'}
 
@@ -196,9 +196,10 @@ def required_keys(schema, value):
         valid = [s for s in schema.get(keyword, []) if Draft7Validator(s).is_valid(value)]
         if len(valid) == 1:
             result.update(required_keys(valid[0], value))
-    for key, dep in schema.get('dependencies', {}).items():
-        if key in value:
-            result.update(dep if isinstance(dep, list) else required_keys(dep, value))
+    for keyword in ('dependencies', 'dependentRequired', 'dependentSchemas'):
+        for key, dep in schema.get(keyword, {}).items():
+            if key in value:
+                result.update(dep if isinstance(dep, list) else required_keys(dep, value))
     return result
 
 
@@ -243,6 +244,7 @@ def source_facts(source, item, variant):
         if source.get('sku') != variant['sku'] or detail.get('sku') != variant['sku']:
             raise ListingAIError('云仓详情与当前来源 SKU 不一致，已停止生成')
         allowed = ['productName','description','characteristics','attributes','mainColor','mainMaterial',
+                   'manufacturer','manufacturerName',
                    'placeOfOrigin','mpn','assembledLength','assembledWidth','assembledHeight','assembledWeight',
                    'assembledLengthUnit','assembledWeightUnit','length','width','height','weight','lengthUnit',
                    'weightUnit','lengthCm','widthCm','heightCm','weightKg','comboInfo','comboFlag','customList']
@@ -571,68 +573,56 @@ def mapped_value(key, schema, facts):
             if v is not None:
                 return v, ['detail.'+field, unit_key]
     if key == 'ShippingWeight':
-        # Multi-package shipping weight cannot be inferred from product weight.
+        obj = schema.get('type') == 'object'
+        step = (schema.get('properties', {}).get('measure', {}) if obj else schema).get('multipleOf')
+        sources = [(facts.get('content.shipping_weight'), 'lb', ['content.shipping_weight'])]
         if not facts.get('detail.comboFlag'):
-            number = converted(facts.get('detail.weight'), facts.get('detail.weightUnit'), 'lb', True)
-            if number is not None:
-                value = number
-                if schema.get('type') == 'object':
-                    step = schema.get('properties', {}).get('measure', {}).get('multipleOf')
-                    if step:
-                        step = Decimal(str(step))
-                        number = float((Decimal(str(number)) / step).quantize(Decimal('1')) * step)
-                    value = {'measure':number, 'unit':'lb'}
-                if candidate_value(schema, value) is not None:
-                    return value, ['detail.weight','detail.weightUnit']
+            sources.append((facts.get('detail.weight'), facts.get('detail.weightUnit'),
+                            ['detail.weight', 'detail.weightUnit']))
+        for raw, unit, refs in sources:
+            amount = converted(raw, unit, 'lb', True, step)
+            value = {'measure': amount, 'unit': 'lb'} if obj else amount
+            if amount is not None and candidate_value(schema, value) is not None:
+                return value, refs
     return None, []
 
 
-# 组装后重量作为商品本体重量的统一依据，重量单位按目标字段明确转换。
 def synchronize_shipping_weight(row, spec, provenance):
-    """Keep Orderable.ShippingWeight numerically equal to Visible.assembledProductWeight."""
-    visible_props = spec.get('visible', {}).get('properties', {})
-    orderable_props = spec.get('orderable', {}).get('properties', {})
-    assembled_shape = visible_props.get('assembledProductWeight')
-    shipping_shape = orderable_props.get('ShippingWeight')
-    assembled = row.get('visible', {}).get('assembledProductWeight')
-    if not assembled_shape or not shipping_shape or not isinstance(assembled, dict):
+    """Use valid shipping weight first, otherwise a measured assembled weight."""
+    keys = [('orderable', 'ShippingWeight'), ('visible', 'assembledProductWeight')]
+    shapes = [spec.get(s, {}).get('properties', {}).get(k) for s, k in keys]
+    if not all(shapes):
         return
-    if candidate_value(assembled_shape, assembled) is None:
-        return
-    measure = assembled.get('measure')
-    source_unit = assembled.get('unit')
-    if measure is None or source_unit is None:
-        return
-
-    target_value = None
-    if shipping_shape.get('type') == 'object':
-        properties = shipping_shape.get('properties', {})
-        unit_options = properties.get('unit', {}).get('enum', [])
-        candidates = [source_unit] if source_unit in unit_options else unit_options
-        for target_unit in candidates:
-            converted_measure = converted(measure, source_unit, target_unit, weight=True)
-            candidate = {'measure': converted_measure, 'unit': target_unit}
-            if converted_measure is not None and candidate_value(shipping_shape, candidate) is not None:
-                target_value = candidate
+    for i, (section, key) in enumerate(keys):
+        raw = row[section].get(key)
+        if candidate_value(shapes[i], raw) is None:
+            continue
+        measure, unit = (raw.get('measure'), raw.get('unit')) if isinstance(raw, dict) else (raw, 'lb')
+        if type(measure) not in (int, float) or converted(measure, unit, 'lb', True) is None:
+            continue
+        for (dest, field), shape in zip(keys, shapes):
+            path = dest + '.' + field
+            previous = row[dest].get(field)
+            if (provenance.get(path, {}).get('manual_locked') or provenance.get(path, {}).get('kind') == 'manual'
+                    or field in row.get('variant_reviewed_fields', [])):
+                continue
+            if section == dest and (unit == 'lb' or i == 0):
+                continue
+            obj = shape.get('type') == 'object'
+            props = shape.get('properties', {})
+            units = props.get('unit', {}).get('enum', ['lb']) if obj else ['lb']
+            step = (props.get('measure', {}) if obj else shape).get('multipleOf')
+            for target in sorted(units, key=lambda u: u != 'lb'):
+                amount = converted(measure, unit, target, True, step)
+                value = {'measure': amount, 'unit': target} if obj else amount
+                if amount is None or candidate_value(shape, value) is None:
+                    continue
+                if previous != value:
+                    row[dest][field] = value
+                    provenance[path] = dict(kind='user_rule', value=value, previous_value=previous,
+                        refs=[section + '.' + key], reason='按本 SKU 有效运输重量优先同步，缺失时按组装重量换算；优先使用 lb')
                 break
-    elif shipping_shape.get('type') == 'number':
-        converted_measure = converted(measure, source_unit, 'lb', weight=True)
-        if converted_measure is not None:
-            step = shipping_shape.get('multipleOf')
-            if step:
-                increment = Decimal(str(step))
-                converted_measure = float((Decimal(str(converted_measure)) / increment).quantize(Decimal('1')) * increment)
-            if candidate_value(shipping_shape, converted_measure) is not None:
-                target_value = converted_measure
-    if target_value is None:
         return
-    previous = row.get('orderable', {}).get('ShippingWeight')
-    if previous == target_value:
-        return
-    row['orderable']['ShippingWeight'] = target_value
-    provenance['orderable.ShippingWeight'] = dict(kind='user_rule', value=target_value,
-        previous_value=previous, refs=['visible.assembledProductWeight'],
-        reason='用户规则：运输重量与组装后重量保持一致；按沃尔玛运输重量字段单位确定换算')
 
 
 def fill_discovery_attributes(row, definition, facts, provenance, *, section='visible', index=None):
@@ -714,7 +704,7 @@ def fill_discovery_attributes(row, definition, facts, provenance, *, section='vi
 def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewrite=None):
     reviewed_original = copy.deepcopy(row)
     row = copy.deepcopy(row)
-    if (isinstance(row['visible'].get('color'), str) and '**' in row['visible']['color']
+    if (isinstance(row['visible'].get('color'), str) and '*' in row['visible']['color']
             and not row.get('variant_manual') and 'color' not in row.get('variant_reviewed_fields', [])):
         color_shape = sections(schema, row['product_type'])['visible'].get('properties', {}).get('color', {})
         base_color, refs = mapped_value('color', color_shape, facts) if color_shape else (None, [])
@@ -793,8 +783,22 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
                 provenance[path] = evidence
             except ListingAIError as exc:
                 problems.append(dict(path=path, message=str(exc)))
+    from .listing_optional_attributes import source_index, enrich_attributes, manufacturer_field
+    index = source_index(facts)
+    enrich_attributes(row, spec, facts, ai, provenance, index)
+    # Map known shipping data before deriving a weight or asking for an estimate.
+    shipping = spec['orderable'].get('properties', {}).get('ShippingWeight')
+    shipping_audit = provenance.get('orderable.ShippingWeight', {})
+    if (shipping and empty(row['orderable'].get('ShippingWeight')) and not shipping_audit.get('manual_locked')
+            and shipping_audit.get('kind') != 'manual' and 'ShippingWeight' not in row.get('variant_reviewed_fields', [])):
+        amount, refs = mapped_value('ShippingWeight', shipping, facts)
+        if amount is not None:
+            row['orderable']['ShippingWeight'] = amount
+            provenance['orderable.ShippingWeight'] = dict(kind='source', value=amount, refs=refs, reason='同 SKU 运输重量')
+    synchronize_shipping_weight(row, spec, provenance)
     attempted = set()
     for turn in range(3):
+        prior = {s: dict(row[s]) for s in ('visible', 'orderable')}
         missing = {}
         for section in ('visible','orderable'):
             props = spec[section].get('properties', {})
@@ -814,6 +818,13 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
                     continue  # Dedicated user rule above; never treat as generic identifier estimation.
                 field = section + '.' + key
                 current = row[section].get(key)
+                if manufacturer_field(key, props[key]):
+                    if empty(current):
+                        problems.append(dict(path=field, message='缺少已确认的制造商资料，不以品牌代填'))
+                    continue
+                if (key in row.get('variant_reviewed_fields', []) or provenance.get(field, {}).get('manual_locked')
+                        or provenance.get(field, {}).get('kind') == 'manual'):
+                    continue
                 if not empty(current) and key != 'netContent':
                     continue
                 v, refs = mapped_value(key, props[key], facts) if empty(current) else (None, [])
@@ -849,6 +860,9 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
         # same model the same unresolved question three times in a single run.
         missing = {path: definition for path,definition in missing.items() if path not in attempted}
         if not missing:
+            if any(required_keys(spec[s], row[s]) - required_keys(spec[s], prior[s])
+                   for s in ('visible', 'orderable')):
+                continue
             break
         attempted.update(missing)
         try:
@@ -965,8 +979,8 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
                 empty(row.get(p['path'].split('.')[0], {}).get(p['path'].split('.')[-1]))]
     from .listing_variants import preserve_manual
     preserve_manual(row,reviewed_original)
-    from .listing_optional_attributes import source_index
-    index = source_index(facts)
+    from .listing_optional_attributes import fill_copy_material
+    fill_copy_material(row, spec['visible'], facts, provenance, index)
     for section in ('visible', 'orderable'):
         fill_discovery_attributes(row, spec[section], facts, provenance, section=section, index=index)
     synchronize_shipping_weight(row, spec, provenance)

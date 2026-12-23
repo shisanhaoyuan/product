@@ -219,16 +219,16 @@ def test_family_type_tie_uses_primary_and_multiple_locked_types_still_block():
 def test_duplicate_and_unsupported_discriminators_do_not_silently_become_standalone():
     rows, basis, schemas = family(('Brown', 'Brown'))
     result = plan(rows, basis, schemas, apply=True)[0]
-    assert not result['errors'] and result['axes'] == ['color']
+    assert result['errors'] and not result['axes']
     assert [r['visible']['color'] for r in rows] == ['Brown', 'Brown']
-    assert [variant_value(r, 'color') for r in rows] == ['Brown', 'Brown**V02']
+    assert [variant_value(r, 'color') for r in rows] == ['Brown', 'Brown']
     rows, basis, schemas = family(('Brown', 'Brown'))
     # The Skill keeps factual pack values in a custom field; no invented discriminator.
     for n, variant in enumerate(basis['items'][0]['variants']):
         variant['content']['attributes']['Item Package Quantity'] = str(n+1)
     result = plan(rows, basis, schemas, apply=True)[0]
     assert not result['errors'] and result['axes'] == ['color']
-    assert [variant_value(r, 'color') for r in rows] == ['Brown', 'Brown**2']
+    assert [variant_value(r, 'color') for r in rows] == ['Brown', 'Brown*2 Pack']
     assert 'multipackQuantity' not in result['allowed_axes']
     sections(schemas[PT], PT)['visible']['properties']['variantAttributeNames']['items']['enum'] = ['color']
     assert not plan(rows, basis, schemas, apply=True)[0]['errors']

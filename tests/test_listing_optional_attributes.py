@@ -8,6 +8,50 @@ from catalog.walmart_listing_schema import feed_item, sections
 from test_listing_generation import AI, PT, listing, spec
 
 
+def test_material_from_sku_copy_and_confirmed_manufacturer_only():
+    schema = spec()
+    props = sections(schema, PT)['visible']['properties']
+    props.update(material={'type':'array', 'items':{'type':'string','enum':['Steel','Cotton','Wood']}},
+                 maker={'type':'string','title':'Manufacturer Name'})
+    facts = {'content.copy': {'title': 'Wood-look Chair', 'features': ['Stainless steel frame'],
+                             'description':'Cotton upholstery. For wooden floors.'},
+             'content.attributes': {'Brand':'NewBrand', 'Manufacturer':'Actual Factory'}}
+    audit = {}
+    row, _ = fill_row(listing(), schema, facts, AI(), audit)
+    assert row['visible']['material'] == ['Steel','Cotton']
+    assert audit['visible.material']['refs'] == ['content.copy.features.0','content.copy.description']
+    assert row['visible']['maker'] == 'Actual Factory'
+    facts['detail.attributes'] = {'Manufacturer Name':'Conflicting Factory'}
+    assert 'maker' not in fill_row(listing(), schema, facts, AI(), {})[0]['visible']
+    facts.pop('detail.attributes')
+    facts['content.attributes'].pop('Manufacturer')
+    facts['content.copy']['description'] = 'Manufacturer: Seller'
+    assert 'maker' not in fill_row(listing(), schema, facts, AI(), {})[0]['visible']
+
+
+def test_semantic_recommendation_activates_followup_required_field():
+    schema = spec()
+    visible = sections(schema, PT)['visible']
+    visible['properties'].update(style={'type':'string','enum':['Modern'], 'comments':'@group=Recommended'},
+                                 frameType={'type':'string','enum':['Solid']})
+    visible['dependencies'] = {'style':['frameType']}
+    class Model(AI):
+        def query(self, purpose, payload):
+            self.calls.append(purpose)
+            key, value = ('visible.style','Modern') if purpose == 'recommended_attributes' else ('visible.frameType','Solid')
+            assert key in payload['fields']
+            return dict(source_sku='W1', actions=[dict(field=key, value=value, kind='source',
+                refs=['content.copy.features.0'], reason='本行卖点', confidence=.98)])
+    ai = Model()
+    row = listing()
+    row['visible']['assembledProductHeight'] = {'measure':32, 'unit':'in'}
+    result, _ = fill_row(row, schema, {'content.shipping_weight':'4.5',
+        'content.copy':{'features':['Modern design with solid frame']}}, ai, {})
+    assert result['visible']['style'] == 'Modern' and result['visible']['frameType'] == 'Solid'
+    assert result['orderable']['ShippingWeight'] == 4.5
+    assert ai.calls == ['recommended_attributes','required_attributes']
+
+
 def test_bedding_uses_official_ca_fields_and_preserves_localization_on_export():
     bundle = official_bundle()
     schema = bundle['specs']['Bedding']

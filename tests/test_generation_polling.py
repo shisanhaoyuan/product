@@ -34,6 +34,17 @@ def test_compact_report_keeps_selected_details_and_other_row_progress():
     assert public_job(row)['report']['rows']['1']['fields'] == detail['fields']
 
 
+def test_other_variants_only_send_uncertain_field_paths_not_evidence():
+    fields = {'visible.finish': {'kind': 'visual_inference', 'reason': 'photo', 'value': 'Matte'},
+              'orderable.weight': {'kind': 'estimate', 'value': 2},
+              'visible.material': {'kind': 'source', 'value': 'Wood'}}
+    row = dict(id='j', batch_id='b', state='complete', revision=7, message='done',
+               started_at=1, updated_at=2, report_json=json.dumps({'rows': {'B': {'fields': fields}}}))
+    other = public_job(row, detail_sku='A')['report']['rows']['B']
+    assert other['review_fields'] == {'visible.finish': 'visual_inference', 'orderable.weight': 'estimate'}
+    assert other['fields'] == {}
+
+
 def test_completed_validation_rows_are_never_reported_as_live_workers():
     # 105 finished rows awaiting the batch check must not inflate 79 active rows.
     rows = {f'done-{i}': dict(state='complete', preparation_state='validating', issues=[], fields={})

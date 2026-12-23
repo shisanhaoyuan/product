@@ -125,7 +125,8 @@ def attributes(child):
     sources = [child.get('attributes') or {}, facts.get('raw_attributes') or {},
                (facts.get('copy') or {}).get('raw_attributes') or {}]
     dimensions = {'color','size','pattern','finish','theme','shape','material','style',
-                  'framecolor','bedsize','sizedescriptor','snaredrumsize','drumshellcolor'} | COUNT_NAMES | PRODUCT_DIMENSIONS
+                  'framecolor','bedsize','sizedescriptor','snaredrumsize','drumshellcolor',
+                  'cabinetcolor','cabinetmaterial'} | COUNT_NAMES | PRODUCT_DIMENSIONS
     for index, source in enumerate(sources):
         layer_keys = set()
         for label, value in source.items() if isinstance(source, dict) else []:
