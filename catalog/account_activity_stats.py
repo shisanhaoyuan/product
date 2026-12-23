@@ -1,6 +1,6 @@
 """Daily collection and Walmart upload statistics grouped by operator."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -17,7 +17,7 @@ def initialize(db):
 
 
 def _range(start_date: str | None, end_date: str | None):
-    today = date.today()
+    today = datetime.now(timezone(timedelta(hours=8))).date()
     try:
         end = date.fromisoformat(end_date) if end_date else today
         start = date.fromisoformat(start_date) if start_date else end - timedelta(days=6)
@@ -38,7 +38,7 @@ def _date_expr(column: str, postgres: bool) -> str:
 
 def _has_users(db) -> bool:
     if is_postgres(db):
-        return bool(db.execute("SELECT to_regclass('public.users')").fetchone()[0])
+        return bool(db.execute("SELECT to_regclass('users')").fetchone()[0])
     return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").fetchone())
 
 
@@ -94,34 +94,49 @@ def _upload_rows(db, start: date, end: date, actor_id: int):
         published_status = "json_extract(result_json,'$.published_status')"
 
     actor = f'COALESCE(q.actor_id,{event_actor},-1)'
-    conditions = [f'{d}>=?', f'{d}<=?']
-    args = [start.isoformat(), end.isoformat()]
+    # The last upload in the period owns the work. Later retries can change
+    # its current outcome, but must not add products to the selected period.
+    conditions = ['day<=?', '(newer_day IS NULL OR newer_day>?)']
+    args = [start.isoformat(), end.isoformat(), end.isoformat()]
     if actor_id != 0:
-        conditions.append(f'{actor}=?')
+        conditions.append('actor_id=?')
         args.append(actor_id)
-    success = f"({result_status}='published' OR ({result_status}='ingested' AND COALESCE({published_status},'')<>'SYSTEM_PROBLEM'))"
-    failed = f"({result_status} IN ('failed','rejected','unpublished') OR ({result_status}='ingested' AND {published_status}='SYSTEM_PROBLEM'))"
-    rows = db.execute(f'''WITH attempt_data AS (
-            SELECT a.id,a.batch_id,a.created_at,a.rows_json,a.results_json,
+    system_problem = f"UPPER(COALESCE({published_status},''))='SYSTEM_PROBLEM'"
+    failed = f"({result_status} IN ('failed','rejected','unpublished') OR ({result_status}='ingested' AND {system_problem}))"
+    # Do not repeat JSON conversion for each item in a multi-SKU feed.
+    materialized = 'MATERIALIZED' if postgres else ''
+    timestamp = 'a.created_at::timestamptz' if postgres else 'julianday(a.created_at)'
+    rows = db.execute(f'''WITH attempt_data AS {materialized} (
+            SELECT a.id,a.store_id,{d} AS day,{timestamp} AS submitted_at,a.created_at,
                    {rows_data} AS rows_data,{results_data} AS results_data,
                    {actor} AS actor_id
             FROM walmart_listing_attempts a
             LEFT JOIN walmart_submit_queue q ON q.attempt_id=a.id
-            WHERE {' AND '.join(conditions)}
+            WHERE {d}>=?
         ), expanded AS (
-            SELECT {d.replace('a.', 'attempt_data.')} AS day,attempt_data.actor_id,
+            SELECT day,actor_id,store_id,submitted_at,created_at,attempt_data.id AS attempt_id,
                    {sku} AS sku,{listing_id} AS listing_id,{result_lookup} AS result_json
             FROM attempt_data {expanded}
+        ), ranked AS (
+            SELECT day,actor_id,store_id,COALESCE(NULLIF(listing_id,''),sku) AS spu_key,
+                   LAG(day) OVER uploads AS newer_day,
+                   FIRST_VALUE(CASE WHEN {failed} THEN 'failed'
+                                    WHEN {result_status} IN ('published','ingested') THEN 'success'
+                                    ELSE 'processing' END) OVER uploads AS outcome
+            FROM expanded WHERE sku IS NOT NULL AND sku<>''
+            WINDOW uploads AS (PARTITION BY store_id,sku ORDER BY submitted_at DESC,created_at DESC,attempt_id DESC)
         ), sku_states AS (
-            SELECT day,actor_id,COALESCE(NULLIF(listing_id,''),sku) AS spu_key,
-                   CASE WHEN {success} THEN 'success' WHEN {failed} THEN 'failed' ELSE 'processing' END AS outcome
-            FROM expanded
+            SELECT day,actor_id,store_id,spu_key,outcome FROM ranked WHERE {' AND '.join(conditions)}
+        ), scopes AS (
+            SELECT day,actor_id,store_id,spu_key,outcome FROM sku_states
+            UNION ALL SELECT NULL,actor_id,store_id,spu_key,outcome FROM sku_states
+            UNION ALL SELECT NULL,NULL,store_id,spu_key,outcome FROM sku_states
         ), spu_rollup AS (
-            SELECT day,actor_id,spu_key,COUNT(*) AS sku_count,
+            SELECT day,actor_id,store_id,spu_key,COUNT(*) AS sku_count,
                    SUM(CASE WHEN outcome='success' THEN 1 ELSE 0 END) AS success_sku,
                    SUM(CASE WHEN outcome='failed' THEN 1 ELSE 0 END) AS failed_sku,
                    SUM(CASE WHEN outcome='processing' THEN 1 ELSE 0 END) AS processing_sku
-            FROM sku_states GROUP BY day,actor_id,spu_key
+            FROM scopes GROUP BY day,actor_id,store_id,spu_key
         )
         SELECT day,actor_id,SUM(sku_count) AS uploaded_sku,COUNT(*) AS uploaded_spu,
                SUM(success_sku) AS upload_success_sku,SUM(failed_sku) AS upload_failed_sku,
@@ -149,10 +164,17 @@ def _build_response(db, start: date, end: date, actor_id: int):
         item = entry(row['day'], row['actor_id'])
         item['collected_spu'] = int(row['collected_spu'] or 0)
         item['collected_sku'] = int(row['collected_sku'] or 0)
+    # A parent can have children handled on different days or by different
+    # accounts. Roll it up once per scope, never by adding daily SPU counts.
+    rollups = {}
+    upload_keys = ('uploaded_spu', 'uploaded_sku', 'upload_success_spu', 'upload_success_sku',
+                   'upload_failed_spu', 'upload_failed_sku', 'upload_processing_spu', 'upload_processing_sku')
     for row in _upload_rows(db, start, end, actor_id):
+        if row['day'] is None:
+            rollups[row['actor_id']] = {key: int(row[key]) for key in upload_keys}
+            continue
         item = entry(row['day'], row['actor_id'])
-        for key in ('uploaded_spu', 'uploaded_sku', 'upload_success_spu', 'upload_success_sku',
-                    'upload_failed_spu', 'upload_failed_sku', 'upload_processing_spu', 'upload_processing_sku'):
+        for key in upload_keys:
             item[key] = int(row[key] or 0)
 
     all_accounts = _accounts(db)
@@ -163,10 +185,10 @@ def _build_response(db, start: date, end: date, actor_id: int):
         account = users.get(row['actor_id'])
         row['username'] = account['username'] if account else '未知账号'
 
-    metric_keys = ('collected_spu', 'collected_sku', 'uploaded_spu', 'uploaded_sku',
-                   'upload_success_spu', 'upload_success_sku', 'upload_failed_spu', 'upload_failed_sku',
-                   'upload_processing_spu', 'upload_processing_sku')
-    totals = {key: sum(int(row[key]) for row in by_key.values()) for key in metric_keys}
+    collection_keys = ('collected_spu', 'collected_sku')
+    metric_keys = collection_keys + upload_keys
+    totals = {key: sum(int(row[key]) for row in by_key.values()) for key in collection_keys}
+    totals.update(rollups.get(None, dict.fromkeys(upload_keys, 0)))
     totals.update(collected=totals['collected_sku'], uploaded=totals['uploaded_sku'],
                   upload_success=totals['upload_success_sku'], upload_failed=totals['upload_failed_sku'],
                   upload_processing=totals['upload_processing_sku'])
@@ -174,8 +196,9 @@ def _build_response(db, start: date, end: date, actor_id: int):
     for row in by_key.values():
         item = summaries.setdefault(row['actor_id'], dict(id=row['actor_id'], username=row['username'],
             active=bool(users.get(row['actor_id'], {}).get('active', False)), **{key: 0 for key in metric_keys}))
-        for key in metric_keys:
+        for key in collection_keys:
             item[key] += int(row[key])
+        item.update(rollups.get(row['actor_id'], {}))
         item.update(collected=item['collected_sku'], uploaded=item['uploaded_sku'],
                     upload_success=item['upload_success_sku'], upload_failed=item['upload_failed_sku'],
                     upload_processing=item['upload_processing_sku'])

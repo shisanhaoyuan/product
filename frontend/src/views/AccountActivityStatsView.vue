@@ -61,7 +61,7 @@ onBeforeUnmount(() => controller?.abort());
       <div>
         <p class="eyebrow">ACCOUNT ACTIVITY</p>
         <h1>账号采集与上传统计</h1>
-        <p class="subtitle">按账号查看每天采集、上传、成功和失败数量，便于核对工作量与异常。</p>
+        <p class="subtitle">同店同一 SKU 只计一次，按所选期间最后一次上传的账号和日期归属，状态取最新平台回执。</p>
       </div>
       <span class="period">统计周期：{{ periodLabel }}</span>
     </header>
@@ -85,9 +85,9 @@ onBeforeUnmount(() => controller?.abort());
 
     <div class="activity-metrics" :aria-busy="loading">
       <article><span>采集商品数</span><strong>{{ pair(data?.totals.collected_spu, data?.totals.collected_sku) }}</strong><small>SPU / SKU，按账号和日期去重</small></article>
-      <article><span>上传商品数</span><strong>{{ pair(data?.totals.uploaded_spu, data?.totals.uploaded_sku) }}</strong><small>SPU / SKU，按上传记录统计</small></article>
-      <article class="success"><span>上传成功</span><strong>{{ pair(data?.totals.upload_success_spu, data?.totals.upload_success_sku) }}</strong><small>SPU / SKU，平台已发布或接收</small></article>
-      <article class="failed"><span>上传失败</span><strong>{{ pair(data?.totals.upload_failed_spu, data?.totals.upload_failed_sku) }}</strong><small>SPU / SKU，失败、拒绝或未发布</small></article>
+      <article><span>上传商品数</span><strong>{{ pair(data?.totals.uploaded_spu, data?.totals.uploaded_sku) }}</strong><small>SPU / SKU，同店去重，重试不累加</small></article>
+      <article class="success"><span>当前上传成功</span><strong>{{ pair(data?.totals.upload_success_spu, data?.totals.upload_success_sku) }}</strong><small>SPU / SKU，平台已发布或接收</small></article>
+      <article class="failed"><span>当前上传失败</span><strong>{{ pair(data?.totals.upload_failed_spu, data?.totals.upload_failed_sku) }}</strong><small>SPU / SKU，重试成功后移出失败数</small></article>
     </div>
 
     <section class="activity-section">
@@ -124,7 +124,7 @@ onBeforeUnmount(() => controller?.abort());
       </div>
     </section>
 
-    <p class="activity-note">采集只统计已保存的 captured / partial 记录；上传按每个提交 SKU 统计，重试会作为新的上传记录计入。仍在排队或处理中数量单独列出，不计入成功或失败。</p>
+    <p class="activity-note">同店 SPU 在各统计范围内只计一次：所含 SKU 全部成功才算成功，任一失败则算失败，其余为处理中。成功率按已出结果的 SPU 计算。跨日或跨账号处理同一 SPU 时，汇总数可能小于各行之和。</p>
   </section>
 </template>
 
