@@ -6,7 +6,11 @@ import ListingSchemaField from './ListingSchemaField.vue';
 import CanadaTaxCodeField from './CanadaTaxCodeField.vue';
 
 const props = defineProps<{
-  field: ComparisonField;
+  field: Pick<ComparisonField, 'section' | 'key' | 'schema' | 'path'> & {
+    optional?: ComparisonField;
+    required: boolean;
+    variant?: boolean;
+  };
   row: ListingRow;
   asin?: string;
   bid: string;
@@ -16,11 +20,18 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ close: []; apply: [value: unknown] }>();
 const dialog = ref<HTMLDialogElement>();
+const kind = computed(() => props.field.variant ? '变体规格' : props.field.optional ? '选填属性' : '商品属性');
 const warnings = computed(() => {
-  if (props.field.different) return props.field.cells.get(props.row.platform_sku)?.warnings || [];
-  return [...props.field.cells].flatMap(([sku, cell]) => cell.warnings.map(message => sku + '：' + message));
+  const field = props.field.optional;
+  if (!field) return [];
+  if (field.different) return field.cells.get(props.row.platform_sku)?.warnings || [];
+  return [...field.cells].flatMap(([sku, cell]) => cell.warnings.map(message => sku + '：' + message));
 });
-const source = computed(() => props.row[props.field.section][props.field.key]);
+const source = computed(() => {
+  const { variant, section, key } = props.field;
+  if (variant && Object.hasOwn(props.row.variant_values || {}, key)) return props.row.variant_values![key];
+  return props.row[section][key];
+});
 const signature = computed(() => JSON.stringify([props.row.listing_id, props.row.product_type, source.value]));
 const original = signature.value;
 const changed = computed(() => original !== signature.value);
@@ -34,21 +45,21 @@ onMounted(() => dialog.value?.showModal());
 onBeforeUnmount(() => dialog.value?.close());
 </script>
 <template>
-  <dialog ref="dialog" class="attribute-dialog" aria-label="选填属性编辑" @cancel.prevent="emit('close')">
+  <dialog ref="dialog" class="attribute-dialog" :aria-label="kind + '编辑'" @cancel.prevent="emit('close')">
     <header>
-      <strong>{{ readonly ? '查看' : '编辑' }}选填属性</strong>
+      <strong>{{ readonly ? '查看' : '编辑' }}{{ kind }}</strong>
       <span>SKU {{ row.platform_sku }}<template v-if="asin"> · ASIN {{ asin }}</template></span>
     </header>
     <div class="attribute-body">
-      <p v-if="!readonly && !field.different && field.cells.size > 1" class="muted">
+      <p v-if="!readonly && field.optional && !field.optional.different && field.optional.cells.size > 1" class="muted">
         {{ canada && field.path === 'orderable.productTaxCode' ? '税务编码将按同组规则同步。' : '只修改当前 SKU。属性值不一致时，将在下方子变体表中分行显示。' }}
       </p>
       <p v-if="changed" role="alert">此属性已更新，请关闭后重新打开。</p>
       <p v-for="warning in warnings" :key="warning" class="seller-risk-label">{{ warning }}</p>
       <CanadaTaxCodeField v-if="canada && field.path === 'orderable.productTaxCode'" v-model="draft"
-        :bid="bid" :disabled="readonly || changed" />
+        :bid="bid" :required="field.required" :disabled="readonly || changed" />
       <ListingSchemaField v-else v-model="draft" :name="field.key" :schema="field.schema"
-        :labels="labels" :path="field.path" :disabled="readonly || changed" />
+        :labels="labels" :path="field.path" :required="field.required" :disabled="readonly || changed" />
     </div>
     <footer>
       <button type="button" class="btn" @click="emit('close')">{{ readonly ? '关闭' : '取消' }}</button>

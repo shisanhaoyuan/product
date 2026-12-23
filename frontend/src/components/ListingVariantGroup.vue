@@ -31,7 +31,7 @@ const props = withDefaults(
 );
 const emit = defineEmits<{
   select: [sku: string];
-  attribute: [sku: string, path: string];
+  attribute: [sku: string, path: string, variant?: boolean];
   inspect: [sku: string, path: string];
   edit: [sku: string, field: VariantEditorField];
   zoom: [url: string];
@@ -195,6 +195,37 @@ function display(value: unknown) {
   if (value === undefined || value === null || value === '') return '待补齐';
   return typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
+
+// 只代理单元格空白区；原生输入、外链、移除和撤销等操作仍由控件自己处理。
+function activateCell(event: MouseEvent, sku: string) {
+  const target = event.target;
+  if (!(target instanceof Element) || target.closest('button, input, select, textarea, a, label, summary, [contenteditable=true]')) return;
+  const cell = target.closest('td');
+  if (!cell || cell.parentElement !== event.currentTarget || window.getSelection()?.toString()) return;
+  if (cell.dataset.variantKey) {
+    emit('attribute', sku, 'visible.' + cell.dataset.variantKey, true);
+    return;
+  }
+  const actions = cell.querySelectorAll<HTMLElement>('button.sheet-link:enabled, button.listing-sku-detail-link:enabled, input.variant-select:enabled');
+  if (actions.length) {
+    // 同一格的多个差异项按点击高度就近定位。
+    const action = Array.from(actions).find(button => event.clientY <= button.getBoundingClientRect().bottom + 2)
+      || actions[actions.length - 1];
+    action.click();
+    return;
+  }
+  const input = cell.querySelector<HTMLInputElement>('input.stock:enabled, .amount input:enabled');
+  input?.focus({ preventScroll: true });
+  input?.select();
+}
+
+function editCalculation(event: MouseEvent) {
+  const row = (event.currentTarget as HTMLElement).closest('tr');
+  const input = row?.querySelector<HTMLInputElement>('.source-cost input:enabled')
+    ?? row?.querySelector<HTMLInputElement>('.listing-price input:enabled');
+  input?.focus();
+  input?.select();
+}
 </script>
 <template>
   <section class="variant-group" data-listing-path="visible.variantGroupId">
@@ -325,6 +356,7 @@ function display(value: unknown) {
           v-for="(member, index) in visibleMembers"
           :key="member.platform_sku"
           :class="{ active: member.platform_sku === activeSku }"
+          @click="activateCell($event, member.platform_sku)"
         >
           <td class="sheet-number">
             {{ index + 1 }}
@@ -362,6 +394,7 @@ function display(value: unknown) {
             v-for="key in columns"
             :key="key"
             class="variant-edit-cell"
+            :data-variant-key="member.navigable && fieldSchema(member.platform_sku, key) ? key : undefined"
             :class="{ 'missing-cell': member.row && !attributeText(member.values[key], labels) }"
             :data-listing-path="member.platform_sku === activeSku ? 'visible.' + key : undefined"
           >
@@ -482,18 +515,27 @@ function display(value: unknown) {
             </button>
             <span v-else class="muted">—</span>
           </td>
-          <td>{{ member.codeType || '—' }}</td>
+          <td class="sheet-code-type">
+            <button v-if="member.navigable" type="button" class="sheet-link"
+              @click="emit('inspect', member.platform_sku, 'identification.type')">{{ member.codeType || '待填写' }}</button>
+            <span v-else>{{ member.codeType || '—' }}</span>
+          </td>
           <td class="sheet-code" :class="{ 'missing-cell': member.row && !member.code }">
             <component
               :is="member.navigable ? 'button' : 'span'"
               type="button"
               class="sheet-link"
-              @click="member.navigable && emit('inspect', member.platform_sku, 'identification')"
+              @click="member.navigable && emit('inspect', member.platform_sku, 'identification.value')"
             >
               {{ member.code || (member.in_batch ? '待填写' : '—') }}
             </component>
           </td>
-          <td>{{ member.swatch || '—' }}</td>
+          <td class="sheet-swatch">
+            <button v-if="member.navigable && fieldSchema(member.platform_sku, 'swatchImages')"
+              type="button" class="sheet-link" aria-haspopup="dialog"
+              @click="emit('attribute', member.platform_sku, 'visible.swatchImages')">{{ member.swatch || '未填写' }}</button>
+            <span v-else>{{ member.swatch || '—' }}</span>
+          </td>
           <td
             v-for="field in member.copy"
             :key="field.key"
@@ -513,9 +555,20 @@ function display(value: unknown) {
               >{{ field.count }} 个字符</span
             >
           </td>
-          <td :class="{ 'missing-cell': member.row && member.weight === '—' }">{{ member.weight }}</td>
-          <td :class="{ 'missing-cell': member.row && !member.type }">{{ member.type || '—' }}</td>
-          <td class="price-cell">
+          <td class="sheet-weight" :class="{ 'missing-cell': member.row && member.weight === '—' }">
+            <button v-if="member.navigable && member.type && specs[member.type]?.sections.orderable?.properties?.ShippingWeight"
+              type="button" class="sheet-link" aria-haspopup="dialog"
+              @click="emit('attribute', member.platform_sku, 'orderable.ShippingWeight')">
+              {{ member.weight === '—' ? '未填写' : member.weight }}
+            </button>
+            <span v-else>{{ member.weight }}</span>
+          </td>
+          <td class="sheet-type" :class="{ 'missing-cell': member.row && !member.type }">
+            <button v-if="member.navigable" type="button" class="sheet-link"
+              @click="emit('inspect', member.platform_sku, 'product_type')">{{ member.type || '待填写' }}</button>
+            <span v-else>{{ member.type || '—' }}</span>
+          </td>
+          <td class="price-cell source-cost">
             <label v-if="member.editable && member.price?.amazon" class="amount">
               {{ member.price.sourceCurrency }}
               <input
@@ -563,6 +616,10 @@ function display(value: unknown) {
               <span class="shipping-unknown">请补齐有效价格和运费</span>
               <button type="button" @click="emit('resetCost', member.platform_sku)">撤销</button>
             </template>
+            <button v-else-if="member.editable && member.price" type="button" class="sheet-link"
+              :title="member.price.amazon ? '修改来源价格重新计算' : '修改上架价'" @click="editCalculation">
+              <strong>{{ member.price.calculatedPrice || '—' }}</strong>
+            </button>
             <strong v-else>{{ member.price?.calculatedPrice || '—' }}</strong>
             <small>倍率 ×{{ prices?.[member.platform_sku]?.multiplier || '—' }}</small>
           </td>
@@ -571,8 +628,7 @@ function display(value: unknown) {
     </VariantSheet>
     <p class="sheet-note">
       <template v-if="selectable"
-        >点击图片、标题、详细描述或卖点打开当前行的编辑窗口。点击 SKU
-        切换商品，点击差异属性定位字段。</template
+        >点击单元格空白处即可编辑或查看该行资料。点击 SKU 切换商品。</template
       >
       <template v-if="prices?.[activeSku]?.amazon"
         >右侧核价按（商品价 ＋ 运费）× 倍率计算，保留整数部分并以 .99 结尾。包邮请填 0。</template
@@ -682,6 +738,14 @@ td .image-count {
 .sheet-grid .sheet-diff {
   min-width: 215px;
 }
+.sheet-grid td:is([data-variant-key], :has(button.sheet-link:enabled, input.stock:enabled, .amount input:enabled, .listing-sku-detail-link:enabled, .variant-select:enabled)) {
+  cursor: pointer;
+}
+.sheet-grid td:hover:not(:focus-within):is([data-variant-key], :has(button.sheet-link:enabled, input.stock:enabled, .amount input:enabled)) {
+  outline: 1px solid #d37b32;
+  outline-offset: -1px;
+}
+.sheet-diff button { width: 100%; }
 .sheet-diff .sheet-link + .sheet-link {
   margin-top: 5px;
 }

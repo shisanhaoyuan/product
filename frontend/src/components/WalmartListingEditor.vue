@@ -495,24 +495,31 @@ const sharedAttributes = computed(() => {
     +b.field.recommended - +a.field.recommended);
 });
 watch(() => current.value?.listing_id, () => { optionalQuery.value = ''; });
-const attributeEditor = ref<{ sku: string; path: string }>();
+const attributeEditor = ref<{ sku: string; path: string; variant?: boolean }>();
 const attributeRow = computed(() => doc.value?.rows.find(row => row.platform_sku === attributeEditor.value?.sku));
 const attributeField = computed(() => {
-  const row = attributeRow.value;
-  const field = comparison.value.find(item => item.path === attributeEditor.value?.path);
-  if (!row || !field?.cells.has(row.platform_sku)) return;
-  const schema = specs.value[row.product_type]?.sections[field.section]?.properties?.[field.key];
-  if (schema) return { ...field, schema };
+  const row = attributeRow.value, editor = attributeEditor.value;
+  if (!row || !editor) return;
+  const { path, variant } = editor;
+  const [section, key] = path.split('.');
+  if ((section !== 'visible' && section !== 'orderable') || !key) return;
+  const spec = specs.value[row.product_type]?.sections[section];
+  const schema = spec?.properties?.[key];
+  if (!schema) return;
+  const optional = comparison.value.find(item => item.path === path && item.cells.has(row.platform_sku));
+  const required = !!(variant || spec.required?.includes(key) || doc.value?.requirements?.[row.platform_sku]?.[section]?.includes(key));
+  return { section, key, schema, path, optional, required, variant } as const;
 });
 const attributeReadOnly = computed(() => {
   const row = attributeRow.value, field = attributeField.value;
   return !row || !field || groupEditorProps.value.disabled || !!draftConflict.value ||
-    !eligibleSkus.value.has(row.platform_sku) || fixedOrigin(field.key, field.schema);
+    !eligibleSkus.value.has(row.platform_sku) || field.key === 'brand' || fixedOrigin(field.key, field.schema);
 });
 function applyAttribute(value: unknown) {
   const row = attributeRow.value, field = attributeField.value;
   if (!row || !field || attributeReadOnly.value) return;
-  update(field.section, field.key, value, row);
+  if (field.variant) setVariantValue(row.platform_sku, field.key, value);
+  else update(field.section, field.key, value, row);
   attributeEditor.value = undefined;
   void save().catch(cause => { error.value = errorMessage(cause); });
 }
@@ -573,6 +580,13 @@ function changeVariantStock(sku: string, input: HTMLInputElement) {
 }
 async function inspectVariant(sku: string, path: string) {
   if (busy.value || props.reviewTarget) return;
+  const row = doc.value?.rows.find(item => item.platform_sku === sku);
+  const [section, key] = path.split('.');
+  if (row && (section === 'visible' || section === 'orderable') && key &&
+      specs.value[row.product_type]?.sections[section]?.properties?.[key]) {
+    attributeEditor.value = { sku, path };
+    return;
+  }
   await locateSku(sku);
   if (current.value?.platform_sku === sku) await jump({ path, message: '' });
 }
@@ -1453,7 +1467,8 @@ async function jump(issue: Issue) {
     || controls.filter(el => normalizedPath.startsWith(pathOf(el) + '.')).sort((a, b) => pathOf(b).length - pathOf(a).length)[0]
     || controls.find(el => pathOf(el).endsWith('.' + normalizedPath.split('.').at(-1)));
   (match || root.value)?.scrollIntoView({ behavior: props.reviewTarget ? 'instant' : 'smooth', block: 'center' });
-  match?.querySelector<HTMLElement>('input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[contenteditable="true"]')?.focus({preventScroll:true});
+  const editable = 'input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[contenteditable="true"]';
+  (match?.matches(editable) ? match : match?.querySelector<HTMLElement>(editable))?.focus({preventScroll:true});
 }
 /** 上传本行使用的图片文件并更新图库候选。 */
 async function upload(e: Event) {
@@ -2043,7 +2058,7 @@ onBeforeUnmount(() => {
               </div>
             </section>
             <ListingVariantGroup v-bind="groupEditorProps" :group="displayedVariantGroup" :prices-only="!variantGroup"
-              :comparison="comparison" :matching="sheetMatches" @attribute="(sku, path) => attributeEditor = { sku, path }" v-on="groupEvents">
+              :comparison="comparison" :matching="sheetMatches" @attribute="(sku, path, variant) => attributeEditor = { sku, path, variant }" v-on="groupEvents">
               <template #scope v-if="filterActive">
                 <button type="button" class="btn small" @click="showFamily = !showFamily">
                   {{ showFamily ? '只看命中' : '对照整组' }}
@@ -2107,6 +2122,7 @@ onBeforeUnmount(() => {
                 <div class="listing-inline-controls">
                   <select
                     v-model="current.identification.mode"
+                    :data-listing-path="current.identification.mode === 'exemption' ? 'identification.type' : undefined"
                     :disabled="locked"
                     aria-label="商品编码方式"
                   >
@@ -2115,6 +2131,7 @@ onBeforeUnmount(() => {
                   ><select
                     v-if="current.identification.mode === 'identifier'"
                     v-model="current.identification.type"
+                    data-listing-path="identification.type"
                     :disabled="locked"
                     aria-label="商品编码类型"
                   >
@@ -2127,12 +2144,14 @@ onBeforeUnmount(() => {
                 <input
                   v-if="current.identification.mode === 'identifier'"
                   v-model="current.identification.value"
+                  data-listing-path="identification.value"
                   :disabled="locked"
                   placeholder="真实编码，保留前导零"
                   aria-label="商品编码"
                 /><template v-else
                   ><input
                     v-model="current.identification.submission_id"
+                    data-listing-path="identification.value"
                     :disabled="locked"
                     placeholder="沃尔玛已批准的豁免申请编号"
                     aria-label="豁免申请编号"
