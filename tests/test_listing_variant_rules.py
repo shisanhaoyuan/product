@@ -47,11 +47,12 @@ def test_all_exact_names_reserved_before_semantic_substitution():
                                       {'color': {'type': 'string'}, 'finish': {'type': 'string'}})
     content = {v['platform_sku']: v['content'] for v in basis['items'][0]['variants']}
     props = sections(schemas[PT], PT)['visible']['properties']
-    proposed, mappings = mapped_source(rows, content, ['finish', 'color'], props)
+    # Empty rankings after an attempted request trigger the Skill's local fallback.
+    proposed, mappings = mapped_source(rows, content, ['finish', 'color'], props, preferences={})
     assert {m['source']: m['target'] for m in mappings} == {'Colour': 'color', 'Size': 'finish'}
     assert proposed[0]['visible']['color'] == 'Brown' and proposed[0]['visible']['finish'] == '2 Pack'
     # Result does not depend on source column/menu/SKU ordering.
-    repeated, _ = mapped_source(list(reversed(rows)), content, ['color', 'finish'], props)
+    repeated, _ = mapped_source(list(reversed(rows)), content, ['color', 'finish'], props, preferences={})
     assert {r['platform_sku']: r['visible'] for r in repeated} == {r['platform_sku']: r['visible'] for r in proposed}
 
 
@@ -153,7 +154,7 @@ def test_api_repairs_legacy_duplicate_selection_and_records_skill_provenance(var
     assert {r['Orderable']['sku']: r['Visible'][PT]['color'] for r in wire} == checked_colors
 
 
-def test_previously_submitted_multipack_group_keeps_routing_under_new_rule():
+def test_previously_submitted_multipack_group_needs_review_without_rewriting_history():
     from catalog.listing_variants import group_id
     rows, basis, schemas = family()
     for n, row in enumerate(rows):
@@ -163,7 +164,9 @@ def test_previously_submitted_multipack_group_keeps_routing_under_new_rule():
     latest = {s: {'status': 'failed'} for s in history}
     before = copy.deepcopy(rows)
     group = plan(rows, basis, schemas, history=history, latest=latest, apply=True)[0]
-    assert not group['errors'] and group['axes'] == ['multipackQuantity']
+    assert group['locked'] and group['axes'] == ['multipackQuantity']
+    assert 'multipackQuantity' not in group['allowed_axes']
+    assert any('Multipack Quantity' in e['message'] for e in group['errors'])
     assert rows == before
 
 
@@ -429,9 +432,76 @@ def test_semantic_choice_is_limited_to_free_axes_and_cannot_change_values():
             assert set(payload['fields']['material']['candidates']) == {'cabinetMaterial', 'cabinetColor'}
             return dict(listing_id='parent', rankings=[
                 dict(source='material', target='color', score=1, reason='occupied'),
-                dict(source='material', target='cabinetMaterial', score=.95, reason='柜体材质', value='Fake')])
+                dict(source='material', target='cabinetColor', score=.2, reason='非颜色'),
+                dict(source='material', target='cabinetMaterial', score=.6, reason='柜体材质', value='Fake')])
     prefs = semantic_preferences(rows, content, schemas[PT], PT, AI())
+    assert [r['target'] for r in prefs['material']['rankings']] == ['cabinetMaterial', 'cabinetColor']
     group, = plan(rows, basis, schemas, apply=True, variant_preferences={'parent':prefs})
     assert group['axes'] == ['cabinetMaterial'] and not group['errors']
     assert [r['visible']['cabinetMaterial'] for r in rows] == ['Wood','Steel']
     assert any(m['method']=='ai_semantic' for m in group['rule_mappings'])
+
+
+def test_stale_model_selection_is_repaired_without_changing_product_fields():
+    fields = {k: {'type': 'string'} for k in ('model', 'modelName', 'modelNumber', 'mpn',
+              'manufacturerPartNumber', 'multipackQuantity', 'sku', 'color', 'size')}
+    fields['itemModel'] = {'type': 'string', 'title': 'Color'}
+    fields['other'] = {'type': 'string', 'title': '型号'}
+    rows, basis, schemas = setup_rules(
+        [{'Colour': 'Red', 'Size': 'Large', 'Model': 'A'},
+         {'COLOR': 'Blue', 'Size': 'Small', 'Model': 'B'}], fields)
+    for row, model in zip(rows, ('A', 'B')):
+        row['visible'].update(model=model, variantAttributeNames=['model', 'modelNumber'])
+    group, = plan(rows, basis, schemas, apply=True)
+    assert not group['errors'] and group['allowed_axes'] == ['color', 'size']
+    assert group['axes'] == ['color', 'size']
+    assert all(r['visible']['variantAttributeNames'] == group['axes'] for r in rows)
+    assert [r['visible']['model'] for r in rows] == ['A', 'B']
+    original = copy.deepcopy(rows)
+    plan(rows, basis, schemas, apply=True)
+    assert original == rows
+
+
+def test_blank_or_unconfirmed_axes_do_not_replace_model_without_a_source():
+    for blank in (' ', 'N/A', 'Unknown', '[null]', '请选择', '—'):
+        rows, basis, schemas = setup_rules([{'Model': 'A'}, {'Model': 'B'}], {
+            'model': {'type': 'string'}, 'finish': {'type': 'string'},
+            'canopyColor': {'type': 'string'}, 'size': {'type': 'string', 'readOnly': True}})
+        for i, row in enumerate(rows):
+            row['visible'].update(variantAttributeNames=['model'], finish=blank if i else 'Matte',
+                                  canopyColor=['Red', 'Blue'][i], size=['Small', 'Large'][i])
+        group, = plan(rows, basis, schemas, apply=True)
+        assert not group['axes'] and group['errors']
+        assert all(not r['visible']['variantAttributeNames'] for r in rows)
+        assert rows[1]['visible']['finish'] == blank
+
+
+def test_category_specific_exact_match_is_reserved_and_not_a_custom_substitute():
+    from catalog.listing_variant_rules import semantic_preferences
+    rows, basis, schemas = setup_rules([{'Canopy Color': c} for c in ('Red', 'Blue')],
+                                      {'canopyColor': {'type': 'string'}, 'finish': {'type': 'string'}})
+    content = {v['platform_sku']: v['content'] for v in basis['items'][0]['variants']}
+    assert not semantic_preferences(rows, content, schemas[PT], PT, None)
+    group, = plan(rows, basis, schemas, apply=True)
+    assert not group['errors'] and group['axes'] == ['canopyColor']
+    assert [r['visible']['canopyColor'] for r in rows] == ['Red', 'Blue']
+
+
+def test_opening_draft_does_not_preempt_semantic_match_or_use_unconfirmed_options():
+    from catalog.listing_variant_rules import semantic_preferences
+    rows, basis, schemas = setup_rules([{'Style': s} for s in ('Dotted', 'Striped')],
+        {'pattern': {'type': 'string'}, 'modelName': {'type': 'string'},
+         'theme': {'type': 'string', 'disabled': True}, 'canopyColor': {'type': 'string'},
+         'finish': {'type': 'string', 'enum': ['Dotted', 'Striped']}})
+    content = {v['platform_sku']: v['content'] for v in basis['items'][0]['variants']}
+    assert not plan(rows, basis, schemas, apply=True)[0]['axes']
+    class AI:
+        def query(self, purpose, payload):
+            assert list(payload['fields']['style']['candidates']) == ['pattern']
+            return dict(listing_id='parent', rankings=[
+                dict(source='style', target='pattern', score=.55, reason='图案差异')])
+    prefs = semantic_preferences(rows, content, schemas[PT], PT, AI())
+    group, = plan(rows, basis, schemas, apply=True, variant_preferences={'parent': prefs})
+    assert not group['errors'] and group['axes'] == ['pattern']
+    assert [r['visible']['pattern'] for r in rows] == ['Dotted', 'Striped']
+    assert group['rule_mappings'][0]['method'] == 'ai_semantic'

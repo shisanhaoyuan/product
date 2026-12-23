@@ -13,7 +13,7 @@ from referencing.exceptions import NoSuchResource
 from .walmart_listing_schema import LABELS, sections, precise_validator
 from .walmart_publication import RETRYABLE_STATUSES, normalize_saved_result
 
-POLICY = 'source_parent_variants_factual_combinations_v9'
+POLICY = 'source_parent_variants_factual_combinations_v10'
 SYSTEM_FIELDS = ('variantGroupId', 'variantAttributeNames', 'isPrimaryVariant')
 EDITABLE = {'unsubmitted', 'failed', 'rejected', 'unpublished'}
 ALIASES = {
@@ -132,7 +132,9 @@ def allowed_axes(schema, product_type):
         return [], {}
     props = sections(schema, product_type)['visible'].get('properties', {})
     names = props.get('variantAttributeNames', {}).get('items', {}).get('enum', [])
-    return [k for k in names if isinstance(k, str) and k in props and k not in SYSTEM_FIELDS], props
+    from .listing_variant_rules import available
+    return [k for k in names if isinstance(k, str) and k in props and k not in SYSTEM_FIELDS
+            and available(k, props[k])], props
 
 
 def source_value(content, axis, shape):
@@ -234,7 +236,8 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
     sources, history, latest = sources or {}, history or {}, latest or {}
     original = rows
     rows = copy.deepcopy(rows)
-    from .listing_variant_rules import legacy_label, custom_field
+    from .listing_variant_rules import (CUSTOM, legacy_label, custom_field, usable_axis_value,
+                                        distinguish_combinations, mapped_source, name as rule_name)
     if len({r['platform_sku'] for r in rows}) != len(rows):
         raise ValueError('同批次平台 SKU 重复，无法安全匹配变体')
     from .listing_source_attributes import contents
@@ -344,7 +347,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         content = {v['platform_sku']: source_content.get(v['platform_sku'], {}) for v in item['variants']}
         def valid_value(row, key):
             value = variant_value(row, key)
-            return value not in (None, '', [], {}) and valid_attribute(props[key], value)
+            return usable_axis_value(value) and valid_attribute(props[key], value)
         def combinations(keys):
             return [tuple(value_key(variant_value(r, k)) for k in keys) for r in members]
         def choose_axes(candidate_rows, candidates_allowed):
@@ -370,13 +373,17 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                     if len(reduced) <= limit:
                         selected = reduced
             return selected
-        from .listing_variant_rules import distinguish_combinations, mapped_source, name as rule_name, FORBIDDEN
-        # Existing submitted families retain their original routing. New families
-        # use the user's latest Skill rule: Multipack Quantity is not a group axis.
-        if not historical:
-            allowed = [k for k in allowed if rule_name(k) not in FORBIDDEN]
         preferences = (variant_preferences or {}).get(lid)
         proposals, mappings = mapped_source(current, content, allowed, props, preferences=preferences)
+        # Only exact source matches and confirmed custom dimensions may be
+        # chosen automatically, including in the later combination repair.
+        exact = {m['target'] for m in mappings if m['method'] == 'exact'}
+        if not historical and not manual:
+            allowed = [k for k in allowed if k in exact or rule_name(k) in CUSTOM
+                       or rule_name(props[k].get('title', '')) in CUSTOM]
+        auto = (apply and not manual and not historical and not legacy and schemas.get(pt)
+                and all(latest.get(r['platform_sku'], {}).get('status', 'unsubmitted') in EDITABLE
+                        for r in current))
         proposed_by_sku = {r['platform_sku']: r for r in proposals}
         if set(proposed_by_sku) != current_skus:
             raise ValueError('多属性方案与当前子 SKU 不一致')
@@ -415,11 +422,18 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         axes_valid = (bool(axes) and len(set(axes)) == len(axes) and all(k in allowed for k in axes)
                       and all(valid_value(r,k) for r in members for k in axes)
                       and len(set(combinations(axes))) == len(members))
-        if apply and not manual and not historical and not legacy and not errors and (
-                not axes_valid or any(m['method'] == 'ai_semantic' for m in mappings)) and len(members) > 1 and all(
-                latest.get(r['platform_sku'],{}).get('status','unsubmitted') in EDITABLE for r in current):
+        if auto and not errors and not axes_valid and len(members) > 1:
             mapped_keys = list(dict.fromkeys(m['target'] for m in mappings))
-            replacement_axes = choose_axes(proposals, mapped_keys)
+            exact_keys = [k for k in mapped_keys if k in exact
+                          and len({value_key(variant_value(r, k)) for r in proposals}) > 1]
+            # Retain all matching source dimensions when the category accepts the set.
+            if (exact_keys and valid_attribute(props['variantAttributeNames'], exact_keys)
+                    and all(valid_value(r, k) for k in exact_keys for r in proposals)
+                    and len({tuple(value_key(variant_value(r, k)) for k in exact_keys)
+                             for r in proposals}) == len(proposals)):
+                replacement_axes = exact_keys
+            else:
+                replacement_axes = choose_axes(proposals, mapped_keys)
             if replacement_axes and not any(k in r.get('variant_reviewed_fields', [])
                                             for r in current for k in replacement_axes):
                 for row in current:
@@ -427,6 +441,13 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                     for key in replacement_axes:
                         set_variant_value(row, key, proposed['visible'][key])
                 axes = replacement_axes
+        if auto:
+            # Drop stale auto-selections even if no replacement is possible.
+            # Never clear the underlying values or a manually reviewed group.
+            axes = [k for k in axes if k in allowed and all(valid_value(r, k) for r in members)]
+            for row in current:
+                if 'variantAttributeNames' in row['visible']:
+                    row['visible']['variantAttributeNames'] = list(axes)
         if not manual and not axes and allowed:
             axes = choose_axes(members, allowed)
         if apply and not errors and not legacy and len(members) > 1 and (not axes or len(set(combinations(axes))) < len(members)):
@@ -482,6 +503,8 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         rule_mappings = [m for m in mappings if m['target'] in applied_targets - overridden] + suffix_mappings
         if not axes:
             issue('无法用当前类目允许的属性区分子 SKU；请补齐真实颜色、尺寸或包装数量等差异，不能直接作为独立商品提交')
+        elif any(rule_name(k) == 'multipackquantity' for k in axes):
+            issue('Multipack Quantity 只能单独填写，不能作为变体属性；请复核原分组')
         elif any(k not in allowed for k in axes) or len(set(axes)) != len(axes):
             issue('所选差异属性不在该类目允许范围内，或重复选择')
         else:
