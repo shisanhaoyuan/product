@@ -218,6 +218,78 @@ def test_manual_group_changes_after_failed_attempt_survive_api_save_and_reopen(v
     assert all(row['target_stock'] == 0 for row in saved['rows'])
 
 
+@pytest.mark.parametrize('status', ['published', 'processing'])
+def test_edit_axes_beside_read_only_model_sibling(variant_publishing, status):
+    from test_walmart_publishing import send
+    client, catalog, _, _, batch, base, remote = variant_publishing
+    props = sections(remote.schema, PT)['visible']['properties']
+    props['modelNumber'] = {'type': 'string'}
+    props['variantAttributeNames']['items']['enum'].append('modelNumber')
+    doc = ready(variant_publishing)
+    attempt = send(variant_publishing, doc)
+    assert client.get(base).json()['variant_groups'][0]['axis_editable_skus'] == []
+    original, = doc['variant_groups']
+    results = {}
+    for row in doc['rows']:
+        sku = row['platform_sku']
+        row['visible'].update(variantAttributeNames=['modelNumber'], modelNumber=sku)
+        results[sku] = dict(status=status if sku == original['primary_sku'] else 'failed', errors=[], message='测试回执')
+    snapshot = json.dumps(doc['rows'])
+    with catalog.connect() as db:
+        db.execute('UPDATE walmart_listing_attempts SET rows_json=?, results_json=? WHERE id=?',
+                   (snapshot, json.dumps(results), attempt['id']))
+        db.execute('UPDATE walmart_listing_documents SET rows_json=? WHERE batch_id=?', (snapshot, batch['id']))
+    draft = client.get(base).json()
+    group, = draft['variant_groups']
+    failed, = group['axis_editable_skus']
+    assert group['locked'] and group['errors'] and 'modelNumber' not in group['allowed_axes']
+    assert results[failed]['status'] == 'failed'
+    child = next(r for r in draft['rows'] if r['platform_sku'] == failed)
+    child.update(variant_manual=True, variant_reviewed_fields=['variantAttributeNames'])
+    child['visible']['variantAttributeNames'] = ['color']
+    response = client.patch(base, json={k: draft[k] for k in ('revision', 'version', 'rows')})
+    assert response.status_code == 200, response.text
+    saved = client.get(base).json()
+    response = client.post(base+'/validate', json={'revision': saved['revision'], 'skus': [failed]})
+    assert response.status_code == 200, response.text
+    validated = response.json()
+    assert validated['validation']['rows'][failed]['valid'], validated['validation']
+    for state in (saved, validated):
+        group, = state['variant_groups']
+        assert group['axes'] == ['color'] and not group['errors']
+        assert group['primary_sku'] == original['primary_sku'] and group['group_id'] == original['group_id']
+        for before, after in zip(doc['rows'], state['rows']):
+            if before['platform_sku'] == failed:
+                assert after['visible']['variantAttributeNames'] == ['color']
+                assert after['visible']['modelNumber'] == failed
+            else:
+                assert before == after
+    with catalog.connect() as db:
+        assert db.execute('SELECT rows_json FROM walmart_listing_attempts WHERE id=?', (attempt['id'],)).fetchone()[0] == snapshot
+
+
+def test_explicit_axis_edit_checks_available_values_from_other_batches():
+    rows, basis, schemas = family()
+    plan(rows, basis, schemas, apply=True)
+    old = rows.pop(0)
+    basis['items'][0]['variants'].pop(0)
+    old['visible']['variantAttributeNames'] = ['modelNumber']
+    history = {'SKU-0': dict(row=old, status='published')}
+    child, = rows
+    child.update(variant_manual=True, variant_reviewed_fields=['variantAttributeNames'])
+    child['visible']['variantAttributeNames'] = ['color']
+    old['visible'].pop('color', None)
+    old.pop('variant_values', None)
+    group, = plan(rows, basis, schemas, history=history, apply=True)
+    assert group['locked'] and group['axis_editable_skus'] == ['SKU-1'] and not group['errors']
+    old['visible']['color'] = variant_value(child, 'color')
+    group, = plan(rows, basis, schemas, history=history, apply=True)
+    assert any('组合重复' in e['message'] for e in group['errors'])
+    rows[0]['visible']['variantAttributeNames'] = []
+    group, = plan(rows, basis, schemas, history=history, apply=True)
+    assert group['errors'] and group['axes'] == []
+
+
 def test_manual_review_blocks_auto_replacement_and_keeps_explicit_blank_values():
     rows, basis, schemas = setup_rules([{'Size': '2 Pack'}, {'Size': '1 Pack'}], {'color': {'type': 'string'}})
     plan(rows, basis, schemas, apply=True)

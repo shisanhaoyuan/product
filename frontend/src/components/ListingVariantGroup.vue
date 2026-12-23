@@ -7,7 +7,7 @@ import VariantSheet from './VariantSheet.vue';
 import ProductImage from './ProductImage.vue';
 import { plain } from '../utils/display';
 import ListingSchemaField from './ListingSchemaField.vue';
-import { variantEditorColumns } from '../utils/listingVariants';
+import { axisTargets, displayedAxes, variantEditorColumns } from '../utils/listingVariants';
 import { listingIdentityLabel } from '../utils/listingIdentity';
 import type { VariantPriceDisplay } from '../utils/listingVariantPrices';
 const props = withDefaults(
@@ -46,13 +46,8 @@ const emit = defineEmits<{
   refresh: [];
 }>();
 const rowsBySku = computed(() => new Map(props.rows.map((row) => [row.platform_sku, row])));
-const current = computed(() => rowsBySku.value.get(props.activeSku));
-const axes = computed<string[]>(() => {
-  const value = current.value?.visible.variantAttributeNames;
-  return Array.isArray(value)
-    ? value.filter((v): v is string => typeof v === 'string')
-    : props.group.axes;
-});
+const targets = computed(() => axisTargets(props.group, props.editableSkus));
+const axes = computed(() => displayedAxes(props.group, props.rows, props.activeSku));
 function weight(value: unknown) {
   if (value == null || value === '') return '—';
   if (typeof value === 'object') {
@@ -202,8 +197,8 @@ const primary = computed(
     )?.platform_sku || props.group.primary_sku,
 );
 function toggle(key: string) {
-  if (props.disabled || props.group.locked) return;
-  const selected = axes.value.filter(axis => props.group.allowed_axes.includes(axis));
+  if (props.disabled || !targets.value.length) return;
+  const selected = axes.value;
   emit(
     'axes',
     selected.includes(key) ? selected.filter((v) => v !== key) : [...selected, key],
@@ -260,7 +255,7 @@ function editCalculation(event: MouseEvent) {
                 ><input
                   type="checkbox"
                   :checked="axes.includes(key)"
-                  :disabled="disabled || group.locked"
+                  :disabled="disabled || !targets.length"
                   @change="toggle(key)"
                 />{{ labels[key] || key }}<small>{{ key }}</small></label
               >
@@ -268,7 +263,7 @@ function editCalculation(event: MouseEvent) {
           </details>
           <button
             type="button"
-            v-if="!selectable"
+            v-if="!selectable || !group.allowed_axes.length"
             class="refresh-fields"
             :disabled="disabled"
             @click="emit('refresh')"
@@ -301,9 +296,9 @@ function editCalculation(event: MouseEvent) {
         }}
       </p>
       <div class="group-help">
-        <span
-          >{{ group.locked ? '同组有不可编辑或批次外的提交记录，无法更换属性组合和主变体' : manual ? '人工复验中' : '自动分组' }}</span
-        >
+        <span v-if="!targets.length">本组没有可编辑的 SKU，请先查看平台处理结果。</span>
+        <span v-else-if="group.locked">属性调整仅应用于本批 {{ targets.length }} 个可编辑 SKU，已提交记录和主变体保持不变。</span>
+        <span v-else>{{ manual ? '人工复验中' : '自动分组' }}</span>
         <details>
           <summary>分组规则与属性依据</summary>
           <p>

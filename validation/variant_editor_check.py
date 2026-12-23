@@ -471,6 +471,43 @@ def main():
                 condition('同组选填缺失（提醒）').check()
                 expect(table.locator('tbody tr')).to_have_count(5)
                 expect(sizes).to_have_count(5)
+                # Reproduce a submitted primary with legacy modelNumber axes and
+                # one failed child. Exercise the real draft save and reload.
+                page.unroute(origin + '/api/prelisting/batches/' + batch['id'] + '/walmart/prepare*', with_anomalies)
+                draft = client.get(base).json()
+                legacy = draft['rows']
+                failed = second['platform_sku']
+                results = {}
+                for row in legacy:
+                    sku = row['platform_sku']
+                    row['visible']['variantAttributeNames'] = ['modelNumber']
+                    row.pop('variant_reviewed_fields', None)
+                    results[sku] = dict(status='failed' if sku == failed else 'published', errors=[], message='测试')
+                snapshot = json.dumps(legacy)
+                with catalog.connect() as db:
+                    db.execute('UPDATE walmart_listing_documents SET rows_json=?,validation_json=? WHERE batch_id=?',
+                               (snapshot, '{}', batch['id']))
+                    db.execute('INSERT INTO walmart_listing_attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                               ('legacy', batch['id'], doc['store']['id'], doc['validation']['partner_id'],
+                                1, draft['revision'], 'legacy', 'test', 'complete', 'mock', '{}', snapshot,
+                                json.dumps(results), '', batch['created_at'], batch['created_at']))
+                page.reload()
+                expect(table).to_contain_text('本批 1 个可编辑 SKU')
+                expect(table.locator('.primary-picker select')).to_be_disabled()
+                expect(menu.locator('summary')).to_have_text('选择规格属性')
+                menu.locator('summary').click()
+                color_option = menu.locator('label').filter(has_text='颜色').get_by_role('checkbox')
+                color_option.check()
+                expect(table.locator('[data-variant-key="color"]')).to_have_count(6)
+                expect(page.locator('.listing-save-state')).to_have_text('资料已保存')
+                page.reload()
+                menu.locator('summary').click()
+                expect(color_option).to_be_checked()
+                for before, row in zip(legacy, client.get(base).json()['rows']):
+                    if row['platform_sku'] == failed:
+                        assert row['visible']['variantAttributeNames'] == ['color']
+                    else:
+                        assert row == before
                 assert not errors, errors
                 browser.close()
             print('Passed: shared and differing optional fields, scoped multi-status selection, pinned identities, targeted stock edits, separate group color, ASIN identity, legacy type repair, family category editing and fields.')

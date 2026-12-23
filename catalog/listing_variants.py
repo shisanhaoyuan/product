@@ -13,7 +13,7 @@ from referencing.exceptions import NoSuchResource
 from .walmart_listing_schema import LABELS, sections, precise_validator
 from .walmart_publication import RETRYABLE_STATUSES, normalize_saved_result
 
-POLICY = 'source_parent_variants_factual_combinations_v11'
+POLICY = 'source_parent_variants_factual_combinations_v12'
 SYSTEM_FIELDS = ('variantGroupId', 'variantAttributeNames', 'isPrimaryVariant')
 EDITABLE = {'unsubmitted', 'failed', 'rejected', 'unpublished'}
 ALIASES = {
@@ -335,19 +335,24 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         fixed_ids = {r['visible']['variantGroupId'] for r in historical}
         if fixed_ids and fixed_ids != {gid}:
             issue('历史变体组编号与当前店铺／来源商品不符，请核对历史记录', 'visible.variantGroupId')
-        # A failed attempt alone does not make the entire family read-only.
-        # Keep the original group ID and retry history, but allow an explicit
-        # edit when every member can be updated by this batch.
+        # Group identity and primary are fixed independently of draft edits.
+        writable_skus = {sku for sku in current_skus
+                         if latest.get(sku, {}).get('status', 'unsubmitted') in EDITABLE}
         fixed_skus = {sku for sku, h in old.items() if h['status'] not in EDITABLE}
-        fixed_skus.update(sku for sku in current_skus
-                          if latest.get(sku, {}).get('status', 'unsubmitted') not in EDITABLE)
+        fixed_skus.update(current_skus - writable_skus)
         fixed_skus.update(r['platform_sku'] for r in others)
         locked = bool(legacy or fixed_skus)
         # When only one corrected SKU has been resubmitted, its new routing
         # takes precedence over the siblings' earlier rejected attempts.
         fixed_rows = [r for r in historical if not manual or r['platform_sku'] in fixed_skus]
-        prior_axes = [r['visible'].get('variantAttributeNames', []) for r in fixed_rows]
-        choices = [r['visible'].get('variantAttributeNames') for r in current if r['visible'].get('variantAttributeNames')]
+        # Only an explicit axis edit overrides historical axes. Editing a value
+        # or the stock must not silently change the group's selection.
+        reviewed = [r for r in current if r.get('variant_manual')
+                    and 'variantAttributeNames' in r.get('variant_reviewed_fields', [])
+                    and (not writable_skus or r['platform_sku'] in writable_skus)]
+        prior_axes = [] if reviewed else [r['visible'].get('variantAttributeNames', []) for r in fixed_rows]
+        choices = ([r['visible'].get('variantAttributeNames', []) for r in reviewed] if reviewed else
+                   [r['visible']['variantAttributeNames'] for r in current if r['visible'].get('variantAttributeNames')])
         axes = (prior_axes or choices or [[]])[0]
         if not isinstance(axes, list) or not all(isinstance(k, str) for k in axes):
             axes = []
@@ -414,6 +419,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         suffix_mappings = []
         if (apply and not errors and not legacy and 'color' in allowed and
                 len(set(combinations(['color']))) < len(members) and
+                not reviewed and
                 (axes == ['color'] or not axes and not manual and not historical and not choose_axes(members, allowed))):
             from .listing_variant_rules import dimension_colors
             def can_extend(row):
@@ -522,11 +528,18 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         elif any(k not in allowed for k in axes) or len(set(axes)) != len(axes):
             issue('所选差异属性不在该类目允许范围内，或重复选择')
         else:
+            combos = []
             for row in members:
+                # Older read-only submissions may have no data for a newly
+                # chosen axis. Still check collisions whenever values exist.
+                if (reviewed and row['platform_sku'] not in writable_skus
+                        and row['visible'].get('variantAttributeNames') != axes
+                        and not all(valid_value(row, key) for key in axes)):
+                    continue
                 for key in axes:
                     if not valid_value(row, key):
                         issue(f"{row['source_sku']}：请填写有效的{LABELS.get(key, key)}以区分变体", 'visible.' + key)
-            combos = combinations(axes)
+                combos.append(tuple(value_key(variant_value(row, key)) for key in axes))
             if len(set(combos)) != len(combos):
                 issue('同组子 SKU 的差异属性组合重复，请直接在规格表中修改；人工编辑值会保留，不再自动替换' if manual else
                       '同组子 SKU 的差异属性组合重复，请核对真实规格；系统将按 Skill 匹配来源规格；请核对是否保留了原始颜色、尺寸等差异')
@@ -541,7 +554,9 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             issue('原主变体尚未成功，须将原主变体加入本批次重试', 'visible.isPrimaryVariant')
         for row in current:
             expected = dict(variantGroupId=gid, variantAttributeNames=axes, isPrimaryVariant='Yes' if row['platform_sku'] == primary else 'No')
-            editable = latest.get(row['platform_sku'], {}).get('status', 'unsubmitted') in EDITABLE
+            editable = row['platform_sku'] in writable_skus
+            if reviewed and not editable:
+                expected.pop('variantAttributeNames')
             if apply and editable and not errors:
                 row['visible'].update(expected)
                 # A real image of this SKU is a valid visual swatch; never copy a sibling's image.
@@ -565,7 +580,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                       and old[sku]['status'] in RETRYABLE_STATUSES
                       and latest.get(sku, old[sku]).get('status') in RETRYABLE_STATUSES]
         groups.append(dict(submission_mode=submission_mode, retry_skus=sorted(retry_skus), listing_id=lid, group_id=gid, axes=axes, allowed_axes=menu_axes, primary_sku=primary,
-                           skus=[r['platform_sku'] for r in current],
+                           skus=[r['platform_sku'] for r in current], axis_editable_skus=sorted(writable_skus),
                            members=[dict(platform_sku=r['platform_sku'], source_sku=r['source_sku'],
                                          values={k:variant_value(r, k) for k in axes},
                                          primary=r['platform_sku']==primary, in_batch=r['platform_sku'] in current_skus)

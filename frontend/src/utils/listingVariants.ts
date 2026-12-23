@@ -1,5 +1,24 @@
 import type { ListingVariantGroup, ListingRow } from '../api/publishing';
 
+export function axisTargets(group: ListingVariantGroup, editable: string[]) {
+  const permitted = group.axis_editable_skus ?? (group.locked ? [] : group.skus);
+  const eligible = new Set(editable);
+  return permitted.filter(sku => eligible.has(sku));
+}
+
+// A read-only primary may still carry the old axes after a sibling was corrected.
+export function displayedAxes(group: ListingVariantGroup, rows: ListingRow[], activeSku: string) {
+  const targets = new Set(group.axis_editable_skus ?? group.skus);
+  const reviewed = rows.find(row => targets.has(row.platform_sku) &&
+    row.variant_manual && row.variant_reviewed_fields?.includes('variantAttributeNames'));
+  const row = reviewed ?? (group.locked && group.axis_editable_skus ? undefined :
+    rows.find(row => row.platform_sku === activeSku));
+  const value = row?.visible.variantAttributeNames;
+  return (Array.isArray(value) ? value : group.axes).filter(
+    (key): key is string => typeof key === 'string' && group.allowed_axes.includes(key),
+  );
+}
+
 export function completeGroupCandidates(
   valid: string[],
   editable: string[],

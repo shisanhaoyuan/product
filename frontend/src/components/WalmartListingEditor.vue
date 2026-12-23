@@ -31,7 +31,7 @@ import { listingAsins, listingIdentityLabel } from '../utils/listingIdentity';
 import { listingProductGroups } from '../utils/listingProductGroups';
 import { listingFilters, listingRowFlags, type ListingFilter } from '../utils/listingPreparation';
 import { filterProductTypes } from '../utils/productTypes';
-import { completeGroupCandidates, toggleVariantSelection, reviewVariantValue, reviewedVariantAttributes } from '../utils/listingVariants';
+import { axisTargets, displayedAxes, completeGroupCandidates, toggleVariantSelection, reviewVariantValue, reviewedVariantAttributes } from '../utils/listingVariants';
 import { collectMissingPrices, preferLocalSourceBrowser } from '../utils/sourceCollection';
 import { applyBatchLag, applyListingDefaults, setFamilyProductType, setFamilyTaxCode } from '../utils/listingDefaults';
 import { listingIssuePath } from '../utils/reviewIssues';
@@ -480,9 +480,9 @@ const comparison = computed(() => {
   if (!doc.value || !current.value || props.reviewTarget) return [];
   const group = displayedVariantGroup.value;
   const members = new Set(group.members.filter(m => m.in_batch).map(m => m.platform_sku));
-  const axes = current.value.visible.variantAttributeNames;
+  const axes = variantGroup.value ? displayedAxes(group, doc.value.rows, activeSku.value) : [];
   return compareOptional(doc.value.rows.filter(row => members.has(row.platform_sku)), doc.value, specs.value,
-    generationStale.value ? null : generation.value, variantGroup.value ? (Array.isArray(axes) ? axes : group.axes) : []);
+    generationStale.value ? null : generation.value, axes);
 });
 const sharedAttributes = computed(() => {
   const query = optionalQuery.value.trim().toLowerCase();
@@ -614,9 +614,12 @@ const groupEvents = { edit: openVariantEditor, refresh: refreshVariantFields, se
 
 /** 更新变体组的实际维度集合，按组维护相关行。 */
 function setVariantAxes(axes: string[]) {
-  if (!doc.value || !variantGroup.value || groupEditorProps.value.disabled || locked.value || variantGroup.value.locked) return;
-  for (const row of doc.value.rows.filter(/* 只同步同组平台 SKU 的变体维度。 */ (r) => variantGroup.value!.skus.includes(r.platform_sku))) {
+  if (!doc.value || !variantGroup.value || groupEditorProps.value.disabled || draftConflict.value) return;
+  const targets = new Set(axisTargets(variantGroup.value, groupEditorProps.value.editableSkus));
+  for (const row of doc.value.rows) {
+    if (!targets.has(row.platform_sku)) continue;
     row.variant_manual = true;
+    row.variant_reviewed_fields = [...new Set([...(row.variant_reviewed_fields || []), 'variantAttributeNames'])];
     row.visible.variantAttributeNames = [...axes];
   }
 }
