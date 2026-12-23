@@ -29,6 +29,7 @@ const navigation = [
   { path: '/listing-quality', name: 'Listing 质量', icon: 'LayoutGrid' },
   { path: '/store-orders', name: '店铺订单', icon: 'List' },
   { path: '/sales-ranking', name: '商品销量总榜', icon: 'Layers' },
+  { path: '/account-activity-stats', name: '账号工作统计', icon: 'Database' },
   { path: '/listing-stores', name: '店铺管理', icon: 'Store' },
   { path: '/blacklist', name: '卖家黑名单', icon: 'ShieldCheck' },
   { path: '/integrations', name: '数据接入', icon: 'Cable' },

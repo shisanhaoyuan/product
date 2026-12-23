@@ -30,6 +30,7 @@ export const router = createRouter({
     { path: '/walmart-review', component: () => import('./views/WalmartReviewView.vue') },
     { path: '/walmart-accounts', component: () => import('./views/WalmartAccountsView.vue') },
     { path: '/sales-ranking', component: () => import('./views/SalesRankingView.vue') },
+    { path: '/account-activity-stats', component: () => import('./views/AccountActivityStatsView.vue') },
     { path: '/store-orders', component: () => import('./views/StoreOrdersView.vue') },
     { path: '/store-items', component: () => import('./views/StoreItemsView.vue') },
     { path: '/listing-quality', component: () => import('./views/ListingQualityView.vue') },

@@ -53,6 +53,8 @@ class Catalog:
                                [(v,) for v in (1,2,3,5,6,7)])
                 from .source_capture import initialize as initialize_source_capture
                 initialize_source_capture(db)
+                from .account_activity_stats import initialize as initialize_activity_stats
+                initialize_activity_stats(db)
                 if not db.execute('SELECT 1 FROM migrations WHERE version=12').fetchone():
                     from .projection import rebuild
                     rebuild(db)
@@ -127,6 +129,8 @@ class Catalog:
             initialize_images(db)
             from .source_capture import initialize as initialize_source_capture
             initialize_source_capture(db)
+            from .account_activity_stats import initialize as initialize_activity_stats
+            initialize_activity_stats(db)
             db.execute('INSERT OR IGNORE INTO migrations VALUES(12)')
             from .saleyee_pricing import initialize as initialize_saleyee_pricing
             initialize_saleyee_pricing(db)

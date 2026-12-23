@@ -231,6 +231,9 @@ export const catalogApi = {
     request<ProductDetail>(`/api/prelisting/batches/${encodeURIComponent(bid)}/products/${encodeURIComponent(id)}`, { signal }),
   /** 读取文件导入分组及各文件回执。 */
   imports: (signal?: AbortSignal) => request<ImportRecord[]>('/api/imports', { signal }),
+  /** 按中国时区自然日及操作者读取采集、上传和平台结果统计。 */
+  accountActivityStats: (query: string, signal?: AbortSignal) =>
+    request<import('./types').AccountActivityStats>(`/api/account-activity-stats?${query}`, { signal }),
   /** 提交导入包及可选文件上下文，保留后端返回的入库统计。POST 请求，返回 ImportResult。 */
   importJson: (body: string, token: string, context?: ImportContext) =>
     request<ImportResult>('/api/imports', {

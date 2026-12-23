@@ -423,3 +423,39 @@ export interface BatchPage {
   page: number;
   page_size: number;
 }
+
+export interface AccountActivityRow {
+  date: string;
+  actor_id: number;
+  username: string;
+  collected_spu: number;
+  collected_sku: number;
+  uploaded_spu: number;
+  uploaded_sku: number;
+  upload_success_spu: number;
+  upload_success_sku: number;
+  upload_failed_spu: number;
+  upload_failed_sku: number;
+  upload_processing_spu: number;
+  upload_processing_sku: number;
+}
+
+export interface AccountActivityAccount extends Omit<AccountActivityRow, 'date'> {
+  id: number;
+  active: boolean;
+}
+
+export interface AccountActivityStats {
+  start_date: string;
+  end_date: string;
+  accounts: AccountActivityAccount[];
+  account_options: Pick<AccountActivityAccount, 'id' | 'username' | 'active'>[];
+  daily: AccountActivityRow[];
+  totals: Omit<AccountActivityRow, 'date' | 'actor_id' | 'username'> & {
+    collected: number;
+    uploaded: number;
+    upload_success: number;
+    upload_failed: number;
+    upload_processing: number;
+  };
+}

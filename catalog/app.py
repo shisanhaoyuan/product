@@ -129,6 +129,8 @@ def create_app(database=None):
     app.include_router(store_item_routes(catalog))
     from .sales_ranking import routes as sales_ranking_routes
     app.include_router(sales_ranking_routes(catalog))
+    from .account_activity_stats import account_activity_stats_routes
+    app.include_router(account_activity_stats_routes(catalog))
     from .walmart_review import review_routes
     app.include_router(review_routes(catalog))
     app.include_router(public_media_routes(catalog,storage))
