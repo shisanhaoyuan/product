@@ -50,6 +50,28 @@ def skus(client, **params):
     return {p['sku'] for p in response.json()['items']}
 
 
+def test_import_hour_is_inclusive_beijing_start_across_days(local):
+    client, catalog = local
+    with catalog.connect() as db:
+        for sku, instant in [('INVALID', '2026-12-23T02:59:59.999999+00:00'),
+                             ('AMAZON', '2026-12-23T03:00:00+00:00'),
+                             ('SINGLE', '2026-12-23T07:30:00+00:00')]:
+            db.execute("""UPDATE listing_import_attribution SET imported_at=?, actor_name='alice'
+                          WHERE listing_id=(SELECT id FROM current_listings WHERE sku=?)""", (instant, sku))
+        db.execute("""INSERT INTO listing_import_attribution(listing_id,actor_key,actor_name,imported_at)
+                      SELECT id,'other','bob','2026-12-23T16:00:00+00:00' FROM current_listings WHERE sku='INVALID'""")
+    start = dict(source='Amazon', import_hour='2026-12-23T11')
+    assert skus(client, **start) == {'AMAZON', 'SINGLE', 'INVALID'}
+    assert skus(client, source='Amazon', import_hour='2026-12-24T00') == {'INVALID'}
+    # The name and timestamp must match the same import, even on a shared product.
+    scoped = dict(start, importer='alice')
+    assert skus(client, **scoped) == {'AMAZON', 'SINGLE'}
+    csv = client.get('/api/export.csv', params=scoped)
+    assert csv.is_success and 'AMAZON' in csv.text and 'SINGLE' in csv.text and 'INVALID' not in csv.text
+    selection = client.post('/api/prelisting/selection', json={'filters': scoped})
+    assert selection.is_success and selection.json()['total'] == 2
+
+
 def test_all_sources_status_inclusive_and_open_ranges(local):
     client,_=local
     assert skus(client,inventory_status='in_stock')=={'US','CA','SALEYEE','AMAZON','SINGLE'}

@@ -6,7 +6,7 @@ import sqlite3
 import threading
 import weakref
 from contextlib import contextmanager, nullcontext
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from .models import ImportBundle
 from .catalog_access import visibility
@@ -387,10 +387,10 @@ class Catalog:
                 importer_conditions.append('lower(ia.actor_name)=?')
                 args.append(importer.strip().casefold())
             if import_hour:
+                # The selected Beijing hour is an inclusive lower bound, including later days.
                 hour_start = datetime.fromisoformat(import_hour + ':00:00+08:00').astimezone(timezone.utc)
-                hour_end = hour_start.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-                importer_conditions.extend(('ia.imported_at>=?', 'ia.imported_at<?'))
-                args.extend((hour_start.isoformat(), hour_end.isoformat()))
+                importer_conditions.append('ia.imported_at>=?')
+                args.append(hour_start.isoformat())
             clauses.append('EXISTS (SELECT 1 FROM listing_import_attribution ia WHERE ' + ' AND '.join(importer_conditions) + ')')
         if status in {"complete","review","saved","unconfirmed","reopened","snapshot"}:
             clauses.append({"complete":"complete=1","review":"complete=0","saved":"saved=1",

@@ -146,6 +146,12 @@ const filters = computed(() => {
   params.set('page_size', String(pageSize.value));
   return params;
 });
+const importHours = Array.from({ length: 24 }, (_, hour) => String(hour).padStart(2, '0'));
+const importDate = computed(() => filters.value.get('import_hour')?.slice(0, 10) || '');
+const importHour = computed(() => filters.value.get('import_hour')?.slice(11) || '00');
+function changeImportDate(date: string) {
+  return changeFilter('import_hour', date ? date + 'T' + importHour.value : '');
+}
 const sortOptions = computed(() => [
   { value: '', label: '按上传时间排序' },
   ...(!isWarehouse.value ? [{ value: 'template_stores_desc', label: '模板覆盖店铺数 ↓' }] : []),
@@ -729,10 +735,17 @@ onBeforeUnmount(() => {
         @toggle="($event.target as HTMLDetailsElement).open && loadImportMembers()"
         @update:model-value="changeFilter('importer', $event)"
       />
-      <label class="import-hour-filter">导入时间（北京时间）
-        <input class="filter" type="datetime-local" step="3600" aria-label="按小时筛选导入时间"
-          :value="filterValue('import_hour') ? filterValue('import_hour') + ':00' : ''" @change="changeFilter('import_hour', ($event.target as HTMLInputElement).value.slice(0, 13))" />
-      </label>
+      <div class="import-hour-filter" role="group" aria-label="导入起始时间（北京时间）">
+        <span>导入起点（北京时间）</span>
+        <input class="filter" type="date" aria-label="导入起始日期"
+          :value="importDate" @change="changeImportDate(($event.target as HTMLInputElement).value)" />
+        <select class="filter" aria-label="导入起始小时" :disabled="!importDate" :value="importHour"
+          @change="changeFilter('import_hour', importDate + 'T' + ($event.target as HTMLSelectElement).value)">
+          <option v-for="hour in importHours" :key="hour" :value="hour">{{ hour }}:00 起</option>
+        </select>
+        <button v-if="importDate" type="button" class="icon-btn" aria-label="清除导入时间"
+          @click="changeFilter('import_hour', '')"><AppIcon name="X" /></button>
+      </div>
       <ListingCountFilter
         v-if="!isWarehouse"
         :minimum="filters.get('listing_count_min') || ''"
@@ -1062,6 +1075,16 @@ onBeforeUnmount(() => {
   </div>
 </template>
 <style scoped>
+.import-hour-filter {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.import-hour-filter .filter { flex: none; width: auto; max-width: 100%; padding-inline: 7px; }
+.import-hour-filter .icon-btn { width: 26px; height: 30px; }
 .filter-query-actions {
   display: flex;
   align-items: center;

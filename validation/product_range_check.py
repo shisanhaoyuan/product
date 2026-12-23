@@ -23,6 +23,12 @@ def main():
         patch.setenv('CATALOG_LISTING_AI_ENABLED','0')
         app=create_app(Path(directory)/'catalog.db')
         app.state.catalog.ingest(range_fixture())
+        with app.state.catalog.connect() as db:
+            db.execute("""UPDATE listing_import_attribution SET imported_at=(
+                SELECT CASE sku WHEN 'AMAZON' THEN '2026-12-23T02:59:59+00:00'
+                                WHEN 'SINGLE' THEN '2026-12-23T03:00:00+00:00'
+                                ELSE '2026-12-23T16:45:00+00:00' END
+                FROM current_listings WHERE id=listing_import_attribution.listing_id)""")
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
         server=uvicorn.Server(uvicorn.Config(app,host='127.0.0.1',port=port,log_level='error'))
@@ -93,6 +99,20 @@ def main():
                     expect(range_box.get_by_role('spinbutton',name='价格上限',exact=True)).to_have_value('')
                     page.locator('#filters').screenshot(path=str(output/(name+'-filters.png')))
                     if name=='amazon':
+                        date=page.get_by_label('导入起始日期')
+                        hour=page.get_by_label('导入起始小时')
+                        date.fill('2026-12-23')
+                        expect(hour).to_be_enabled()
+                        hour.select_option('11')
+                        expect(count).to_have_text('2')
+                        page.reload()
+                        expect(count).to_have_text('2')
+                        expect(hour).to_have_value('11')
+                        expect(date).to_have_value('2026-12-23')
+                        page.locator('.import-hour-filter').screenshot(path=str(output/'import-start.png'))
+                        page.get_by_label('清除导入时间').click()
+                        expect(count).to_have_text('3')
+                        expect(hour).to_be_disabled()
                         page.set_viewport_size({'width':390,'height':844})
                         range_box.scroll_into_view_if_needed()
                         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
@@ -117,6 +137,8 @@ def main():
                 expect(page.locator('.heading-count')).to_have_text('1')
                 expect(page.locator('.product-card .price')).to_contain_text('$100.25')
                 expect(page.locator('.product-card .price')).not_to_contain_text('$9.99')
+                # A new query clears the lazy variant preview; reopen it for the new result.
+                page.get_by_role('button',name='展开子变体').click()
                 expect(page.locator('.variant-preview-item')).to_have_count(1)
                 expect(page.locator('.variant-preview-item')).to_contain_text('B000000002')
                 page.get_by_text('全选本页',exact=True).click()
@@ -126,6 +148,8 @@ def main():
                 expect(cards).to_contain_text('$100.25')
                 page.keyboard.press('Escape')
                 range_box.get_by_role('button',name='清空范围',exact=True).click()
+                expect(page.locator('.heading-count')).to_have_text('3')
+                page.get_by_role('button',name='展开子变体').click()
                 expect(page.locator('.variant-preview-item')).to_have_count(2)
                 assert not errors,errors
                 browser.close()
