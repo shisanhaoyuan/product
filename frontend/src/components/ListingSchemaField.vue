@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue';
 import type { JsonSchema } from '../api/publishing';
 import ListingRichText from './ListingRichText.vue';
+import { attributeLabel } from '../utils/listingAttributeLabel';
 const props = defineProps<{
   schema: JsonSchema;
   name: string;
@@ -13,6 +14,7 @@ const props = defineProps<{
   issues?: string[];
 }>();
 const emit = defineEmits<{ 'update:modelValue': [value: unknown] }>();
+const label = computed(() => attributeLabel(props.name, props.labels, props.schema.title));
 const titleField = computed(() => props.name === 'productName' || /(?:^|\.)productName(?:\.|$)/.test(props.path));
 const textLimit = computed(() => titleField.value ? Math.min(200, props.schema.maxLength ?? 200) : props.schema.maxLength);
 const object = computed(() =>
@@ -88,12 +90,11 @@ function parseJson() {
     :class="{ 'listing-field-invalid': issues?.length }"
     :data-listing-path="path"
   >
-    <label class="listing-field-label">
+    <label class="listing-field-label" :title="name">
       <span
         ><i v-if="required" class="listing-required">*</i
-        >{{ labels[name] || schema.title || name }}</span
+        >{{ label }}</span
       >
-      <small>{{ schema.title && schema.title !== labels[name] ? schema.title : name }}</small>
     </label>
     <div class="listing-field-control">
       <div v-if="schema.type === 'object' && schema.properties" class="listing-object-fields">
@@ -112,7 +113,7 @@ function parseJson() {
       </div>
       <select
         v-else-if="schema.enum"
-        :aria-label="labels[name] || schema.title || name"
+        :aria-label="label"
         :value="modelValue === undefined ? '' : String(modelValue)"
         :disabled="disabled"
         @change="scalar"
@@ -124,7 +125,7 @@ function parseJson() {
       </select>
       <select
         v-else-if="schema.type === 'boolean'"
-        :aria-label="labels[name] || schema.title || name"
+        :aria-label="label"
         :value="modelValue === undefined ? '' : String(modelValue)"
         :disabled="disabled"
         @change="scalar"
@@ -142,14 +143,14 @@ function parseJson() {
               :value="String(value)"
               :disabled="disabled"
               rows="3"
-              :aria-label="`${labels[name] || name} ${index + 1}`"
+              :aria-label="`${label} ${index + 1}`"
               @input="row(index, ($event.target as HTMLTextAreaElement).value)"
             />
             <select
               v-else-if="schema.items?.enum"
               :value="String(value)"
               :disabled="disabled"
-              :aria-label="`${labels[name] || name} ${index + 1}`"
+              :aria-label="`${label} ${index + 1}`"
               @change="row(index, ($event.target as HTMLSelectElement).value)"
             >
               <option value="">请选择</option>
@@ -167,7 +168,7 @@ function parseJson() {
               :type="['number', 'integer'].includes(schema.items?.type || '') ? 'number' : 'text'"
               :step="schema.items?.type === 'integer' ? 1 : 'any'"
               :disabled="disabled"
-              :aria-label="`${labels[name] || name} ${index + 1}`"
+              :aria-label="`${label} ${index + 1}`"
               @input="row(index, ($event.target as HTMLInputElement).value)"
             />
             <button
@@ -193,7 +194,7 @@ function parseJson() {
             "
             @click="emit('update:modelValue', [...list, ''])"
           >
-            ＋ 添加{{ labels[name] || '一项' }}
+            ＋ 添加{{ label }}
           </button>
           <small v-if="schema.minItems" class="muted"
             >沃尔玛要求至少 {{ schema.minItems }} 项，请填写真实内容。</small
@@ -244,7 +245,7 @@ function parseJson() {
         v-else-if="rich"
         :model-value="modelValue"
         :disabled="disabled"
-        :label="labels[name] || name"
+        :label="label"
         @update:model-value="emit('update:modelValue', $event)"
       />
       <div
@@ -256,7 +257,7 @@ function parseJson() {
           v-model="jsonText"
           :disabled="disabled"
           rows="4"
-          :aria-label="labels[name] || name"
+          :aria-label="label"
           @blur="parseJson"
         />
         <small v-if="jsonError" role="alert" class="seller-risk-label">{{ jsonError }}</small>
@@ -277,7 +278,7 @@ function parseJson() {
         :max="schema.maximum"
         :maxlength="textLimit"
         :disabled="disabled"
-        :aria-label="labels[name] || schema.title || name"
+        :aria-label="label"
         @input="scalar"
       />
       <small v-if="titleField && schema.type !== 'object'" class="muted">

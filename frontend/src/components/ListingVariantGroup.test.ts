@@ -79,6 +79,24 @@ const props = {
 };
 
 describe('variant review table', () => {
+  it('shows readable names once and keeps the official keys for editing', async () => {
+    const key = 'string_instrument_neck_width';
+    const data = structuredClone(rows);
+    for (const row of data) row.visible.variantAttributeNames = [key];
+    const html = await renderToString(createSSRApp(ListingVariantGroup, {
+      ...props, rows: data,
+      group: { ...group, axes: [key], allowed_axes: [key, 'interior_material', 'customFitType'] },
+      specs: { Chairs: { ...props.specs.Chairs, sections: { visible: { properties: {
+        [key]: { type: 'string', title: 'String Instrument Neck Width' },
+      } } } } },
+    }));
+    const menu = html.slice(html.indexOf('<div class="axis-options"'), html.indexOf('</details>'));
+    const text = menu.replace(/<[^>]+>/g, '');
+    expect(text).toBe('琴颈宽度（String Instrument Neck Width）内部材质（Interior Material）Custom Fit Type');
+    expect(html).toContain('data-variant-key="' + key + '"');
+    expect(html).toContain('aria-label="琴颈宽度（String Instrument Neck Width）"');
+    expect(html).toMatch(/<th[^>]*title="string_instrument_neck_width"[^>]*>\s*琴颈宽度（String Instrument Neck Width）\s*<\/th>/);
+  });
   // 未选属性、规格缺失或整组只读都不能隐藏价格；用不同价格验证逐行关联。
   it('always shows each SKU price without selected axes, including locked and missing-price rows', async () => {
     const data = structuredClone(rows);
@@ -137,8 +155,8 @@ describe('variant review table', () => {
     expect(header).not.toContain('饰面');
     expect(header).not.toContain('尺寸');
     expect(header).toContain('其他差异属性');
-    expect(table).toMatch(/饰面：<\/b>\s*Matte/);
-    expect(table).toMatch(/尺寸：<\/b>\s*Large/);
+    expect(table).toMatch(/饰面（Finish）：<\/b>\s*Matte/);
+    expect(table).toMatch(/尺寸（Size）：<\/b>\s*Large/);
     expect(table).not.toContain('发货仓');
     expect(table).toContain('ASIN B000000001');
     expect(table).toContain('ASIN B000000002');
@@ -190,7 +208,7 @@ describe('variant review table', () => {
     );
     expect(html).toContain('value="Red"');
     expect(html).toContain('value="Blue"');
-    expect(html).toContain('aria-label="颜色 1"');
+    expect(html).toContain('aria-label="颜色（Color） 1"');
   });
   it('uses the SKU color until overridden in the variant table and keeps the product color', async () => {
     const data = structuredClone(rows);

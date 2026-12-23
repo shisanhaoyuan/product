@@ -1,5 +1,6 @@
 import type { GenerationJob, JsonSchema, ListingDocument, ListingRow, ListingSpec } from '../api/publishing';
 import { listingIssuePath } from './reviewIssues';
+import { attributeLabel } from './listingAttributeLabel';
 
 export const basic = ['brand', 'condition', 'condition_notes'];
 export const copyKeys = ['productName', 'shortDescription', 'longDescription', 'keyFeatures', 'mainImageUrl', 'productSecondaryImageURL'];
@@ -45,7 +46,7 @@ export function attributeText(value: unknown, labels: Record<string, string>): s
     return String(fields.measure ?? '').trim() ? [fields.measure, fields.unit].join(' ').trim() : '';
   return Object.keys(fields).sort().flatMap(key => {
     const text = attributeText(fields[key], labels);
-    return text ? [(labels[key] || key) + ': ' + text] : [];
+    return text ? [attributeLabel(key, labels) + ': ' + text] : [];
   }).join('；');
 }
 
@@ -114,7 +115,7 @@ export function compareOptional(rows: ListingRow[], doc: ListingDocument, specs:
       const { section, key, schema } = item;
       if (section === 'visible' && axes.includes(key)) continue;
       const path = section + '.' + key;
-      if (!columns.has(path)) columns.set(path, { ...item, path, label: doc.labels[key] || schema.title || key,
+      if (!columns.has(path)) columns.set(path, { ...item, path, label: attributeLabel(key, doc.labels, schema.title),
         cells: new Map(), different: false, flagged: false, missing: 0 });
       const field = columns.get(path)!;
       const text = attributeText(row[section][key], doc.labels);

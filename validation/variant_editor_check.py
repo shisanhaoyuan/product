@@ -34,6 +34,15 @@ def main():
         shape = sections(remote.schema, PT)['visible']
         shape['properties'].update(finish={'type': 'string'}, size={'type': 'string'})
         shape['properties']['variantAttributeNames']['items']['enum'].append('size')
+        # Long Walmart attribute names should only appear in tooltips.
+        instrument_keys = ['pickup_type', 'scale_length', 'series', 'skillLevel', 'style', 'volts',
+                           *('string_instrument_' + part for part in (
+                               'body_shape', 'body_type', 'bridge_type', 'fingerboard_material',
+                               'neck_shape', 'neck_type', 'neck_width', 'nut_material', 'nut_width',
+                               'soundboard_material'))]
+        for key in instrument_keys:
+            shape['properties'][key] = {'type': 'string'}
+            shape['properties']['variantAttributeNames']['items']['enum'].append(key)
         shape['required'].append('color')
         other_type = 'End Tables'
         original_handler = remote.handler
@@ -164,13 +173,14 @@ def main():
                 expect(sizes.nth(1)).to_contain_text('18 in')
                 expect(navigation.get_by_text('选填属性')).to_have_count(0)
                 shared = page.locator('.shared-attributes')
-                expect(shared.get_by_text('饰面', exact=True)).to_have_count(1)
-                expect(shared.get_by_text('加州 65 号警告内容', exact=True)).to_have_count(1)
-                expect(shared.get_by_text('尺寸', exact=True)).to_have_count(0)
+                expect(shared.get_by_text('饰面（Finish）', exact=True)).to_have_count(1)
+                expect(shared.get_by_text('加州 65 号警告内容（')).to_have_count(1)
+                expect(shared.get_by_text('尺寸（Size）', exact=True)).to_have_count(0)
                 shared.get_by_label('搜索选填属性').fill('finish')
                 expect(shared.get_by_role('button')).to_have_count(1)
                 shared.get_by_role('button').click(position=corner)
                 expect(page.locator('.attribute-dialog')).to_contain_text(first['platform_sku'])
+                expect(page.locator('.attribute-dialog')).to_contain_text('饰面（Finish）')
                 page.keyboard.press('Escape')
                 shared.get_by_label('搜索选填属性').clear()
                 table.get_by_role('button', name='放大表格').click()
@@ -378,6 +388,13 @@ def main():
                 assert all(row['visible'] == saved['rows'][i]['visible'] for i, row in enumerate(after) if i != 1)
                 menu = table.locator('.axis-menu')
                 menu.locator('summary').click()
+                for key in instrument_keys:
+                    label = menu.locator(f'label[title="{key}"]')
+                    text = label.inner_text().strip()
+                    assert '\u4e00' <= text[0] <= '\u9fff' and '（' in text and text.endswith('）') and '_' not in text, key
+                expect(menu.get_by_role('checkbox', name='拾音器类型（Pickup Type）', exact=True)).to_be_visible()
+                expect(menu.get_by_role('checkbox', name='指板材质（String Instrument Fingerboard Material）', exact=True)).to_be_visible()
+                menu.screenshot(path=str(output / 'attribute-names.png'))
                 size_option = menu.locator('label').filter(has_text='尺寸').get_by_role('checkbox')
                 size_option.check()
                 expect(table.locator('[data-variant-key="size"]')).to_have_count(6)

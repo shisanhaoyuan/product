@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { attributeText, type ComparisonField } from '../utils/listingOptionalComparison';
+import { attributeLabel } from '../utils/listingAttributeLabel';
 import type { ListingVariantGroup, ListingRow, ListingSpec } from '../api/publishing';
 import type { VariantEditorField } from './ListingVariantDialog.vue';
 import VariantSheet from './VariantSheet.vue';
@@ -171,7 +172,7 @@ const differences = computed(() => {
     const keys = new Set(rows.flatMap((row) => Object.keys(row[section] || {})));
     for (const key of keys) {
       if (skip.has(key) || optionalPaths.value.has(section + '.' + key) || (section === 'visible' && columns.value.includes(key))) continue;
-      compare(section + '.' + key, props.labels[key] || key, (row) => row[section]?.[key]);
+      compare(section + '.' + key, attributeLabel(key, props.labels), (row) => row[section]?.[key]);
     }
   }
   compare('fulfillment_center_id', '发货仓', (row) => row.fulfillment_center_id);
@@ -181,6 +182,9 @@ const differences = computed(() => {
 function fieldSchema(sku: string, key: string) {
   const row = rowsBySku.value.get(sku);
   return row ? props.specs[row.product_type]?.sections.visible?.properties?.[key] : undefined;
+}
+function axisLabel(key: string) {
+  return attributeLabel(key, props.labels, fieldSchema(props.activeSku, key)?.title);
 }
 const manual = computed(
   () =>
@@ -248,16 +252,16 @@ function editCalculation(event: MouseEvent) {
           <strong>管理多属性组合</strong>
           <details class="axis-menu">
             <summary>
-              {{ axes.map((key) => labels[key] || key).join(' / ') || '选择规格属性' }}
+              {{ axes.map(axisLabel).join(' / ') || '选择规格属性' }}
             </summary>
             <div class="axis-options">
-              <label v-for="key in group.allowed_axes" :key="key"
+              <label v-for="key in group.allowed_axes" :key="key" :title="key"
                 ><input
                   type="checkbox"
                   :checked="axes.includes(key)"
                   :disabled="disabled || !targets.length"
                   @change="toggle(key)"
-                />{{ labels[key] || key }}<small>{{ key }}</small></label
+                /><span>{{ axisLabel(key) }}</span></label
               >
             </div>
           </details>
@@ -306,7 +310,7 @@ function editCalculation(event: MouseEvent) {
           </p>
           <p>修改后保存并重新校验，系统保留人工修改。首次提交须选中整组，失败后可重试失败项。</p>
           <p v-for="(rule, index) in group.rule_mappings" :key="index">
-            {{ rule.source }} → {{ labels[rule.target] || rule.target }}：{{ rule.reason }}
+            {{ rule.source }} → {{ axisLabel(rule.target) }}：{{ rule.reason }}
             <span v-if="rule.source_values[activeSku]">
               · 当前规格原值：{{ rule.source_values[activeSku] }}</span
             >
@@ -333,9 +337,10 @@ function editCalculation(event: MouseEvent) {
           <th
             v-for="(key, i) in columns"
             :key="key"
+            :title="key"
             :data-section="i === 0 ? 'variants' : undefined"
           >
-            {{ labels[key] || key }} <small v-if="labels[key]">({{ key }})</small>
+            {{ axisLabel(key) }}
           </th>
           <th class="sheet-images" :data-section="!columns.length ? 'variants' : undefined">
             图片
@@ -356,11 +361,11 @@ function editCalculation(event: MouseEvent) {
           </th>
           <th data-section="codes">商品编码类型</th>
           <th>商品编码</th>
-          <th>Swatch Variant Attribute</th>
+          <th>色样属性（Swatch Variant Attribute）</th>
           <th data-section="copy" class="sheet-title">标题</th>
           <th>详细描述</th>
-          <th>Key Features</th>
-          <th>ShippingWeight</th>
+          <th>商品卖点（Key Features）</th>
+          <th>运输重量（Shipping Weight）</th>
           <th>商品类型</th>
           <th data-section="cost">{{ prices?.[activeSku]?.sourceHeading || '亚马逊价格' }}</th>
           <th>来源运费</th>
@@ -676,7 +681,6 @@ function editCalculation(event: MouseEvent) {
 .sheet-controls,
 .axis-control,
 .primary-picker,
-.axis-options,
 .axis-options label,
 .group-help {
   display: flex;
@@ -699,19 +703,36 @@ function editCalculation(event: MouseEvent) {
   color: inherit;
   line-height: 1.4;
 }
+.axis-control, .axis-menu {
+  min-width: 0;
+  max-width: 100%;
+}
 .axis-menu summary {
   min-width: 138px;
 }
+.axis-menu[open] { width: min(1020px, 76vw); }
 .axis-options {
-  padding: 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(295px, 100%), 1fr));
+  width: 100%;
+  padding: 6px;
+  box-sizing: border-box;
   border: 1px solid #ddd;
-  max-height: 175px;
+  max-height: min(330px, 50vh);
   overflow: auto;
 }
 .axis-options label {
-  padding: 4px;
+  flex-wrap: nowrap;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  padding: 6px;
+  border-radius: 4px;
   cursor: pointer;
 }
+.axis-options input { flex: none; }
+.axis-options label:hover { background: #f1f5f9; }
+.axis-options label:has(input:checked) { color: #1d4ed8; background: #eff6ff; }
 .primary-picker select {
   width: auto;
   max-width: 100%;
