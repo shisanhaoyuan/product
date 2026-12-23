@@ -407,6 +407,25 @@ def test_real_official_sofa_schema_nested_units_precision_and_required_fields():
     assert not any(e['path'].endswith('.price') for e in errors) # Exact decimal validation, not floating-point modulo.
 
 
+def test_empty_optional_fields_are_omitted_but_required_blanks_still_fail():
+    schema = json.loads((Path(__file__).parent/'fixtures/walmart/sofas-mp-item-20260829.json').read_text())
+    normalized = normalize_spec({'schema': schema}, 'Sofas & Couches', DEFAULT_VERSION)
+    shape = sections(normalized, 'Sofas & Couches')
+    optional = next(key for key in shape['visible']['properties'] if key not in shape['visible'].get('required', []))
+    item = {
+        'Orderable': {'sku': 'MY17ABC123', 'price': 79.99, 'ShippingWeight': 10,
+                      'productIdentifiers': {'productIdType': 'UPC', 'productId': '012345678905'}},
+        'Visible': {'Sofas & Couches': {
+            'productName': 'Test sofa', 'brand': 'TestBrand', 'shortDescription': 'A sofa',
+            optional: '',
+        }},
+    }
+    errors = schema_errors(normalized, item, DEFAULT_VERSION)
+    assert not any(error['path'].endswith('.' + optional) for error in errors)
+    item['Visible']['Sofas & Couches']['productName'] = ''
+    assert any('商品标题' in error['message'] for error in schema_errors(normalized, item, DEFAULT_VERSION))
+
+
 def test_optional_listing_attributes_have_employee_friendly_chinese_labels():
     assert LABELS['arm_height'] == '扶手高度'
     assert LABELS['maximumLoadWeight'] == '最大承重'

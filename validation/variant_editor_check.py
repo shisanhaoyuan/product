@@ -175,7 +175,7 @@ def main():
                 table.get_by_role('button', name='放大表格').click()
                 expect(page.locator('.listing-sku-sidebar')).to_be_hidden()
                 table.get_by_role('button', name='选填差异', exact=True).click()
-                expect(table.locator('.missing-cell[data-attribute="visible.size"]')).to_have_count(5)
+                expect(table.locator('.optional-missing-cell[data-attribute="visible.size"]')).to_have_count(5)
                 page.screenshot(path=str(output / 'optional-comparison.png'))
                 attribute = page.locator('.attribute-dialog')
                 click_padding(sizes.first)
@@ -432,7 +432,7 @@ def main():
                 expect(page.get_by_text('没有符合条件的 SKU', exact=True)).to_be_visible()
                 page.get_by_role('button', name='清空筛选').click()
                 expect(table.locator('tbody tr')).to_have_count(6)
-                condition('同组选填缺失').check()
+                condition('同组选填缺失（提醒）').check()
                 expect(table.locator('tbody tr')).to_have_count(5)
                 expect(sizes).to_have_count(5)
                 assert not errors, errors

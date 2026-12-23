@@ -142,6 +142,77 @@ def sections(schema, product_type):
                 **{k: v for k, v in item.items() if k not in ('Visible', 'Orderable')})
 
 
+def _empty_value(value):
+    """Treat only genuinely blank values as absent; zero and False remain valid."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not plain(value)
+    if isinstance(value, (list, tuple)):
+        return not value or all(_empty_value(item) for item in value)
+    if isinstance(value, dict):
+        return not value or all(_empty_value(item) for item in value.values())
+    return False
+
+
+def _active_required(definition, value):
+    """Resolve the required keys that are active for this value, including conditionals."""
+    required = set(definition.get('required', [])) if isinstance(definition, dict) else set()
+    if not isinstance(definition, dict) or not isinstance(value, dict):
+        return required
+    for branch in definition.get('allOf', []):
+        required.update(_active_required(branch, value))
+    if 'if' in definition:
+        try:
+            valid = Draft7Validator(definition['if']).is_valid(value)
+        except Exception:
+            valid = False
+        required.update(_active_required(definition.get('then' if valid else 'else', {}), value))
+    for keyword in ('oneOf', 'anyOf'):
+        valid = []
+        for branch in definition.get(keyword, []):
+            try:
+                if Draft7Validator(branch).is_valid(value):
+                    valid.append(branch)
+            except Exception:
+                continue
+        if len(valid) == 1:
+            required.update(_active_required(valid[0], value))
+    for key, dependency in definition.get('dependencies', {}).items():
+        if key in value:
+            required.update(dependency if isinstance(dependency, list) else _active_required(dependency, value))
+    for key, dependency in definition.get('dependentRequired', {}).items():
+        if key in value and isinstance(dependency, list):
+            required.update(dependency)
+    for key, dependency in definition.get('dependentSchemas', {}).items():
+        if key in value:
+            required.update(_active_required(dependency, value))
+    return required
+
+
+def _drop_optional_empty(value, definition):
+    """Omit blank optional properties before official validation.
+
+    An empty optional cell is different from a missing required cell. Removing it
+    here prevents an empty UI placeholder from tripping minLength, enum, minItems,
+    or nested object constraints while preserving every active required property.
+    """
+    if isinstance(value, dict) and isinstance(definition, dict):
+        properties = definition.get('properties', {})
+        required = _active_required(definition, value)
+        result = {}
+        for key, item in value.items():
+            child = properties.get(key, {})
+            if key not in required and _empty_value(item):
+                continue
+            result[key] = _drop_optional_empty(item, child)
+        return result
+    if isinstance(value, list) and isinstance(definition, dict):
+        child = definition.get('items', {})
+        return [_drop_optional_empty(item, child) for item in value]
+    return value
+
+
 def image_signature(digest):
     return hmac.new(read_key(), ('walmart-listing-image:v1:' + digest).encode(), hashlib.sha256).hexdigest()
 
@@ -313,15 +384,29 @@ def schema_errors(schema, item, version):
         raise NoSuchResource(ref=uri)
     from .walmart_markets import header
     from jsonschema.validators import validator_for
-    payload = dict(MPItemFeedHeader=header(schema, version), MPItem=[item])
+    # Empty optional cells are equivalent to omitted cells. Keep active required
+    # fields intact so their missing-value errors remain visible to operators.
+    checked_item = copy.deepcopy(item)
+    try:
+        product_type = next(iter(checked_item.get('Visible', {})))
+        shape = sections(schema, product_type)
+        checked_item['Orderable'] = _drop_optional_empty(checked_item.get('Orderable', {}), shape['orderable'])
+        checked_item['Visible'][product_type] = _drop_optional_empty(
+            checked_item['Visible'].get(product_type, {}), shape['visible'])
+        for section_name, section_shape in shape.items():
+            if section_name not in ('visible', 'orderable') and section_name in checked_item:
+                checked_item[section_name] = _drop_optional_empty(checked_item[section_name], section_shape)
+    except (KeyError, StopIteration, TypeError):
+        checked_item = copy.deepcopy(item)
+    payload = dict(MPItemFeedHeader=header(schema, version), MPItem=[checked_item])
     try:
         validator = precise_validator(schema, base=validator_for(schema) if '_ca' in schema else Draft7Validator,
                                       registry=Registry(retrieve=refuse), format_checker=FormatChecker())
         errors = [chinese_schema_error(e) for e in validator.iter_errors(payload)]
     except Exception:
         return [dict(path='', message='官方规格含无法解析的约束，不能确认资料完整；请重新获取规格并联系维护人员')]
-    visible = next(iter(item['Visible'].values()))
-    content = {**item['Orderable'], **visible} if '_ca' in schema else visible
+    visible = next(iter(checked_item['Visible'].values()))
+    content = {**checked_item['Orderable'], **visible} if '_ca' in schema else visible
     for key in ('productName', 'shortDescription'):
         value = content.get(key)
         if isinstance(value, dict) and '_ca' in schema:

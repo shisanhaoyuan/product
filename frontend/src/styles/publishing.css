@@ -391,7 +391,7 @@
   text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
 }
 .shared-values button b { margin-left: auto; min-width: 42px; color: #205380; text-align: right; }
-.shared-values button .empty { color: #b42332; font-weight: 500; }
+.shared-values button .empty { color: #a55206; font-weight: 500; }
 .shared-values button.flagged { border-color: #e9b07a; }
 .shared-values button small { flex-shrink: 0; color: #a55206; }
 .listing-object-fields {

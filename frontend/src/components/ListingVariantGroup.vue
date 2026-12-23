@@ -334,7 +334,7 @@ function editCalculation(event: MouseEvent) {
           <th v-for="field in shown" :key="field.path" class="optional-column" data-section="optional" :title="field.path">
             {{ field.label }} <small>选填差异</small>
             <div class="column-markers">
-              <span v-if="field.missing" class="missing-label">整组缺 {{ field.missing }}</span>
+              <span v-if="field.missing" class="optional-missing-label">整组缺 {{ field.missing }}</span>
               <span v-if="field.flagged" class="check-label">待核对</span>
             </div>
           </th>
@@ -380,7 +380,7 @@ function editCalculation(event: MouseEvent) {
               <small v-if="asins[member.platform_sku]">{{ member.platform_sku }}</small>
             </span>
             <slot v-if="member.navigable && member.row" name="status" :row="member.row" />
-            <small v-if="missingBySku.get(member.platform_sku)" class="missing-label">
+            <small v-if="missingBySku.get(member.platform_sku)" class="optional-missing-label">
               选填缺 {{ missingBySku.get(member.platform_sku) }} 项
             </small>
             <small class="primary-mark" v-if="!pricesOnly && member.platform_sku === primary"
@@ -504,7 +504,7 @@ function editCalculation(event: MouseEvent) {
             <span v-else>—</span>
           </td>
           <td v-for="field in shown" :key="field.path" class="optional-column" :data-attribute="field.path"
-            :class="{ 'missing-cell': field.cells.has(member.platform_sku) && !field.cells.get(member.platform_sku)?.text }">
+            :class="{ 'optional-missing-cell': field.cells.has(member.platform_sku) && !field.cells.get(member.platform_sku)?.text }">
             <button v-if="field.cells.has(member.platform_sku)" type="button" class="sheet-link attribute-value"
               aria-haspopup="dialog" :aria-label="member.platform_sku + ' ' + field.label"
               :title="field.cells.get(member.platform_sku)?.text || '未填写'"
@@ -809,6 +809,10 @@ td .image-count {
 .sheet-grid .missing-cell { background: #fff0f0; box-shadow: inset 3px 0 #e36767; }
 .sheet-grid .missing-label, .sheet-grid .missing-cell, .sheet-grid .missing-cell .sheet-link {
   color: #bb252e; font-weight: 600;
+}
+.sheet-grid .optional-missing-cell { background: #fff8e8; box-shadow: inset 3px 0 #e2a13b; }
+.sheet-grid .optional-missing-label, .sheet-grid .optional-missing-cell .sheet-link {
+  color: #a55206; font-weight: 600;
 }
 .sheet-grid td.missing-cell :deep(input:not([type=checkbox])),
 .sheet-grid td.missing-cell :deep(select) { border-color: #e48080; background: #fff8f8; }
