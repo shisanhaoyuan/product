@@ -4,7 +4,7 @@ from catalog.models import ImportBundle
 from catalog.app import create_app
 from fastapi.testclient import TestClient
 from test_editing import local, detail, edit
-from test_source_capture import page, offer
+from test_source_capture import page, verified_offer as offer
 from test_prelisting import product
 
 

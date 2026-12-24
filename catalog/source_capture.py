@@ -2,7 +2,9 @@
 """ASIN-bound source observations, stored separately from ERP prices and evidence."""
 from .amazon_markets import product_path_matches, market_config, source_market, location_matches, product_url
 from .amazon_pricing import usable_quote
+from .source_prices import select_fulfillment_offer
 import json
+import logging
 import re
 import uuid
 from datetime import datetime, timezone
@@ -114,7 +116,7 @@ def amounts(text, marketplace="US"):
     if marketplace == 'CA':
         text = re.sub(r'\b(?:CAD|CDN|CA|C)\s*\$', '$', text, flags=re.I)
     return unique(f'{Decimal(m.replace(",", "")):.2f}' for m in
-                  re.findall(r'(?<![A-Z])(?:US\s*)?\$\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{2})?)(?![\d.])', text))
+                  re.findall(r'(?<![A-Z])(?:US\s*)?\$\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]{2})?)(?![\d.,])', text))
 
 
 # 判断某个价格节点是否属于单位价，避免误当商品成交价。
@@ -144,6 +146,49 @@ def crossed(node, root, explicit=False):
     return False
 
 
+def reference_price_label(node, root):
+    """Legacy layouts can print List Price without markup for strikethrough."""
+    for _ in range(4):
+        if node is None or node is root:
+            break
+        markers = node.attrs.get('class', '') + ' ' + node.attrs.get('id', '')
+        if (re.search(r'basis[-_ ]?price|list[-_ ]?price|price[-_ ]?list|msrp', markers, re.I)
+                or re.match(r'^(?:list price|was|msrp)\s*:', node.text(), re.I)):
+            return True
+        node = node.parent
+    return False
+
+
+def fulfillment(root):
+    """Only explicit ships-from or fulfillment labels identify this offer."""
+    values = []
+    for n in root.nodes():
+        if (n.attrs.get('id') == 'aod-offer-shipsFrom'
+                or n.attrs.get('tabular-attribute-name', '').casefold() in ('ships from', 'ships from and sold by')):
+            values.append(re.sub(r'^Ships from(?: and sold by)?\s*:?\s*', '', n.text(), flags=re.I))
+    for n in root.ids('merchant-info', 'merchantInfoFeature_feature_div'):
+        value = re.search(r'\b(?:ships from(?: and sold by)?|(?:fulfilled|shipped) by)\s*:?\s+(.+?)'
+                          r'(?=\s+(?:and sold by|sold by|and fulfilled by)|[.!](?:\s|$)|$)', n.text(), re.I)
+        if value:
+            values.append(value[1])
+    kinds = set()
+    for val in values:
+        val = val.strip().casefold()
+        if re.fullmatch(r'amazon(?:\.com(?:\.ca)?|\.ca| fulfillment(?: services)?)?', val):
+            kinds.add('FBA')
+        elif val and re.search(r'[a-z0-9]', val) and not re.search(r'\bamazon\b|^ships from$|^unknown$|^n/a$', val):
+            kinds.add('FBM')
+    return next(iter(kinds)) if len(kinds) == 1 else None
+
+
+def sellable(root):
+    for n in root.ids('availability', 'outOfStock', 'aod-offer-availability'):
+        if re.search(r'currently unavailable|out of stock|cannot be shipped|not available', n.text(), re.I):
+            return False
+    return bool(root.ids('add-to-cart-button', 'buy-now-button', 'aod-atc-button', 'aod-offer-add-to-cart')
+                or re.search(r'\b(?:add to cart|buy now|in stock|only \d+ left)\b', root.text(), re.I))
+
+
 # 在同一报价区域内区分划线价、现价和单位价；混用不同区域的金额会造成错误定价。
 # 只在给定报价区域解析现价、划线价及其归属，保留歧义原因。
 def parse_offer(root, scope, marketplace="US"):
@@ -155,7 +200,7 @@ def parse_offer(root, scope, marketplace="US"):
             return
         if crossed(node, root, explicit=True):
             struck_originals.extend(values)
-        elif crossed(node, root):
+        elif crossed(node, root) or reference_price_label(node, root):
             originals.extend(values)
         else:
             prices.extend(values)
@@ -205,8 +250,7 @@ def parse_offer(root, scope, marketplace="US"):
     # Explicit strikethrough wins over legacy styling shared by other amounts.
     originals = unique(struck_originals or originals)
     price = prices[0] if len(prices) == 1 else None
-    # Preserve both displayed and original amounts. The user's price basis uses
-    # a unique higher original price from this same offer, without multiplication.
+    # Keep a unique higher reference for display only, never for automatic pricing.
     eligible_originals = [value for value in originals
                           if not price or Decimal(value) > Decimal(price)]
     original = eligible_originals[0] if len(eligible_originals) == 1 else None
@@ -257,9 +301,10 @@ def parse_offer(root, scope, marketplace="US"):
     if re.search(foreign, root.text(), re.I):
         price = original = shipping = None
     return dict(seller=sellers[0] if len(sellers) == 1 else None, price=price,
-                original_price=original, basis_price=original or price, shipping=shipping,
+                original_price=original, basis_price=price, shipping=shipping,
                 original_price_state=('verified' if original else 'ambiguous' if originals else 'not_displayed'),
                 delivery=delivery or None, currency=market_config(marketplace)['currency'] if price or original else None,
+                fulfillment=fulfillment(root), sellable=sellable(root),
                 offer_scope=scope, price_text=' | '.join(prices), shipping_text=delivery)
 
 
@@ -299,9 +344,9 @@ def amazon_source(html, asin, marketplace="US"):
                 raise ValueError('主报价 ASIN 不匹配，未保存采集结果')
         result = parse_offer(roots[0], 'main_offer', marketplace) if roots else {}
         if roots and re.search(r'(?:prime|members?)[ -]*(?:exclusive|only|price)|join prime to buy|prime members', roots[0].text(), re.I):
-            # 会员现价不可用，但同一区域明确展示的划线原价仍可作定价依据。
+            # 会员价不参与选价，划线价仅保留作来源诊断。
             original = result.get('original_price')
-            result = dict(original_price=original, basis_price=original,
+            result = dict(original_price=original, basis_price=None,
                           original_price_state='verified', currency=market_config(marketplace)['currency'],
                           offer_scope='main_offer_reference') if original else {}
             issues.append('尚未切换到可核验的普通报价')
@@ -318,7 +363,7 @@ def amazon_source(html, asin, marketplace="US"):
         # Recheck it against the same ASIN's main offer, including old plugins.
         if (not primary.get('original_price') and len(originals) == 1
                 and (not primary.get('price') or Decimal(originals[0]) > Decimal(primary['price']))):
-            primary.update(original_price=originals[0], basis_price=originals[0],
+            primary.update(original_price=originals[0],
                            original_price_state='verified', currency=market_config(marketplace)['currency'],
                            reference_scope=scope)
     # The visible main offer is the selected product's quote. Other sellers
@@ -326,12 +371,10 @@ def amazon_source(html, asin, marketplace="US"):
     location = ' '.join(unique(n.text() for n in doc.ids('glow-ingress-line2', 'contextualIngressPtLabel_deliveryShortLine')))
     main_usable = bool(primary.get('original_price') or primary.get('price'))
     result = primary if main_usable else None
-    if incomplete and not main_usable:
-        # 抽屉缺行时仅保留主报价中已核实的字段，如卖家；避免从不完整的候选中选价。
-        issues.append('卖家报价列表尚未加载完整，主报价也未取得价格')
-        result = dict(price=None, original_price=None, basis_price=None) | primary
-    elif panels and not main_usable:
-        offers = []
+    offers = []
+    if incomplete:
+        issues.append('卖家报价列表尚未加载完整')
+    elif panels:
         for panel in panels:
             for i, node in enumerate(panel.ids('aod-offer')):
                 ancestor = node
@@ -347,16 +390,25 @@ def amazon_source(html, asin, marketplace="US"):
                        if n.attrs.get('name', '').lower() in ('asin', 'items[0.base][asin]') or n.attrs.get('data-asin')}
                 if ids and ids != {asin}:
                     raise ValueError('报价行 ASIN 不匹配，未保存采集结果')
-                offer = parse_offer(node, f'sellers_on_amazon_list:{i + 1}', marketplace)
-                offers.append(offer)
-        if len(offers) > 1:
-            issues.append('Sellers on Amazon 存在多条普通新品报价，未擅自选择')
-            result = {}
-        elif offers:
-            result = offers[0]
-    elif entrances and not main_usable:
-        return {'status': 'browser_required', 'asin': asin, 'delivery_location': location,
-                'reason': '需展开 Sellers on Amazon 报价列表核对'}
+                offers.append(parse_offer(node, f'sellers_on_amazon_list:{i + 1}', marketplace))
+    selection, selected, selection_issues = select_fulfillment_offer([primary, *offers])
+    issues.extend(selection_issues)
+    needs_drawer = bool(entrances and not panels and not incomplete)
+    if needs_drawer and not main_usable:
+        return dict(status='browser_required', asin=asin, delivery_location=location, offers_need_browser=True,
+                    reason='需展开 Sellers on Amazon 报价列表核对', **selection)
+    if incomplete or needs_drawer or not location_matches(location, marketplace):
+        selection, selected, _ = select_fulfillment_offer([])
+        selection['price_reason'] = ('报价列表尚未加载完整，请重新采集' if incomplete or needs_drawer
+                                     else '配送地区未核验，未采用报价')
+    if selected:
+        result = selected
+    elif not main_usable and len(offers) == 1:
+        result = offers[0]  # Preserve unclassified observation for diagnosis only.
+    elif not main_usable and len(offers) > 1:
+        issues.append('Sellers on Amazon 存在多条未取得有效履约价格的报价')
+    if not selected:
+        logging.getLogger(__name__).error('Amazon 无有效报价 asin=%s market=%s reason=%s', asin, marketplace, selection['price_reason'])
     if result is None:
         result = primary
     for key, label in [('seller', '卖家'), ('price', '商品价格'), ('delivery', '配送时间'), ('shipping', '运费')]:
@@ -374,6 +426,7 @@ def amazon_source(html, asin, marketplace="US"):
         elif diagnostics[0]['state'] == 'price_missing_after_wait':
             issues.append('报价区域等待加载后仍未取得价格；商品资料保留入库，可稍后补采')
     return dict(status='partial' if issues else 'captured', asin=asin, **result,
+                **selection, offers_need_browser=needs_drawer or incomplete,
                 delivery_location=location or None, issues=issues, offer_diagnostics=diagnostics)
 
 
@@ -382,7 +435,6 @@ def amazon_source(html, asin, marketplace="US"):
 def collect_quote_page(asin, fetch, marketplace="US"):
     """One HTTP attempt, then at most one configured background browser attempt."""
     from .amazon_browser import configured, fetch_page
-    from .amazon_pricing import regular_price_basis
     trigger = 'dynamic_offer'
     try:
         html=fetch(asin) if marketplace == "US" else fetch(asin, marketplace)
@@ -393,7 +445,7 @@ def collect_quote_page(asin, fetch, marketplace="US"):
         trigger = 'http_verification'
     else:
         if not configured() or (quote.get('status') != 'browser_required'
-                                and (quote.get('original_price') or (quote.get('price') and regular_price_basis(quote)))
+                                and not quote.get('offers_need_browser') and quote.get('selected_price') is not None
                                 and location_matches(quote.get('delivery_location'),marketplace)):
             return html,quote,'server'
     html=fetch_page(asin) if marketplace == "US" else fetch_page(asin,marketplace)
@@ -527,7 +579,7 @@ def source_routes(catalog):
             raise HTTPException(502, str(exc)) from None
         from .source_images import collect_amazon_images
         result['image_collection'] = collect_amazon_images(catalog, lid, data.variant_sku, asin, html)
-        if result['status'] == 'partial' and not data.background:
+        if result.get('offers_need_browser') and not data.background:
             result['status'] = 'browser_required'
         return save(lid, data.variant_sku, asin, result, request, url, method)
 

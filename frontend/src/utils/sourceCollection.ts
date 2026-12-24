@@ -168,12 +168,14 @@ export function hasCapturedPrice(
   return (
     !!record &&
     record.asin === asin &&
-    (Number(record.original_price) > 0 ||
-      (!record.original_price &&
-        Number(record.price) > 0 &&
-        /^(main_offer|sellers_on_amazon_list:)/.test(record.offer_scope || '') &&
-        (record.original_price_state === 'not_displayed' ||
-          (!record.original_price_state && record.status === 'captured')))) &&
+    (record.price_source
+      ? !record.offers_need_browser && record.price_source !== 'NONE' && Number(record.selected_price) > 0
+      : (Number(record.original_price) > 0 ||
+        (!record.original_price &&
+          Number(record.price) > 0 &&
+          /^(main_offer|sellers_on_amazon_list:)/.test(record.offer_scope || '') &&
+          (record.original_price_state === 'not_displayed' ||
+            (!record.original_price_state && record.status === 'captured'))))) &&
     ['USD', 'CAD'].includes(record.currency || '') &&
     (record.currency === 'CAD' ? /\bM5V\s*3L9\b/i : /\b10001\b/).test(
       record.delivery_location || '',

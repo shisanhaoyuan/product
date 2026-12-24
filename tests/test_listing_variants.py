@@ -362,7 +362,9 @@ def variant_publishing_fixture(tmp_path, vault, count=2):
         child = product(n).variants[0].model_dump()
         digits = f'0123456789{n:01d}'
         code = digits + str(-sum(int(d) * (3 if i % 2 == 0 else 1) for i, d in enumerate(digits)) % 10)
-        child.update(attributes={'Color': ['Red', 'Blue', 'Green', 'White', 'Black', 'Brown'][n]}, ean=code,
+        color = ['Red', 'Blue', 'Green', 'White', 'Black', 'Brown'][n]
+        child['source_facts']['variant_evidence'] = {'dimensions': ['color'], 'values': {'color': color}}
+        child.update(attributes={'Color': color}, ean=code,
                      images=[f'https://example.com/{n}.jpg'], shipping_weight='10',
                      copy={'title': 'NewBrand Chair', 'description': 'A wooden chair', 'features': ['Wooden seat']})
         children.append(child)

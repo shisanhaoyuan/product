@@ -149,6 +149,7 @@ export interface ListingVariantGroup {
     in_batch: boolean;
   }[];
   errors: Issue[];
+  warnings?: string[];
   locked: boolean;
 }
 /** 单个批次的完整草稿与版本，汇集来源、逐行校验及提交历史。 */
@@ -274,7 +275,7 @@ export interface GenerationJob {
         copy_warning?: string;
         title_warning?: string;
         collection?: { state: string; message?: string; listing_id?: string };
-        source_collection?: { state: string; message?: string };
+        source_collection?: { state: string; message?: string } & import('./types').FulfillmentPricing;
         image_collection?: import('./types').ImageCollection;
         vision?: { state: string; message?: string; warnings?: string[]; images?: string[] };
         rounds?: {

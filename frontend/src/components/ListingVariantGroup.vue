@@ -339,6 +339,7 @@ function editCalculation(event: MouseEvent) {
           </p>
         </details>
       </div>
+      <p v-for="warning in group.warnings || []" :key="warning" class="muted">{{ warning }}</p>
       <div class="group-errors" v-if="group.errors.length">
         <p v-for="(issue, index) in group.errors" :key="index">{{ issue.message }}</p>
       </div>
@@ -633,6 +634,13 @@ function editCalculation(event: MouseEvent) {
             </label>
             <strong v-else>{{ member.price?.sourcePrice || '未采集' }}</strong>
             <small>{{ prices?.[member.platform_sku]?.sourceLabel || '暂无来源价格' }}</small>
+            <template v-if="member.price?.fulfillment">
+              <small>FBA {{ member.price.fulfillment.fba }} · FBM {{ member.price.fulfillment.fbm }}</small>
+              <small :title="member.price.fulfillment.reason">
+                采用 {{ member.price.fulfillment.kind === 'NONE' ? '无有效报价' : member.price.fulfillment.kind }}
+                {{ member.price.fulfillment.selected }}
+              </small>
+            </template>
           </td>
           <td class="price-cell">
             <label v-if="member.editable && member.price?.amazon" class="amount">

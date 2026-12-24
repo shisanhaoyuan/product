@@ -11,12 +11,17 @@ from catalog.models import ImportBundle, Listing
 from test_auth import team, login, ORIGIN
 
 
+def verified_fba(asin, amount):
+    return dict(asin=asin, currency='USD', fba_price=float(amount), fba_shipping=0,
+                selected_price=float(amount), price_source='FBA', price_reason='仅 FBA 有效')
+
+
 def product(index=0, **changes):
     asin = f'B{index:09d}'
     check = dict(sku=f'child-{index}', status='verified', landed_price='43.99', existing_price='50.00',
                  selected_basis='50.00', actual='57.99', expected='57.99', multiplier='1.15')
     child = dict(sku=f'child-{index}', asin=asin, seller='Seller A', price='57.99', stock='10',
-                 price_check=check, source_facts={'asin': asin, 'currency': 'USD', 'original_price': '50.00'})
+                 price_check=check, source_facts=verified_fba(asin, 50))
     data = dict(external_id=f'item-{index}',asin=asin,sku=f'parent-{index}',store='MYZ-L-21',brand='Old',
                 template=f'template-{index}',observed_at='2026-11-04T10:00:00+00:00',uploaded_at='2026-11-04',
                 evidence_kind='persisted_readback',fill_complete=True,save_succeeded=True,readback_verified=True,
@@ -55,7 +60,7 @@ def test_batch_prices_sku_and_idempotency(local):
     for item in plan['items']:
         assert item['variants'][0]['sku'] == 'child-' + item['sku'].split('-')[1]
         assert item['variants'][0]['base'] == '50.00'
-        assert item['variants'][0]['price'] == '60.99'  # Captured original 50 * 1.2, then .99 ending
+        assert item['variants'][0]['price'] == '60.99'  # Verified FBA 50 * 1.2, then .99 ending
         assert item['msrp'] == '121.99'
     assert client.post('/api/prelisting/preview',json=settings).json() == plan
     batch,payload = create(client,settings)
@@ -140,12 +145,12 @@ def test_review_items_stored_but_not_confirmed(local):
 
 def test_single_rounding_and_multiple_msrp(local):
     client,catalog=local
-    single=product(4,variants=[],price='50.59',stock='0',source_facts={'asin':'B000000004','currency':'USD','original_price':'43.99'},
+    single=product(4,variants=[],price='50.59',stock='0',source_facts=verified_fba('B000000004', 43.99),
                    checks={'pricing_checks':[dict(field='dc_price',status='verified',landed_price='43.99',existing_price='40',selected_basis='43.99',actual='50.59')]})
     multiple=product(5)
     second=deepcopy(multiple.variants[0]); second.sku='second'; second.asin='B000000009'; second.source_facts['asin']=second.asin
     second.price_check.update(sku='second',landed_price='90',selected_basis='90')
-    second.source_facts['original_price']='90'
+    second.source_facts.update(verified_fba(second.asin, 90))
     multiple.variants.append(second)
     catalog.ingest(ImportBundle(namespace='test',label='more',listings=[single,multiple]))
     for q,price,msrp in [('parent-4','48.99','97.99'),('parent-5','55.99','199.99')]:
@@ -221,7 +226,7 @@ def test_amazon_price_uses_source_identity_instead_of_legacy_erp_audit(local, fa
     if fault in {'asin', 'ambiguous'}:
         assert row['status']=='review' and row['variants'][0]['price'] is None
     else:
-        assert row['variants'][0]['price']=='60.99'  # Original source price, independent of old ERP audits.
+        assert row['variants'][0]['price']=='60.99'  # Verified current price, independent of old ERP audits.
 
 
 def test_concurrent_retry_creates_one_batch(local):

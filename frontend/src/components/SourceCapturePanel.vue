@@ -48,6 +48,14 @@ const postal = computed(() => (props.source === 'Amazon_CA' ? 'M5V 3L9' : '10001
 const facts = computed(() => [
   ...(record.value?.wraith_test ? [['验证测试', record.value.wraith_test.message]] : []),
   ...(record.value?.method === 'wraith_background' ? [['采集方式', 'Wraith 后台浏览器']] : []),
+  ...(record.value?.price_source ? [
+    ['FBA 商品价', money(record.value.fba_price ?? null, currency.value)],
+    ['FBM 商品价', money(record.value.fbm_price ?? null, currency.value)],
+    ['FBM 运费', money(record.value.fbm_shipping ?? null, currency.value)],
+    ['采用报价', money(record.value.selected_price ?? null, currency.value) + ' · ' +
+      (record.value.price_source === 'NONE' ? '未采用' : record.value.price_source)],
+    ['选价说明', record.value.price_reason || '—'],
+  ] : []),
   ['来源卖家', record.value?.seller || '未核验'],
   [
     `来源售价 · ${currency.value}`,
@@ -58,10 +66,10 @@ const facts = computed(() => [
     record.value?.shipping != null ? money(record.value.shipping, currency.value) : '未核验',
   ],
   ['配送时间', record.value?.delivery || '未核验'],
-  ...(record.value?.original_price
-    ? [[`计价原价 · ${currency.value}`, money(record.value.original_price, currency.value)]]
+  ...(record.value?.original_price && !record.value.price_source
+    ? [[`划线原价 · ${currency.value}`, money(record.value.original_price, currency.value)]]
     : []),
-  ...(!record.value?.original_price && hasCapturedPrice(record.value, props.asin)
+  ...(!record.value?.price_source && !record.value?.original_price && hasCapturedPrice(record.value, props.asin)
     ? [['计价基数 · 无划线原价', money(record.value!.price, currency.value)]]
     : []),
   ...(record.value?.delivery_location ? [['配送地区', record.value.delivery_location]] : []),
@@ -187,7 +195,7 @@ onBeforeUnmount(stopCurrentRequest);
       时会暂停等待设置；请使用同一 Chrome / Edge 普通窗口。 默认在当前员工电脑的浏览器中采集，地区与
       Cookie 保存在本机；清除 Cookie 后可能需要重新设置。
     </p>
-    <p v-if="record?.original_price" class="muted">
+    <p v-if="record?.original_price && !record?.price_source" class="muted">
       预上架售价按计价原价 × 倍率后将小数调整为
       .99；优先采用高于现价的划线原价，没有可用划线原价时采用已核验的普通售价。
     </p>

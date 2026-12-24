@@ -4,7 +4,7 @@ import re
 
 from .listing_ai_client import ListingAIError
 from .listing_generation import (PROTECTED,CONTENT_FIELDS,BLOCKED,RULES,empty,candidate_value,
-    fact_reference_exists,summarize_generation_issues,semantic_patch_error,ranked_action)
+    fact_reference_exists,summarize_generation_issues,semantic_patch_error,ranked_action,ACTUAL_MEASUREMENTS,apply_actual_measurements)
 from .walmart_listing_schema import sections
 from .listing_skill_defaults import fixed_origin
 from .listing_optional_attributes import manufacturer_field
@@ -51,7 +51,7 @@ def repair_fields(row,schema,issues,audit):
             continue
         section,key=path.split('.',1)
         props=spec[section].get('properties',{})
-        if (key in FORBIDDEN or key not in props or BLOCKED.search(key) or fixed_origin(key,props[key])
+        if (key in FORBIDDEN or key in ACTUAL_MEASUREMENTS or key not in props or BLOCKED.search(key) or fixed_origin(key,props[key])
                 or manufacturer_field(key, props[key]) or key in row.get('variant_reviewed_fields', [])):
             continue
         current=row[section].get(key);previous=audit.get(path,{})
@@ -78,9 +78,11 @@ def valid_evidence(action,facts):
 
 
 def repair_row(row,schema,issues,facts,ai,audit,round_number):
+    row=copy.deepcopy(row)
+    measurements=apply_actual_measurements(row,sections(schema,row['product_type']),facts,audit)
     fields=repair_fields(row,schema,issues,audit)
     if not fields:
-        return row,dict(state='not_repairable',fields=[],issues=issues)
+        return row,dict(state='changed' if measurements else 'not_repairable',changes=measurements,fields=[],issues=issues)
     proposal=ai.query('repair_attributes',dict(source_sku=row['source_sku'],product_type=row['product_type'],
         existing=row,facts=facts,fields=fields,errors=summarize_generation_issues(issues),rules=RULES,round=round_number,
         instructions='Repair only listed fields using source facts, visual evidence or defensible ordinary estimates. '
@@ -125,13 +127,7 @@ def repair_row(row,schema,issues,facts,ai,audit,round_number):
         if action['kind']=='estimate' and any(r.startswith('visual_evidence') for r in action.get('refs',[])):
             audit[path]['kind']='visual_inference'
         changes.append(dict(path=path,before=previous,after=value))
-    if any(c['path'] in ('orderable.ShippingWeight', 'visible.assembledProductWeight') for c in changes):
-        from .listing_generation import synchronize_shipping_weight
-        synchronize_shipping_weight(result, sections(schema, row['product_type']), audit)
-        changes = [c for c in changes if c['path'] not in ('orderable.ShippingWeight', 'visible.assembledProductWeight')]
-        for section, key in (('orderable', 'ShippingWeight'), ('visible', 'assembledProductWeight')):
-            if row[section].get(key) != result[section].get(key):
-                changes.append(dict(path=section+'.'+key, before=row[section].get(key), after=result[section][key]))
+    changes = measurements + changes
     return result,dict(state='changed' if changes else 'no_progress',changes=changes,rejected=rejected,
         missing=proposal.get('missing',[]),fields=list(fields),issues=issues)
 

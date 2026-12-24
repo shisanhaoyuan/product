@@ -72,7 +72,7 @@ def listing():
 # 来源字段映射、单位换算及条件必填衔接。
 def test_schema_mapping_units_and_conditionals():
     schema=spec();row=listing();ai=AI();audit={}
-    facts={'detail.assembledHeight':'82.55','detail.assembledLengthUnit':'cm','detail.weight':10,'detail.weightUnit':'kg','content.copy':{'title':'Chair'}}
+    facts={'detail.assembledHeight':'82.55','detail.assembledLengthUnit':'cm','detail.assembledWeight':10,'detail.assembledWeightUnit':'kg','content.copy':{'title':'Chair'}}
     result,issues=fill_row(row,schema,facts,ai,audit)
     assert result['visible']['assembledProductHeight']=={'measure':32.5,'unit':'in'}
     assert result['orderable']['ShippingWeight']==22.0462
@@ -90,13 +90,17 @@ def test_schema_mapping_units_and_conditionals():
 # 拒绝模型提案中的身份变更、非法选项及受保护字段估算。
 def test_ai_rejects_identity_injection_invalid_values_and_legal_estimates():
     row=listing();schema=spec();facts={'content.copy':{'title':'Chair'}}
+    from catalog.walmart_listing_schema import sections
+    visible=sections(schema,PT)['visible']
+    visible['properties']['finish']={'type':'string'}
+    visible['required'].append('finish')
     class Evil(AI):
         # 返回另一 SKU 的操作以验证隔离。
         def query(self,purpose,payload):
             return dict(source_sku='WRONG',actions=[])
     result,issues=fill_row(row,schema,facts,Evil(),{})
     assert result['orderable']==row['orderable'] and result['source_sku']==row['source_sku']
-    assert result['visible']['assembledProductHeight']=={'measure':22,'unit':'in'}
+    assert 'assembledProductHeight' not in result['visible']
     assert any('SKU' in i['message'] for i in issues)
     class Price(AI):
         # 尝试改写受保护的价格字段。
@@ -165,21 +169,17 @@ def test_sectional_sofa_nested_refs_correct_outdoor_type_without_identity_change
 
 # 必填属性的嵌套来源引用必须指到真实叶子值。
 def test_required_attributes_accept_real_leaf_refs_and_reject_missing_leaf():
-    class Nested(AI):
-        # 返回嵌套字段操作以复核字段边界。
-        def query(self,purpose,payload):
-            return dict(source_sku='W1',actions=[dict(field='visible.assembledProductHeight',
-                value={'measure':32.5,'unit':'in'},kind='source',confidence=.99,
-                refs=['content.attributes.Height'],reason='同 SKU 高度明确为32.5英寸')])
-    facts={'content.attributes':{'Height':'32.5 in'}}
-    audit={};row,issues=fill_row(listing(),spec(),facts,Nested(),audit)
+    class NoMeasurementAI(AI):
+        def query(self, purpose, payload):
+            assert not {'visible.assembledProductHeight', 'orderable.ShippingWeight'} & payload['fields'].keys()
+            return super().query(purpose, payload)
+    facts={'content.attributes':{'Item Height':'32.5 in'}}
+    audit={};row,issues=fill_row(listing(),spec(),facts,NoMeasurementAI(),audit)
     assert row['visible']['assembledProductHeight']=={'measure':32.5,'unit':'in'}
     assert audit['visible.assembledProductHeight']['kind']=='source'
-    audit={}
-    row,issues=fill_row(listing(),spec(),{'content.attributes':{'Height':''}},Nested(),audit)
-    assert row['visible']['assembledProductHeight']=={'measure':22,'unit':'in'}
-    assert audit['visible.assembledProductHeight']['kind']=='user_rule'
-    assert 'confidence' not in audit['visible.assembledProductHeight']
+    row,issues=fill_row(listing(),spec(),{'content.attributes':{'Package Height':'17 in'}},NoMeasurementAI(),{})
+    assert 'assembledProductHeight' not in row['visible']
+    assert any(i['path']=='visible.assembledProductHeight' for i in issues)
 
 
 # 已有错误类型仍将类目选择失败定位到类型本身。
@@ -533,9 +533,10 @@ def test_later_pass_analyzes_new_conditional_fields_without_requerying_old_field
                     result['actions'].append(dict(field=field,value=value,kind='estimate',
                         confidence=.6,refs=['content.copy.title'],reason='当前 SKU 上下文估算'))
             return result
-    ai=Conditional();row,issues=fill_row(listing(),shape,{'content.copy':{'title':'Black chair'}},ai,{})
-    assert len(ai.calls)==2
-    assert list(ai.calls[1][1]['fields'])==['visible.finish']
+    ai=Conditional();row,issues=fill_row(listing(),shape,{'content.copy':{'title':'Black chair'},
+        'content.attributes':{'Color':'Black', 'Item Height':'32.5 in', 'Item Weight':'10 lb'}},ai,{})
+    assert len(ai.calls)==1
+    assert list(ai.calls[0][1]['fields'])==['visible.finish']
     assert row['visible']['finish']=='Matte' and not issues
 
 

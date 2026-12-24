@@ -83,7 +83,9 @@ globalThis.jiwuOfferReader = function () {
       originals.forEach(/* 只从副本剔除无关报价内容。 */ (child, i) => { if (excluded(child)) copies[i].remove(); });
       // Keep only identity inputs. No cart/session tokens leave the browser.
       result.querySelectorAll('input').forEach(/* 副本中的输入框仅保留商品标识。 */ input => {
-        if (!/^(?:asin|items\[0\.base\]\[asin\])$/i.test(input.name || '')) input.remove();
+        if (/^(add-to-cart-button|buy-now-button|aod-atc-button)$/.test(input.id)) {
+          const marker = document.createElement('span'); marker.id = input.id; input.replaceWith(marker);
+        } else if (!/^(?:asin|items\[0\.base\]\[asin\])$/i.test(input.name || '')) input.remove();
       });
       // Seller and delivery text can live inside buttons. Keep their text, strip actions.
       result.querySelectorAll('script,style,iframe').forEach(/* 从副本移除无关节点。 */ node => node.remove());
@@ -146,7 +148,8 @@ globalThis.jiwuOfferReader = function () {
     }
     appendReferences(mainReference, mainReferenceTexts);
     const selectors = ['#corePriceDisplay_desktop_feature_div', '#corePrice_feature_div', '#apex_desktop', '#apex_mobile', '#corePrice_desktop', '#corePrice_mobile_feature_div', '#desktop_buybox', '#buybox', '#buybox_feature_div', '#mobile_buybox',
-      '#merchant-info', '#merchantInfoFeature_feature_div', '#tabular-buybox', '#sellerProfileTriggerId', '[tabular-attribute-name="Sold by"]', '#deliveryBlockMessage', '#deliveryMessageMirId',
+      '#merchant-info', '#merchantInfoFeature_feature_div', '#tabular-buybox', '#sellerProfileTriggerId', '#availability', '#outOfStock',
+      '[tabular-attribute-name="Ships from"]', '[tabular-attribute-name="Ships from and sold by"]', '[tabular-attribute-name="Sold by"]', '#deliveryBlockMessage', '#deliveryMessageMirId',
       '#price_inside_buybox', '#newBuyBoxPrice', '#priceblock_ourprice', '#priceblock_dealprice',
       '[id^="mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE"]'];
     const nodes = [...new Set(selectors.flatMap(/* 汇集各报价区域中的候选节点。 */ s => [...document.querySelectorAll(s)]))].filter(/* 仅保留当前可见且属于报价的节点。 */ node => visible(node) && !excluded(node));

@@ -31,5 +31,39 @@ def newer_import_price(item, product, change):
     facts = item.get('source_facts') or {}
     observed = facts.get('collected_at') or product.get('observed_at')
     return (product.get('source') in ('Amazon', 'Amazon_CA')
-            and valid_price(facts.get('price'))
+            and (facts.get('price_source') in {'FBA', 'FBM', 'NONE'} or valid_price(facts.get('price')))
             and later_than(observed, change.get('captured_at')))
+
+
+FULFILLMENT_PRICE_KEYS = ('fba_price', 'fbm_price', 'fbm_shipping', 'selected_price',
+                          'price_source', 'price_reason')
+FULFILLMENT_QUOTE_KEYS = (*FULFILLMENT_PRICE_KEYS, 'fba_shipping')
+PRICE_KEYS.update(FULFILLMENT_QUOTE_KEYS)
+
+
+def select_fulfillment_offer(offers):
+    """Select minimum available landed cost within each class, then prefer FBM."""
+    best, issues = {}, []
+    for quote in offers:
+        kind = quote.get('fulfillment')
+        if kind not in ('FBM', 'FBA') or not quote.get('sellable') or not valid_price(quote.get('price')):
+            continue
+        try:
+            fee = Decimal(str(quote.get('shipping')))
+            if not fee.is_finite() or fee < 0:
+                raise InvalidOperation
+        except (InvalidOperation, ValueError):
+            issues.append(f"{kind} 报价运费缺失或无法核验（{quote['offer_scope']}）")
+            continue
+        item = Decimal(str(quote['price']))
+        total = item + fee
+        if kind not in best or total < best[kind][0]:
+            best[kind] = total, item, fee, quote
+    fba, fbm = best.get('FBA'), best.get('FBM')
+    chosen = fbm or fba
+    kind = 'FBM' if fbm else 'FBA' if fba else 'NONE'
+    snapshot = dict(fba_price=float(fba[1]) if fba else None, fbm_price=float(fbm[1]) if fbm else None,
+                    fba_shipping=float(fba[2]) if fba else None, fbm_shipping=float(fbm[2]) if fbm else None,
+                    selected_price=float(chosen[0]) if chosen else None, price_source=kind,
+                    price_reason=('双价存在，优先 FBM' if fbm and fba else f'仅 {kind} 有效' if chosen else '无有效报价'))
+    return snapshot, chosen[3] if chosen else None, issues

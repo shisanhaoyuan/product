@@ -1,0 +1,156 @@
+import json
+from decimal import Decimal
+
+import pytest
+
+from catalog.amazon_pricing import price_plan
+from catalog.listing_generation import apply_actual_measurements
+from catalog.listing_variants import plan, variant_value
+from catalog.source_capture import amazon_source, save_capture
+from catalog.walmart_listing_schema import sections
+from test_prelisting import local
+from test_listing_variants import family, PT
+
+
+def measure(unit):
+    return {'type': 'object', 'required': ['measure', 'unit'], 'properties': {
+        'measure': {'type': 'number', 'exclusiveMinimum': 0}, 'unit': {'enum': [unit]}}}
+
+
+@pytest.mark.parametrize('actual,expected', [(True, 4.25), (False, None)])
+def test_only_product_measurements(actual, expected):
+    schema = {'orderable': {'properties': {'ShippingWeight': {'type': 'number'}}},
+              'visible': {'properties': {'assembledProductWeight': measure('lb'),
+                  **{f'assembledProduct{name}': measure('in') for name in ('Length', 'Width', 'Height')}}}}
+    row = {'orderable': {'ShippingWeight': 19}, 'visible': {'assembledProductLength': {'measure': 22, 'unit': 'in'}}}
+    facts = {'content.shipping_weight': 19, 'content.attributes': {
+        'Package Weight': '19 pounds', 'Package Dimensions': '23 L x 22 W x 21 H inches',
+        **({'Item Weight': '4.25 pounds', 'Product Dimensions': '12 L x 8 W x 6 H inches'} if actual else {})}}
+    apply_actual_measurements(row, schema, facts, {})
+    assert row['orderable'].get('ShippingWeight') == expected
+    assert row['visible'].get('assembledProductWeight') == (measure_value(expected, 'lb') if actual else None)
+    for axis, n in [('Length', 12), ('Width', 8), ('Height', 6)]:
+        assert row['visible'].get('assembledProduct' + axis) == (measure_value(n, 'in') if actual else None)
+
+
+def measure_value(amount, unit):
+    return {'measure': amount, 'unit': unit}
+
+
+@pytest.mark.parametrize('axis,values,expected', [
+    ('color', ('Red', 'Green', 'Blue'), ('Red', 'Green', 'Blue')),
+    ('color', ('Red', 'red ', 'Blue'), ('Red (L)', 'red (M)', 'Blue')),
+    ('style', ('Classic', 'classic ', 'Modern'), ('Classic (L)', 'classic (M)', 'Modern')),
+])
+def test_amazon_theme_and_duplicate_labels(axis, values, expected):
+    rows, basis, schemas = family(values)
+    basis['items'][0]['source'] = 'Amazon'
+    props = sections(schemas[PT], PT)['visible']['properties']
+    props.update(size={'type': 'string'}, style={'type': 'string'})
+    source_axes = [axis, 'size']
+    props['variantAttributeNames']['items']['enum'] = source_axes
+    for variant, value, size in zip(basis['items'][0]['variants'], values, ('L', 'M', 'S'), strict=True):
+        variant['content'].update(attributes={axis: value, 'Size': size}, variant_evidence={
+            'parent_asins': ['B000000009'], 'dimensions': source_axes, 'values': {axis: value, 'size': size}})
+    group = plan(rows, basis, schemas, apply=True)[0]
+    assert not group['errors'] and group['axes'] == source_axes
+    assert [variant_value(row, axis) for row in rows] == list(expected)
+    assert [variant_value(row, 'size') for row in rows] == ['L', 'M', 'S']
+    assert not plan(rows, basis, schemas, apply=True)[0]['errors']
+    assert [variant_value(row, axis) for row in rows] == list(expected)
+
+
+def offer_html(kind, price, shipping='FREE delivery', *, listed='99.90', available=True):
+    merchant = {'FBA': 'Amazon.com', 'FBM': 'Garden Store'}[kind]
+    return f"""<div id="aod-offer"><div id="aod-offer-heading">New</div>
+      <div id="aod-offer-shipsFrom">Ships from {merchant}</div>
+      <span class="a-price"><span class="a-offscreen">${price}</span></span>
+      <span class="a-text-price"><span class="a-offscreen">${listed}</span></span>
+      <div id="aod-offer-delivery">{shipping}</div>
+      <div id="availability">{'In Stock' if available else 'Out of stock'}</div></div>"""
+
+
+def quote(asin, *offers):
+    return amazon_source(f'<input id="ASIN" value="{asin}"><span id="glow-ingress-line2">10001</span>'
+                         + '<div id="aod-offer-list">' + ''.join(offers) + '</div>', asin)
+
+
+@pytest.mark.parametrize('offers,expected', [
+    ([('FBA', '18.50'), ('FBA', '19.00'), ('FBM', '16.00', '$6.50 delivery'),
+       ('FBM', '20.00', '$1.50 delivery')], (18.50, 20.00, 1.50, 21.50, 'FBM')),
+    ([('FBM', '15.00')], (None, 15.00, 0.00, 15.00, 'FBM')),
+    ([('FBA', '17.00')], (17.00, None, None, 17.00, 'FBA')),
+    ([('FBA', '17.00'), ('FBM', '0.00'), ('FBM', 'unknown'), ('FBM', '3.00', 'FREE returns')],
+     (17.00, None, None, 17.00, 'FBA')),
+    ([], (None, None, None, None, 'NONE')),
+])
+def test_fulfillment_quotes(offers, expected):
+    result = quote('B000000000', *(offer_html(*offer) for offer in offers))
+    assert tuple(result[key] for key in ('fba_price', 'fbm_price', 'fbm_shipping',
+        'selected_price', 'price_source')) == expected
+
+
+def test_offer_is_not_valid_if_unavailable():
+    assert quote('B000000000', offer_html('FBM', '1.00', available=False))['price_source'] == 'NONE'
+
+
+def test_refresh_clears_disappeared_fbm_from_capture_and_catalog(local):
+    _, catalog = local
+    with catalog.connect() as db:
+        listing = db.execute("SELECT id,data_json FROM listings WHERE external_id='item-0'").fetchone()
+        lid, stored = listing
+        product = json.loads(stored)
+        child = product['variants'][0]
+        asin, sku = child['asin'], child['sku']
+        first = quote(asin, offer_html('FBA', '29.00'), offer_html('FBM', '16.00', '$5.00 delivery'))
+        second = quote(asin, offer_html('FBA', '29.00'))
+        for i, result in enumerate((first, second), 1):
+            saved = save_capture(catalog, db, lid, sku, asin, result, None, f'https://www.amazon.com/dp/{asin}',
+                                 'browser', observed_at=f'2027-01-0{i}T00:00:00+00:00')
+            assert saved['price_source'] == ('FBM' if i == 1 else 'FBA')
+        latest = price_plan(db, lid, product, child, Decimal('1.4'))
+        assert (latest['fbm_price'], latest['fbm_shipping'], latest['price_source'],
+                latest['selected_price'], latest['price']) == (None, None, 'FBA', 29.0, '40.99')
+    current = catalog.get(lid)
+    facts = next(v for v in current['variants'] if v['sku'] == sku)['source_facts']
+    assert facts['fbm_price'] is facts['fbm_shipping'] is None
+    assert facts['price_source'] == 'FBA' and facts['selected_price'] == 29.0
+
+
+
+def test_labeled_list_price_without_strikethrough_is_never_a_sale():
+    markup = offer_html('FBM', '7.00').replace(
+        '<span class="a-price"><span class="a-offscreen">$7.00</span></span>',
+        '<span>List Price: <span class="a-price"><span class="a-offscreen">$7.00</span></span></span>')
+    result = quote('B000000000', markup)
+    assert result['selected_price'] is None and result['price_source'] == 'NONE'
+
+
+def test_main_offer_is_not_selected_until_the_drawer_is_read():
+    asin = 'B000000000'
+    markup = (f'<input id="ASIN" value="{asin}"><span id="glow-ingress-line2">10001</span>'
+              '<div id="desktop_buybox"><div tabular-attribute-name="Ships from">Amazon.com</div>'
+              '<span class="a-price"><span class="a-offscreen">$17.00</span></span>'
+              '<div id="availability">In Stock</div><div id="deliveryBlockMessage">FREE delivery</div></div>'
+              '<a id="aod-ingress-link">See All Buying Options</a>')
+    result = amazon_source(markup, asin)
+    assert result['offers_need_browser'] is True
+    assert result['selected_price'] is None and result['price_source'] == 'NONE'
+
+
+def test_missing_amazon_theme_stops_automatic_axis_selection(caplog):
+    rows, basis, schemas = family()
+    basis['items'][0]['source'] = 'Amazon'
+    group, = plan(rows, basis, schemas, apply=True)
+    assert not group['axes'] and group['errors']
+    assert 'Amazon variation unverified' in caplog.text
+
+
+def test_source_theme_conflict_never_remaps_axes(caplog):
+    rows, basis, schemas = family()
+    basis['items'][0]['source'] = 'Amazon'
+    for variant, theme in zip(basis['items'][0]['variants'], ['color', 'style'], strict=True):
+        variant['content']['variant_evidence'] = {'dimensions': [theme]}
+    group, = plan(rows, basis, schemas, apply=True)
+    assert not group['axes']
+    assert any('不同的 Variation Theme' in e['message'] for e in group['errors'])

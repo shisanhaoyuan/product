@@ -25,7 +25,7 @@ def test_unit_price_does_not_conflict_with_struck_original(marketplace, unit_pri
     result = amazon_source(html, 'B0FRG4YN3M', marketplace)
     assert result['status'] == 'captured'
     assert result['price'] == '80.99'
-    assert result['original_price'] == result['basis_price'] == '95.99'
+    assert result['original_price'] == '95.99' and result['basis_price'] == '80.99'
     assert result['original_price_state'] == 'verified'
 
 
@@ -50,9 +50,14 @@ def offer(seller='Garden Store', delivery='FREE delivery Friday, November 6', pr
 
 
 # 以目标 ASIN 和配送位置构造商品页面。
+def verified_offer(*args, **kwargs):
+    return (offer(*args, **kwargs) + '<div tabular-attribute-name="Ships from">Amazon.com</div>'
+            '<div id="availability">In Stock</div>')
+
+
 def page(asin='B000000000', content=None):
     return f'''<input id="ASIN" value="{asin}"><span id="glow-ingress-line2">New York 10001</span>
-        <div id="desktop_buybox">{offer() if content is None else content}</div>'''
+        <div id="desktop_buybox">{verified_offer() if content is None else content}</div>'''
 
 
 # 解析同一报价中的原价、售价与配送信息。
@@ -61,7 +66,7 @@ def test_source_offer_original_price_and_shipping():
     assert result['status'] == 'captured'
     assert result['seller'] == 'Garden Store'
     assert result['price'] == '37.99'
-    assert result['original_price'] == result['basis_price'] == '43.99'
+    assert result['original_price'] == '43.99' and result['basis_price'] == '37.99'
     assert result['shipping'] == '0.00'
     assert result['delivery'] == 'FREE delivery Friday, November 6'
 
@@ -152,7 +157,7 @@ def test_save_reopen_and_parent_child_isolation(local, monkeypatch):
     assert result.status_code == 200 and result.json()['price'] == '37.99'
     child = before['variants'][1]
     body = dict(variant_sku=child['sku'], source_url=f"https://www.amazon.com/dp/{child['asin']}",
-                html=page(child['asin'], offer('Child Seller', '$4.99 delivery tomorrow', '72.00', '80.00')))
+                html=page(child['asin'], verified_offer('Child Seller', '$4.99 delivery tomorrow', '72.00', '80.00')))
     assert client.post(path + '/browser', json=body).status_code == 200
     reopened = TestClient(create_app(catalog.path))
     assert reopened.get(path).json()['seller'] == 'Garden Store'
@@ -259,7 +264,7 @@ def test_conflicting_current_prices_keep_original_currency_and_explain_candidate
     content = offer(price='85.49', original='89.99') + '<div id="corePrice_feature_div"><span class="a-offscreen">$76.49</span></div>'
     result = amazon_source(page(content=content), 'B000000000')
     assert result['price'] is None
-    assert result['original_price'] == result['basis_price'] == '89.99'
+    assert result['original_price'] == '89.99' and result['basis_price'] is None
     assert result['currency'] == 'USD'
     assert any('85.49' in issue and '76.49' in issue for issue in result['issues'])
 
@@ -282,7 +287,7 @@ def test_verified_ordinary_offer_does_not_require_browser_retry(monkeypatch):
     # 已取到可用普通报价时不允许再次访问来源。
     def unexpected(asin): raise AssertionError('Verified quote should not need another browser fetch')
     monkeypatch.setattr('catalog.amazon_browser.fetch_page',unexpected)
-    content=offer(price='143.99').replace('<span class="a-price a-text-price"><span class="a-offscreen">$43.99</span></span>','')
+    content=verified_offer(price='143.99').replace('<span class="a-price a-text-price"><span class="a-offscreen">$43.99</span></span>','')
     # 给指定 ASIN 返回定制的主报价区域。
     _,quote,method=collect_quote_page('B000000000',lambda asin:page(asin,content))
     assert method=='server' and quote['price']=='143.99'
@@ -322,7 +327,7 @@ def test_main_quote_survives_other_seller_drawer(market, drawer):
     result = amazon_source(html, 'B000000000', market)
     assert result['price'] == '85.49' and result['original_price'] == '95.99'
     assert result['offer_scope'] == 'main_offer'
-    assert result['status'] == 'captured'
+    assert result['status'] == ('partial' if drawer == 'incomplete' else 'captured')
 
 
 # 读取新价格区域的无障碍文本及卖家入口。

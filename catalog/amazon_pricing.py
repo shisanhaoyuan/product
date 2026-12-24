@@ -1,14 +1,15 @@
-# 先确定该商品可用的参考价或普通售价，再据此计算预上架价格。
+# 按独立 SKU 当前已核验的履约报价计算预上架价格。
 # 来源价格和目标售价分别保存。
-"""Amazon prelisting prices the reference price or ordinary offer plus known shipping."""
+"""Amazon prelisting uses the current verified fulfillment quote."""
 from .amazon_markets import source_market, market_config, location_matches
-from .source_prices import valid_price
+from .source_prices import FULFILLMENT_QUOTE_KEYS, valid_price
 import json
 import re
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 
 PRICE_RULE = 'amazon_captured_original_v2'
 ORDINARY_PRICE_RULE = 'amazon_regular_no_reference_v2'
+FULFILLMENT_PRICE_RULE = 'amazon_fulfillment_offer_v1'
 
 
 # 将来源计价基数乘倍率，向下取整后加 0.99 作为自动售价。
@@ -154,32 +155,25 @@ def price_plan(db, listing_id, product, variant, multiplier):
             raise ValueError(f'来源配送地区尚未核验为 {config["postal_code"]}，请重新采集')
         if facts.get('currency') not in (None, '', config['currency']) or facts.get('offer_ambiguous'):
             raise ValueError('来源报价币种或报价归属异常，请重新采集')
-        try:
-            result['source_price'] = f"{money(facts.get('price')):.2f}"
-        except (ValueError, InvalidOperation):
-            pass
-        # 运费是独立来源事实，零运费也必须有明确证据；缺失不能显示为免运费。
-        shipping = None
-        try:
-            shipping = money(facts.get('shipping'), zero=True)
-            result['shipping_fee'] = f'{shipping:.2f}'
-        except (ValueError, InvalidOperation):
-            pass
-        # 使用现价作为依据时保留独立的价格来源标识，以便运营区分确有划线价与仅取得当前售价。
-        ordinary = regular_price_basis(facts)
-        if facts.get('original_price') in (None, '') and not ordinary:
-            raise ValueError('缺少来源采集原价，请采集卖家与报价后重新计算')
-        original = money(facts.get('price') if ordinary else facts['original_price'])
-        base = original + (shipping or Decimal(0))
-        final = selling_price(base, multiplier)
-        money(final)
-        result.update(base=f'{base:.2f}', original=f'{original:.2f}', price=f'{final:.2f}')
-        if ordinary:
-            result.update(original=None, price_basis=ORDINARY_PRICE_RULE)
-        # 展示普通售价的到手价，和按参考价计算的基准分别保留。
-        if shipping is not None and result['source_price'] is not None:
-            landed = money(facts['price']) + shipping
-            result['landed'] = f'{landed:.2f}'
+        if facts.get('price_source') not in ('FBM', 'FBA', 'NONE'):
+            raise ValueError('旧记录未区分 FBA/FBM，需重新采集；不采用历史价或划线价')
+        result.update({key: facts.get(key) for key in FULFILLMENT_QUOTE_KEYS})
+        if facts.get('offers_need_browser'):
+            raise ValueError('报价列表尚未加载完整，请重新采集')
+        kind = result['price_source']
+        if kind not in ('FBM', 'FBA') or not valid_price(result['selected_price']):
+            result.update(price_source='NONE', selected_price=None,
+                          price_reason=facts.get('price_reason') or '无已核验的履约报价')
+            raise ValueError(result['price_reason'] + '，请重新采集')
+        base = money(result['selected_price'])
+        item = money(result['fbm_price'] if kind == 'FBM' else result['fba_price'])
+        fee = money(result['fbm_shipping'] if kind == 'FBM' else result['fba_shipping'], zero=True)
+        if base != item + fee:
+            raise ValueError('选用报价与商品价及运费不一致，请重新采集')
+        final = money(selling_price(base, multiplier))
+        result.update(base=f'{base:.2f}', landed=f'{base:.2f}', price=f'{final:.2f}',
+                      source_price=f'{item:.2f}', shipping_fee=f'{fee:.2f}', price_basis=FULFILLMENT_PRICE_RULE)
     except (ValueError, InvalidOperation) as exc:
-        result.update(error=str(exc), capture_required=bool(asin and re.fullmatch('[A-Z0-9]{10}', asin)))
+        result.update(selected_price=None, price_source='NONE', price_reason=str(exc),
+                      error=str(exc), capture_required=bool(asin and re.fullmatch('[A-Z0-9]{10}', asin)))
     return result

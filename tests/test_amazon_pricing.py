@@ -19,11 +19,11 @@ def test_automatic_selling_price_ends_in_99_without_rounding_up_dollar(basis, mu
 
 @pytest.mark.parametrize('references,original,expected', [
     ('', None, '113.99'), ('70.99', None, '113.99'), ('80.99', None, '113.99'),
-    ('70.99 95.99', '95.99', '134.99'), ('95.99 105.99', None, '113.99'),
+    ('70.99 95.99', '95.99', '113.99'), ('95.99 105.99', None, '113.99'),
 ])
-def test_unusable_reference_falls_back_to_current_price(local, references, original, expected):
+def test_fulfillment_prices_use_current_price_regardless_of_reference(local, references, original, expected):
     from catalog.source_capture import amazon_source
-    from test_source_capture import page, offer
+    from test_source_capture import page, verified_offer as offer
     _, catalog = local
     with catalog.connect() as db:
         row = db.execute("SELECT id,data_json FROM listings WHERE external_id='item-0'").fetchone()
@@ -44,7 +44,7 @@ def test_unusable_reference_falls_back_to_current_price(local, references, origi
     '<span class="a-price"><span class="a-offscreen">$70.99</span></span>'
     '<span class="a-text-price"><span class="a-offscreen">$90.99</span></span>',
 ])
-def test_canadian_struck_price_flows_from_capture_into_multiplier(local, extra_prices):
+def test_canadian_struck_price_does_not_replace_current_fulfillment_price(local, extra_prices):
     from catalog.source_capture import amazon_source
     _, catalog = local
     with catalog.connect() as db:
@@ -55,14 +55,17 @@ def test_canadian_struck_price_flows_from_capture_into_multiplier(local, extra_p
         html = html.replace('B0FRG4YN3M', v['asin']).replace(
             '<div id="corePriceDisplay_desktop_feature_div">',
             '<div id="corePriceDisplay_desktop_feature_div">' + extra_prices)
+        html = html.replace('<div id="corePriceDisplay_desktop_feature_div">',
+            '<div tabular-attribute-name="Ships from">Amazon.ca</div><div id="availability">In Stock</div>'
+            '<div id="corePriceDisplay_desktop_feature_div">')
         quote = amazon_source(html, v['asin'], 'CA')
         assert quote['original_price'] == '95.99'
         assert quote['price'] == (None if extra_prices else '80.99')
         capture(db, row['id'], v['sku'], **quote)
         result = price_plan(db, row['id'], p, v, Decimal('1.4'))
-        assert result['base'] == result['original'] == '95.99'
-        assert result['price'] == '134.99'
-        assert not result['capture_required']
+        assert result['original'] is None
+        assert result['price'] == (None if extra_prices else '113.99')
+        assert result['capture_required'] == bool(extra_prices)
 
 
 def capture(db, lid, sku, asin, original='72.89', **extra):
@@ -73,9 +76,9 @@ def capture(db, lid, sku, asin, original='72.89', **extra):
 
 
 @pytest.mark.parametrize('sale,unit,shipping,multiplier,expected', [
-    ('29.99', '5.00', None, '1', '29.99'),
-    ('28.99', '4.83', None, '1', '28.99'),
-    ('29.99', '5.00', '5.50', '1.4', '49.99'),
+    ('29.99', '5.00', None, '1', None),
+    ('28.99', '4.83', None, '1', None),
+    ('29.99', '5.00', '5.50', '1.4', None),
 ])
 def test_canadian_legacy_unit_reference_is_ignored_without_rewriting_receipt(
         local, sale, unit, shipping, multiplier, expected):
@@ -89,8 +92,9 @@ def test_canadian_legacy_unit_reference_is_ignored_without_rewriting_receipt(
                 currency='CAD', delivery_location='M5V 3L9', original_price_state='verified',
                 offer_scope='main_offer', reference_scope='main_offer_reference', shipping=shipping)
         plan = price_plan(db, row['id'], product, variant, Decimal(multiplier))
-        assert plan['original'] is None and plan['price'] == expected and not plan['error']
-        assert plan['shipping_fee'] == shipping
+        assert plan['original'] is None and plan['price'] == expected
+        assert plan['capture_required'] and plan['price_source'] == 'NONE'
+        assert plan['shipping_fee'] is None
     quote = client.get(f"/api/products/{row['id']}/source-capture", params={'variant_sku': variant['sku']}).json()
     assert quote['original_price'] is None and quote['basis_price'] == sale
     with catalog.connect() as db:
@@ -114,19 +118,20 @@ def test_only_selected_editable_auto_prices_are_repaired():
     assert [r['orderable']['price'] for r in rows[2:]] == [9.99, 9.99]
 
 
-def test_latest_capture_original_overrides_erp_and_old_facts(local):
+def test_latest_verified_capture_overrides_erp_and_old_facts(local):
     client, catalog = local
     with catalog.connect() as db:
         row = db.execute("SELECT id,data_json FROM listings WHERE external_id='item-0'").fetchone()
         p=json.loads(row['data_json']);v=p['variants'][0]
-        capture(db,row['id'],v['sku'],v['asin'])
+        capture(db,row['id'],v['sku'],v['asin'], fba_price=63.99, fba_shipping=8,
+                price_source='FBA', selected_price=71.99)
         result=price_plan(db,row['id'],p,v,Decimal('1.4'))
-        assert result['original']=='72.89' and result['base']=='80.89'
-        assert result['price']=='113.99' and result['landed']=='71.99'
+        assert result['original'] is None and result['base']=='71.99'
+        assert result['price']=='100.99' and result['landed']=='71.99'
         assert not result['capture_required']
     preview=client.post('/api/prelisting/preview',json=inputs(client,multiplier='1.4')).json()
     item=next(i for i in preview['items'] if i['sku']=='parent-0')
-    assert item['variants'][0]['price']=='113.99'
+    assert item['variants'][0]['price']=='100.99'
 
 
 @pytest.mark.parametrize('changes', [dict(original_price=None),dict(original_price='0'),
@@ -146,8 +151,9 @@ def test_parent_capture_is_shared_only_with_unique_same_asin_child(local):
     with catalog.connect() as db:
         row=db.execute("SELECT id,data_json FROM listings WHERE external_id='item-0'").fetchone()
         p=json.loads(row['data_json']);v=p['variants'][0];v['source_facts']={}
-        capture(db,row['id'],'',p['asin'])
-        assert price_plan(db,row['id'],p,v,Decimal('1.4'))['price']=='113.99'
+        capture(db,row['id'],'',p['asin'], fba_price=63.99, fba_shipping=8,
+                price_source='FBA', selected_price=71.99)
+        assert price_plan(db,row['id'],p,v,Decimal('1.4'))['price']=='100.99'
         other=v | {'sku':'other','asin':'B999999999'}
         assert price_plan(db,row['id'],p,other,Decimal('1.4'))['price'] is None
         p['variants'].append(v | {'sku':'duplicate'})
@@ -171,47 +177,23 @@ def test_auto_capture_overlay_does_not_invalidate_previously_complete_listing(lo
         p=json.loads(row['data_json']);v=p['variants'][0]
         result=dict(asin=v['asin'],seller='Seller A',original_price='72.89',price='63.99',shipping='0.00',
                     currency='USD',delivery_location='New York 10001',delivery='Delivery tomorrow',captured_at='2026-11-20T10:00:00Z')
-        capture(db,row['id'],v['sku'],v['asin'])
+        capture(db,row['id'],v['sku'],v['asin'], fba_price=63.99, fba_shipping=8,
+                price_source='FBA', selected_price=71.99)
         sync_capture(catalog,db,row['id'],v['sku'],v['asin'],result,None)
     preview=client.post('/api/prelisting/preview',json=inputs(client,multiplier='1.4')).json()
     item=next(i for i in preview['items'] if i['sku']=='parent-0')
     assert item['status']=='ready', item['errors']
-    assert item['variants'][0]['price']=='113.99'
+    assert item['variants'][0]['price']=='100.99'
 
 
 @pytest.mark.parametrize('current', ['85.49', None])
-def test_original_is_multiplier_basis_even_with_discount_or_ambiguous_current(local, current):
+def test_old_original_only_or_unclassified_quote_requires_recapture(local, current):
     _, catalog = local
     with catalog.connect() as db:
         row = db.execute("SELECT id,data_json FROM listings WHERE external_id='item-0'").fetchone()
         p = json.loads(row['data_json']); v = p['variants'][0]
         capture(db, row['id'], v['sku'], v['asin'], original='89.99', price=current, shipping='0.00')
         result = price_plan(db, row['id'], p, v, Decimal('1.4'))
-        assert result['base'] == result['original'] == '89.99'
-        assert result['price'] == '125.99'
-        assert result['source_price'] == current
-        assert result['landed'] == ('85.49' if current else None)
-        assert not result['capture_required']
-
-
-@pytest.mark.parametrize('state,scope,expected', [
-    ('not_displayed','main_offer','212.99'),
-    ('not_displayed','sellers_on_amazon_list:1','212.99'),
-    ('ambiguous','main_offer','212.99'),
-    ('not_displayed','',None),
-])
-def test_ordinary_price_when_reference_unusable_and_offer_verified(local,state,scope,expected):
-    _,catalog=local
-    with catalog.connect() as db:
-        row=db.execute("SELECT id,data_json FROM listings WHERE external_id='item-0'").fetchone()
-        p=json.loads(row['data_json']);v=p['variants'][0]
-        capture(db,row['id'],v['sku'],v['asin'],original=None,price='143.99',
-                status='captured',original_price_state=state,offer_scope=scope)
-        result=price_plan(db,row['id'],p,v,Decimal('1.4'))
-        assert result['price']==expected
-        assert result['original'] is None
-        if expected:
-            assert result['price_basis']=='amazon_regular_no_reference_v2'
-            assert result['base']=='151.99'
-        else:
-            assert result['capture_required']
+        assert result['price'] is result['selected_price'] is None
+        assert result['price_source'] == 'NONE'
+        assert result['capture_required'] and '未区分 FBA/FBM' in result['error']

@@ -24,9 +24,15 @@ export function listingCardSource(row: ListingRow, item: SourceItem | undefined,
   return {
     url,
     amazon,
+    fulfillment: variant?.price_source ? {
+      kind: variant.price_source, reason: variant.price_reason,
+      fba: money(variant.fba_price, sourceCurrency), fbm: money(variant.fbm_price, sourceCurrency),
+      selected: money(variant.selected_price, sourceCurrency),
+    } : undefined,
     asin,
     sourceCurrency, sourceAmount: String(sourcePrice ?? ''), shippingAmount: shippingKnown ? String(shipping) : '',
-    sourceLabel: reviewedPrice != null ? '核对原价' : original != null ? '来源原价' : '来源售价',
+    sourceLabel: reviewedPrice != null ? '核对原价' : variant?.price_source === 'FBA' || variant?.price_source === 'FBM'
+      ? `来源售价（${variant.price_source}）` : original != null ? '来源原价' : '来源售价',
     sourcePrice: sourcePrice != null ? money(sourcePrice, sourceCurrency) : '未采集',
     shippingPrice: shippingKnown ? money(shipping, sourceCurrency) : '须人工核实',
     shippingKnown,

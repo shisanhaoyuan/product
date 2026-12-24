@@ -156,6 +156,10 @@ function money(value: string | number | null | undefined) {
                         : v.current_price,
                   )
                 }}
+                <template v-if="v.price_source">
+                  <small>FBA {{ money(v.fba_price) }} · FBM {{ money(v.fbm_price) }}</small>
+                  <small>采用 {{ v.price_source === 'NONE' ? '无有效报价' : v.price_source }} {{ money(v.selected_price) }}</small>
+                </template>
               </td>
               <td>{{ money(v.landed) }}</td>
               <td>{{ money(isSupplier(item.source) ? v.shipping_fee : v.original) }}</td>

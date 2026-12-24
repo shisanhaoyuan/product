@@ -16,7 +16,7 @@ import re
 import time
 import uuid
 from datetime import datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request, Query
@@ -419,7 +419,8 @@ def fresh_basis(catalog, db, record):
         item['category_hints'] = source_category_hints(source)
         for v in item['variants']:
             if not v.get('content') and not source.get('variants') and v['sku']==source['sku']:
-                v['content']={k:source.get(k) for k in ('copy','images','ean','product_id_type','shipping_weight','seller','source_url')}
+                v['content']={k:source.get(k) for k in ('copy','images','ean','product_id_type','seller','source_url')}
+                v['content']['attributes'] = source.get('fields') or {}
     return prepared
 
 
@@ -446,14 +447,10 @@ def default_rows(preview):
                 orderable['price'] = float(v['price'])
                 from .listing_prices import fill_msrp
                 fill_msrp(orderable)
-            if c.get('shipping_weight'):
-                try:
-                    weight = Decimal(str(c['shipping_weight']))
-                    if weight.is_finite() and weight > 0:
-                        orderable['ShippingWeight'] = ({'measure':float(weight.quantize(Decimal('.001'),rounding=ROUND_HALF_UP)), 'unit':'lb'}
-                            if preview.get('store',{}).get('marketplace')=='CA' else float(weight))
-                except Exception:
-                    pass
+            from .listing_source_attributes import physical_measurement
+            measured = physical_measurement(c.get('attributes'), 'assembledProductWeight', ['lb'])
+            if measured:
+                orderable['ShippingWeight'] = measured if preview.get('store', {}).get('marketplace') == 'CA' else measured['measure']
             visible = dict(productName=source_title(copy_data,preview['brand'],item.get('source_brands',[])), brand=preview['brand'],
                            shortDescription=copy_data.get('description') or '', keyFeatures=copy_data.get('features') or [],
                            mainImageUrl=images[0] if images else '')

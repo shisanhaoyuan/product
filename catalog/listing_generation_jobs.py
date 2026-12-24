@@ -446,24 +446,31 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
                 and all(r['state'] in ('complete','skipped') for r in prior_report['rows'].values())
                 and copy_registry.reusable(db, bid, basis, json.loads(stored['rows_json']), scope)):
             return public_job(prior)
-        previous_fields = {}
-        if prior:
-            previous_fields = {sku:r.get('fields',{}) for sku,r in prior_report.get('rows',{}).items()
-                               if scope is None or sku in scope}
-            # A user changing and later restoring a generated value is still a
-            # manual decision. Equality alone is not proof of no manual edits.
-            since=datetime.fromtimestamp(prior['started_at']/1000,timezone.utc).isoformat()
-            for e in db.execute("SELECT details_json FROM walmart_listing_events WHERE batch_id=? AND action='edit' AND at>=?",(bid,since)):
-                change=json.loads(e[0]);old={r['platform_sku']:r for r in change.get('before',[])}
-                for current in change.get('after',[]):
-                    sku=current['platform_sku']
-                    for path,evidence in previous_fields.get(sku,{}).items():
-                        parts=path.split('.',1)
-                        before=old.get(sku,{})
-                        b=before.get(parts[0]) if len(parts)==1 else before.get(parts[0],{}).get(parts[1])
-                        a=current.get(parts[0]) if len(parts)==1 else current.get(parts[0],{}).get(parts[1])
-                        if a!=b:
-                            evidence['manual_locked']=True
+        from .listing_generation import ACTUAL_MEASUREMENTS
+        previous_fields = {sku: r.get('fields', {}) for sku, r in (prior_report.get('rows', {}) if prior else {}).items()
+                           if scope is None or sku in scope}
+        since = datetime.fromtimestamp(prior['started_at']/1000, timezone.utc).isoformat() if prior else ''
+        # Retain explicit measurement edits, even before the first AI run.
+        for e in db.execute("SELECT at,details_json FROM walmart_listing_events WHERE batch_id=? AND action='edit' ORDER BY at,id", (bid,)):
+            change=json.loads(e['details_json']);old={r['platform_sku']:r for r in change.get('before',[])}
+            for current in change.get('after',[]):
+                sku=current['platform_sku']
+                if sku not in old or (scope is not None and sku not in scope):
+                    continue
+                evidence_map=previous_fields.setdefault(sku,{})
+                for path,evidence in evidence_map.items():
+                    parts=path.split('.',1)
+                    before=old[sku]
+                    b=before.get(parts[0]) if len(parts)==1 else before.get(parts[0],{}).get(parts[1])
+                    a=current.get(parts[0]) if len(parts)==1 else current.get(parts[0],{}).get(parts[1])
+                    if a!=b and e['at']>=since:
+                        evidence['manual_locked']=True
+                for section in ('orderable','visible'):
+                    for key in ACTUAL_MEASUREMENTS:
+                        after = current.get(section,{}).get(key)
+                        if old[sku].get(section,{}).get(key) != after:
+                            evidence_map[section+'.'+key]=dict(value=after,kind='manual',manual_locked=True,
+                                                              refs=[],reason='已人工核对实物规格')
         state='awaiting_sources' if targets and source_mode=='shared' else 'queued'
         if state=='awaiting_sources':
             # Earlier validation cannot authorize submission while new quotes are pending.

@@ -428,7 +428,8 @@ def build_preview(catalog, db, data, exclude_batch=None, *, actor_id=None):
             priced = [dict(sku=v['sku'], asin=v['asin'], current_price=v['price'], stock=v['stock'],
                            content={**{k: v.get(k) for k in ('product_id_type', 'ean',
                                'swatch_attribute', 'swatch_image', 'shipping_weight', 'copy', 'source_url', 'seller')},
-                               'attributes': child_attributes(v), 'images': variant_images(d, v)},
+                               'attributes': child_attributes(v), 'images': variant_images(d, v),
+                               'variant_evidence': (v.get('source_facts') or {}).get('variant_evidence') or {}},
                            **(amazon_price(db, row['id'], d, v, data.multiplier) if d['source'] in ('Amazon', 'Amazon_CA')
                               else planned_price(v, v['price_check'], data.multiplier, True))) for v in children]
         else:

@@ -26,7 +26,7 @@ _UNIT_PATTERN = '|'.join(re.escape(u) for u in sorted(_UNIT, key=len, reverse=Tr
 _MEASURE = re.compile(rf'(\d+(?:\.\d+)?)\s*([dlwh])?\s*({_UNIT_PATTERN})?\s*([dlwh])?', re.I)
 
 
-def physical_measurement(attrs, key, units):
+def physical_measurement(attrs, key, units, *, step=None):
     """从同一子商品的明确单位和轴标签提取组装尺寸；冲突、包装尺寸和无单位数字不猜测。"""
     from .listing_variant_rules import name, text_value
     from .listing_generation import converted
@@ -38,7 +38,8 @@ def physical_measurement(attrs, key, units):
     candidates = []
     direct = {'itemlength': 'l', 'itemdepth': 'l', 'itemwidth': 'w', 'itemheight': 'h',
               'productlength': 'l', 'productdepth': 'l', 'productwidth': 'w', 'productheight': 'h',
-              'itemweight': 'weight', 'productweight': 'weight'}
+              'itemweight': 'weight', 'productweight': 'weight', 'assembledproductweight': 'weight', 'netweight': 'weight',
+              '商品重量': 'weight', '产品重量': 'weight', '净重': 'weight'}
     for label, raw in attrs.items():
         label = name(label)
         text = text_value(raw)
@@ -46,10 +47,12 @@ def physical_measurement(attrs, key, units):
             continue
         if direct.get(label) == axis:
             if axis == 'weight':
-                match = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(pounds?|lbs?|kilograms?|kg|grams?|g)', text, re.I)
+                match = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(pounds?|lbs?|kilograms?|kg|grams?|g|ounces?|oz|磅|公斤|千克|克)', text, re.I)
                 if match:
                     unit = match[2].lower()
-                    unit = 'lb' if unit.startswith(('pound', 'lb')) else 'kg' if unit.startswith(('kilo', 'kg')) else 'g'
+                    unit = ('lb' if unit.startswith(('pound', 'lb', '磅')) else
+                            'kg' if unit.startswith(('kilo', 'kg', '公斤', '千克')) else
+                            'oz' if unit.startswith(('ounce', 'oz')) else 'g')
                     candidates.append((match[1], unit))
             else:
                 match = _MEASURE.fullmatch(text)
@@ -73,7 +76,7 @@ def physical_measurement(attrs, key, units):
             continue
         candidates.append((matches[labels.index(axis)][1], unit))
     for unit in units:
-        values = {converted(number, source_unit, unit, axis == 'weight') for number, source_unit in candidates}
+        values = {converted(number, source_unit, unit, axis == 'weight', step) for number, source_unit in candidates}
         values.discard(None)
         if len(values) == 1:
             return dict(measure=next(iter(values)), unit=unit)
@@ -124,7 +127,9 @@ def attributes(child):
     facts = child.get('source_facts') or {}
     sources = [child.get('attributes') or {}, facts.get('raw_attributes') or {},
                (facts.get('copy') or {}).get('raw_attributes') or {}]
-    dimensions = {'color','size','pattern','finish','theme','shape','material','style',
+    dimensions = {'itemweight', 'productweight', 'assembledproductweight', 'netweight', '商品重量', '产品重量', '净重',
+                  'itemlength', 'itemwidth', 'itemheight', 'itemdepth', 'productlength', 'productwidth', 'productheight', 'productdepth',
+                  'color','size','pattern','finish','theme','shape','material','style',
                   'framecolor','bedsize','sizedescriptor','snaredrumsize','drumshellcolor',
                   'cabinetcolor','cabinetmaterial'} | COUNT_NAMES | PRODUCT_DIMENSIONS
     for index, source in enumerate(sources):
@@ -157,5 +162,7 @@ def contents(basis, sources):
             frozen = attributes({'attributes': content.get('attributes') or {}})
             # Reuse the same canonical-key priority rules for current raw evidence.
             content['attributes'] = attributes({'attributes': frozen, 'source_facts': {'raw_attributes': attributes(own)}})
+            if not content.get('variant_evidence') and own:
+                content['variant_evidence'] = (own.get('source_facts') or {}).get('variant_evidence') or {}
             result[variant['platform_sku']] = content
     return result

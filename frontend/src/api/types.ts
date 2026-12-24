@@ -16,7 +16,16 @@ export interface ImageCollection {
   images: string[];
   failures: { index: number; reason: string }[];
 }
-export interface SourceCapture {
+export interface FulfillmentPricing {
+  fba_price?: number | null;
+  fba_shipping?: number | null;
+  fbm_price?: number | null;
+  fbm_shipping?: number | null;
+  selected_price?: number | null;
+  price_source?: 'FBM' | 'FBA' | 'NONE';
+  price_reason?: string;
+}
+export interface SourceCapture extends FulfillmentPricing {
   wraith_test?: {
     status?: string;
     location_verified?: boolean;
@@ -43,6 +52,7 @@ export interface SourceCapture {
   delivery?: string | null;
   delivery_location?: string | null;
   offer_scope?: string;
+  offers_need_browser?: boolean;
   sync?: { filled: string[]; preserved: string[] };
   issues?: string[];
 }
@@ -309,7 +319,7 @@ export interface ReusableTemplate {
 export interface TemplateOptions {
   items: { listing_id: string; title: string; options: ReusableTemplate[] }[];
 }
-export interface PricePlan {
+export interface PricePlan extends FulfillmentPricing {
   price_basis?: string;
   capture_required?: boolean;
   capture_sku?: string;

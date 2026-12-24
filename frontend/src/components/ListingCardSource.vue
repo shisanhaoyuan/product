@@ -83,6 +83,10 @@ onBeforeUnmount(closePreview);
         <dl class="prices">
           <div><dt>{{ details.sourceLabel }}</dt><dd>{{ details.sourcePrice }}</dd></div>
           <div><dt>来源运费</dt><dd :class="{ 'shipping-unknown': !details.shippingKnown }">{{ details.shippingPrice }}</dd></div>
+          <template v-if="details.fulfillment">
+            <div><dt>FBA / FBM</dt><dd>{{ details.fulfillment.fba }} / {{ details.fulfillment.fbm }}</dd></div>
+            <div><dt>采用报价</dt><dd>{{ details.fulfillment.kind === 'NONE' ? '无有效报价' : details.fulfillment.kind }} {{ details.fulfillment.selected }}</dd></div>
+          </template>
           <div><dt>上架价格</dt><dd class="selling-price">{{ details.listingPrice }}</dd></div>
         </dl>
         <p v-if="details.seller">卖家 {{ details.seller }}</p>

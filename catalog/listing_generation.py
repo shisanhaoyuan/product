@@ -15,9 +15,9 @@ from .listing_ai_client import ListingAIError
 from .listing_source_attributes import length_unit
 from .listing_titles import COPY_FIELDS, branded_title, source_title, source_brands, normalize_copy_brand, brand_errors, replace_brand
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
-from .listing_skill_defaults import has_default, skill_default, length_fallback, fixed_origin, enforce_origin
+from .listing_skill_defaults import has_default, skill_default, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v36-factual-variants'
+RULES_VERSION = 'listing-generation-v37-actual-measurements'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
 BLOCKED = re.compile(r'^manufacturer(?:_?name)?$|prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode|^count_?per_?pack$', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
@@ -408,7 +408,7 @@ def choose_type(row, item, facts, types, ai):
 
 # 按输入单位与目标单位转换尺寸或重量，不能确认换算时返回空值。
 def converted(value, unit, target, weight=False, step=None):
-    factors = {'lb': Decimal('1'), 'lbs': Decimal('1'), 'kg': Decimal('2.2046226218'), 'g': Decimal('0.0022046226218')} if weight else {
+    factors = {'lb': Decimal('1'), 'lbs': Decimal('1'), 'oz': Decimal('.0625'), 'kg': Decimal('2.2046226218'), 'g': Decimal('0.0022046226218')} if weight else {
         'in': Decimal('25.4'), 'cm': Decimal('10'), 'mm': Decimal('1'), 'm': Decimal('1000'), 'ft': Decimal('304.8')}
     if not weight:
         unit, target = length_unit(unit), length_unit(target)
@@ -533,6 +533,8 @@ def count_per_pack(schema, facts, *, index=None):
 def mapped_value(key, schema, facts):
     if key in ('countPerPack', 'count_per_pack'):
         return count_per_pack(schema, facts)
+    if key in ACTUAL_MEASUREMENTS:
+        return actual_measurement(key, schema, facts)
     aliases = {
         'color': ['detail.mainColor'], 'material': ['detail.mainMaterial'],
         'manufacturerPartNumber': ['detail.mpn'],
@@ -554,75 +556,65 @@ def mapped_value(key, schema, facts):
         if key == 'color' and source_value({'attributes':attrs}, key, schema) is None:
             return v, ['content.copy']
         return inch_value(schema, v), ['content.attributes' if 'content.attributes' in facts else 'detail.attributes']
-    dimensions = {'assembledProductLength':'assembledLength', 'assembledProductWidth':'assembledWidth',
-                  'assembledProductHeight':'assembledHeight', 'assembledProductDepth':'assembledWidth',
-                  'assembledProductWeight':'assembledWeight'}
-    if key in dimensions:
-        from .listing_source_attributes import physical_measurement
-        units = sorted(schema.get('properties', {}).get('unit', {}).get('enum', []),
-                       key=lambda u: length_unit(u) != 'in')
-        measured = candidate_value(schema, physical_measurement(attrs, key, units))
-        if measured is not None:
-            return measured, ['content.attributes' if 'content.attributes' in facts else 'detail.attributes']
-        field = dimensions[key]; weight = field.endswith('Weight')
-        unit_key = 'detail.assembledWeightUnit' if weight else 'detail.assembledLengthUnit'
-        for unit in units:
-            step = None if weight else schema['properties'].get('measure', {}).get('multipleOf')
-            number = converted(facts.get('detail.'+field), facts.get(unit_key), unit, weight, step)
-            v = candidate_value(schema, {'measure':number, 'unit':unit}) if number is not None else None
-            if v is not None:
-                return v, ['detail.'+field, unit_key]
-    if key == 'ShippingWeight':
-        obj = schema.get('type') == 'object'
-        step = (schema.get('properties', {}).get('measure', {}) if obj else schema).get('multipleOf')
-        sources = [(facts.get('content.shipping_weight'), 'lb', ['content.shipping_weight'])]
-        if not facts.get('detail.comboFlag'):
-            sources.append((facts.get('detail.weight'), facts.get('detail.weightUnit'),
-                            ['detail.weight', 'detail.weightUnit']))
-        for raw, unit, refs in sources:
-            amount = converted(raw, unit, 'lb', True, step)
-            value = {'measure': amount, 'unit': 'lb'} if obj else amount
-            if amount is not None and candidate_value(schema, value) is not None:
-                return value, refs
     return None, []
 
 
-def synchronize_shipping_weight(row, spec, provenance):
-    """Use valid shipping weight first, otherwise a measured assembled weight."""
-    keys = [('orderable', 'ShippingWeight'), ('visible', 'assembledProductWeight')]
-    shapes = [spec.get(s, {}).get('properties', {}).get(k) for s, k in keys]
-    if not all(shapes):
-        return
-    for i, (section, key) in enumerate(keys):
-        raw = row[section].get(key)
-        if candidate_value(shapes[i], raw) is None:
-            continue
-        measure, unit = (raw.get('measure'), raw.get('unit')) if isinstance(raw, dict) else (raw, 'lb')
-        if type(measure) not in (int, float) or converted(measure, unit, 'lb', True) is None:
-            continue
-        for (dest, field), shape in zip(keys, shapes):
-            path = dest + '.' + field
-            previous = row[dest].get(field)
-            if (provenance.get(path, {}).get('manual_locked') or provenance.get(path, {}).get('kind') == 'manual'
-                    or field in row.get('variant_reviewed_fields', [])):
+ACTUAL_MEASUREMENTS = {
+    'ShippingWeight': 'assembledWeight', 'assembledProductWeight': 'assembledWeight',
+    'assembledProductLength': 'assembledLength', 'assembledProductDepth': 'assembledLength',
+    'assembledProductWidth': 'assembledWidth', 'assembledProductHeight': 'assembledHeight',
+}
+
+
+def actual_measurement(key, schema, facts):
+    from .listing_source_attributes import physical_measurement
+    weight = ACTUAL_MEASUREMENTS[key] == 'assembledWeight'
+    target = 'lb' if weight else 'in'
+    measurement = 'assembledProductWeight' if weight else key
+    obj = schema.get('type') == 'object'
+    shape = schema.get('properties', {}).get('measure', {}) if obj else schema
+    allowed = schema.get('properties', {}).get('unit', {}).get('enum') if obj else None
+    if allowed and target not in allowed:
+        return None, []
+    for ref in ('content.attributes', 'detail.attributes'):
+        measured = physical_measurement(facts.get(ref), measurement, [target], step=shape.get('multipleOf'))
+        if measured is not None:
+            value = candidate_value(schema, measured if obj else measured['measure'])
+            if value is not None:
+                return value, [ref]
+    field = 'detail.' + ACTUAL_MEASUREMENTS[key]
+    unit = 'detail.assembledWeightUnit' if weight else 'detail.assembledLengthUnit'
+    amount = converted(facts.get(field), facts.get(unit), target, weight, shape.get('multipleOf'))
+    if amount is None:
+        return None, []
+    value = candidate_value(schema, {'measure': amount, 'unit': target} if obj else amount)
+    return (value, [field, unit]) if value is not None else (None, [])
+
+
+def apply_actual_measurements(row, spec, facts, provenance):
+    """Fill from the current SKU's physical specifications, never from packaging."""
+    changes = []
+    for section in ('orderable', 'visible'):
+        props = spec[section].get('properties', {})
+        for key in ACTUAL_MEASUREMENTS.keys() & props.keys():
+            path = section + '.' + key
+            before = row[section].get(key)
+            prior = provenance.get(path, {})
+            if (prior.get('manual_locked') or prior.get('kind') == 'manual'
+                    or key in row.get('variant_reviewed_fields', [])):
                 continue
-            if section == dest and (unit == 'lb' or i == 0):
+            after, refs = actual_measurement(key, props[key], facts)
+            if before == after:
                 continue
-            obj = shape.get('type') == 'object'
-            props = shape.get('properties', {})
-            units = props.get('unit', {}).get('enum', ['lb']) if obj else ['lb']
-            step = (props.get('measure', {}) if obj else shape).get('multipleOf')
-            for target in sorted(units, key=lambda u: u != 'lb'):
-                amount = converted(measure, unit, target, True, step)
-                value = {'measure': amount, 'unit': target} if obj else amount
-                if amount is None or candidate_value(shape, value) is None:
-                    continue
-                if previous != value:
-                    row[dest][field] = value
-                    provenance[path] = dict(kind='user_rule', value=value, previous_value=previous,
-                        refs=[section + '.' + key], reason='按本 SKU 有效运输重量优先同步，缺失时按组装重量换算；优先使用 lb')
-                break
-        return
+            if after is None:
+                row[section].pop(key, None)
+            else:
+                row[section][key] = after
+            provenance[path] = dict(kind='source' if refs else 'missing_actual_measurement',
+                value=after, previous_value=before, refs=refs,
+                reason='按本 SKU 的实物规格换算' if refs else '缺少本 SKU 的实物规格，清除未经核实的自动值')
+            changes.append(dict(path=path, before=before, after=after))
+    return changes
 
 
 def fill_discovery_attributes(row, definition, facts, provenance, *, section='visible', index=None):
@@ -649,7 +641,7 @@ def fill_discovery_attributes(row, definition, facts, provenance, *, section='vi
         path = section + '.' + key
         evidence = provenance.get(path, {})
         if (key in required or key in reviewed or not empty(values.get(key))
-                or key in PROTECTED or key in CONTENT_FIELDS or key == 'longDescription'
+                or key in PROTECTED or key in ACTUAL_MEASUREMENTS or key in CONTENT_FIELDS or key == 'longDescription'
                 or evidence.get('manual_locked') or evidence.get('kind') == 'manual'
                 or not isinstance(shape, dict) or not descriptive_field(section, key, shape)):
             continue
@@ -672,8 +664,7 @@ def fill_discovery_attributes(row, definition, facts, provenance, *, section='vi
                     if value is not None and value_key(explicit) != value_key(value):
                         continue
                     value, refs = explicit, evidence_refs
-            elif key in ('size', 'assembledProductLength', 'assembledProductWidth',
-                         'assembledProductHeight', 'assembledProductDepth', 'assembledProductWeight'):
+            elif key == 'size':
                 value, refs = mapped_value(key, shape, facts)
                 if value is None:
                     value, refs = optional_value(key, shape, index, brands)
@@ -726,7 +717,7 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
     for section in ('visible', 'orderable'):
         for key, value in row[section].items():
             prior = provenance.get(section + '.' + key, {})
-            if (prior.get('kind') not in ('source', 'estimate', 'ai_source', 'visual_inference')
+            if (key in ACTUAL_MEASUREMENTS or prior.get('kind') not in ('source', 'estimate', 'ai_source', 'visual_inference')
                     or prior.get('manual_locked') or prior.get('value') != value
                     or key in row.get('variant_reviewed_fields', [])):
                 continue
@@ -750,17 +741,6 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
                 reason='将同一亚马逊商品页的主标题和副标题合并，按目标品牌及 199 字符限制整理')
     from .listing_schema_cleanup import cleanup
     provenance.update(cleanup(row, schema))
-    if '_ca' in schema:
-        weight = row['orderable'].get('ShippingWeight')
-        shape = spec['orderable'].get('properties', {}).get('ShippingWeight', {})
-        # Legacy templates store pounds as a scalar; preserve its meaning and
-        # convert only for a schema that explicitly requires a weight object.
-        if type(weight) in (int,float) and shape.get('type') == 'object':
-            value = {'measure':float(Decimal(str(weight)).quantize(Decimal('.001'))), 'unit':'lb'}
-            if candidate_value(shape,value) is not None:
-                row['orderable']['ShippingWeight'] = value
-                provenance['orderable.ShippingWeight'] = dict(kind='source',value=value,
-                    previous_value=weight,refs=[],reason='保留旧资料中的磅重，按加拿大官方重量格式转换，精度为 0.001 lb')
     # Remove empty placeholders after archiving unsupported fields above.
     for section in ('visible','orderable'):
         for key,value in list(row[section].items()):
@@ -787,16 +767,7 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
     fill_manufacturer(row, spec, brands, provenance)
     index = source_index(facts)
     enrich_attributes(row, spec, facts, ai, provenance, index)
-    # Map known shipping data before deriving a weight or asking for an estimate.
-    shipping = spec['orderable'].get('properties', {}).get('ShippingWeight')
-    shipping_audit = provenance.get('orderable.ShippingWeight', {})
-    if (shipping and empty(row['orderable'].get('ShippingWeight')) and not shipping_audit.get('manual_locked')
-            and shipping_audit.get('kind') != 'manual' and 'ShippingWeight' not in row.get('variant_reviewed_fields', [])):
-        amount, refs = mapped_value('ShippingWeight', shipping, facts)
-        if amount is not None:
-            row['orderable']['ShippingWeight'] = amount
-            provenance['orderable.ShippingWeight'] = dict(kind='source', value=amount, refs=refs, reason='同 SKU 运输重量')
-    synchronize_shipping_weight(row, spec, provenance)
+    apply_actual_measurements(row, spec, facts, provenance)
     attempted = set()
     for turn in range(3):
         prior = {s: dict(row[s]) for s in ('visible', 'orderable')}
@@ -814,6 +785,11 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
                 if '_ca' in schema and key == 'productTaxCode':
                     continue  # Dedicated matrix classifier, never free-form tax-code estimation.
                 if key in PROTECTED or key not in props or fixed_origin(key,props[key]):
+                    continue
+                if key in ACTUAL_MEASUREMENTS:
+                    field = section + '.' + key
+                    if empty(row[section].get(key)) and not any(p['path'] == field for p in problems):
+                        problems.append(dict(path=field, message='缺少本 SKU 的实际商品重量或尺寸，不做估算'))
                     continue
                 if part_number_field(key, props[key]):
                     continue  # Dedicated user rule above; never treat as generic identifier estimation.
@@ -926,21 +902,6 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
         except ListingAIError as exc:
             problems.extend(dict(path=path, message=str(exc)) for path in missing)
             break
-    # Source and model estimates get priority. The Skill's 22-inch rule is a
-    # deterministic final fallback; never applied to weights or identifiers.
-    for section in ('visible','orderable'):
-        props = spec[section].get('properties', {})
-        for key in required_keys(spec[section],row[section]):
-            if key in PROTECTED or key not in props or fixed_origin(key,props[key]):
-                continue
-            current = row[section].get(key)
-            if current is not None and candidate_value(props[key],current) is not None and not empty(current):
-                continue
-            value = length_fallback(key,props[key],current)
-            if value is not None:
-                row[section][key] = value
-                provenance[section+'.'+key] = dict(kind='user_rule',value=value,refs=[],
-                    reason='user_authorized_rule: unavailable parameter default 22 inch；来源缺失且 AI 未能补齐的长度兜底，非实测值')
     # The explicit brand-prefix rule also covers titles filled by this pass.
     prepare_copy(row,facts,provenance)
     from .listing_content import normalize, source_specifications, split_single_feature
@@ -984,7 +945,6 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
     fill_copy_material(row, spec['visible'], facts, provenance, index)
     for section in ('visible', 'orderable'):
         fill_discovery_attributes(row, spec[section], facts, provenance, section=section, index=index)
-    synchronize_shipping_weight(row, spec, provenance)
     for key in reviewed_original.get('variant_reviewed_fields',[]):
         provenance['visible.'+key]=dict(kind='manual',value=row['visible'].get(key),refs=[],reason='保留人工复验的变体参数')
     # A legacy reviewed field can restore the source manufacturer during the merge.

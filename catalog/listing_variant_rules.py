@@ -51,7 +51,7 @@ def name(value):
     key = token(value)
     return {'colour': 'color', 'basecolour': 'color', '材质': 'material', 'cabinetcolour': 'cabinetcolor', 'basecolor': 'color', 'colorname': 'color', 'colourname': 'color',
             'maincolor': 'color', 'maincolour': 'color', '颜色名称': 'color', '颜色分类': 'color', 'mainmaterial': 'material', '颜色': 'color',
-            'sizename': 'size', '尺寸': 'size', '图案': 'pattern', '形状': 'shape',
+            'sizename': 'size', 'stylename': 'style', 'patternname': 'pattern', '尺寸': 'size', '图案': 'pattern', '形状': 'shape',
             'finishtype': 'finish', '饰面': 'finish'}.get(key, key)
 
 
@@ -474,7 +474,7 @@ def semantic_preferences(rows, content, schema, product_type, ai):
     return result
 
 
-def mapped_source(rows, content, allowed, props, *, preferences=None, suggest=None):
+def mapped_source(rows, content, allowed, props, *, preferences=None, suggest=None, append_suffix=True):
     """Propose complete group values, returning explicit user-rule provenance.
 
     Reserve all exact names before substituting any unsupported column. Map by
@@ -489,7 +489,7 @@ def mapped_source(rows, content, allowed, props, *, preferences=None, suggest=No
     for row in rows:
         attrs = content.get(row['platform_sku'], {}).get('attributes') or {}
         columns = {}
-        physical = product_dimension(attrs) if 'size' in allowed else None
+        physical = product_dimension(attrs) if append_suffix and 'size' in allowed else None
         if physical and adapt(physical, props['size']) is not None:
             measured[row['platform_sku']] = physical
         for label, value in attrs.items() if isinstance(attrs, dict) else []:
@@ -509,7 +509,7 @@ def mapped_source(rows, content, allowed, props, *, preferences=None, suggest=No
                 columns[key] = dict(label=label, value=None)
             else:
                 columns[key] = dict(label=label, value=text)
-        if row['platform_sku'] in measured:
+        if 'size' not in columns and row['platform_sku'] in measured:
             columns['size'] = dict(label='Product Dimensions', value=physical)
         by_sku[row['platform_sku']] = columns
     common = set.intersection(*(set(v) for v in by_sku.values())) if by_sku else set()
@@ -550,7 +550,7 @@ def mapped_source(rows, content, allowed, props, *, preferences=None, suggest=No
             targets['color'] = existing_colors
     # The user explicitly wants pack differences in Color even if another custom
     # field could hold them. Keep the single pack's observed color unchanged.
-    colors, counts = quantity_colors(rows, content, props.get('color', {})) if 'color' in eligible else ({}, {})
+    colors, counts = quantity_colors(rows, content, props.get('color', {})) if append_suffix and 'color' in eligible else ({}, {})
     if colors:
         targets['color'] = colors
         mappings.append(dict(source='Color + pack quantity', target='color', method='user_rule_color_pack_quantity',
@@ -592,7 +592,7 @@ def mapped_source(rows, content, allowed, props, *, preferences=None, suggest=No
     primary_sku = primary_rows[0].get('platform_sku') if primary_rows else None
     if primary_sku is None and rows:
         primary_sku = min(rows, key=lambda row: row.get('platform_sku', '') or '').get('platform_sku')
-    for source in overflow:
+    for source in overflow if append_suffix else ():
         if source != 'size':
             continue
         candidates = sorted((k for k in targets if custom_field(k, props[k]) and not (k == 'size' and measured)), key=lambda k: (name(k) != 'color', k))

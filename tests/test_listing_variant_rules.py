@@ -129,6 +129,7 @@ def test_api_repairs_legacy_duplicate_selection_and_records_skill_provenance(var
         basis = json.loads(stored[0])
         for n, variant in enumerate(basis['items'][0]['variants']):
             variant['content']['attributes'] = {'Color': 'Brown', 'Product Dimensions': f'{25.4*(n+1)}L x 50.8W x 76.2H cm'}
+            variant['content']['variant_evidence']['values'] = {'color': 'Brown'}
         for row in doc['rows']:
             row.pop('variant_values', None)
             row['visible'].update(color='Brown', variantAttributeNames=['color'])
@@ -140,16 +141,15 @@ def test_api_repairs_legacy_duplicate_selection_and_records_skill_provenance(var
     assert checked.status_code == 200, checked.text
     checked = checked.json()
     assert checked['validation']['valid_count'] == 2, checked['validation']
-    primary_sku = checked['variant_groups'][0]['primary_sku']
     assert {r['visible']['color'] for r in checked['rows']} == {'Brown'}
     checked_colors = {r['platform_sku']: variant_value(r, 'color') for r in checked['rows']}
     for n, variant in enumerate(basis['items'][0]['variants']):
         sku = variant['platform_sku']
-        assert checked_colors[sku] == ('Brown' if sku == primary_sku else f'Brown*{10*(n+1)} x 20 x 30 in')
+        assert checked_colors[sku] == f'Brown ({10*(n+1)} x 20 x 30 in)'
     assert not checked['variant_groups'][0]['errors']
     with catalog.connect() as db:
         events = db.execute("SELECT details_json FROM walmart_listing_events WHERE batch_id=? AND action='variant_group_rule'", (b['id'],)).fetchall()
-    assert any('same_color_size' in e[0] and 'variant_rules' in e[0] for e in events)
+    assert any('duplicate_axis_size' in e[0] and 'variant_rules' in e[0] for e in events)
     response = c.post(base+'/submit', json=submission(checked))
     assert response.status_code == 200, response.text
     wire = remote.feeds[response.json()['feed_id']]['MPItem']
@@ -186,7 +186,7 @@ def test_previously_submitted_multipack_group_needs_review_without_rewriting_his
     assert retry['locked'] and not retry['errors'] and retry['axes'] == ['color']
 
 
-def test_manual_group_changes_after_failed_attempt_survive_api_save_and_reopen(variant_publishing):
+def test_manual_group_change_is_not_publishable_if_it_replaces_supported_amazon_axis(variant_publishing):
     from test_walmart_publishing import send
     client, catalog, _, _, _, base, remote = variant_publishing
     props = sections(remote.schema, PT)['visible']['properties']
@@ -212,7 +212,8 @@ def test_manual_group_changes_after_failed_attempt_survive_api_save_and_reopen(v
     assert response.status_code == 200, response.text
     saved = client.get(base).json()
     group, = saved['variant_groups']
-    assert not group['errors'] and group['manual'] and group['axes'] == ['canopyColor']
+    assert group['manual'] and group['axes'] == ['canopyColor']
+    assert any('请沿用亚马逊原变体维度' in e['message'] for e in group['errors'])
     assert group['group_id'] == original['group_id'] and group['primary_sku'] != original['primary_sku']
     assert set(group['retry_skus']) == set(results)
     assert all(row['target_stock'] == 0 for row in saved['rows'])
@@ -382,8 +383,8 @@ def test_shared_child_attributes_survive_save_reopen_and_validation(variant_publ
                 for m in document['variant_groups'][0]['members']} == values
 
 
-def test_physical_dimensions_supersede_generated_size_and_match_same_child():
-    """库内实测尺寸进入 size，关联子项身份，修复旧草稿并在反复校验后保持稳定。"""
+def test_real_size_label_is_not_overwritten_by_physical_dimensions():
+    """尺码标签与实物长宽高是不同的资料；保留已有同 SKU 真实标签。"""
     from catalog.listing_generation import mapped_value
     rows, basis, schemas = setup_rules([{'Size': 'Large(Cover Only)'}, {'Size': 'Medium(Cover Only)'}],
                                         {'size': {'type': 'string', 'maxLength': 100}})
@@ -394,8 +395,7 @@ def test_physical_dimensions_supersede_generated_size_and_match_same_child():
         {'sku': 'child-0', 'attributes': {'Product Dimensions': '73.7D x 73.7W x 81.3H centimetres'}}]}}
     group = plan(rows, basis, schemas, sources=sources, apply=True)[0]
     assert not group['errors'] and group['axes'] == ['size']
-    assert [r['visible']['size'] for r in rows] == ['29.02 x 29.02 x 32.01 in', '23.62 x 23.62 x 29.53 in']
-    assert group['rule_mappings'][0]['source'] == 'Product Dimensions'
+    assert [r['visible']['size'] for r in rows] == ['Large(Cover Only)', 'Medium(Cover Only)']
     assert mapped_value('size', {'type': 'string'}, {'content.attributes': sources['parent']['variants'][1]['attributes']}) == (
         '29.02 x 29.02 x 32.01 in', ['content.attributes'])
     before = copy.deepcopy(rows)
@@ -418,7 +418,7 @@ def test_dimensions_do_not_supply_packaging_sibling_or_invalid_size():
     rows, basis, schemas = setup_rules([attrs, dict(attrs, Size='Medium')], {'size': {'type': 'string'}})
     group = plan(rows, basis, schemas, apply=True)[0]
     assert not group['errors'] and group['axes'] == ['size']
-    assert [r['visible']['size'] for r in rows] == ['10 x 20 x 30 in', '10 x 20 x 30 in*Medium']
+    assert [r['visible']['size'] for r in rows] == ['Large', 'Medium']
     before = copy.deepcopy(rows)
     plan(rows, basis, schemas, apply=True)
     assert rows == before
@@ -471,7 +471,9 @@ def test_validation_and_feed_use_the_same_disambiguated_values(variant_publishin
         basis = json.loads(db.execute('SELECT basis_json FROM walmart_listing_documents WHERE batch_id=?',
                                       (batch['id'],)).fetchone()[0])
         for i, variant in enumerate(basis['items'][0]['variants']):
-            variant['content']['attributes'] = {'Color': 'Black', 'Item Package Quantity': str(i+1)}
+            size = ('S', 'M')[i]
+            variant['content']['attributes'] = {'Color': 'Black', 'Size': size}
+            variant['content']['variant_evidence']['values'] = {'color': 'Black', 'size': size}
         for row in doc['rows']:
             row['visible']['color'] = 'Black'
         db.execute('UPDATE walmart_listing_documents SET rows_json=?,basis_json=?,validation_json=? WHERE batch_id=?',
@@ -483,7 +485,7 @@ def test_validation_and_feed_use_the_same_disambiguated_values(variant_publishin
     reopened = client.get(base).json()['rows']
     assert {r['visible']['color'] for r in reopened} == {'Black'}
     saved = {row['platform_sku']: variant_value(row, 'color') for row in reopened}
-    assert set(saved.values()) == {'Black', 'Black*2 Pack'}
+    assert set(saved.values()) == {'Black (S)', 'Black (M)'}
     response = client.post(base+'/submit', json=submission(checked))
     assert response.status_code == 200, response.text
     feed = remote.feeds[response.json()['feed_id']]['MPItem']

@@ -65,10 +65,14 @@ def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_skus=
                 changes.append(dict(platform_sku=row['platform_sku'],before=before,after=row['orderable']))
         basis['items'][n]=revised
     if basis!=old or changes:
+        from .source_prices import FULFILLMENT_QUOTE_KEYS
+        pricing = {v['platform_sku']: {key: v.get(key) for key in FULFILLMENT_QUOTE_KEYS}
+                   for i in basis['items'] if i.get('source') in ('Amazon', 'Amazon_CA')
+                   for v in i['variants'] if skus is None or v['platform_sku'] in skus}
         db.execute('UPDATE walmart_listing_documents SET revision=revision+1,basis_json=?,rows_json=?,validation_json=?,updated_at=? WHERE batch_id=?',
                    (encoded(basis),encoded(rows),'{}',now(),doc['batch_id']))
         db.execute('INSERT INTO walmart_listing_events VALUES(?,?,?,?,?,?)',
-                   (uuid.uuid4().hex,doc['batch_id'],actor_id,'prepare_source_prices',now(),encoded(dict(job_id=job_id,changes=changes))))
+                   (uuid.uuid4().hex,doc['batch_id'],actor_id,'prepare_source_prices',now(),encoded(dict(job_id=job_id,changes=changes,pricing=pricing))))
     return document(db,doc['batch_id'])
 
 
@@ -103,6 +107,8 @@ def collect_before_generation(catalog, job, report, progress, checked_context):
             message=('后台报价采集完成' if quote['status']=='captured' else
                      '后台报价尚未完整核验；继续 AI 填充，售价可人工核对')
             outcome=dict(state=quote['status'],message=message,asin=asin,facts=facts,method=method,image_collection=quote['image_collection'])
+            from .source_prices import FULFILLMENT_QUOTE_KEYS
+            outcome.update({key: quote[key] for key in FULFILLMENT_QUOTE_KEYS if key in quote})
             if quote.get('wraith_test'):
                 outcome['wraith_test'] = quote['wraith_test']
                 outcome['message'] += '；' + quote['wraith_test']['message']

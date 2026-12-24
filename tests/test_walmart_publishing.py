@@ -127,6 +127,9 @@ class PublisherRemote:
 def publishing(warehouse,vault):
     c,catalog,fake,settings=warehouse
     fake.detail[1]['upc']='012345678912'
+    for detail in fake.detail:
+        detail.update(assembledWeight='10', assembledWeightUnit='lb',
+                      assembledHeight='32.5', assembledLengthUnit='in')
     sync_page(catalog,settings,1,client=fake)
     b,_=create(c,plan(c))
     app=c.app

@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .database import write_lock, read_snapshot
 from .models import ImportBundle, Listing, Variant
 from .source_capture import Document, amazon_source, save_capture
+from .source_prices import FULFILLMENT_QUOTE_KEYS
 from .listing_source_evidence import amazon_details
 from .images import amazon_images
 
@@ -183,7 +184,7 @@ def verified_page(catalog,root,asin,html,url,method,marketplace="US"):
         if not location_matches(quote.get('delivery_location'), marketplace):
             raise ValueError(f'请在浏览器设置配送邮编 {config["postal_code"]} 后重新采集')
         if quote['status']=='browser_required':
-            quote.update(status='partial',issues=[quote['reason']+'，价格待补齐'])
+            quote.update(status='partial',offers_need_browser=True,issues=[quote['reason']+'，价格待补齐'])
     except ValueError as exc:raise HTTPException(422,str(exc)) from None
     doc=Document(html).root
     variants=[]
@@ -219,7 +220,7 @@ def verified_page(catalog,root,asin,html,url,method,marketplace="US"):
     images=list(dict.fromkeys(mapped.get(url,url) for url in urls)) or collection['images']
     report=getattr(html,'wraith_test',None)
     return dict(asin=asin,source_url=url,copy=facts['content.copy'],attributes=attrs,
-        images=images,price=quote.get('price'),stock=stock,
+        images=images,price=quote.get('price') if quote.get('selected_price') is not None else None,stock=stock,
         seller=quote.get('seller') or '',quote=quote,image_collection=collection,
         variants=list(dict.fromkeys(variants))[:MAX_ROWS],variant_evidence=evidence,warnings=warnings,
         observed_at=datetime.now(timezone.utc).isoformat(),method=method,wraith_test=report)
@@ -554,7 +555,7 @@ def finalize(catalog,jid,uid,identity=''):
                 quote=value['quote']
                 variant=Variant(sku=value['asin'],asin=value['asin'],source_url=value['source_url'],
                     copy=value['copy'],attributes=value['attributes'],images=value['images'],price=value['price'],stock=value['stock'],
-                    seller=value['seller'],source_facts={k:quote.get(k) for k in ('price','original_price','basis_price','shipping','currency')},
+                    seller=value['seller'],source_facts={k:quote.get(k) for k in ('price','original_price','basis_price','shipping','currency', *FULFILLMENT_QUOTE_KEYS)},
                     price_check={'state':quote['status']})
                 previous=variants.get(variant.sku)
                 if previous and previous.get('source_facts',{}).get('collected_at','')>value['observed_at']:continue
@@ -567,7 +568,7 @@ def finalize(catalog,jid,uid,identity=''):
                 store=f'Amazon {marketplace} 直接采集',template='自有插件采集',observed_at=max(v['observed_at'] for v in completed),
                 evidence_kind='source_only',copy=main_data['copy'],fields=main_data['attributes'],images=main_data['images'],
                 price=main_data['price'],stock=main_data['stock'],seller=main_data['seller'],
-                variants=list(variants.values()),source_facts={**{k:main_data['quote'].get(k) for k in ('price','original_price','basis_price','shipping','currency')},'collector':{'job_id':jid,'root_asin':root,'incomplete_asins':incomplete,'variant_evidence':main_data.get('variant_evidence',{})}},
+                variants=list(variants.values()),source_facts={**{k:main_data['quote'].get(k) for k in ('price','original_price','basis_price','shipping','currency', *FULFILLMENT_QUOTE_KEYS)},'collector':{'job_id':jid,'root_asin':root,'incomplete_asins':incomplete,'variant_evidence':main_data.get('variant_evidence',{})}},
                 issues=([{'message':'部分子变体尚未采集：'+', '.join(incomplete)}] if incomplete else []) +
                     [{'sku':value['asin'],'section':'source_collection','message':warning}
                      for value in completed for warning in value.get('warnings',[])])

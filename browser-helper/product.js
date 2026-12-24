@@ -26,6 +26,9 @@ globalThis.jiwuProductDetails = function () {
   const current = document.querySelector('input#ASIN')?.value;
   const valid = value => typeof value === 'string' && /^[A-Z0-9]{10}$/.test(value);
   const variants = new Set(), parents = new Set(), sources = new Set();
+  const structuredThemes = new Map();
+  const dimensionKey = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,69}$/i.test(value)
+    ? value.toLowerCase().replace(/_name$/, '').replace(/^colour$/, 'color') : '';
   let mapped = false, truncated = false;
   const add = value => {
     if (!valid(value)) return;
@@ -44,6 +47,19 @@ globalThis.jiwuProductDetails = function () {
   if (variants.size) sources.add('variation_controls');
   for (const script of document.scripts) {
     const text = script.textContent || '';
+    for (const table of objects(text, 'dimensionValuesDisplayData')) {
+      const own = table?.[current];
+      if (!Array.isArray(own) || !own.length || !own.every(v => typeof v === 'string')) continue;
+      for (const raw of objects(text, 'dimensions')) {
+        if (!Array.isArray(raw) || raw.length !== own.length) continue;
+        const keys = raw.map(dimensionKey);
+        if (keys.every(Boolean) && new Set(keys).size === keys.length) {
+          const theme = keys.join('|');
+          const signature = JSON.stringify(own);
+          structuredThemes.set(theme + signature, {keys, own});
+        }
+      }
+    }
     for (const key of ['dimensionValuesDisplayData', 'asinVariationValues', 'asinToDimensionIndexMap', 'dimensionToAsinMap']) {
       for (const value of objects(text, key)) {
         if (!value || Array.isArray(value)) continue;
@@ -74,12 +90,24 @@ globalThis.jiwuProductDetails = function () {
     if (node.closest('#productDetails_expanderSectionTables, #productFactsDesktopExpander'))
       node.classList.remove('aok-hidden');
   }
-  const attributes = {};
-  for (const control of document.querySelectorAll('[id^="variation_"]')) {
-    const value = (control.querySelector('.selection, option:checked')?.textContent || '').trim();
-    const name = control.id.replace(/^variation_/, '');
-    if (/^colou?r(_name)?$/i.test(name)) continue;
-    if (value && value.length <= 500 && !/^select|choose/i.test(value)) attributes[name] = value;
+  const attributes = {}, variationValues = {};
+  const variationKeys = new Set();
+  for (const control of document.querySelectorAll('[id^="variation_"], [id^="inline-twister-row-"]')) {
+    const rawName = control.id.replace(/^(?:variation_|inline-twister-row-)/, '');
+    const key = dimensionKey(rawName);
+    if (!key) continue;
+    const label = control.querySelector('.selection, .inline-twister-dim-title-value, option:checked');
+    const choice = control.querySelector('[aria-checked="true"], [aria-selected="true"], .swatchSelect, .a-button-selected');
+    if (!label && !choice && !control.querySelector('[data-asin], [data-defaultasin], option')) continue;
+    variationKeys.add(key);
+    const owner = (choice || label)?.closest('[data-asin]')?.getAttribute('data-asin');
+    if (owner && owner !== current) continue;
+    const value = (label?.textContent?.trim() || choice?.getAttribute('aria-label') ||
+      choice?.getAttribute('title') || choice?.textContent || '').trim();
+    if (!value || value.length > 500 || /^(select|choose|click|see all)\b/i.test(value)) continue;
+    variationValues[key] ??= new Set();
+    variationValues[key].add(value);
+    if (key !== 'color') attributes[rawName] = value;
   }
   // Only the currently selected color, never a list of other ASIN options.
   {
@@ -93,7 +121,19 @@ globalThis.jiwuProductDetails = function () {
         choice?.getAttribute('title') || choice?.textContent || '').trim().replace(/^colou?r\s*:\s*/i, '');
       if (value && value.length <= 500 && !/^(select|choose|click|see all)\b/i.test(value)) selected.add(value);
     }
-    if (selected.size === 1) attributes.color_name = [...selected][0];
+    if (selected.size === 1) {
+      attributes.color_name = [...selected][0]; variationValues.color = selected;
+    }
+  }
+  const known = [...structuredThemes.values()];
+  if (known.length === 1 && [...variationKeys].every(k => known[0].keys.includes(k))) {
+    variationKeys.clear();
+    known[0].keys.forEach((key, i) => {
+      variationKeys.add(key);
+      const value = known[0].own[i].trim();
+      if (!variationValues[key] && value && value.length <= 500) variationValues[key] = new Set([value]);
+    });
+    sources.add('twister_dimensions');
   }
   const metadata = (id, value) => { const node = document.createElement('div'); node.id = id; node.textContent = JSON.stringify(value); root.append(node); };
   // Amazon's current layout places the subtitle in the title differentiators block.
@@ -103,6 +143,9 @@ globalThis.jiwuProductDetails = function () {
   metadata('jiwu-attributes', attributes);
   metadata('jiwu-variants', [...variants]);
   const standalone = !mapped && parents.size === 1 && parents.has(current) && !controls.length;
-  metadata('jiwu-variant-evidence', { current_asin: current, parent_asins: [...parents], sources: [...sources], complete: (mapped || standalone) && !truncated, truncated });
+  metadata('jiwu-variant-evidence', { current_asin: current, parent_asins: [...parents],
+    dimensions: [...variationKeys], values: Object.fromEntries(Object.entries(variationValues)
+      .filter(([, values]) => values.size === 1).map(([key, values]) => [key, [...values][0]])),
+    family_asins: [...variants], sources: [...sources], complete: (mapped || standalone) && !truncated, truncated });
   return root.outerHTML;
 };
