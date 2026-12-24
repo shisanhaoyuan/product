@@ -31,7 +31,7 @@ from .blacklist import active_entries, matches
 from .credential_vault import VaultError
 from .database import write_lock, is_postgres, read_snapshot
 from .object_storage import StorageError
-from .prelisting import PlanInput, build_preview, encoded, fingerprint
+from .prelisting import build_preview, encoded, fingerprint, stored_plan
 from .projection import category
 from .walmart_accounts import account, now, store
 from .walmart_client import WalmartError
@@ -406,7 +406,7 @@ def public_document(db, bid, *, retry_validation_id=None):
 # 重建最新预览并核对来源及变体身份，只有身份对应不变才允许刷新。
 def fresh_basis(catalog, db, record):
     old = json.loads(record['preview_json'])
-    prepared, selected = build_preview(catalog, db, PlanInput.model_validate_json(record['settings_json']), exclude_batch=record['id'])
+    prepared, selected = build_preview(catalog, db, stored_plan(record['settings_json']), exclude_batch=record['id'])
     # 用父商品、来源子 SKU 和平台 SKU 比较两次预览的身份集合。
     identities = lambda p: {(i['listing_id'], v['sku'], v.get('platform_sku')) for i in p['items'] for v in i['variants']}
     if identities(old) != identities(prepared) or any(not v.get('platform_sku') for i in prepared['items'] for v in i['variants']):

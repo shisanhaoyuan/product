@@ -104,6 +104,43 @@ def test_scopes_filters_and_no_silent_truncation(local):
     assert client.post('/api/prelisting/preview',json=settings).status_code == 422
 
 
+def test_draft_opens_with_legacy_empty_selection_for_excluded_product(local, monkeypatch):
+    client, catalog = local
+    monkeypatch.setattr('catalog.listing_generation_jobs.auto_start', lambda *args: None)
+    monkeypatch.setattr('catalog.listing_ai_client.public_configuration',
+                        lambda: {'ai': {'configured': True}, 'channels': []})
+    settings = inputs(client)
+    preview = client.post('/api/prelisting/preview', json=settings).json()
+    chosen, excluded = preview['items'][:2]
+    lid, other = chosen['listing_id'], excluded['listing_id']
+    sku = chosen['variants'][0]['sku']
+    settings.pop('filters')
+    settings.update(listing_ids=[lid, other], variant_skus={lid: [sku], other: []})
+    batch, _ = create(client, settings)
+    bid = batch['id']
+    path = f'/api/prelisting/batches/{bid}'
+    with catalog.connect() as db:
+        stored = json.loads(db.execute('SELECT settings_json FROM prelisting_batches WHERE id=?', (bid,)).fetchone()[0])
+    assert stored['listing_ids'] == [lid]
+    assert stored['variant_skus'] == {lid: [sku]}
+    platform_sku = batch['preview']['items'][0]['variants'][0]['platform_sku']
+    with catalog.connect() as db:
+        stored['variant_skus'][other] = [excluded['variants'][0]['sku']]
+        db.execute('UPDATE prelisting_batches SET settings_json=? WHERE id=?', (json.dumps(stored), bid))
+    assert client.post(path+'/walmart/prepare?editor=true&detail_sku=').status_code == 409
+
+    with catalog.connect() as db:
+        stored['variant_skus'][other] = []  # Shape written by older versions.
+        db.execute('UPDATE prelisting_batches SET settings_json=? WHERE id=?', (json.dumps(stored), bid))
+    response = client.post(path+'/walmart/prepare?editor=true&detail_sku=')
+    assert response.status_code == 200, response.text
+    rows = response.json()['document']['rows']
+    assert [(r['listing_id'], r['source_sku'], r['platform_sku']) for r in rows] == [(lid, sku, platform_sku)]
+    confirmed = client.post(path+'/action', json={'action': 'confirm'})
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()['preview']['variant_count'] == 1
+
+
 @pytest.mark.parametrize('change', ['blacklist', 'source', 'store'])
 def test_stale_preview_warns_but_existing_confirmation_checks_remain(local,change):
     client,catalog=local

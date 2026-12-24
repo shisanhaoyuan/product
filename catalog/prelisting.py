@@ -220,6 +220,20 @@ class PlanInput(StrictInput):
         return self
 
 
+def stored_plan(raw):
+    """Decode a saved batch, tolerating only legacy selections that were excluded."""
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            ids, variants = data.get('listing_ids'), data.get('variant_skus')
+            if isinstance(ids, list) and isinstance(variants, dict):
+                data['variant_skus'] = {lid: skus for lid, skus in variants.items()
+                                        if lid in ids or skus != []}
+        return PlanInput.model_validate(data)
+    except ValueError as exc:
+        raise HTTPException(409, '批次保存的商品与子 SKU 选择不一致，请核查批次') from exc
+
+
 PreviewDigest = Annotated[str, Field(pattern=r'^[a-f0-9]{64}$')]
 
 
@@ -754,7 +768,7 @@ def prelisting_routes(catalog):
                         variant['assigned_identifier']=dict(state='exhausted',type='EAN',value='')
             settings = dict(listing_ids=[r['id'] for r in rows], store_id=data.store_id, brand=data.brand, multiplier=str(data.multiplier))
             if data.variant_skus is not None:
-                settings['variant_skus'] = data.variant_skus
+                settings['variant_skus'] = {lid: data.variant_skus[lid] for lid in settings['listing_ids']}
             if data.template_batches:
                 settings['template_batches'] = data.template_batches
             db.execute('INSERT INTO prelisting_batches VALUES(?,?,?,?,?,?,?,?,?)',
@@ -948,7 +962,7 @@ def prelisting_routes(catalog):
                 if current['preview'].get('sku_rule') != platform_sku.RULE:
                     raise HTTPException(409, '旧批次尚未使用新规则 SKU，请先升级 SKU，或取消后重新创建')
                 row=db.execute('SELECT settings_json FROM prelisting_batches WHERE id=?',(bid,)).fetchone()
-                refreshed,_=build_preview(catalog,db,PlanInput.model_validate_json(row[0]),exclude_batch=bid)
+                refreshed,_=build_preview(catalog,db,stored_plan(row[0]),exclude_batch=bid)
                 # 已有批次的 SKU 已逐件预留，修改新号前缀不改变这批商品；下方仍逐件比对预留号。
                 refreshed['store']['sku_code'] = current['preview']['store'].get('sku_code')
                 if preview_fingerprint(refreshed) != current['preview']['preview_hash']:
