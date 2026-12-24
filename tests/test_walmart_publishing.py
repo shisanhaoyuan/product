@@ -1024,3 +1024,60 @@ def test_new_batch_updates_same_store_skus_and_latest_claim(publishing, previous
     response = c.post(base+f"/attempts/{first['id']}/refresh")
     assert response.status_code == 200, response.text
     assert not remote.stock  # Old batch result cannot reapply its inventory.
+
+
+@pytest.mark.parametrize('concurrent_action', ['edit', 'validate'])
+def test_edit_feedback_does_not_block_or_replace_newer_state(publishing, monkeypatch, concurrent_action):
+    from catalog import walmart_publishing as wp
+    from catalog.database import write_lock
+
+    c,catalog,_,_,b,base,_=publishing
+    if not catalog.postgres:
+        pytest.skip('requires PostgreSQL MVCC while the preview snapshot is open')
+    doc=ready(publishing)
+    revision=doc['revision']+1
+    doc['rows'][0]['target_stock']=0
+    doc['rows'][0]['orderable']['ShippingWeight']=5
+    entered, release=threading.Event(), threading.Event()
+    original=wp.check_rows
+
+    def slow_preview(db, draft, *args, **kwargs):
+        if kwargs.get('preview') and draft['revision']==revision:
+            entered.set()
+            assert release.wait(10)
+        return original(db, draft, *args, **kwargs)
+
+    monkeypatch.setattr(wp,'check_rows',slow_preview)
+    with ThreadPoolExecutor(2) as pool:
+        save=pool.submit(c.patch,base,json={k:doc[k] for k in ('revision','version','rows')})
+        try:
+            assert entered.wait(5), 'save did not reach post-commit preview'
+            # The preview still reads from an open snapshot, but holds no catalog
+            # or batch write lock. Even legacy global writers can enter.
+            with catalog.connect() as db:
+                db.execute("SET LOCAL lock_timeout='500ms'")
+                write_lock(db)
+                committed=wp.document(db,b['id'])
+                assert committed['revision']==revision
+                assert json.loads(committed['rows_json'])[0]['target_stock']==0
+            if concurrent_action=='validate':
+                latest=pool.submit(c.post,base+'/validate',json={'revision':revision}).result(5)
+                assert latest.status_code==200,latest.text
+                assert latest.json()['validation']['current']
+            else:
+                update=c.get(base).json()
+                update['rows'][0]['target_stock']=24
+                latest=pool.submit(c.patch,base,json={k:update[k] for k in ('revision','version','rows')}).result(5)
+                assert latest.status_code==200,latest.text
+                assert latest.json()['validation']['revision']==revision+1
+        finally:
+            release.set()
+        response=save.result(5)
+    current=c.get(base).json()
+    assert current['validation']==latest.json()['validation']
+    if concurrent_action=='validate':
+        assert response.status_code==200,response.text
+        assert response.json()['validation']['id']==current['validation']['id']
+    else:
+        assert response.status_code==409,response.text
+        assert current['rows'][0]['target_stock']==24

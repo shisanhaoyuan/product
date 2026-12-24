@@ -858,6 +858,28 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None, retry_un
     return document(db,doc['batch_id'])
 
 
+def refresh_edit_feedback(catalog, bid, revision, store_id, previous_validation):
+    """Calculate advisory feedback after committing, without holding any write lock."""
+    previous = json.loads(previous_validation)
+    with catalog.connect() as db:
+        read_snapshot(db)
+        edited = document(db, bid)
+        if edited['revision'] != revision or edited['validation_json'] != '{}':
+            return
+        try:
+            _, bound = binding(db, store_id)
+            feedback = check_rows(db, edited, None, bound, preview=True,
+                                  image_rechecks=previous.get('image_rechecks', {}))
+        except (HTTPException, WalmartError, VaultError) as exc:
+            feedback = dict(advisory=True, revision=revision, rows=previous.get('rows', {}),
+                            refresh_error=str(exc.detail) if isinstance(exc, HTTPException) else str(exc))
+    with catalog.connect() as db:
+        # A subsequent edit or completed official validation supersedes this hint.
+        db.execute("""UPDATE walmart_listing_documents SET validation_json=?
+            WHERE batch_id=? AND revision=? AND validation_json='{}'""",
+            (encoded(feedback), bid, revision))
+
+
 # 校验可能包含耗时的图片复查。
 # 写回结果时再检查草稿版本，防止校验结论落到后来编辑过的资料上。
 # 按请求版本校验文档，远端或图片检查结束后再次校验版本再保存。
@@ -865,7 +887,11 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
                       take_over_waiting_repair=False, retry_unchanged=False, progress=None, variant_preferences=None):
     """Shared, read-only upstream validation with guarded persistence afterward."""
     with catalog.connect() as db:
-        write_lock(db, batch_id=bid if allow_generation else None);batch(db,bid);doc=document(db,bid);revision_check(doc,revision)
+        # The explicit legacy takeover can modify result-worker leases. Keep
+        # its existing global protection; ordinary validation is batch-local.
+        legacy_takeover = not allow_generation and take_over_waiting_repair
+        write_lock(db, batch_id=None if legacy_takeover else bid)
+        batch(db,bid);doc=document(db,bid);revision_check(doc,revision)
         if retry_unchanged and not skus:
             raise HTTPException(422,'请选择要重试的商品')
         if skus is not None:
@@ -909,7 +935,7 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
             if retry_unchanged:
                 report['retry_unchanged']=True
     with catalog.connect() as db:
-        write_lock(db, batch_id=bid if allow_generation else None);batch(db,bid);current=document(db,bid);revision_check(current,revision)
+        write_lock(db, batch_id=bid);batch(db,bid);current=document(db,bid);revision_check(current,revision)
         if not allow_generation and db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')",(bid,)).fetchone():
             raise HTTPException(409,'审核期间已开始生成资料，请生成完成后重新审核')
         if not retry_unchanged:
@@ -1076,15 +1102,16 @@ def publishing_routes(catalog):
     # 显式错误：409 加拿大资料版本须与已导入官方规格一致，请在当前批次重新导入规格；422 美国站须使用正式的 5.0 商品规格版本；409 不能修改 SKU、店铺及商品对应关系，或增删批次商品。
     @router.patch('')
     def save(bid: str, data: Save, request: Request):
+        rows=[r.model_dump(exclude=set() if 'ca_lag_days' in r.model_fields_set else {'ca_lag_days'}) for r in data.rows]
+        edited_revision = None
         with catalog.connect() as db:
-            write_lock(db);batch(db,bid);doc=document(db,bid);revision_check(doc,data.revision)
+            write_lock(db, batch_id=bid);batch(db,bid);doc=document(db,bid);revision_check(doc,data.revision)
             basis_store=json.loads(doc['basis_json'])['store']
             if basis_store.get('marketplace','US')=='CA':
                 if data.version!=spec_version(db,basis_store['id']):
                     raise HTTPException(409,'加拿大资料版本须与已导入官方规格一致，请在当前批次重新导入规格')
             elif not re.fullmatch(r'5\.0\.[A-Za-z0-9_-]+',data.version):
                 raise HTTPException(422,'美国站须使用正式的 5.0 商品规格版本')
-            rows=[r.model_dump(exclude=set() if 'ca_lag_days' in r.model_fields_set else {'ca_lag_days'}) for r in data.rows]
             old=json.loads(doc['rows_json'])
             for r in rows:
                 if not r.get('variant_reviewed_fields'):
@@ -1144,21 +1171,18 @@ def publishing_routes(catalog):
             if data.amazon_costs or raw!=doc['rows_json'] or data.version!=doc['version']:
                 db.execute('UPDATE walmart_listing_documents SET revision=revision+1,version=?,rows_json=?,validation_json=?,updated_at=? WHERE batch_id=?',
                     (data.version,raw,'{}',now(),bid))
-                # Refresh diagnostics from saved canonical values. No token, network
-                # call or external exemption lookup is needed for field feedback.
-                edited=document(db,bid)
-                try:
-                    _, bound=binding(db,basis_store['id'])
-                    feedback=check_rows(db,edited,None,bound,preview=True,
-                        image_rechecks=json.loads(doc['validation_json']).get('image_rechecks',{}))
-                except (HTTPException,WalmartError,VaultError) as exc:
-                    feedback=dict(advisory=True,revision=edited['revision'],
-                        rows=json.loads(doc['validation_json']).get('rows',{}),
-                        refresh_error=str(exc.detail) if isinstance(exc,HTTPException) else str(exc))
-                db.execute('UPDATE walmart_listing_documents SET validation_json=? WHERE batch_id=?',
-                           (encoded(feedback),bid))
-                event(db,bid,request,'edit',{'revision':doc['revision']+1,'before':old,'after':rows,'rule_changes':rule_changes,'variant_rules':{g['listing_id']:g['rule_mappings'] for g in variant_groups}})
-            return public_document(db,bid)
+                edited_revision = doc['revision'] + 1
+                event(db,bid,request,'edit',{'revision':edited_revision,'before':old,'after':rows,'rule_changes':rule_changes,'variant_rules':{g['listing_id']:g['rule_mappings'] for g in variant_groups}})
+        if edited_revision is not None:
+            refresh_edit_feedback(catalog, bid, edited_revision, basis_store['id'], doc['validation_json'])
+        with catalog.connect() as db:
+            read_snapshot(db)
+            saved = public_document(db,bid)
+        saved_revision = edited_revision if edited_revision is not None else doc['revision']
+        if not saved or saved['revision'] != saved_revision:
+            # Do not let the client attach its pending edits to a version it has not edited.
+            raise HTTPException(409,'本次保存已处理，但批次资料随后被更新，请刷新后继续编辑')
+        return saved
 
     @router.post('/fill-missing-stock')
     def fill_missing_stock(bid: str, data: FillMissingStock, request: Request):
