@@ -94,6 +94,8 @@ def initialize(db):
     ]
     for sql in statements:
         db.execute(sql)
+    from .listing_submit_queue import initialize_positions
+    initialize_positions(db)
     listing_oss.initialize(db)
     db.execute('INSERT INTO migrations VALUES(16) ON CONFLICT DO NOTHING')
 
@@ -1420,7 +1422,7 @@ def publishing_routes(catalog):
     # 管理员用 request_key 标识本次写请求。相同参数重试返回原尝试，换批次或换参数复用同一键会返回 409。
     @router.post('/submit')
     def submit(bid: str,data: Submit,request: Request):
-        from .listing_submit_queue import enqueue, claim as claim_next, deliver, receipt
+        from .listing_submit_queue import enqueue, claim as claim_next, deliver, receipt, submit_lock
         admin(request)
         request_hash=fingerprint(data.model_dump(mode='json', exclude_none=True))
         with catalog.connect() as db:
@@ -1433,7 +1435,8 @@ def publishing_routes(catalog):
             bound,_=context(request,bid)
             with market_session(request.app.state.walmart_publisher,bound,writing=True) as remote:
                 with catalog.connect() as db:
-                    write_lock(db);b=batch(db,bid);doc=document(db,bid);revision_check(doc,data.revision)
+                    submit_lock(db,bid,bound['store_id'],data.request_key)
+                    b=batch(db,bid);doc=document(db,bid);revision_check(doc,data.revision)
                     # Recheck after acquiring the durable write lock (double click / concurrent workers).
                     prior=db.execute('SELECT * FROM walmart_listing_attempts WHERE request_key=?',(str(data.request_key),)).fetchone()
                     if prior:
@@ -1468,6 +1471,23 @@ def publishing_routes(catalog):
                     from .listing_price_review import reviews
                     price_reviews=reviews(db,doc)
                     chosen=[];entries=active_entries(db)
+                    items={i['listing_id']:i for i in basis['items']}
+                    variants={v['platform_sku']:v for i in basis['items'] for v in i['variants']}
+                    brands_by_listing = {}
+                    checked_types = set()
+                    allocated = {}
+                    claims = {}
+                    for start in range(0, len(data.skus), 400):
+                        chunk = data.skus[start:start+400]
+                        marks = ','.join('?' for _ in chunk)
+                        params = (bound['store_id'], *chunk)
+                        allocated.update((r['platform_sku'], (r['source_key'], r['identity_key']))
+                            for r in db.execute(f"""SELECT platform_sku,source_key,identity_key FROM platform_skus
+                                WHERE store_id=? AND platform_sku IN ({marks})""", params))
+                        if market_of(bound)=='CA':
+                            claims.update((r['platform_sku'], r) for r in db.execute(
+                                f"SELECT * FROM walmart_listing_claims WHERE store_id=? AND platform_sku IN ({marks})", params))
+                    previous_attempts = {}
                     for sku in data.skus:
                         if sku not in all_rows or not report['rows'].get(sku,{}).get('valid'):
                             raise HTTPException(409,'所选 SKU 尚未通过资料校验')
@@ -1479,30 +1499,34 @@ def publishing_routes(catalog):
                         if image_proof.get('ok') and not checked_payload_matches(
                                 image_proof,report.get('payloads',{}).get(sku,{}),row['product_type']):
                             raise HTTPException(409,'本次图片复查地址与实际提交地址不一致，请重新校验，未向沃尔玛提交')
-                        source=db.execute('SELECT data_json FROM current_listings WHERE id=?',(row['listing_id'],)).fetchone()
+                        lid = row['listing_id']
+                        source = variant_state['sources'].get(lid)
                         if not source:
                             raise HTTPException(409,f'{sku} 的来源记录已不存在，请核对商品库')
-                        source=json.loads(source[0])
-                        brands = source_brands(source)
+                        if lid not in brands_by_listing:
+                            brands_by_listing[lid] = source_brands(source)
+                        brands = brands_by_listing[lid]
                         branding=brand_errors(row['visible'],basis['brand'],brands)
                         if branding:
                             raise HTTPException(409,'；'.join(e['path']+'：'+e['message'] for e in branding))
-                        pt=row['product_type'];s=cache_value(db,bound,'spec',doc['version'],pt)
-                        if not s or fingerprint(s)!=report['schema_digests'].get(pt):
-                            raise HTTPException(409,'官方规格已过期或变化，请重新加载并校验')
+                        pt=row['product_type'];s=variant_state['schemas'].get(pt)
+                        if pt not in checked_types:
+                            if not s or fingerprint(s)!=report['schema_digests'].get(pt):
+                                raise HTTPException(409,'官方规格已过期或变化，请重新加载并校验')
+                            checked_types.add(pt)
                         # A pre-upgrade validation can still carry an old manufacturer in its frozen payload.
                         from .listing_optional_attributes import manufacturer_payload_matches
                         if not manufacturer_payload_matches(row, s, report['payloads'][sku], [*brands, basis['brand']]):
                             raise HTTPException(409, f'{sku} 制造商需更新为无品牌商品关键词，请重新校验')
-                        basis_item=next(i for i in basis['items'] if i['listing_id']==row['listing_id'])
-                        basis_variant=next(v for v in basis_item['variants'] if v['platform_sku']==sku)
+                        basis_item = items[lid]
+                        basis_variant = variants[sku]
                         if source_issues(basis_item,basis_variant,sku in price_reviews,row.get('target_stock')):
                             raise HTTPException(409,'来源售价或库存不符合要求，请刷新来源并重新校验')
                         if matches(source,entries):
                             raise HTTPException(409,'商品卖家已被拉黑，已阻止提交')
-                        if platform_sku.lookup(db,bound['store_id'],basis_item['source'],basis_variant)!=sku:
+                        if allocated.get(sku) != platform_sku.identity(basis_item['source'],basis_variant):
                             raise HTTPException(409,'平台 SKU 与目标店铺分配记录不符')
-                        claim=db.execute('SELECT * FROM walmart_listing_claims WHERE store_id=? AND platform_sku=?',(bound['store_id'],sku)).fetchone()
+                        claim=claims.get(sku)
                         frozen_row = row | {'stock':row['target_stock'] if row.get('target_stock') is not None else int(basis_variant['stock'])}
                         if market_of(bound)=='CA':
                             frozen_row.setdefault('ca_lag_days', 1)
@@ -1514,10 +1538,12 @@ def publishing_routes(catalog):
                             if not claim:
                                 frozen_row['initialize_inventory']=True
                             else:
-                                previous=attempt(db,claim['batch_id'],claim['attempt_id'])
-                                frozen_row['initialize_inventory']=previous['partner_id']==bound['partner_id'] and any(
-                                    old['platform_sku']==sku and old.get('initialize_inventory')
-                                    for old in json.loads(previous['rows_json']))
+                                aid = claim['attempt_id']
+                                if aid not in previous_attempts:
+                                    previous=attempt(db,claim['batch_id'],aid)
+                                    previous_attempts[aid] = {old['platform_sku'] for old in json.loads(previous['rows_json'])
+                                        if old.get('initialize_inventory')} if previous['partner_id']==bound['partner_id'] else set()
+                                frozen_row['initialize_inventory'] = sku in previous_attempts[aid]
                         if basis_item['source'] in ('GigaB2B', 'GigaB2B_CA', 'Saleyee'):
                             frozen_row['patrol_basis'] = dict(multiplier=basis['multiplier'], landed=basis_variant['base'])
                             if basis_item['source'] == 'Saleyee':
@@ -1531,7 +1557,7 @@ def publishing_routes(catalog):
                     if any(h is None for h in chosen_headers):
                         raise HTTPException(409,'提交格式已更新，请重新校验上架资料')
                     aid=enqueue(db,bid,bound,data,request_hash,chosen,groups,report,request)
-                    entry=claim_next(db,expected=aid)
+                    entry=claim_next(db,expected=aid,store_locked=True)
                 if entry:
                     deliver(request.app,entry,remote)
                 with catalog.connect() as db:

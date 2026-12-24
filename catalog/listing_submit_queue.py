@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from . import listing_oss
 from .concurrency import background_call, setting
 from .credential_vault import VaultError
-from .database import write_lock
+from .database import is_postgres, write_lock
 from .prelisting import encoded, fingerprint
 from .walmart_accounts import now
 from .walmart_client import WalmartError
@@ -64,53 +64,95 @@ def receipt(db, first):
     return result
 
 
+def submit_lock(db, bid, store_id, request_key):
+    """Order: catalog (shared), batch, global idempotency key, then store FIFO."""
+    write_lock(db, batch_id=bid)
+    if is_postgres(db):
+        write_lock(db, f'walmart-submit-request:{request_key}')
+        write_lock(db, store_scope(store_id))
+
+
+def store_scope(store_id):
+    return f'walmart-submit-store:{store_id}'
+
+
+def queue_catalog_lock(db):
+    # Keep legacy cancellation / result reconciliation mutually exclusive while
+    # allowing queue operations and other batches to progress in parallel.
+    if is_postgres(db):
+        db.execute("SELECT pg_advisory_xact_lock_shared(hashtextextended('jiwu:catalog',0))")
+    elif not db.in_transaction:
+        write_lock(db)
+
+
+def initialize_positions(db):
+    if is_postgres(db):
+        db.execute('CREATE SEQUENCE IF NOT EXISTS walmart_submit_position_seq AS BIGINT')
+        # Also catch up after a rollback to a previous release that used MAX(position).
+        db.execute('LOCK TABLE walmart_submit_queue IN SHARE ROW EXCLUSIVE MODE')
+        db.execute("""SELECT setval('walmart_submit_position_seq',
+            GREATEST((SELECT COALESCE(MAX(position),0) FROM walmart_submit_queue),
+                     (SELECT last_value FROM walmart_submit_position_seq)), true)""")
+
+
+def positions(db, count):
+    if is_postgres(db):
+        # Compatible across writers; excludes a concurrent startup's sequence reseed.
+        db.execute('LOCK TABLE walmart_submit_queue IN ROW EXCLUSIVE MODE')
+        return [row[0] for row in db.execute(
+            "SELECT nextval('walmart_submit_position_seq') FROM generate_series(1,?)", (count,))]
+    last = db.execute('SELECT COALESCE(MAX(position),0) FROM walmart_submit_queue').fetchone()[0]
+    return range(last + 1, last + count + 1)
+
+
 def enqueue(db, bid, bound, data, request_hash, chosen, groups, report, request):
     """原子冻结全部子批载荷、授权主体及 SKU 归属；请求幂等键指向首批。"""
-    from .walmart_publishing import event
     chunks = list(small_feeds(chosen, groups, report['feed_headers'], setting('CATALOG_WALMART_FEED_SIZE', 5, maximum=100)))
-    position = db.execute('SELECT COALESCE(MAX(position),0) FROM walmart_submit_queue').fetchone()[0]
     actor = getattr(request.state, 'user', {}).get('id')
-    first = None
-    for index, rows in enumerate(chunks):
+    attempts, queue, claims, media, events = [], [], [], [], []
+    at = now()
+    for index, (rows, position) in enumerate(zip(chunks, positions(db, len(chunks)))):
         aid = uuid.uuid4().hex
         skus = [row['platform_sku'] for row in rows]
         payload = {'MPItemFeedHeader': report['feed_headers'][skus[0]],
                    'MPItem': [report['payloads'][sku] for sku in skus]}
-        if len(encoded(payload).encode()) > 20 * 1024 * 1024:
+        raw = encoded(payload)
+        if len(raw.encode()) > 20 * 1024 * 1024:
             raise HTTPException(413, '沃尔玛提交文件过大，请拆分批次')
         message = f'等待后台提交 · 第 {index + 1}/{len(chunks)} 小批 · {len(skus)} 个 SKU'
         results = {sku: dict(status='queued', message=message, errors=[]) for sku in skus}
-        at = now()
         key = str(data.request_key) if index == 0 else f'{data.request_key}/{index}'
-        db.execute('INSERT INTO walmart_listing_attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                   (aid, bid, bound['store_id'], bound['partner_id'], bound['revision'], data.revision,
-                    key, request_hash, 'queued', '', encoded(payload), encoded(rows), encoded(results), message, at, at))
-        db.execute('INSERT INTO walmart_submit_queue(attempt_id,position,actor_id,blocked_until) VALUES(?,?,?,0)',
-                   (aid, position + index + 1, actor))
-        db.executemany('''INSERT INTO walmart_listing_claims VALUES(?,?,?,?)
-            ON CONFLICT(store_id,platform_sku) DO UPDATE SET batch_id=excluded.batch_id,attempt_id=excluded.attempt_id''',
-                       [(bound['store_id'], sku, bid, aid) for sku in skus])
+        attempts.append((aid, bid, bound['store_id'], bound['partner_id'], bound['revision'], data.revision,
+                         key, request_hash, 'queued', '', raw, encoded(rows), encoded(results), message, at, at))
+        queue.append((aid, position, actor))
+        claims.extend((bound['store_id'], sku, bid, aid) for sku in skus)
         if listing_oss.enabled(bound['store_id'], payload):
-            listing_oss.stage(db, payload['MPItem'], aid, position + index + 1)
-        event(db, bid, request, 'submit_queued', dict(attempt_id=aid, skus=skus, payload_digest=fingerprint(payload)))
-        first = first or aid
-    db.execute('UPDATE walmart_submit_queue SET blocked_until=0 WHERE attempt_id=?', (first,))
-    return first
+            media.append((payload['MPItem'], aid, position))
+        events.append((uuid.uuid4().hex, bid, actor, 'submit_queued', at,
+                       encoded(dict(attempt_id=aid, skus=skus, payload_digest=fingerprint(payload)))))
+    db.executemany('INSERT INTO walmart_listing_attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', attempts)
+    db.executemany('INSERT INTO walmart_submit_queue(attempt_id,position,actor_id,blocked_until) VALUES(?,?,?,0)', queue)
+    db.executemany('''INSERT INTO walmart_listing_claims VALUES(?,?,?,?)
+        ON CONFLICT(store_id,platform_sku) DO UPDATE SET batch_id=excluded.batch_id,attempt_id=excluded.attempt_id''',
+        sorted(claims))
+    if media:
+        listing_oss.stage_many(db, media)
+    db.executemany('INSERT INTO walmart_listing_events VALUES(?,?,?,?,?,?)', events)
+    return queue[0][0]
 
 
-def claim(db, expected=None):
+def claim(db, expected=None, *, store_locked=False):
     """短事务锁内领取一个可发送小批：店内 FIFO，冷却和发送租约只影响本店。
 
     expected 用于请求线程立即发送刚入队的小批；不能越过同店旧任务，
     但无需等待其他店铺。后台不传 expected，优先处理最早的可发送小批。
     """
     timestamp = int(time.time())
-    expected_sql = ' AND a.id=?' if expected else ''
     if listing_oss.active():
         # A later feed may already be five minutes old at the end of its store's
         # cooldown. Give only outstanding main images a bounded grace period.
         # Both clocks are durable; polling and restarts cannot renew them.
-        expected_sql += """ AND NOT EXISTS (
+        media_sql = """ AND NOT EXISTS (
             SELECT 1 FROM listing_media_refs r JOIN listing_media_copies c
             ON c.bucket=r.bucket AND c.digest=r.digest WHERE r.attempt_id=a.id
             AND c.bucket=? AND c.state NOT IN ('ready','failed')
@@ -122,8 +164,8 @@ def claim(db, expected=None):
         extra = (listing_oss.bucket(), datetime.fromtimestamp(timestamp-300, timezone.utc).isoformat(),
                  timestamp-120)
     else:
-        extra = ()
-    entry = db.execute("""SELECT a.*,q.actor_id FROM walmart_submit_queue q
+        media_sql, extra = '', ()
+    eligible = """SELECT a.*,q.actor_id FROM walmart_submit_queue q
         JOIN walmart_listing_attempts a ON a.id=q.attempt_id
         WHERE a.state='queued'
           AND NOT EXISTS (
@@ -136,10 +178,40 @@ def claim(db, expected=None):
             JOIN walmart_listing_attempts older ON older.id=earlier.attempt_id
             WHERE older.store_id=a.store_id AND older.state='queued'
               AND (earlier.position<q.position OR (earlier.position=q.position AND older.id<a.id))
-          )""" + expected_sql + ' ORDER BY q.position,a.id LIMIT 1',
-        ((timestamp, expected) if expected else (timestamp,)) + extra).fetchone()
+          )""" + media_sql
+    order = ' ORDER BY q.position,a.id LIMIT 1'
+
+    def candidate(aid=None, skip=()):
+        sql = eligible
+        params = (int(time.time()), *extra)
+        if aid:
+            sql += ' AND a.id=?'
+            params += (aid,)
+        if skip:
+            sql += ' AND a.store_id NOT IN (' + ','.join('?' for _ in skip) + ')'
+            params += tuple(skip)
+        return db.execute(sql+order, params).fetchone()
+
+    if not store_locked:
+        queue_catalog_lock(db)
+    entry = candidate(expected)
+    if is_postgres(db) and not store_locked:
+        skipped = []
+        while entry:
+            sid = entry['store_id']
+            if db.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))',
+                          ('jiwu:' + store_scope(sid),)).fetchone()[0]:
+                # Another process may have changed the queue after our first read.
+                entry = candidate(entry['id'])
+                if entry:
+                    break
+            if expected:
+                return
+            skipped.append(sid)
+            entry = candidate(skip=skipped)
     if not entry:
         return
+    timestamp = int(time.time())
     # 工作进程意外退出时仅释放后续小批；中断的尝试保留 sending，沿用原有人工核对流程。
     db.execute('UPDATE walmart_submit_queue SET blocked_until=? WHERE attempt_id=?', (timestamp + 900, entry['id']))
     message = '正在向沃尔玛提交本小批'
@@ -231,7 +303,9 @@ def deliver(app, entry, remote=None):
     request = SimpleNamespace(state=SimpleNamespace(user={'id': actor}))
     outcomes = {sku: dict(status=result_status, message=message, errors=[]) for sku in json.loads(entry['results_json'])}
     with catalog.connect() as db:
-        write_lock(db)
+        queue_catalog_lock(db)
+        if is_postgres(db):
+            write_lock(db, store_scope(entry['store_id']))
         interval = setting('CATALOG_WALMART_FEED_INTERVAL', 90, minimum=0, maximum=3600)
         db.execute('UPDATE walmart_submit_queue SET blocked_until=? WHERE attempt_id=?',
                    (int(time.time()) + interval, aid))
@@ -248,7 +322,6 @@ def tick(app):
     with app.state.catalog.connect() as db:
         if not db.execute("SELECT 1 FROM walmart_listing_attempts WHERE state='queued' LIMIT 1").fetchone():
             return
-        write_lock(db)
         entry = claim(db)
     if entry:
         deliver(app, entry)

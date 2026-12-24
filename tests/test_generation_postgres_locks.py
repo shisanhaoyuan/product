@@ -148,3 +148,75 @@ def test_two_batches_cannot_exceed_last_queue_slot(pg_catalog, monkeypatch):
 
     with ThreadPoolExecutor(2) as pool:
         assert sorted(pool.map(enqueue,['A','B'])) == [201,429]
+
+
+def test_submit_chunks_parallel_by_store_with_fifo_and_atomic_rollback(pg_catalog, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from types import SimpleNamespace
+    from catalog.listing_submit_queue import claim, enqueue, submit_lock
+    monkeypatch.setenv('CATALOG_WALMART_FEED_SIZE', '5')
+    monkeypatch.setattr('catalog.listing_oss.active', lambda: False)
+    monkeypatch.setattr('catalog.listing_oss.enabled', lambda *_: False)
+    stores = range(1001, 1009)
+    count = len(stores)
+    with pg_catalog.connect() as db:
+        for sid in stores:
+            name = str(sid)
+            db.execute("INSERT INTO listing_stores VALUES(?,?,?,'US',1,'')", (sid,name,name))
+            db.execute("INSERT INTO prelisting_batches VALUES(?,?,'','draft','','',NULL,'{}','{}')", (name,name))
+    barrier = Barrier(count)
+    rows = [{'platform_sku': f'SKU{i}'} for i in range(12)]
+    skus = [r['platform_sku'] for r in rows]
+    report = dict(feed_headers=dict.fromkeys(skus, {'businessUnit':'WALMART_US'}),
+                  payloads={sku:{'Orderable':{'sku':sku}} for sku in skus})
+
+    def put(db, sid, key, synchronize=False):
+        bid = str(sid)
+        db.execute("SET LOCAL lock_timeout='2s'")
+        submit_lock(db, bid, sid, key)
+        if synchronize:
+            barrier.wait(timeout=5)
+        return enqueue(db, bid, dict(store_id=sid, partner_id='partner', revision=1),
+                       SimpleNamespace(revision=1,request_key=key), 'hash', rows, [], report,
+                       SimpleNamespace(state=SimpleNamespace()))
+
+    def worker(sid):
+        with pg_catalog.connect() as db:
+            return put(db, sid, f'request-{sid}', synchronize=True)
+
+    with ThreadPoolExecutor(count) as pool:
+        heads = set(pool.map(worker, stores))
+        with pg_catalog.connect() as db:
+            # Prevent the first store in the global queue from being claimed.
+            first_store = db.execute("""SELECT a.store_id FROM walmart_submit_queue q
+                JOIN walmart_listing_attempts a ON a.id=q.attempt_id ORDER BY q.position LIMIT 1""").fetchone()[0]
+            submit_lock(db, str(first_store), first_store, 'in-flight')
+            with pg_catalog.connect() as contender:
+                assert not contender.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))",
+                    ('jiwu:walmart-submit-request:in-flight',)).fetchone()[0]
+
+            def pick(_):
+                with pg_catalog.connect() as contender:
+                    return claim(contender)
+
+            picked = [entry for entry in pool.map(pick, range(count)) if entry]
+            assert all(entry['id'] in heads and entry['store_id'] != first_store for entry in picked)
+            assert len({entry['store_id'] for entry in picked}) == len(picked)
+        # Racing claimers are allowed to skip leased stores; drain any remaining
+        # immediately eligible heads, without allowing a store's second feed.
+        with pg_catalog.connect() as db:
+            while entry := claim(db):
+                picked.append(entry)
+            assert {entry['id'] for entry in picked} == heads
+            assert db.execute('SELECT count(*) FROM walmart_submit_queue').fetchone()[0] == count*3
+            assert db.execute("SELECT count(*) FROM walmart_listing_attempts WHERE state='queued'").fetchone()[0] == count*2
+
+    with pytest.raises(RuntimeError, match='rollback'):
+        with pg_catalog.connect() as db:
+            put(db, stores[0], 'rollback')
+            raise RuntimeError('rollback')
+    with pg_catalog.connect() as db:
+        assert db.execute('SELECT count(*) FROM walmart_submit_queue').fetchone()[0] == count*3
+        assert db.execute('SELECT count(*) FROM walmart_listing_claims').fetchone()[0] == count*len(rows)
+        assert db.execute("SELECT count(*) FROM walmart_listing_attempts WHERE request_key LIKE 'rollback%'").fetchone()[0] == 0

@@ -74,27 +74,35 @@ def initialize(db):
 
 
 def stage(db, items, attempt_id, position=0):
+    stage_many(db, [(items, attempt_id, position)])
+
+
+def stage_many(db, batches):
     """Deduplicate before writing. Only the explicit submission creates public references."""
     from .listing_media_diagnostics import payload_images
     name = bucket()
-    if not name or not attempt_id:
+    if not name:
         return
     origin = listing_media_origin().rstrip('/')
     pairs = {}
     priority = {}
-    for item in items:
-        for image in payload_images(item):
-            url = image['url']
-            if not url.startswith(origin + PREFIX):
-                continue
-            match = PATH.fullmatch(url[len(origin):])
-            if match and hmac.compare_digest(image_signature(match[1]), match[2]):
-                pair = (match[1], item['Orderable']['sku'])
-                main = 'mainImageUrl' in image['path']
-                pairs[pair] = pairs.get(pair, False) or main
-                # Even ranks are main images. Keep the existing encoding for queued feeds.
-                rank = position * 2 + int(not main)
-                priority[match[1]] = min(priority.get(match[1], rank), rank)
+    for items, attempt_id, position in batches:
+        if not attempt_id:
+            continue
+        for item in items:
+            for image in payload_images(item):
+                url = image['url']
+                if not url.startswith(origin + PREFIX):
+                    continue
+                match = PATH.fullmatch(url[len(origin):])
+                if match and hmac.compare_digest(image_signature(match[1]), match[2]):
+                    digest = match[1]
+                    pair = (digest, attempt_id, item['Orderable']['sku'])
+                    main = 'mainImageUrl' in image['path']
+                    pairs[pair] = pairs.get(pair, False) or main
+                    # Main images come first, then the earliest feed for that role.
+                    rank = position * 2 + int(not main)
+                    priority[digest] = min(priority.get(digest, rank), rank, key=lambda r: (r % 2, r))
     if not pairs:
         return
     stamp = int(time.time())
@@ -113,7 +121,7 @@ def stage(db, items, attempt_id, position=0):
         [(name, d, stamp, priority[d]) for d in sorted(priority)])
     db.executemany("""INSERT INTO listing_media_refs(bucket,digest,attempt_id,sku,created_at,is_main)
         VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
-        [(name, d, attempt_id, sku, stamp, int(pairs[d, sku])) for d, sku in sorted(pairs)])
+        [(name, d, aid, sku, stamp, int(pairs[d, aid, sku])) for d, aid, sku in sorted(pairs)])
 
 
 def direct_payload(db, entry, payload):
