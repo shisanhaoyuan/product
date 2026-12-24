@@ -7,7 +7,7 @@ from catalog.amazon_pricing import price_plan
 from catalog.listing_generation import apply_actual_measurements
 from catalog.listing_variants import plan, variant_value
 from catalog.source_capture import amazon_source, save_capture
-from catalog.walmart_listing_schema import sections
+from catalog.walmart_listing_schema import feed_item, precise_validator, sections
 from test_prelisting import local
 from test_listing_variants import family, PT
 
@@ -35,6 +35,44 @@ def test_only_product_measurements(actual, expected):
 
 def measure_value(amount, unit):
     return {'measure': amount, 'unit': unit}
+
+
+@pytest.mark.parametrize('market,expected', [('US', 35.27), ('CA', 35.274)])
+def test_actual_weight_uses_same_pounds_in_draft_and_feed(market, expected):
+    if market == 'CA':
+        from catalog.walmart_canada import official_bundle
+        bundle = official_bundle()
+        pt, version = 'Furniture', bundle['version']
+        schema = bundle['specs'][pt]
+    else:
+        from test_walmart_publishing import PT as pt, spec as publishing_spec
+        from catalog.walmart_listing_schema import DEFAULT_VERSION as version
+        schema = publishing_spec()
+        props = sections(schema, pt)
+        props['orderable']['properties']['ShippingWeight']['multipleOf'] = .001
+        props['visible']['properties']['assembledProductWeight'] = measure('lb')
+        props['visible']['properties']['assembledProductWeight']['properties']['measure']['multipleOf'] = .01
+    spec = sections(schema, pt)
+    for facts in (
+        {'content.attributes': {'Item Weight': '16 kilograms', 'Package Weight': '20 kg'}},
+        {'detail.assembledWeight': '16', 'detail.assembledWeightUnit': 'kg'},
+    ):
+        row = dict(product_type=pt, platform_sku='TEST-16KG', extra={},
+                   identification={'mode': 'identifier', 'type': 'UPC', 'value': '012345678912'},
+                   orderable={'ShippingWeight': 35.274},
+                   visible={'assembledProductWeight': measure_value(35.27, 'lb')})
+        audit = {}
+        apply_actual_measurements(row, spec, facts, audit)
+        weight = measure_value(expected, 'lb')
+        shipping = weight if market == 'CA' else expected
+        assert row['orderable']['ShippingWeight'] == shipping
+        assert row['visible']['assembledProductWeight'] == weight
+        assert apply_actual_measurements(row, spec, facts, audit) == []
+        payload, _ = feed_item(row, schema, version, 'https://catalog.example.test')
+        assert payload['Orderable']['ShippingWeight'] == shipping
+        assert payload['Visible'][pt]['assembledProductWeight'] == weight
+        assert precise_validator(spec['orderable']['properties']['ShippingWeight']).is_valid(shipping)
+        assert precise_validator(spec['visible']['properties']['assembledProductWeight']).is_valid(weight)
 
 
 @pytest.mark.parametrize('axis,values,expected', [

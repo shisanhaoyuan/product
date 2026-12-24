@@ -5,6 +5,8 @@ import copy
 import json
 import re
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from fractions import Fraction
+from math import gcd, lcm
 from pathlib import Path
 
 from jsonschema import Draft7Validator
@@ -17,7 +19,7 @@ from .listing_titles import COPY_FIELDS, branded_title, source_title, source_bra
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v37-actual-measurements'
+RULES_VERSION = 'listing-generation-v38-shared-weight-lb'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
 BLOCKED = re.compile(r'^manufacturer(?:_?name)?$|prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode|^count_?per_?pack$', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
@@ -559,8 +561,9 @@ def mapped_value(key, schema, facts):
     return None, []
 
 
+WEIGHT_FIELDS = ('ShippingWeight', 'assembledProductWeight')
 ACTUAL_MEASUREMENTS = {
-    'ShippingWeight': 'assembledWeight', 'assembledProductWeight': 'assembledWeight',
+    **dict.fromkeys(WEIGHT_FIELDS, 'assembledWeight'),
     'assembledProductLength': 'assembledLength', 'assembledProductDepth': 'assembledLength',
     'assembledProductWidth': 'assembledWidth', 'assembledProductHeight': 'assembledHeight',
 }
@@ -591,9 +594,33 @@ def actual_measurement(key, schema, facts):
     return (value, [field, unit]) if value is not None else (None, [])
 
 
+def shared_actual_weight(spec, facts):
+    """Round once to an increment accepted by all supported weight fields."""
+    steps = []
+    for section in ('orderable', 'visible'):
+        props = spec[section].get('properties', {})
+        for key in WEIGHT_FIELDS:
+            if key not in props:
+                continue
+            shape = props[key]
+            if shape.get('type') == 'object':
+                shape = shape.get('properties', {}).get('measure', {})
+            if shape.get('type') == 'integer':
+                steps.append(Fraction(1))
+            if shape.get('multipleOf'):
+                steps.append(Fraction(str(shape['multipleOf'])))
+    common = {'type': 'number'}
+    if steps:
+        numerator = lcm(*(v.numerator for v in steps))
+        denominator = gcd(*(v.denominator for v in steps))
+        common['multipleOf'] = float(Fraction(numerator, denominator))
+    return actual_measurement('ShippingWeight', common, facts)
+
+
 def apply_actual_measurements(row, spec, facts, provenance):
     """Fill from the current SKU's physical specifications, never from packaging."""
     changes = []
+    weight = None
     for section in ('orderable', 'visible'):
         props = spec[section].get('properties', {})
         for key in ACTUAL_MEASUREMENTS.keys() & props.keys():
@@ -603,7 +630,17 @@ def apply_actual_measurements(row, spec, facts, provenance):
             if (prior.get('manual_locked') or prior.get('kind') == 'manual'
                     or key in row.get('variant_reviewed_fields', [])):
                 continue
-            after, refs = actual_measurement(key, props[key], facts)
+            shape = props[key]
+            if key in WEIGHT_FIELDS:
+                if weight is None:
+                    weight = shared_actual_weight(spec, facts)
+                amount, refs = weight
+                value = {'measure': amount, 'unit': 'lb'} if shape.get('type') == 'object' else amount
+                after = candidate_value(shape, value) if amount is not None else None
+                if after is None:
+                    refs = []
+            else:
+                after, refs = actual_measurement(key, shape, facts)
             if before == after:
                 continue
             if after is None:
