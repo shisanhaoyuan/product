@@ -37,6 +37,37 @@ def measure_value(amount, unit):
     return {'measure': amount, 'unit': unit}
 
 
+@pytest.mark.parametrize('source', ['attributes', 'description', 'no_actual_specs'])
+def test_fill_record_stand_depth_width_and_height_from_current_source(source):
+    from catalog.listing_generation import fill_row
+    from test_listing_generation import AI, listing
+    from test_walmart_publishing import spec as publishing_spec
+
+    dimensions = '13.38&quot;D x 23.62&quot;W x 26.22&quot;H'
+    schema = publishing_spec()
+    props = sections(schema, PT)['visible']['properties']
+    props.update({f'assembledProduct{axis}': measure('in') for axis in ('Depth', 'Width', 'Height')})
+    facts = {'content.copy': {'title': 'Record Player Stand'},
+             'content.attributes': {'Package Dimensions': dimensions, 'Size': '23.62 x 13.38 x 26.22 inches'}}
+    if source == 'attributes':
+        facts['content.attributes'].update({'Product Dimensions': dimensions, 'Item Length': '23.62 inches',
+                                            'Item Width': '13.38 inches', 'Item Height': '26.22 inches'})
+    if source == 'description':
+        facts['content.copy']['description'] = f'<p>Product Information:</p><p>1. Product Dimensions: {dimensions}</p>'
+    row = listing()
+    row['visible']['shortDescription'] = f'<p>Product Information:</p><p>1. Product Dimensions: {dimensions}</p>'
+    audit = {}
+    filled, _ = fill_row(row, schema, facts, AI(), audit)
+    for axis, amount in [('Depth', 13.38), ('Width', 23.62), ('Height', 26.22)]:
+        field = f'assembledProduct{axis}'
+        if source == 'no_actual_specs':
+            assert field not in filled['visible']
+        else:
+            assert filled['visible'][field] == measure_value(amount, 'in')
+            assert audit['visible.'+field]['refs'] == [
+                'content.attributes' if source == 'attributes' else 'content.copy.description']
+
+
 @pytest.mark.parametrize('market,expected', [('US', 35.27), ('CA', 35.274)])
 def test_actual_weight_uses_same_pounds_in_draft_and_feed(market, expected):
     if market == 'CA':
@@ -176,12 +207,20 @@ def test_main_offer_is_not_selected_until_the_drawer_is_read():
     assert result['selected_price'] is None and result['price_source'] == 'NONE'
 
 
-def test_missing_amazon_theme_stops_automatic_axis_selection(caplog):
-    rows, basis, schemas = family()
+@pytest.mark.parametrize('values,axes', [(('Oak', 'White', 'Brown', 'Black'), ['color']),
+                                        (('Red', 'Red'), [])])
+def test_missing_amazon_theme_uses_existing_variant_rules(values, axes, caplog):
+    rows, basis, schemas = family(values)
     basis['items'][0]['source'] = 'Amazon'
     group, = plan(rows, basis, schemas, apply=True)
-    assert not group['axes'] and group['errors']
-    assert 'Amazon variation unverified' in caplog.text
+    assert group['axes'] == axes
+    assert 'Amazon variation fallback' in caplog.text
+    if axes:
+        assert not group['errors']
+        assert [variant_value(row, 'color') for row in rows] == list(values)
+    else:
+        assert group['errors']
+        assert all('Variation Theme' not in e['message'] for e in group['errors'])
 
 
 def test_source_theme_conflict_never_remaps_axes(caplog):

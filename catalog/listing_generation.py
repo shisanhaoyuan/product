@@ -19,7 +19,7 @@ from .listing_titles import COPY_FIELDS, branded_title, source_title, source_bra
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v38-shared-weight-lb'
+RULES_VERSION = 'listing-generation-v39-source-dimensions'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
 BLOCKED = re.compile(r'^manufacturer(?:_?name)?$|prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode|^count_?per_?pack$', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
@@ -570,28 +570,46 @@ ACTUAL_MEASUREMENTS = {
 
 
 def actual_measurement(key, schema, facts):
-    from .listing_source_attributes import physical_measurement
+    from .listing_source_attributes import described_dimensions, physical_measurement
     weight = ACTUAL_MEASUREMENTS[key] == 'assembledWeight'
     target = 'lb' if weight else 'in'
     measurement = 'assembledProductWeight' if weight else key
     obj = schema.get('type') == 'object'
     shape = schema.get('properties', {}).get('measure', {}) if obj else schema
     allowed = schema.get('properties', {}).get('unit', {}).get('enum') if obj else None
-    if allowed and target not in allowed:
+    unit_label = target if not allowed else next(
+        (unit for unit in allowed if (unit if weight else length_unit(unit)) == target), None)
+    if unit_label is None:
         return None, []
+    step = shape.get('multipleOf') or (1 if shape.get('type') == 'integer' and not weight else None)
+
+    def validated(amount):
+        return candidate_value(schema, {'measure': amount, 'unit': unit_label} if obj else amount)
+
     for ref in ('content.attributes', 'detail.attributes'):
-        measured = physical_measurement(facts.get(ref), measurement, [target], step=shape.get('multipleOf'))
+        measured = physical_measurement(facts.get(ref), measurement, [target], step=step)
         if measured is not None:
-            value = candidate_value(schema, measured if obj else measured['measure'])
+            value = validated(measured['measure'])
             if value is not None:
                 return value, [ref]
     field = 'detail.' + ACTUAL_MEASUREMENTS[key]
     unit = 'detail.assembledWeightUnit' if weight else 'detail.assembledLengthUnit'
-    amount = converted(facts.get(field), facts.get(unit), target, weight, shape.get('multipleOf'))
-    if amount is None:
-        return None, []
-    value = candidate_value(schema, {'measure': amount, 'unit': target} if obj else amount)
-    return (value, [field, unit]) if value is not None else (None, [])
+    amount = converted(facts.get(field), facts.get(unit), target, weight, step)
+    if amount is not None and (value := validated(amount)) is not None:
+        return value, [field, unit]
+    if not weight:
+        sources = (('content.copy.description', (facts.get('content.copy') or {}).get('description')),
+                   ('detail.description', facts.get('detail.description')))
+        for ref, raw in sources:
+            if not isinstance(raw, str) or not raw:
+                continue
+            amounts = {observed['measure'] for label, spec in described_dimensions(raw)
+                       if (observed := physical_measurement({label: spec}, key, [target], step=step))}
+            if len(amounts) > 1:
+                break
+            if amounts and (value := validated(amounts.pop())) is not None:
+                return value, [ref]
+    return None, []
 
 
 def shared_actual_weight(spec, facts):

@@ -14,7 +14,7 @@ from referencing.exceptions import NoSuchResource
 from .walmart_listing_schema import LABELS, sections, precise_validator
 from .walmart_publication import RETRYABLE_STATUSES, normalize_saved_result
 
-POLICY = 'source_parent_variants_amazon_theme_v13'
+POLICY = 'source_parent_variants_amazon_theme_v14'
 SYSTEM_FIELDS = ('variantGroupId', 'variantAttributeNames', 'isPrimaryVariant')
 EDITABLE = {'unsubmitted', 'failed', 'rejected', 'unpublished'}
 ALIASES = {
@@ -476,18 +476,19 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                         selected = reduced
             return selected
         suffix_mappings = []
+        missing_theme = False
         if amazon:
             theme, exact_values, warning = amazon_theme(current, content, props, allowed)
+            missing_theme = not theme and warning == '未取得亚马逊 Variation Theme'
+            if missing_theme:
+                warnings.append(warning + '；按现有来源档案和已采集的差异属性分组')
+                if apply:
+                    logging.getLogger(__name__).warning('Amazon variation fallback listing=%s: %s', lid, warning)
+        if amazon and not missing_theme:
             mappings = []
             proposals = current
             if warning == '亚马逊子商品返回不同的 Variation Theme':
                 issue(warning + '，请重新采集核对，未拆组或合并')
-            if not theme and warning == '未取得亚马逊 Variation Theme':
-                warnings.append(warning + '；保留现有分组，请补采原变体维度')
-                if apply:
-                    logging.getLogger(__name__).warning('Amazon variation unverified listing=%s: %s', lid, warning)
-                if not axes:
-                    issue(warning + '，请重新采集核对')
             if theme and warning:
                 warnings.append(warning + '；按原父体保留分组，使用可核实的替代属性')
                 if apply:
