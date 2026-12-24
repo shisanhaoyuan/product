@@ -14,7 +14,6 @@ from .walmart_listing_schema import LABELS
 # Different spellings of the same fact, not a list of allowed category fields.
 ALIASES = {
     'material': ('Material Type', 'Materials', '材质', '材料'),
-    'manufacturerName': ('Manufacturer', 'Manufacturer Name', '制造商', '制造商名称'),
     'frameMaterial': ('Frame Material Type',),
     'style': ('Style Name', '款式'),
     'homeDecorStyle': ('Decor Style',),
@@ -53,9 +52,6 @@ def source_pairs(facts):
     verified = facts.get('verified_source')
     verified = verified if isinstance(verified, dict) else {}
     saved_copy = verified.get('copy')
-    for label in ('manufacturerName', 'manufacturer'):
-        if facts.get('detail.' + label):
-            yield 'Manufacturer Name', facts['detail.' + label], 'detail.' + label
     if facts.get('detail.mainMaterial'):
         yield 'Material', facts['detail.mainMaterial'], 'detail.mainMaterial'
     for root, attrs in (
@@ -72,7 +68,7 @@ def source_pairs(facts):
         if isinstance(attr, dict):
             yield (attr.get('AttributeNameEn') or attr.get('AttributeName'),
                    attr.get('AttributeValue'), f'detail.ProductAttributeList.{i}.AttributeValue')
-    # Structured manufacturer names only; a narrative mention isn't confirmation.
+    # Manufacturer Name follows a dedicated rule, never a narrative mention.
     original = facts.get('content.copy')
     original = original if isinstance(original, dict) else {}
     for root, raw in (('content.copy.description', original.get('description')),
@@ -215,6 +211,53 @@ def manufacturer_field(key, shape):
                for label in (key, shape.get('title', '')))
 
 
+def manufacturer_values(row, spec, brands):
+    """Only use the selected Walmart product type, never supplier or generated copy."""
+    excluded = [*brands, row['visible'].get('brand')]
+    for section in ('visible', 'orderable'):
+        for key, shape in spec[section].get('properties', {}).items():
+            if not manufacturer_field(key, shape):
+                continue
+            text = replace_brand(row['product_type'], excluded, '')
+            text = ' '.join(text.split()).strip(' -/&,')
+            value = None
+            if (text and not PLACEHOLDER.fullmatch(text) and re.search(r'[^\W\d_]', text)
+                    and replace_brand(text, excluded, '') == text):
+                value = adapt(text, shape)
+            yield section, key, value
+
+
+def fill_manufacturer(row, spec, brands, audit):
+    for section, key, value in manufacturer_values(row, spec, brands):
+        previous = row[section].get(key)
+        if value is None:
+            row[section].pop(key, None)
+        else:
+            row[section][key] = value
+        audit[section + '.' + key] = dict(kind='user_rule', value=value, previous_value=previous,
+            refs=[], product_type=row['product_type'],
+            reason='按用户规则使用当前商品类型关键词，排除来源及店铺品牌；不代表实际生产厂家'
+                   if value is not None else '无符合规格的无品牌商品关键词，清空制造商字段')
+
+
+def manufacturer_payload_matches(row, schema, payload, brands):
+    from .walmart_listing_schema import sections
+    pt = row['product_type']
+    for section, key, expected in manufacturer_values(row, sections(schema, pt), brands):
+        if key in schema.get('_ca', {}).get('moved', ()):
+            section = 'orderable'
+        fields = payload['Orderable'] if section == 'orderable' else payload['Visible'][pt]
+        if key not in fields:
+            continue
+        if '_ca' in schema:
+            from .walmart_canada import encode
+            original = sections(schema['_ca']['original'], pt)
+            expected = encode(expected, original[section]['properties'][key])
+        if fields[key] != expected:
+            return False
+    return True
+
+
 def material_lines(row, facts):
     source = facts.get('content.copy') or {}
     brands = [row['visible'].get('brand'), facts.get('source_brand'), *(facts.get('source_brands') or [])]
@@ -317,12 +360,6 @@ def enrich_attributes(row, spec, facts, ai, audit, index):
             if (not empty(row[section].get(key)) or key in row.get('variant_reviewed_fields', [])
                     or audit.get(path, {}).get('manual_locked') or audit.get(path, {}).get('kind') == 'manual'
                     or key in PROTECTED | CONTENT_FIELDS or key == 'longDescription'):
-                continue
-            if manufacturer_field(key, shape):
-                value, refs = optional_value('manufacturerName', shape, index, [])
-                if value and isinstance(value, str) and not value.isnumeric():
-                    row[section][key] = value
-                    audit[path] = dict(kind='source', value=value, refs=refs, reason='同 SKU 来源明确标注的制造商，未以品牌代填')
                 continue
             material = token(key) in ('material','materials','materialtype')
             if (not material and not re.search(r'@group\s*=\s*Recommended\b', str(shape.get('comments', '')), re.I)

@@ -1,14 +1,19 @@
 """Category-driven enrichment using local SKU evidence and offline Walmart schemas."""
 import copy
+import json
 
 from catalog.listing_generation import (fact_reference_exists, fill_discovery_attributes,
                                         fill_row, source_facts)
 from catalog.walmart_canada import official_bundle
 from catalog.walmart_listing_schema import feed_item, sections
 from test_listing_generation import AI, PT, listing, spec
+from test_giga import settings
+from test_giga_prelisting import warehouse
+from test_walmart_accounts import vault
+from test_walmart_publishing import publishing, ready, submission
 
 
-def test_material_from_sku_copy_and_confirmed_manufacturer_only():
+def test_material_from_sku_copy_and_manufacturer_from_unbranded_product_type():
     schema = spec()
     props = sections(schema, PT)['visible']['properties']
     props.update(material={'type':'array', 'items':{'type':'string','enum':['Steel','Cotton','Wood']}},
@@ -20,13 +25,91 @@ def test_material_from_sku_copy_and_confirmed_manufacturer_only():
     row, _ = fill_row(listing(), schema, facts, AI(), audit)
     assert row['visible']['material'] == ['Steel','Cotton']
     assert audit['visible.material']['refs'] == ['content.copy.features.0','content.copy.description']
-    assert row['visible']['maker'] == 'Actual Factory'
-    facts['detail.attributes'] = {'Manufacturer Name':'Conflicting Factory'}
-    assert 'maker' not in fill_row(listing(), schema, facts, AI(), {})[0]['visible']
-    facts.pop('detail.attributes')
-    facts['content.attributes'].pop('Manufacturer')
-    facts['content.copy']['description'] = 'Manufacturer: Seller'
-    assert 'maker' not in fill_row(listing(), schema, facts, AI(), {})[0]['visible']
+    assert row['visible']['maker'] == 'Chairs'
+    assert audit['visible.maker']['kind'] == 'user_rule'
+    assert audit['visible.maker']['product_type'] == PT
+
+
+def test_manufacturer_overrides_legacy_review_and_supplier_without_changing_mpn():
+    schema = spec()
+    shape = sections(schema, PT)
+    shape['visible']['properties'].update(manufacturerName={'type':'string'}, manufacturerPartNumber={'type':'string'})
+    shape['visible']['required'].append('manufacturerName')
+    shape['orderable']['properties']['manufacturer'] = {'type':'string'}
+    row = listing()
+    row.update(variant_manual=True, variant_reviewed_fields=['manufacturerName'])
+    row['visible'].update(manufacturerName='OldBrand', manufacturerPartNumber='Keep-123')
+    row['orderable']['manufacturer'] = 'NewBrand'
+    facts = {'source_brand':'OldBrand', 'detail.manufacturerName':'OldBrand',
+             'content.copy':{'title':'OldBrand Chair'}, 'content.attributes':{'Manufacturer':'OldBrand'}}
+    audit = {'visible.manufacturerName': {'kind':'manual', 'manual_locked': True}}
+    result, issues = fill_row(row, schema, facts, AI(), audit)
+    assert not any('manufacturer' in i['path'] for i in issues)
+    assert result['visible']['manufacturerName'] == result['orderable']['manufacturer'] == 'Chairs'
+    assert result['visible']['manufacturerPartNumber'] == 'Keep-123'
+    assert audit['visible.manufacturerName']['previous_value'] == 'OldBrand'
+    assert audit['visible.manufacturerName']['kind'] == 'user_rule'
+
+
+def test_no_brand_fallback_when_product_type_is_a_brand_or_field_is_too_short():
+    schema = spec()
+    shape = sections(schema, PT)['visible']
+    shape['properties']['manufacturer_name'] = {'type':'string'}
+    row = listing()
+    row['visible']['manufacturer_name'] = 'OldBrand'
+    result, issues = fill_row(row, schema, {'source_brand':PT}, AI(), {})
+    assert 'manufacturer_name' not in result['visible']
+    assert not any('manufacturer_name' in i['path'] for i in issues)
+    shape['required'].append('manufacturer_name')
+    shape['properties']['manufacturer_name']['maxLength'] = 2
+    result, issues = fill_row(row, schema, {}, AI(), {})
+    assert 'manufacturer_name' not in result['visible']
+    assert any(i['path'] == 'visible.manufacturer_name' and '无品牌' in i['message'] for i in issues)
+
+
+def test_manufacturer_save_reopen_and_pre_upgrade_submission(publishing):
+    client, catalog, _, _, batch, base, remote = publishing
+    props = sections(remote.schema, PT)['visible']['properties']
+    props.update(manufacturerName={'type':'string'}, manufacturerPartNumber={'type':'string'})
+    doc = ready(publishing)
+    for row in doc['rows']:
+        row['visible'].update(manufacturerName=row['visible']['brand'], manufacturerPartNumber='Part-12')
+    result = client.patch(base, json={key:doc[key] for key in ('revision','version','rows')})
+    assert result.status_code == 200, result.text
+    saved = client.get(base).json()
+    for row in saved['rows']:
+        assert row['visible']['manufacturerName'] == PT
+        assert row['visible']['manufacturerPartNumber'] == 'Part-12'
+    checked = client.post(base+'/validate', json={'revision':saved['revision']}).json()
+    sku = checked['rows'][0]['platform_sku']
+    with catalog.connect() as db:
+        report = json.loads(db.execute('SELECT validation_json FROM walmart_listing_documents WHERE batch_id=?',
+                                      (batch['id'],)).fetchone()[0])
+        visible = report['payloads'][sku]['Visible'][PT]
+        assert visible['manufacturerName'] == PT
+        visible['manufacturerName'] = 'OldBrand'
+        db.execute('UPDATE walmart_listing_documents SET validation_json=? WHERE batch_id=?',
+                   (json.dumps(report), batch['id']))
+    response = client.post(base+'/submit', json=submission(checked))
+    assert response.status_code == 409 and '制造商' in response.text
+    assert not remote.posts
+
+
+def test_ca_manufacturer_keywords_survive_localized_export_without_brand():
+    from catalog.listing_optional_attributes import fill_manufacturer, manufacturer_payload_matches
+    bundle = official_bundle()
+    pt = 'Animal Accessories'
+    schema = bundle['specs'][pt]
+    row = listing()
+    row['product_type'] = pt
+    row['visible']['brand'] = 'Animal'
+    row['orderable']['manufacturer'] = 'Original Brand'
+    fill_manufacturer(row, sections(schema, pt), ['Original Brand'], {})
+    item, _ = feed_item(row, schema, bundle['version'], '')
+    assert item['Orderable']['manufacturer'] == {'en':'Accessories'}
+    assert manufacturer_payload_matches(row, schema, item, ['Original Brand'])
+    item['Orderable']['manufacturer']['en'] = 'Animal'
+    assert not manufacturer_payload_matches(row, schema, item, ['Original Brand'])
 
 
 def test_semantic_recommendation_activates_followup_required_field():

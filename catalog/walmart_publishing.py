@@ -786,7 +786,10 @@ def normalize_titles(db, rows, basis, latest, version=None, *, schemas=None, sou
             schema=schemas[pt]
             if schema:
                 from .listing_skill_defaults import enforce_origin
-                enforce_origin(row,sections(schema,row['product_type']),origin_audit)
+                from .listing_optional_attributes import fill_manufacturer
+                spec = sections(schema, pt)
+                enforce_origin(row, spec, origin_audit)
+                fill_manufacturer(row, spec, [*brands, basis['brand']], origin_audit)
         previous=row['visible'].get('productName','')
         normalize_copy_brand(row['visible'],basis['brand'],brands)
         normalize_content(row['visible'])
@@ -1480,12 +1483,17 @@ def publishing_routes(catalog):
                         if not source:
                             raise HTTPException(409,f'{sku} 的来源记录已不存在，请核对商品库')
                         source=json.loads(source[0])
-                        branding=brand_errors(row['visible'],basis['brand'],source_brands(source))
+                        brands = source_brands(source)
+                        branding=brand_errors(row['visible'],basis['brand'],brands)
                         if branding:
                             raise HTTPException(409,'；'.join(e['path']+'：'+e['message'] for e in branding))
                         pt=row['product_type'];s=cache_value(db,bound,'spec',doc['version'],pt)
                         if not s or fingerprint(s)!=report['schema_digests'].get(pt):
                             raise HTTPException(409,'官方规格已过期或变化，请重新加载并校验')
+                        # A pre-upgrade validation can still carry an old manufacturer in its frozen payload.
+                        from .listing_optional_attributes import manufacturer_payload_matches
+                        if not manufacturer_payload_matches(row, s, report['payloads'][sku], [*brands, basis['brand']]):
+                            raise HTTPException(409, f'{sku} 制造商需更新为无品牌商品关键词，请重新校验')
                         basis_item=next(i for i in basis['items'] if i['listing_id']==row['listing_id'])
                         basis_variant=next(v for v in basis_item['variants'] if v['platform_sku']==sku)
                         if source_issues(basis_item,basis_variant,sku in price_reviews,row.get('target_stock')):

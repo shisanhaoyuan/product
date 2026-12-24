@@ -783,7 +783,8 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
                 provenance[path] = evidence
             except ListingAIError as exc:
                 problems.append(dict(path=path, message=str(exc)))
-    from .listing_optional_attributes import source_index, enrich_attributes, manufacturer_field
+    from .listing_optional_attributes import source_index, enrich_attributes, manufacturer_field, fill_manufacturer
+    fill_manufacturer(row, spec, brands, provenance)
     index = source_index(facts)
     enrich_attributes(row, spec, facts, ai, provenance, index)
     # Map known shipping data before deriving a weight or asking for an estimate.
@@ -820,7 +821,7 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
                 current = row[section].get(key)
                 if manufacturer_field(key, props[key]):
                     if empty(current):
-                        problems.append(dict(path=field, message='缺少已确认的制造商资料，不以品牌代填'))
+                        problems.append(dict(path=field, message='制造商缺少符合规格的无品牌商品关键词，请核对商品类型'))
                     continue
                 if (key in row.get('variant_reviewed_fields', []) or provenance.get(field, {}).get('manual_locked')
                         or provenance.get(field, {}).get('kind') == 'manual'):
@@ -986,6 +987,9 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
     synchronize_shipping_weight(row, spec, provenance)
     for key in reviewed_original.get('variant_reviewed_fields',[]):
         provenance['visible.'+key]=dict(kind='manual',value=row['visible'].get(key),refs=[],reason='保留人工复验的变体参数')
+    # A legacy reviewed field can restore the source manufacturer during the merge.
+    if reviewed_original.get('variant_manual'):
+        fill_manufacturer(row, spec, brands, provenance)
     # Run after every AI/source-copy step so later prose generation cannot reintroduce a brand.
     before_brand=copy.deepcopy(row['visible'])
     normalize_copy_brand(row['visible'],row['visible'].get('brand',''),brands)
