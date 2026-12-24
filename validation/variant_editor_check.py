@@ -256,8 +256,30 @@ def main():
                 stock = table.get_by_label(second['platform_sku'] + ' 目标库存', exact=True)
                 click_padding(stock.locator('..'))
                 expect(stock).to_be_focused()
-                page.keyboard.type('37')
+                # Hold the first real save response while the operator types a new quantity.
+                pending_stock = []
+                def hold_save(route):
+                    if route.request.method == 'PATCH':
+                        pending_stock.append((route, route.fetch()))
+                    else:
+                        route.fallback()
+                page.route(origin + base, hold_save)
+                stock.fill('12')
                 stock.press('Tab')
+                for _ in range(100):
+                    if pending_stock:
+                        break
+                    page.wait_for_timeout(50)
+                (route, response), = pending_stock
+                assert response.ok
+                page.unroute(origin + base, hold_save)
+                stock.fill('')
+                page.keyboard.type('37')
+                route.fulfill(response=response)
+                expect(page.locator('.listing-save-state')).to_have_text('资料已保存')
+                expect(stock).to_be_focused()
+                expect(stock).to_have_value('37')
+                stock.press('Enter')
                 expect(detail).to_have_value('Child editor Brown')
                 expect(table_second).to_have_value('Blue')
                 # Saving uses the real local API and must retain this exact SKU value.

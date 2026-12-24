@@ -111,7 +111,29 @@ const columns = computed(() => (props.pricesOnly ? [] : variantEditorColumns(axe
 const stockDialog = ref<HTMLDialogElement>();
 const stockInput = ref<HTMLInputElement>();
 const stockCount = computed(() => members.value.filter(m => m.editable).length);
-watch(() => props.group.listing_id, () => stockDialog.value?.close());
+// 暂存尚未输完的空值或无效数字，避免重绘时显示来源库存。
+const pendingStock = ref<{ sku: string; text: string }>();
+watch(() => props.group.listing_id, () => {
+  pendingStock.value = undefined;
+  stockDialog.value?.close();
+});
+watch(() => props.disabled, disabled => {
+  if (disabled) pendingStock.value = undefined;
+});
+function editStock(sku: string, input: HTMLInputElement) {
+  if (!input.value || !input.validity.valid) {
+    pendingStock.value = { sku, text: input.value };
+    return;
+  }
+  // 在旧保存响应到达前同步有效库存，复用父组件的草稿合并与延迟保存。
+  pendingStock.value = undefined;
+  emit('stock', sku, input);
+}
+function finishStock(sku: string, input: HTMLInputElement) {
+  if (pendingStock.value?.sku !== sku) return;
+  pendingStock.value = undefined;
+  emit('stock', sku, input);
+}
 function openStockDialog() {
   if (!stockCount.value || !stockInput.value) return;
   stockInput.value.value = '';
@@ -498,9 +520,11 @@ function editCalculation(event: MouseEvent) {
               max="999999999"
               step="1"
               :aria-label="member.platform_sku + ' 目标库存'"
-              :value="member.stock ?? ''"
+              :value="pendingStock?.sku === member.platform_sku ? pendingStock.text : (member.stock ?? '')"
               placeholder="待填写"
-              @change="emit('stock', member.platform_sku, $event.target as HTMLInputElement)"
+              @input="editStock(member.platform_sku, $event.target as HTMLInputElement)"
+              @blur="finishStock(member.platform_sku, $event.target as HTMLInputElement)"
+              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
             />
             <span v-else>{{ member.stock ?? '—' }}</span>
           </td>
