@@ -95,7 +95,7 @@ describe('variant review table', () => {
     expect(text).toBe('琴颈宽度（String Instrument Neck Width）内部材质（Interior Material）Custom Fit Type');
     expect(html).toContain('data-variant-key="' + key + '"');
     expect(html).toContain('aria-label="琴颈宽度（String Instrument Neck Width）"');
-    expect(html).toMatch(/<th[^>]*title="string_instrument_neck_width"[^>]*>\s*琴颈宽度（String Instrument Neck Width）\s*<\/th>/);
+    expect(html.replace(/<!--.*?-->/g, '')).toMatch(/<th[^>]*title="string_instrument_neck_width"[^>]*>\s*琴颈宽度（String Instrument Neck Width）\s*<\/th>/);
   });
   // 未选属性、规格缺失或整组只读都不能隐藏价格；用不同价格验证逐行关联。
   it('always shows each SKU price without selected axes, including locked and missing-price rows', async () => {
@@ -114,7 +114,7 @@ describe('variant review table', () => {
     expect(prices.red).toMatchObject({ sourcePrice: 'CAD 25.00', calculatedPrice: 'CAD 50.99', listingPrice: 'CAD 52.00' });
     expect(prices.blue).toMatchObject({ sourcePrice: '未采集', listingPrice: 'CAD 0.00' });
     const html = await renderToString(createSSRApp(ListingVariantGroup, {
-      ...props, rows: data, group: { ...group, locked: true }, prices,
+      ...props, rows: data, group: { ...group, axes: [], locked: true }, prices,
       disabled: true, editableSkus: [], specs: {},
     }));
     const table = html.slice(html.indexOf('<table'), html.indexOf('</table>'));
@@ -145,6 +145,21 @@ describe('variant review table', () => {
     expect(priceOnlyGroup([rows[0]!], 'parent').members).toHaveLength(1);
   });
 
+  it('keeps Keepa total out of the editable price plus fee pair until manual entry', async () => {
+    const doc = { rows, store: {}, currency: 'CAD', basis: { multiplier: '1.2',
+      items: [{ listing_id: 'parent', source: 'Amazon_CA', variants: [
+        { platform_sku: 'red', price_source: 'KEEPA_NEW', landed: '34.99', price: '41.99' },
+      ] }] } } as unknown as ListingDocument;
+    const render = (prices: ReturnType<typeof listingVariantPrices>) =>
+      renderToString(createSSRApp(ListingVariantGroup, { ...props, prices }));
+    const html = await render(listingVariantPrices(doc));
+    for (const value of ['已含运费', 'CAD 34.99', 'CAD 41.99', '手填商品价和运费']) expect(html).toContain(value);
+    expect(html).not.toContain('aria-label="red 来源运费"');
+    const manual = await render(listingVariantPrices(doc, { red: { original_price: '', shipping_fee: '' } }));
+    expect(manual).toContain('aria-label="red 来源运费"');
+    expect(manual).not.toContain('34.99');
+  });
+
   it('renders only the actual color dimension, without fixed finish/size columns', async () => {
     const html = await renderToString(createSSRApp(ListingVariantGroup, props));
     const table = html.slice(html.indexOf('<table'), html.indexOf('</table>'));
@@ -152,6 +167,8 @@ describe('variant review table', () => {
     expect(table).not.toContain('disabled');
     expect(table).toContain('颜色');
     const header = table.slice(0, table.indexOf('</thead>'));
+    expect(header).toMatch(/<th[^>]*aria-sort="none"[^>]*>\s*<button[^>]*>\s*颜色（Color）/);
+    expect(header).toMatch(/<th[^>]*aria-sort="none"[^>]*>\s*<button[^>]*>\s*当前上架价/);
     expect(header).not.toContain('饰面');
     expect(header).not.toContain('尺寸');
     expect(header).toContain('其他差异属性');

@@ -87,6 +87,13 @@ function captureHeaders(job?: GenerationCapture): Record<string, string> {
     : { 'Content-Type': 'application/json' };
 }
 export const catalogApi = {
+  keepaPrice: (id: string, sku?: string, signal?: AbortSignal) =>
+    request<SourceCapture>(`/api/products/${encodeURIComponent(id)}/source-capture/keepa`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ variant_sku: sku }),
+      signal,
+    }),
   /** 用已存的同一商品采集回执补齐本地字段。POST 请求，返回 SourceCapture。 */
   syncSource: (id: string, sku?: string, signal?: AbortSignal) =>
     request<SourceCapture>(`/api/products/${encodeURIComponent(id)}/source-capture/sync`, {

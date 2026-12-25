@@ -14,7 +14,7 @@ export function displayedAxes(group: ListingVariantGroup, rows: ListingRow[], ac
   const row = reviewed ?? (group.locked && group.axis_editable_skus ? undefined :
     rows.find(row => row.platform_sku === activeSku));
   const value = row?.visible.variantAttributeNames;
-  return (Array.isArray(value) ? value : group.axes).filter(
+  return (Array.isArray(value) && (reviewed || value.length) ? value : group.axes).filter(
     (key): key is string => typeof key === 'string' && group.allowed_axes.includes(key),
   );
 }
@@ -66,6 +66,26 @@ export const reviewedVariantAttributes = [
 
 export function variantEditorColumns(axes: string[]) {
   return [...new Set(axes)];
+}
+
+const colorOrder = new Intl.Collator('en', { sensitivity: 'base', numeric: true });
+
+// 只重排展示行。空颜色和无效售价在两个方向都排最后，同值沿用原顺序。
+export function sortVariantRows<T>(
+  rows: T[],
+  direction: 'ascending' | 'descending',
+  value: (row: T) => string | number,
+) {
+  const sign = direction === 'ascending' ? 1 : -1;
+  return rows.map(row => {
+    const raw = value(row);
+    const key = typeof raw === 'string' ? raw.trim() : Number.isFinite(raw) && raw > 0 ? raw : null;
+    return { row, key };
+  }).sort(({ key: a }, { key: b }) => {
+    if (!a || !b) return Number(!a) - Number(!b);
+    return sign * (typeof a === 'number' && typeof b === 'number'
+      ? a - b : colorOrder.compare(String(a), String(b)));
+  }).map(({ row }) => row);
 }
 
 export function reviewVariantValue(

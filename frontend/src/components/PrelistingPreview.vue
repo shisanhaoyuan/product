@@ -152,11 +152,15 @@ function money(value: string | number | null | undefined) {
                     isSupplier(item.source)
                       ? v.unit_price
                       : ['Amazon', 'Amazon_CA'].includes(item.source || '')
-                        ? v.source_price
+                        ? v.price_source === 'KEEPA_NEW' ? v.landed : v.source_price
                         : v.current_price,
                   )
                 }}
-                <template v-if="v.price_source">
+                <small v-if="v.legacy_offer" class="muted">旧报价未区分 FBA/FBM</small>
+                <small v-else-if="v.price_source === 'KEEPA_NEW'" :title="v.price_reason">Keepa · 新品最低价（含运费）</small>
+                <template v-else-if="v.price_source">
+                  <small v-if="v.keepa?.review_reason" :title="v.price_reason">Keepa · Offers 复核（含运费）</small>
+                  <small v-else-if="v.keepa">Keepa · 普通 Buy Box 含运费</small>
                   <small>FBA {{ money(v.fba_price) }} · FBM {{ money(v.fbm_price) }}</small>
                   <small>采用 {{ v.price_source === 'NONE' ? '无有效报价' : v.price_source }} {{ money(v.selected_price) }}</small>
                 </template>
@@ -168,7 +172,7 @@ function money(value: string | number | null | undefined) {
                 }}<small v-if="v.price_basis?.startsWith('amazon_regular_no_reference_')" class="muted"
                   >无可用划线原价 · 采用普通售价计价</small
                 >
-                <small v-if="v.price_basis?.startsWith('amazon_') && v.shipping_fee == null" class="muted">运费须人工核实</small>
+                <small v-if="v.price_source !== 'KEEPA_NEW' && v.price_basis?.startsWith('amazon_') && v.shipping_fee == null" class="muted">运费须人工核实</small>
               </td>
               <td>
                 <strong>{{ money(v.price) }}</strong>

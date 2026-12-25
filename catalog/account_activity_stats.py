@@ -53,8 +53,10 @@ def _capture_rows(db, start: date, end: date, actor_id: int):
     postgres = is_postgres(db)
     d = _date_expr('c.captured_at', postgres)
     status = f"{stored_jsonb('c.data_json')}->>'status'" if postgres else "json_extract(c.data_json,'$.status')"
+    method = f"{stored_jsonb('c.data_json')}->>'method'" if postgres else "json_extract(c.data_json,'$.method')"
     actor = 'COALESCE(c.actor_id,-1)'
-    conditions = [f'{d}>=?', f'{d}<=?', f"{status} IN ('captured','partial')"]
+    conditions = [f'{d}>=?', f'{d}<=?', f"{status} IN ('captured','partial')",
+                  f"COALESCE({method},'')<>'keepa'"]
     args = [start.isoformat(), end.isoformat()]
     if actor_id != 0:
         conditions.append(f'{actor}=?')

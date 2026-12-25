@@ -8,7 +8,7 @@ import VariantSheet from './VariantSheet.vue';
 import ProductImage from './ProductImage.vue';
 import { plain } from '../utils/display';
 import ListingSchemaField from './ListingSchemaField.vue';
-import { axisTargets, displayedAxes, variantEditorColumns } from '../utils/listingVariants';
+import { axisTargets, displayedAxes, sortVariantRows, variantEditorColumns } from '../utils/listingVariants';
 import { listingIdentityLabel } from '../utils/listingIdentity';
 import type { VariantPriceDisplay } from '../utils/listingVariantPrices';
 const props = withDefaults(
@@ -108,12 +108,35 @@ const members = computed(() =>
   }),
 );
 const columns = computed(() => (props.pricesOnly ? [] : variantEditorColumns(axes.value)));
+const sort = ref<{ key: string; direction: 'ascending' | 'descending' }>();
+const editingColor = ref<{ sku: string; text: string }>();
+function isColor(key: string) {
+  return /colou?r(name)?$/i.test(key.replace(/[ _-]/g, ''));
+}
+function direction(key: string) {
+  return sort.value?.key === key ? sort.value.direction : 'none';
+}
+function toggleSort(key: string) {
+  const current = direction(key);
+  sort.value = current === 'descending' ? undefined
+    : { key, direction: current === 'ascending' ? 'descending' : 'ascending' };
+}
+const sortHints = {
+  none: { icon: '↕', action: '升序排列' },
+  ascending: { icon: '↑', action: '降序排列' },
+  descending: { icon: '↓', action: '恢复原始顺序' },
+};
+watch(columns, keys => {
+  if (sort.value && sort.value.key !== 'price' && !keys.includes(sort.value.key)) sort.value = undefined;
+});
 const stockDialog = ref<HTMLDialogElement>();
 const stockInput = ref<HTMLInputElement>();
 const stockCount = computed(() => members.value.filter(m => m.editable).length);
 // 暂存尚未输完的空值或无效数字，避免重绘时显示来源库存。
 const pendingStock = ref<{ sku: string; text: string }>();
 watch(() => props.group.listing_id, () => {
+  sort.value = undefined;
+  editingColor.value = undefined;
   pendingStock.value = undefined;
   stockDialog.value?.close();
 });
@@ -147,7 +170,15 @@ function applyStock() {
 }
 const visibleMembers = computed(() => {
   const matches = props.matching;
-  return matches ? members.value.filter(m => m.in_batch && matches.has(m.platform_sku)) : members.value;
+  const rows = matches ? members.value.filter(m => m.in_batch && matches.has(m.platform_sku)) : members.value;
+  if (!sort.value) return rows;
+  const { key, direction } = sort.value;
+  return sortVariantRows(rows, direction, member => {
+    if (key === 'price') return Number(member.price?.selling);
+    // 颜色按键即写入草稿，失焦前仍按编辑前的值定位，避免输入中整行跳动。
+    if (editingColor.value?.sku === member.platform_sku) return editingColor.value.text;
+    return attributeText(member.values[key], props.labels);
+  });
 });
 const shown = computed(() => props.comparison.filter(field => field.different));
 const optionalPaths = computed(() => new Set(props.comparison.map(f => f.path)));
@@ -361,14 +392,24 @@ function editCalculation(event: MouseEvent) {
             v-for="(key, i) in columns"
             :key="key"
             :title="key"
+            :aria-sort="isColor(key) ? direction(key) : undefined"
             :data-section="i === 0 ? 'variants' : undefined"
           >
-            {{ axisLabel(key) }}
+            <button v-if="isColor(key)" type="button" class="sheet-sort"
+              :title="sortHints[direction(key)].action" @click="toggleSort(key)">
+              {{ axisLabel(key) }} <span aria-hidden="true">{{ sortHints[direction(key)].icon }}</span>
+            </button>
+            <template v-else>{{ axisLabel(key) }}</template>
           </th>
           <th class="sheet-images" :data-section="!columns.length ? 'variants' : undefined">
             图片
           </th>
-          <th data-section="prices">当前上架价</th>
+          <th data-section="prices" :aria-sort="direction('price')">
+            <button type="button" class="sheet-sort"
+              :title="sortHints[direction('price')].action" @click="toggleSort('price')">
+              当前上架价 <span aria-hidden="true">{{ sortHints[direction('price')].icon }}</span>
+            </button>
+          </th>
           <th>目标库存
             <button v-if="group.skus.length > 1" type="button" class="stock-batch"
               aria-haspopup="dialog" :disabled="!stockCount" @click="openStockDialog">批量修改</button>
@@ -438,6 +479,8 @@ function editCalculation(event: MouseEvent) {
             v-for="key in columns"
             :key="key"
             class="variant-edit-cell"
+            @focusin="sort?.key === key && (editingColor = { sku: member.platform_sku, text: attributeText(member.values[key], labels) })"
+            @focusout="editingColor = undefined"
             :data-variant-key="member.navigable && fieldSchema(member.platform_sku, key) ? key : undefined"
             :class="{ 'missing-cell': member.row && !attributeText(member.values[key], labels) }"
             :data-listing-path="member.platform_sku === activeSku ? 'visible.' + key : undefined"
@@ -615,7 +658,7 @@ function editCalculation(event: MouseEvent) {
             <span v-else>{{ member.type || '—' }}</span>
           </td>
           <td class="price-cell source-cost">
-            <label v-if="member.editable && member.price?.amazon" class="amount">
+            <label v-if="member.editable && member.price?.amazon && !member.price.shippingIncluded" class="amount">
               {{ member.price.sourceCurrency }}
               <input
                 inputmode="decimal"
@@ -634,7 +677,8 @@ function editCalculation(event: MouseEvent) {
             </label>
             <strong v-else>{{ member.price?.sourcePrice || '未采集' }}</strong>
             <small>{{ prices?.[member.platform_sku]?.sourceLabel || '暂无来源价格' }}</small>
-            <template v-if="member.price?.fulfillment">
+            <small v-if="member.price?.fulfillment?.legacy" class="muted">{{ member.price.fulfillment.reason }}</small>
+            <template v-else-if="member.price?.fulfillment">
               <small>FBA {{ member.price.fulfillment.fba }} · FBM {{ member.price.fulfillment.fbm }}</small>
               <small :title="member.price.fulfillment.reason">
                 采用 {{ member.price.fulfillment.kind === 'NONE' ? '无有效报价' : member.price.fulfillment.kind }}
@@ -643,7 +687,12 @@ function editCalculation(event: MouseEvent) {
             </template>
           </td>
           <td class="price-cell">
-            <label v-if="member.editable && member.price?.amazon" class="amount">
+            <template v-if="member.price?.shippingIncluded">
+              <strong>已含运费</strong>
+              <button v-if="member.editable" type="button" class="sheet-link"
+                @click="emit('cost', member.platform_sku, 'original_price', '')">手填商品价和运费</button>
+            </template>
+            <label v-else-if="member.editable && member.price?.amazon" class="amount">
               {{ member.price.sourceCurrency }}
               <input
                 inputmode="decimal"
@@ -838,6 +887,21 @@ td .image-count {
 .sheet-grid .variant-edit-cell {
   min-width: 185px;
 }
+.sheet-sort {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.sheet-sort span { font-size: 16px; line-height: 1; }
+.sheet-sort:hover, th[aria-sort]:not([aria-sort="none"]) .sheet-sort { color: #a64908; }
 .variant-edit-cell :deep(.listing-field) {
   display: block;
   margin: 0;

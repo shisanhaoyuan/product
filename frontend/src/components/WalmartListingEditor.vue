@@ -2225,7 +2225,7 @@ onBeforeUnmount(() => {
             <p v-if="!priceReview && !costEdits[activeSku] && sourceVariant?.price_basis?.endsWith('_v1') && sourceVariant.price != null" class="seller-risk-label">
               旧计价规则，请在“批量设置与同步”中刷新来源价格库存。
             </p>
-            <p v-if="!costEdits[activeSku] && (priceReview ? priceReview.shipping_fee === null : sourceVariant && sourceVariant.shipping_fee == null)" class="seller-risk-label">
+            <p v-if="!costEdits[activeSku] && (priceReview ? priceReview.shipping_fee === null : sourceVariant && sourceVariant.price_source !== 'KEEPA_NEW' && sourceVariant.shipping_fee == null)" class="seller-risk-label">
               运费未单列，请核对来源价格及库存依据。
             </p>
             <p v-if="!priceReview && !costEdits[activeSku] && sourceVariant?.price != null && current.orderable.price != null &&

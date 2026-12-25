@@ -23,6 +23,17 @@ function sample() {
 }
 
 describe('listing card source details', () => {
+  it('shows Keepa landed total without guessing fulfillment or a zero shipping fee', () => {
+    const { row, item } = sample();
+    Object.assign(item.variants[1]!, { price_source: 'KEEPA_NEW', landed: '34.99', shipping_fee: null });
+    expect(listingCardSource(row, item, 'CAD')).toMatchObject({
+      sourceAmount: '34.99', shippingIncluded: true, shippingAmount: '', shippingPrice: '已含运费',
+      fulfillment: undefined,
+    });
+    expect(listingCardSource(row, item, 'CAD', '25', '5')).toMatchObject({
+      sourceAmount: '25', shippingIncluded: false, shippingAmount: '5',
+    });
+  });
   it('shows captured shipping including zero and flags missing or invalid amounts', () => {
     const { row, item } = sample();
     for (const [fee, expected, known] of [['9.99', 'CAD 9.99', true], ['0.00', 'CAD 0.00', true],

@@ -93,7 +93,7 @@ def test_canadian_legacy_unit_reference_is_ignored_without_rewriting_receipt(
                 offer_scope='main_offer', reference_scope='main_offer_reference', shipping=shipping)
         plan = price_plan(db, row['id'], product, variant, Decimal(multiplier))
         assert plan['original'] is None and plan['price'] == expected
-        assert plan['capture_required'] and plan['price_source'] == 'NONE'
+        assert plan['legacy_offer'] and plan['price_source'] == 'NONE' and not plan['error']
         assert plan['shipping_fee'] is None
     quote = client.get(f"/api/products/{row['id']}/source-capture", params={'variant_sku': variant['sku']}).json()
     assert quote['original_price'] is None and quote['basis_price'] == sale
@@ -134,8 +134,9 @@ def test_latest_verified_capture_overrides_erp_and_old_facts(local):
     assert item['variants'][0]['price']=='100.99'
 
 
-@pytest.mark.parametrize('changes', [dict(original_price=None),dict(original_price='0'),
-    dict(original_price='NaN'),dict(currency='EUR'),dict(delivery_location='Seattle 98101')])
+@pytest.mark.parametrize('changes', [dict(price=None),dict(price='0'),dict(price='NaN'),
+    dict(currency='EUR'),dict(delivery_location='Seattle 98101'),dict(offer_ambiguous=True),
+    dict(price_source='NONE'),dict(offers_need_browser=True)])
 def test_bad_capture_never_falls_back_to_erp_or_older_facts(local,changes):
     _,catalog=local
     with catalog.connect() as db:
@@ -186,8 +187,22 @@ def test_auto_capture_overlay_does_not_invalidate_previously_complete_listing(lo
     assert item['variants'][0]['price']=='100.99'
 
 
+@pytest.mark.parametrize('legacy', [True, False])
+def test_legacy_warning_never_substitutes_for_target_price_or_other_evidence(legacy):
+    from catalog.amazon_pricing import LEGACY_OFFER_ERROR
+    from catalog.walmart_publishing import source_issues
+    variant = dict(sku='child', stock='10', price=None, price_source='NONE',
+                   error=LEGACY_OFFER_ERROR if legacy else '无有效报价')
+    item = dict(source='Amazon', variants=[variant], errors=['child：' + variant['error']])
+    for price in (None, '', 0, 'NaN', -5):
+        assert source_issues(item, variant, target_price=price)
+    assert bool(source_issues(item, variant, target_price=76.99)) == (not legacy)
+    item['errors'].append('来源 ASIN 与当前商品不一致，请重新采集')
+    assert item['errors'][-1] in source_issues(item, variant, target_price=76.99)
+
+
 @pytest.mark.parametrize('current', ['85.49', None])
-def test_old_original_only_or_unclassified_quote_requires_recapture(local, current):
+def test_old_quote_warns_only_for_ordinary_sale_and_never_prices_from_reference(local, current):
     _, catalog = local
     with catalog.connect() as db:
         row = db.execute("SELECT id,data_json FROM listings WHERE external_id='item-0'").fetchone()
@@ -196,4 +211,8 @@ def test_old_original_only_or_unclassified_quote_requires_recapture(local, curre
         result = price_plan(db, row['id'], p, v, Decimal('1.4'))
         assert result['price'] is result['selected_price'] is None
         assert result['price_source'] == 'NONE'
-        assert result['capture_required'] and '未区分 FBA/FBM' in result['error']
+        if current:
+            assert result['legacy_offer'] and not result['capture_required'] and not result['error']
+            assert '未区分 FBA/FBM' in result['price_reason']
+        else:
+            assert result['capture_required'] and result['error'] and not result.get('legacy_offer')

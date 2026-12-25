@@ -82,8 +82,9 @@ onBeforeUnmount(closePreview);
         <p v-if="details.asin" class="muted">ASIN {{ details.asin }}</p>
         <dl class="prices">
           <div><dt>{{ details.sourceLabel }}</dt><dd>{{ details.sourcePrice }}</dd></div>
-          <div><dt>来源运费</dt><dd :class="{ 'shipping-unknown': !details.shippingKnown }">{{ details.shippingPrice }}</dd></div>
-          <template v-if="details.fulfillment">
+          <div><dt>来源运费</dt><dd :class="{ 'shipping-unknown': !details.shippingKnown && !details.shippingIncluded }">{{ details.shippingPrice }}</dd></div>
+          <div v-if="details.fulfillment?.legacy"><dt>报价提醒</dt><dd>{{ details.fulfillment.reason }}</dd></div>
+          <template v-else-if="details.fulfillment">
             <div><dt>FBA / FBM</dt><dd>{{ details.fulfillment.fba }} / {{ details.fulfillment.fbm }}</dd></div>
             <div><dt>采用报价</dt><dd>{{ details.fulfillment.kind === 'NONE' ? '无有效报价' : details.fulfillment.kind }} {{ details.fulfillment.selected }}</dd></div>
           </template>

@@ -35,7 +35,7 @@ def has_listing_content(content, facts=None):
 
 # 按每个可编辑子项检查库内报价、资料和图库；保存可复用的证据，让执行线程无需再次访问商品页。
 def plan_amazon_sources(db, basis, statuses, price_reviews, *, processed=(), allow_capture=True):
-    from .amazon_pricing import latest_capture
+    from .amazon_pricing import latest_capture, legacy_offer
     from .walmart_publishing import EDITABLE
     targets, rows = [], {}
     for item in basis['items']:
@@ -59,7 +59,7 @@ def plan_amazon_sources(db, basis, statuses, price_reviews, *, processed=(), all
             gallery = quote.get('image_collection') or {}
             content = variant.get('content') or {}
             # 亚马逊页面通常没有可核实的库存数量，缺库存交给库存校验，反复抓同一网页不能补出数量。
-            needs_capture = ((variant.get('price') is None and sku not in price_reviews)
+            needs_capture = ((variant.get('price') is None and sku not in price_reviews and not legacy_offer(variant))
                              or not has_listing_content(content, facts)
                              or not (content.get('images') or gallery.get('images')))
             if allow_capture and needs_capture and re.fullmatch('[A-Z0-9]{10}', asin or ''):

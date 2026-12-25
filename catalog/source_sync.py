@@ -40,8 +40,10 @@ def sync_capture(catalog, db, lid, sku, asin, result, actor_id):
     result = dict(result)
     row = db.execute('SELECT * FROM listings WHERE id=?', (lid,)).fetchone()
     market=source_market(json.loads(row['data_json'])['source'])
-    location_verified = location_matches(result.get('delivery_location'),market)
-    if not location_verified:
+    from .keepa import matches as keepa_matches
+    quote_in_market = (keepa_matches(result, market) if result.get('method') == 'keepa'
+                       else location_matches(result.get('delivery_location'), market))
+    if not quote_in_market:
         for key in ('price', 'shipping', 'delivery', 'original_price', 'basis_price', 'currency'):
             result.pop(key, None)
     old = db.execute('SELECT * FROM product_edits WHERE listing_id=?', (lid,)).fetchone()
@@ -79,8 +81,10 @@ def sync_capture(catalog, db, lid, sku, asin, result, actor_id):
     raw_facts = raw_target.get('source_facts') or {}
     stale_price = stale_price or ((raw_facts.get('price_source') or valid_price(raw_facts.get('price'))) and later_than(
         raw_facts.get('collected_at') or raw.get('observed_at'), result.get('captured_at')))
-    snapshot = (location_verified and not stale_price and not result.get('offers_need_browser')
-                and result.get('status') != 'browser_required' and result.get('price_source') in ('FBA', 'FBM', 'NONE'))
+    snapshot = (quote_in_market and not stale_price and not result.get('offers_need_browser')
+                and result.get('status') != 'browser_required'
+                and (result.get('price_source') in ('FBA', 'FBM', 'NONE')
+                     or result.get('method') == 'keepa' and result.get('price_source') == 'KEEPA_NEW'))
     if snapshot:
         result['price'] = result.get('price') if result['price_source'] != 'NONE' else None
         result['shipping'] = result.get('shipping') if result['price_source'] != 'NONE' else None

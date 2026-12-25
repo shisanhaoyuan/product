@@ -11,7 +11,8 @@ export function listingCardSource(row: ListingRow, item: SourceItem | undefined,
   const amazon = item?.source === 'Amazon' || item?.source === 'Amazon_CA';
   const sourceCurrency = variant?.currency || (item?.source?.endsWith('_CA') ? 'CAD' : 'USD');
   const original = reviewedPrice ?? (amazon ? variant?.original : variant?.unit_price);
-  const sourcePrice = original ?? variant?.source_price;
+  const shippingIncluded = reviewedPrice == null && variant?.price_source === 'KEEPA_NEW';
+  const sourcePrice = shippingIncluded ? variant.landed : original ?? variant?.source_price;
   const shipping = reviewedShipping ?? variant?.shipping_fee;
   const shippingKnown = shipping != null && String(shipping).trim() !== '' && Number.isFinite(Number(shipping)) && Number(shipping) >= 0;
   const asin = variant?.asin?.trim().toUpperCase() || '';
@@ -24,17 +25,18 @@ export function listingCardSource(row: ListingRow, item: SourceItem | undefined,
   return {
     url,
     amazon,
-    fulfillment: variant?.price_source ? {
-      kind: variant.price_source, reason: variant.price_reason,
+    shippingIncluded,
+    fulfillment: variant?.price_source && variant.price_source !== 'KEEPA_NEW' ? {
+      kind: variant.price_source, reason: variant.price_reason, legacy: variant.legacy_offer,
       fba: money(variant.fba_price, sourceCurrency), fbm: money(variant.fbm_price, sourceCurrency),
       selected: money(variant.selected_price, sourceCurrency),
     } : undefined,
     asin,
     sourceCurrency, sourceAmount: String(sourcePrice ?? ''), shippingAmount: shippingKnown ? String(shipping) : '',
-    sourceLabel: reviewedPrice != null ? '核对原价' : variant?.price_source === 'FBA' || variant?.price_source === 'FBM'
+    sourceLabel: reviewedPrice != null ? '核对原价' : shippingIncluded ? 'Keepa 新品最低价（含运费）' : variant?.keepa?.review_reason ? 'Keepa 复核商品价' : variant?.keepa ? 'Keepa 普通 Buy Box 商品价' : variant?.price_source === 'FBA' || variant?.price_source === 'FBM'
       ? `来源售价（${variant.price_source}）` : original != null ? '来源原价' : '来源售价',
     sourcePrice: sourcePrice != null ? money(sourcePrice, sourceCurrency) : '未采集',
-    shippingPrice: shippingKnown ? money(shipping, sourceCurrency) : '须人工核实',
+    shippingPrice: shippingIncluded ? '已含运费' : shippingKnown ? money(shipping, sourceCurrency) : '须人工核实',
     shippingKnown,
     listingPrice: money(typeof row.orderable.price === 'number' || typeof row.orderable.price === 'string' ? row.orderable.price : null, currency),
     title: plain(variant?.content?.copy?.title || item?.title || '来源商品'),

@@ -38,6 +38,7 @@ export const router = createRouter({
     { path: '/blacklist', component: () => import('./views/BlacklistView.vue') },
     { path: '/imports', component: () => import('./views/ImportsView.vue') },
     { path: '/integrations', component: () => import('./views/IntegrationsView.vue') },
+    { path: '/keepa-patrol', component: () => import('./views/KeepaPatrolView.vue') },
     { path: '/order-sync', component: () => import('./views/OrderSyncView.vue') },
     { path: '/:pathMatch(.*)*', redirect: '/products' },
   ],
@@ -53,10 +54,10 @@ router.beforeEach(async (to) => {
       return to.path === '/login' ? true : '/login';
     }
   }
-  if (!auth.enabled) return ['/login', '/account', '/users', '/order-sync'].includes(to.path) ? '/products' : true;
+  if (!auth.enabled) return ['/login', '/account', '/users', '/order-sync', '/keepa-patrol'].includes(to.path) ? '/products' : true;
   if (!auth.user) return to.path === '/login' ? true : '/login';
   if (auth.user.must_change_password && to.path !== '/account') return '/account';
-  if (to.path === '/order-sync' && !auth.user.catalog_admin) return '/integrations';
+  if (['/order-sync', '/keepa-patrol'].includes(to.path) && !auth.user.catalog_admin) return '/integrations';
   if (to.path === '/login') return '/products';
   return true;
 });

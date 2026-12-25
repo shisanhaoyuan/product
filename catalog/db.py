@@ -292,6 +292,9 @@ class Catalog:
                 db.execute("DELETE FROM variants WHERE listing_id=?", (lid,))
                 db.executemany("INSERT INTO variants VALUES(?,?,?,?)", [
                     (lid,v.sku,v.asin,encoded(v.model_dump())) for v in item.variants])
+                if source in ('Amazon', 'Amazon_CA'):
+                    from .keepa_patrol import enqueue
+                    enqueue(db, source, [v.asin for v in item.variants] or [item.asin])
                 cur = db.execute("INSERT INTO snapshots(listing_id,digest,observed_at,evidence_kind,data_json) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
                                  (lid,digest,item.observed_at,item.evidence_kind,raw))
                 result["snapshots_added"] += cur.rowcount

@@ -341,12 +341,13 @@ def public_document(db, bid, *, retry_validation_id=None):
                 requirements[entry['platform_sku']]={section:sorted(required_keys(shape,entry.get(section,{})))
                     for section,shape in cached['sections'].items() if section in ('visible','orderable')}
     basis = json.loads(row['basis_json'])
-    from .amazon_pricing import display_shipping
+    from .amazon_pricing import display_shipping, display_legacy_offers
     display_shipping(db, basis)
     # Older documents lack this hint. Resolve only their own source listing;
     # the browser still checks against the current store's actual taxonomy.
     store_history=histories(db,[i['listing_id'] for i in basis['items']])
     for item in basis['items']:
+        display_legacy_offers(item)
         item['store_history']=store_history[item['listing_id']]
         if 'category' not in item or 'category_hints' not in item:
             source = db.execute('SELECT data_json FROM current_listings WHERE id=?', (item['listing_id'],)).fetchone()
@@ -545,7 +546,7 @@ def validation_basis(db, doc, retry_unchanged):
 
 
 # 汇总该子项来源身份、价格和库存等准备问题，供行级校验显示。
-def source_issues(item, variant, price_verified=False, target_stock=None):
+def source_issues(item, variant, price_verified=False, target_stock=None, target_price=None):
     # Presentation gaps can be filled in this document. Core evidence cannot be overridden here.
     ignored = ('缺少标题，', '缺少描述，', '缺少卖点，', '缺少商品图片，', '缺少UPC / GTIN', '来源类目缺失，')
     # This flag describes an imported ERP snapshot, not the current Walmart
@@ -553,7 +554,8 @@ def source_issues(item, variant, price_verified=False, target_stock=None):
     # 这两项是来源档案的历史状态，不是当前沃尔玛草稿字段缺失。
     from .listing_legacy_status import LEGACY_SOURCE_FLAGS
     errors = [e for e in item['errors'] if e not in LEGACY_SOURCE_FLAGS and not e.startswith(ignored)]
-    from .amazon_pricing import invalid_reference
+    from .amazon_pricing import invalid_reference, legacy_offer, LEGACY_OFFER_ERROR
+    from .source_prices import valid_price
     if item.get('source') in ('Amazon', 'Amazon_CA') and invalid_reference(
             variant.get('original'), variant.get('source_price')):
         errors.append('来源划线价低于商品售价，请刷新来源价格库存并重新校验')
@@ -568,7 +570,11 @@ def source_issues(item, variant, price_verified=False, target_stock=None):
     verified = price_verified and eligible(item,variant)
     if verified:
         errors = [e for e in errors if e != f"{variant['sku']}：{MISSING}"]
-    if variant.get('price') is None and not verified:
+    if item.get('source') in ('Amazon', 'Amazon_CA') and legacy_offer(variant):
+        errors = [e for e in errors if e != f"{variant['sku']}：{LEGACY_OFFER_ERROR}"]
+        if not valid_price(target_price):
+            errors.append('请填写有效的上架价，或重新采集报价后自动计价')
+    elif variant.get('price') is None and not verified:
         errors.append('缺少已核验的来源售价，不能提交')
     if target_stock is None and str(variant.get('stock')) != '10':
         errors.append('当前无可上架库存或库存未核验，请先更新来源库存')
@@ -671,7 +677,7 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
         sku = row['platform_sku']; item, variant = by_sku[sku]
         from .listing_prerequisites import evidence_errors, identifier_ownership_errors
         errors = evidence_errors(db,doc,row,item) + group_errors.get(sku,[])
-        for message in source_issues(item,variant,sku in price_reviews,row.get('target_stock')):
+        for message in source_issues(item,variant,sku in price_reviews,row.get('target_stock'),row['orderable'].get('price')):
             issue=dict(path='',message=message)
             if eligible(item,variant) and message in (f"{variant['sku']}：{variant['error']}", '缺少已核验的来源售价，不能提交'):
                 issue.update(path='orderable.price',code='source_price_review')
@@ -1271,12 +1277,14 @@ def publishing_routes(catalog):
                 raise HTTPException(409,'存在未结束的提交，请先查询处理结果')
             basis=fresh_basis(catalog,db,current);latest=latest_results(db,bid)
             defaults={r['platform_sku']:r for r in default_rows(basis)}
+            from .amazon_pricing import legacy_offer
+            keep_price = {v['platform_sku'] for i in basis['items'] for v in i['variants'] if legacy_offer(v)}
             rows=json.loads(doc['rows_json'])
             for r in rows:
                 if latest.get(r['platform_sku'],{}).get('status','unsubmitted') in EDITABLE:
                     if 'price' in defaults[r['platform_sku']]['orderable']:
                         r['orderable']['price']=defaults[r['platform_sku']]['orderable']['price']
-                    else:
+                    elif r['platform_sku'] not in keep_price:
                         r['orderable'].pop('price',None)
                     from .listing_prices import fill_msrp
                     fill_msrp(r['orderable'])
@@ -1541,7 +1549,7 @@ def publishing_routes(catalog):
                             raise HTTPException(409, f'{sku} 制造商需更新为无品牌商品关键词，请重新校验')
                         basis_item = items[lid]
                         basis_variant = variants[sku]
-                        if source_issues(basis_item,basis_variant,sku in price_reviews,row.get('target_stock')):
+                        if source_issues(basis_item,basis_variant,sku in price_reviews,row.get('target_stock'),row['orderable'].get('price')):
                             raise HTTPException(409,'来源售价或库存不符合要求，请刷新来源并重新校验')
                         if matches(source,entries):
                             raise HTTPException(409,'商品卖家已被拉黑，已阻止提交')

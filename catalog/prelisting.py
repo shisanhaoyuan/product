@@ -466,6 +466,7 @@ def build_preview(catalog, db, data, exclude_batch=None, *, actor_id=None):
                 variant['assigned_identifier'] = dict(state='pending',type='EAN',value='')
         if not is_supplier:
             errors += [f"{v['sku']}：{v['error']}" for v in priced if v['error']]
+            warnings += [f"{v['sku']}：{v['price_reason']}" for v in priced if v.get('legacy_offer')]
             errors += [f"{v['sku']}：库存缺失或不符合 0 / 10 规则，执行前需核验" for v in priced if str(v['stock']) not in {'0', '10'}]
         if not d['seller'] or any(not v['seller'] for v in children):
             warnings.append('部分卖家未采集，无法完整检查卖家黑名单')

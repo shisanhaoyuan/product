@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, HTTPException, Request
 
 from .database import write_lock
+from . import keepa_patrol
 from .images import (BrowserCaptureInput, CaptureInput, HumanVerificationRequired,
                      ProductHTML, fetch_amazon_page, needs_verification)
 
@@ -34,6 +35,7 @@ def initialize(db):
         ON source_captures(listing_id,variant_sku,asin,captured_at)''')
     db.execute('''CREATE INDEX IF NOT EXISTS source_capture_latest_asin
         ON source_captures(listing_id,asin,captured_at DESC,id DESC)''')
+    keepa_patrol.initialize(db)
     db.execute('INSERT INTO migrations VALUES(8) ON CONFLICT DO NOTHING')
 
 
@@ -556,6 +558,17 @@ def source_routes(catalog):
                 WHERE listing_id=? AND variant_sku=? AND asin=? ORDER BY captured_at DESC,id DESC LIMIT 1''',
                 (lid, variant_sku, v['asin'])).fetchone()
         return usable_quote(json.loads(row[0])) if row else None
+
+    @router.post('/{lid}/source-capture/keepa')
+    def keepa_price(lid: str, data: CaptureInput, request: Request):
+        sku = data.variant_sku or ''
+        variant = target(lid, sku)
+        if not sku and variant.get('variants'):
+            raise HTTPException(422, '多变体商品请在对应子 SKU 中查询 Keepa 价格')
+        asin, market = variant['asin'], variant['_marketplace']
+        user = getattr(request.state, 'user', None)
+        return keepa_patrol.run_one(catalog, manual=(market, asin, lid, sku),
+                                    actor=user['id'] if user else None)
 
     # 取得当前目标的来源报价，成功时保存到该商品的观察记录。
     # HTTP 接口 POST /api/products/{lid}/source-capture。

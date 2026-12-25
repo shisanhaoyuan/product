@@ -66,6 +66,9 @@ def create_app(database=None):
         catalog._closing=False
         from .listing_submit_queue import serve as serve_submit_queue
         tasks=[asyncio.create_task(serve_submit_queue(app))]
+        from . import keepa_patrol
+        if keepa_patrol.enabled():
+            tasks.append(asyncio.create_task(keepa_patrol.serve(catalog)))
         if auth_enabled and order_integration.automatic():
             tasks.append(asyncio.create_task(order_integration.serve(app)))
         from . import listing_oss
@@ -206,6 +209,13 @@ def create_app(database=None):
     # Added last so admission happens before session lookup, request body reads
     # and synchronous route dispatch. Long requests cannot fill every lane.
     app.add_middleware(AdmissionMiddleware,gate=gate)
+
+    @app.get('/api/admin/keepa')
+    def keepa_status(request: Request):
+        if not request.state.user.get('catalog_admin'):
+            raise HTTPException(403, '仅商品库管理员可查看 Keepa 巡查')
+        from .keepa_patrol import status
+        return status(catalog)
 
     @app.get('/api/admin/runtime')
     def runtime():

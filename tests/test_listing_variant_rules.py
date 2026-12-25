@@ -121,6 +121,64 @@ def test_manual_valid_group_and_submitted_family_are_not_overwritten():
     assert rows == before
 
 
+def test_refresh_preserves_draft_price_only_for_legacy_quote(variant_publishing):
+    from test_amazon_pricing import capture
+    from catalog.listing_shared_collection import plan_amazon_sources
+    from catalog.walmart_publishing import document
+    from catalog.listing_preparation_source import refresh_amazon
+    c, catalog, _, _, batch, base, _ = variant_publishing
+    doc = ready(variant_publishing)
+    item, = doc['basis']['items']
+    first, other = item['variants']
+    sku = first['platform_sku']
+    for row in doc['rows']:
+        row['orderable']['price'] = 76.99
+    saved = c.patch(base, json={k:doc[k] for k in ('revision','version','rows')}).json()
+    with catalog.connect() as db:
+        capture(db, item['listing_id'], first['sku'], first['asin'], price='52.00', original='109.00')
+    updated = c.post(base+'/refresh-source', json={'revision': saved['revision']}).json()
+    by_sku = {r['platform_sku']: r['orderable']['price'] for r in updated['rows']}
+    assert by_sku[sku] == 76.99 and by_sku[other['platform_sku']] == float(other['price'])
+    variant = updated['basis']['items'][0]['variants'][0]
+    assert not variant['error'] and variant['legacy_offer'] and variant['selected_price'] is None
+    with catalog.connect() as db:
+        targets, _ = plan_amazon_sources(db, updated['basis'], {}, {})
+        assert not targets
+        fresh = refresh_amazon(catalog, db, document(db, batch['id']), refreshed_skus=[sku])
+        assert next(r for r in json.loads(fresh['rows_json']) if r['platform_sku'] == sku)['orderable']['price'] == 76.99
+
+
+def test_old_manual_family_revalidates_color_and_submits_existing_price(variant_publishing):
+    from catalog.amazon_pricing import LEGACY_OFFER_ERROR
+    from test_walmart_publishing import send
+    c, catalog, _, _, batch, base, remote = variant_publishing
+    doc = ready(variant_publishing)
+    with catalog.connect() as db:
+        basis = json.loads(db.execute('SELECT basis_json FROM walmart_listing_documents WHERE batch_id=?',
+                                      (batch['id'],)).fetchone()[0])
+        item, = basis['items']
+        for variant in item['variants']:
+            variant['content']['variant_evidence'] = {}
+            variant.update(price=None, price_source='NONE', selected_price=None, error=LEGACY_OFFER_ERROR,
+                           price_reason=LEGACY_OFFER_ERROR, capture_required=True)
+            item['errors'].append(f"{variant['sku']}：{LEGACY_OFFER_ERROR}")
+        for row in doc['rows']:
+            row['variant_manual'] = True
+            row['visible']['variantAttributeNames'] = []
+            row['orderable']['price'] = 76.99
+        db.execute('UPDATE walmart_listing_documents SET rows_json=?,basis_json=?,validation_json=? WHERE batch_id=?',
+                   (json.dumps(doc['rows']), json.dumps(basis), '{}', batch['id']))
+    checked = c.post(base+'/validate', json={'revision': doc['revision']}).json()
+    assert checked['validation']['valid_count'] == 2, checked['validation']
+    reopened = c.get(base).json()
+    assert all(row['visible']['variantAttributeNames'] == ['color'] for row in reopened['rows'])
+    assert any('未区分 FBA/FBM' in w for w in reopened['basis']['items'][0]['warnings'])
+    submitted = send(variant_publishing, checked)
+    wire = remote.feeds[submitted['feed_id']]['MPItem']
+    assert len(wire) == 2 and all(r['Orderable']['price'] == 76.99 for r in wire)
+    assert all(r['Visible'][PT]['variantAttributeNames'] == ['color'] for r in wire)
+
+
 def test_api_repairs_legacy_duplicate_selection_and_records_skill_provenance(variant_publishing):
     c, catalog, _, _, b, base, remote = variant_publishing
     doc = ready(variant_publishing)

@@ -15,6 +15,7 @@ const { auth } = useAuth();
       <h1>数据接入</h1>
     </div>
     <div class="actions">
+      <RouterLink v-if="auth.user?.catalog_admin" class="btn" to="/keepa-patrol">Keepa 巡查</RouterLink>
       <RouterLink v-if="auth.user?.catalog_admin" class="btn primary" to="/order-sync">
         订单采购链接同步
       </RouterLink>

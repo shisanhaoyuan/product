@@ -25,6 +25,7 @@ def positive(value):
 # 仅对满足刷新条件的行重算，生成中的目标 SKU 与其他行的手工改价需要分别处理。
 # 根据已核实的来源刷新亚马逊草稿，按行保留应受保护的价格和库存。
 def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_skus=(), *, prepared=None, skus=None):
+    from .amazon_pricing import legacy_offer
     from .walmart_publishing import batch, document, fresh_basis, latest_results, EDITABLE
     old=json.loads(doc['basis_json'])
     if not any(i.get('source') in ('Amazon', 'Amazon_CA') for i in old['items']):
@@ -57,7 +58,7 @@ def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_skus=
             if automatic:
                 if positive(new.get('price')):
                     row['orderable']['price']=float(new['price'])
-                else:
+                elif not legacy_offer(new):
                     row['orderable'].pop('price',None)
             from .listing_prices import fill_msrp
             fill_msrp(row['orderable'])

@@ -445,6 +445,9 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             issue('当前批次有多个档案指向同一个亚马逊父 ASIN，请从同一个来源档案选择子商品')
         if amazon and len(parent_map) > 1:
             issue('亚马逊来源包含不同父 ASIN，无法确认原分组，未重新拆组或合并')
+        # Editing a primary or a cell does not mean the operator cleared the axes.
+        infer_empty = (amazon and manual and not axes and not reviewed and not errors
+                       and not historical and not locked and len(current) > 1)
         def valid_value(row, key):
             value = variant_value(row, key)
             if manual and isinstance(value, (dict, bool)):
@@ -480,6 +483,12 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         if amazon:
             theme, exact_values, warning = amazon_theme(current, content, props, allowed)
             missing_theme = not theme and warning == '未取得亚马逊 Variation Theme'
+            if (infer_empty and not exact_values and (missing_theme or theme == ('color',))
+                    and 'color' in allowed and valid_attribute(props['variantAttributeNames'], ['color'])):
+                # Older drafts may only have the individual colors in the editable table.
+                colors = {value_key(variant_value(r, 'color')) for r in current if valid_value(r, 'color')}
+                if len(colors) > 1:
+                    axes = ['color']
             if missing_theme:
                 warnings.append(warning + '；按现有来源档案和已采集的差异属性分组')
                 if apply:
@@ -506,16 +515,16 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             automatic = apply and not errors and not legacy and not manual and not fixed_rows
             if exact_values:
                 source_axes = list(next(iter(exact_values.values())).keys())
-                if (fixed_rows or manual) and axes != source_axes:
+                if (fixed_rows or manual) and not infer_empty and axes != source_axes:
                     warnings.append('已提交或人工确认的维度与亚马逊原维度不同，请复核；保留已确认资料')
                     if manual and not fixed_rows:
                         issue('请沿用亚马逊原变体维度，当前类目支持这些属性')
                 elif automatic or not axes:
                     axes = source_axes
-                    if automatic:
+                    if automatic or (apply and infer_empty):
                         for row in current:
                             for key, value in exact_values[row['platform_sku']].items():
-                                if key not in row.get('variant_reviewed_fields', []):
+                                if key not in row.get('variant_reviewed_fields', []) and (automatic or not valid_value(row, key)):
                                     set_variant_value(row, key, value)
             elif automatic and theme:
                 candidates = list(dict.fromkeys(m['target'] for m in mappings))
@@ -707,6 +716,9 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             editable = row['platform_sku'] in writable_skus
             if reviewed and not editable:
                 expected.pop('variantAttributeNames')
+            if apply and editable and infer_empty and axes and errors:
+                # Keep the inferred selection visible while individual values are corrected.
+                row['visible']['variantAttributeNames'] = list(axes)
             if apply and editable and not errors:
                 row['visible'].update(expected)
                 # A real image of this SKU is a valid visual swatch; never copy a sibling's image.

@@ -10,6 +10,29 @@ from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 PRICE_RULE = 'amazon_captured_original_v2'
 ORDINARY_PRICE_RULE = 'amazon_regular_no_reference_v2'
 FULFILLMENT_PRICE_RULE = 'amazon_fulfillment_offer_v1'
+LEGACY_OFFER_ERROR = '旧记录未区分 FBA/FBM，需重新采集；不采用历史价或划线价'
+LEGACY_OFFER_WARNING = '旧记录未区分 FBA/FBM，请核对当前上架价；如需自动计价可重新采集'
+
+
+def legacy_offer(variant):
+    # Frozen drafts predate the explicit flag. Match only the old classification error.
+    return variant.get('legacy_offer') is True or variant.get('error') == LEGACY_OFFER_ERROR
+
+
+def display_legacy_offers(item):
+    """Move the old per-SKU classification error to warnings on the display copy only."""
+    if item.get('source') not in ('Amazon', 'Amazon_CA'):
+        return
+    old = set()
+    for variant in item['variants']:
+        if variant.get('error') == LEGACY_OFFER_ERROR:
+            old.add(f"{variant['sku']}：{LEGACY_OFFER_ERROR}")
+            variant.update(legacy_offer=True, error='', price_reason=LEGACY_OFFER_WARNING, capture_required=False)
+            item.setdefault('warnings', []).append(f"{variant['sku']}：{LEGACY_OFFER_WARNING}")
+    if old:
+        item['errors'] = [error for error in item['errors'] if error not in old]
+        if not item['errors']:
+            item['status'] = 'ready'
 
 
 # 将来源计价基数乘倍率，向下取整后加 0.99 作为自动售价。
@@ -151,16 +174,34 @@ def price_plan(db, listing_id, product, variant, multiplier):
         facts = usable_quote(json.loads(capture[0]) if capture else variant.get('source_facts') or {})
         if facts.get('asin') and facts['asin'] != asin:
             raise ValueError('来源 ASIN 与当前商品不一致，请重新采集')
-        if capture and not location_matches(facts.get('delivery_location'),market):
+        if capture and facts.get('method') == 'keepa':
+            from .keepa import matches
+            if not matches(facts, market) or facts.get('asin') != asin:
+                raise ValueError('Keepa 站点或报价依据未核实')
+            result['keepa'] = facts['keepa']
+        elif capture and not location_matches(facts.get('delivery_location'),market):
             raise ValueError(f'来源配送地区尚未核验为 {config["postal_code"]}，请重新采集')
         if facts.get('currency') not in (None, '', config['currency']) or facts.get('offer_ambiguous'):
             raise ValueError('来源报价币种或报价归属异常，请重新采集')
-        if facts.get('price_source') not in ('FBM', 'FBA', 'NONE'):
-            raise ValueError('旧记录未区分 FBA/FBM，需重新采集；不采用历史价或划线价')
-        result.update({key: facts.get(key) for key in FULFILLMENT_QUOTE_KEYS})
         if facts.get('offers_need_browser'):
             raise ValueError('报价列表尚未加载完整，请重新采集')
+        if facts.get('price_source') in (None, ''):
+            if not valid_price(facts.get('price')):
+                from .listing_price_review import MISSING
+                raise ValueError(MISSING)
+            # The ordinary quote identifies an old record, never a price to copy or multiply.
+            result.update(legacy_offer=True, price_source='NONE', selected_price=None,
+                          price_reason=LEGACY_OFFER_WARNING)
+            return result
+        result.update({key: facts.get(key) for key in FULFILLMENT_QUOTE_KEYS})
         kind = result['price_source']
+        if kind == 'KEEPA_NEW' and 'keepa' in result:
+            # NEW is already landed. No separate item, carrier fee or fulfillment class.
+            base = money(result['selected_price'])
+            final = money(selling_price(base, multiplier))
+            result.update(base=f'{base:.2f}', landed=f'{base:.2f}', price=f'{final:.2f}',
+                          price_basis='amazon_keepa_new_landed')
+            return result
         if kind not in ('FBM', 'FBA') or not valid_price(result['selected_price']):
             result.update(price_source='NONE', selected_price=None,
                           price_reason=facts.get('price_reason') or '无已核验的履约报价')

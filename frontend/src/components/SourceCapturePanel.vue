@@ -46,26 +46,37 @@ const currency = computed(
 );
 const postal = computed(() => (props.source === 'Amazon_CA' ? 'M5V 3L9' : '10001'));
 const facts = computed(() => [
+  ...(record.value?.keepa ? [
+    ['来源', record.value.price_source === 'KEEPA_NEW' ? 'Keepa · 新品最低价' : record.value.keepa.review_reason ? 'Keepa · Offers 复核' : 'Keepa · 普通 Buy Box'],
+    ['Keepa 更新时间', new Date(record.value.keepa.updated_at).toLocaleString('zh-CN', { hour12: false })],
+    ['查询额度', (record.value.keepa.cache_hit ? '缓存命中 · ' : '') +
+      `消耗 ${record.value.keepa.tokens_consumed ?? '—'} · 查询时剩余 ${record.value.keepa.tokens_left ?? '—'} tokens`],
+  ] : []),
   ...(record.value?.wraith_test ? [['验证测试', record.value.wraith_test.message]] : []),
   ...(record.value?.method === 'wraith_background' ? [['采集方式', 'Wraith 后台浏览器']] : []),
-  ...(record.value?.price_source ? [
-    ['FBA 商品价', money(record.value.fba_price ?? null, currency.value)],
-    ['FBM 商品价', money(record.value.fbm_price ?? null, currency.value)],
-    ['FBM 运费', money(record.value.fbm_shipping ?? null, currency.value)],
-    ['采用报价', money(record.value.selected_price ?? null, currency.value) + ' · ' +
-      (record.value.price_source === 'NONE' ? '未采用' : record.value.price_source)],
+  ...(record.value?.price_source === 'KEEPA_NEW' ? [
+    ['含运费总价', money(record.value.selected_price, currency.value)],
     ['选价说明', record.value.price_reason || '—'],
-  ] : []),
-  ['来源卖家', record.value?.seller || '未核验'],
-  [
-    `来源售价 · ${currency.value}`,
-    record.value?.price ? money(record.value.price, currency.value) : '未核验',
-  ],
-  [
-    `运费 · ${currency.value}`,
-    record.value?.shipping != null ? money(record.value.shipping, currency.value) : '未核验',
-  ],
-  ['配送时间', record.value?.delivery || '未核验'],
+  ] : [
+    ...(record.value?.price_source ? [
+      ['FBA 商品价', money(record.value.fba_price ?? null, currency.value)],
+      ['FBM 商品价', money(record.value.fbm_price ?? null, currency.value)],
+      ['FBM 运费', money(record.value.fbm_shipping ?? null, currency.value)],
+      ['采用报价', money(record.value.selected_price ?? null, currency.value) + ' · ' +
+        (record.value.price_source === 'NONE' ? '未采用' : record.value.price_source)],
+      ['选价说明', record.value.price_reason || '—'],
+    ] : []),
+    ['来源卖家', record.value?.seller || '未核验'],
+    [
+      `来源售价 · ${currency.value}`,
+      record.value?.price ? money(record.value.price, currency.value) : '未核验',
+    ],
+    [
+      `运费 · ${currency.value}`,
+      record.value?.shipping != null ? money(record.value.shipping, currency.value) : '未核验',
+    ],
+    ['配送时间', record.value?.delivery || '未核验'],
+  ]),
   ...(record.value?.original_price && !record.value.price_source
     ? [[`划线原价 · ${currency.value}`, money(record.value.original_price, currency.value)]]
     : []),
@@ -96,7 +107,7 @@ watch(
   { immediate: true },
 );
 
-async function capture(action: 'collect' | 'sync' | 'browser') {
+async function capture(action: 'collect' | 'sync' | 'browser' | 'keepa') {
   if (disabled.value) return;
   const request = new AbortController();
   controller = request;
@@ -105,7 +116,13 @@ async function capture(action: 'collect' | 'sync' | 'browser') {
   error.value = '';
   progress.value = '';
   try {
-    if (action === 'browser') {
+    if (action === 'keepa') {
+      progress.value = '正在查询该 ASIN 的新品最低含运费总价…';
+      const result = await catalogApi.keepaPrice(props.listingId, props.sku, request.signal);
+      if (request.signal.aborted) return;
+      record.value = result;
+      progress.value = result.keepa?.cache_hit ? '已复用缓存，本次未消耗额度。' : '已更新当前 ASIN 的含运费报价。';
+    } else if (action === 'browser') {
       progress.value = `请在打开的 Amazon 页面设置配送邮编 ${postal.value}，完成后自动采集报价与图片…`;
       record.value = await collectSourceInBrowser(
         props.listingId,
@@ -142,7 +159,10 @@ async function capture(action: 'collect' | 'sync' | 'browser') {
       error.value = '采集结果已保存，但页面刷新失败，请刷新后查看同步信息。';
     }
   } catch (e) {
-    if (controller === request) error.value = errorMessage(e);
+    if (controller === request) {
+      progress.value = '';
+      error.value = errorMessage(e);
+    }
   } finally {
     if (controller === request) {
       localBrowser.value = prefersLocalSourceBrowser();
@@ -158,6 +178,13 @@ onBeforeUnmount(stopCurrentRequest);
   <div class="source-capture">
     <div class="source-capture-head">
       <h3>来源采集</h3>
+      <button
+        v-if="editing?.enabled.value && (sku || !variants?.length) && (source === 'Amazon' || source === 'Amazon_CA')"
+        class="btn small"
+        :disabled="disabled || !asin"
+        title="7 天内复用查价；异常时自动用 Offers 复核，最多另耗 12 tokens。基础价不逐笔核验会员资格。"
+        @click="capture('keepa')"
+      >Keepa 查价 · 1 token 起</button>
       <button
         v-if="editing?.enabled.value && record"
         class="btn small"

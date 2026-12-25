@@ -17,12 +17,19 @@ export interface ImageCollection {
   failures: { index: number; reason: string }[];
 }
 export interface FulfillmentPricing {
+  keepa?: {
+    updated_at: string;
+    review_reason?: string;
+    tokens_consumed?: number | null;
+    tokens_left?: number | null;
+    cache_hit?: boolean;
+  };
   fba_price?: number | null;
   fba_shipping?: number | null;
   fbm_price?: number | null;
   fbm_shipping?: number | null;
   selected_price?: number | null;
-  price_source?: 'FBM' | 'FBA' | 'NONE';
+  price_source?: 'FBM' | 'FBA' | 'KEEPA_NEW' | 'NONE';
   price_reason?: string;
 }
 export interface SourceCapture extends FulfillmentPricing {
@@ -320,6 +327,7 @@ export interface TemplateOptions {
   items: { listing_id: string; title: string; options: ReusableTemplate[] }[];
 }
 export interface PricePlan extends FulfillmentPricing {
+  legacy_offer?: boolean;
   price_basis?: string;
   capture_required?: boolean;
   capture_sku?: string;

@@ -1,11 +1,40 @@
 import { describe, expect, it } from 'vitest';
 import {
   completeGroupCandidates,
+  displayedAxes,
+  sortVariantRows,
   toggleVariantSelection,
   variantEditorColumns,
   reviewVariantValue,
 } from './listingVariants';
-import type { ListingRow } from '../api/publishing';
+import type { ListingRow, ListingVariantGroup } from '../api/publishing';
+
+describe('variant table sorting', () => {
+  const rows = [
+    { sku: 'a', color: 'Oak', price: '76.99' },
+    { sku: 'b', color: 'White', price: '9.99' },
+    { sku: 'c', color: 'Brown', price: '100' },
+    { sku: 'd', color: 'Black', price: '76.99' },
+    { sku: 'e', color: ' black ', price: '0' },
+    { sku: 'f', color: ' ', price: '' },
+    { sku: 'g', color: '', price: 'invalid' },
+  ];
+  it('orders colors without splitting SKU data or changing the original group', () => {
+    const asc = sortVariantRows(rows, 'ascending', row => row.color);
+    expect(asc.map(r => r.sku)).toEqual(['d', 'e', 'c', 'a', 'b', 'f', 'g']);
+    expect(asc[0]).toBe(rows[3]);
+    expect(sortVariantRows(rows, 'descending', row => row.color).map(r => r.sku))
+      .toEqual(['b', 'a', 'c', 'd', 'e', 'f', 'g']);
+    expect(rows.map(r => r.sku)).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+  });
+  it('sorts actual prices numerically with stable ties and invalid prices last', () => {
+    const price = (row: typeof rows[number]) => Number(row.price);
+    expect(sortVariantRows(rows, 'ascending', price).map(r => r.sku))
+      .toEqual(['b', 'a', 'd', 'c', 'e', 'f', 'g']);
+    expect(sortVariantRows(rows, 'descending', price).map(r => r.sku))
+      .toEqual(['c', 'a', 'd', 'b', 'e', 'f', 'g']);
+  });
+});
 
 describe('variant group submission selection', () => {
   const groups = [{ skus: ['red', 'blue'] }];
@@ -64,6 +93,16 @@ describe('manual variant review in one product table', () => {
         identification: { value: 'three' },
       },
     ] as unknown as ListingRow[];
+  it('shows inferred color for an unreviewed empty selection but respects an explicit clear', () => {
+    const data = rows();
+    const group = { skus: ['red', 'blue'], axes: ['color'], allowed_axes: ['color'] } as ListingVariantGroup;
+    data[0].visible.variantAttributeNames = [];
+    data[0].variant_manual = true;
+    data[0].variant_reviewed_fields = ['color'];
+    expect(displayedAxes(group, data, 'red')).toEqual(['color']);
+    data[0].variant_reviewed_fields.push('variantAttributeNames');
+    expect(displayedAxes(group, data, 'blue')).toEqual([]);
+  });
   it('edits two siblings independently and marks the family for manual review', () => {
     const data = rows();
     expect(

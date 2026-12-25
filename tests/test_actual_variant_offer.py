@@ -223,6 +223,43 @@ def test_missing_amazon_theme_uses_existing_variant_rules(values, axes, caplog):
         assert all('Variation Theme' not in e['message'] for e in group['errors'])
 
 
+@pytest.mark.parametrize('with_theme', [False, True, 'dimensions_only'])
+def test_amazon_primary_edit_does_not_freeze_empty_axes(with_theme):
+    colors = ('Oak', 'White', 'Brown', 'Black')
+    rows, basis, schemas = family(colors)
+    item = basis['items'][0]
+    item['source'] = 'Amazon'
+    for n, (row, variant) in enumerate(zip(rows, item['variants'])):
+        row['variant_manual'] = True
+        row['visible'].update(color=colors[n], variantAttributeNames=[], isPrimaryVariant='Yes' if n == 3 else 'No')
+        if with_theme:
+            variant['content']['variant_evidence'] = {'dimensions': ['color'], 'values': {'color': colors[n]}}
+        if with_theme == 'dimensions_only':
+            variant['content'] = {'variant_evidence': {'dimensions': ['color']}}
+    rows[0].update(variant_reviewed_fields=['color'], variant_values={'color': 'Natural Oak'})
+    group, = plan(rows, basis, schemas, apply=True)
+    assert group['axes'] == ['color'] and not group['errors']
+    assert group['primary_sku'] == 'SKU-3' and variant_value(rows[0], 'color') == 'Natural Oak'
+    assert all(row['visible']['variantAttributeNames'] == ['color'] for row in rows)
+    assert not plan(rows, basis, schemas)[0]['errors']
+    for row in rows:
+        row['visible']['variantAttributeNames'] = []
+        row.setdefault('variant_reviewed_fields', []).append('variantAttributeNames')
+    assert not plan(rows, basis, schemas, apply=True)[0]['axes']
+
+
+def test_partial_manual_color_difference_keeps_selection_and_identifies_blank_sku():
+    rows, basis, schemas = family(('Oak', 'White', 'Brown'))
+    basis['items'][0]['source'] = 'Amazon'
+    for row in rows:
+        row.update(variant_manual=True)
+    rows[2].update(variant_reviewed_fields=['color'], variant_values={'color': ''})
+    group, = plan(rows, basis, schemas, apply=True)
+    assert all(r['visible']['variantAttributeNames'] == ['color'] for r in rows)
+    assert variant_value(rows[2], 'color') == ''
+    assert any('child-2' in e['message'] and e['path'] == 'visible.color' for e in group['errors'])
+
+
 def test_source_theme_conflict_never_remaps_axes(caplog):
     rows, basis, schemas = family()
     basis['items'][0]['source'] = 'Amazon'
