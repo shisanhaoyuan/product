@@ -19,7 +19,7 @@ from .listing_titles import COPY_FIELDS, branded_title, source_title, source_bra
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v39-source-dimensions'
+RULES_VERSION = 'listing-generation-v40-ordered-dimensions'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
 BLOCKED = re.compile(r'^manufacturer(?:_?name)?$|prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode|^count_?per_?pack$', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
@@ -570,7 +570,7 @@ ACTUAL_MEASUREMENTS = {
 
 
 def actual_measurement(key, schema, facts):
-    from .listing_source_attributes import described_dimensions, physical_measurement
+    from .listing_source_attributes import dimension_sources, physical_measurement
     weight = ACTUAL_MEASUREMENTS[key] == 'assembledWeight'
     target = 'lb' if weight else 'in'
     measurement = 'assembledProductWeight' if weight else key
@@ -579,6 +579,9 @@ def actual_measurement(key, schema, facts):
     allowed = schema.get('properties', {}).get('unit', {}).get('enum') if obj else None
     unit_label = target if not allowed else next(
         (unit for unit in allowed if (unit if weight else length_unit(unit)) == target), None)
+    if unit_label is None and not weight:
+        unit_label = next((unit for unit in allowed if length_unit(unit)), None)
+        target = length_unit(unit_label)
     if unit_label is None:
         return None, []
     step = shape.get('multipleOf') or (1 if shape.get('type') == 'integer' and not weight else None)
@@ -586,29 +589,21 @@ def actual_measurement(key, schema, facts):
     def validated(amount):
         return candidate_value(schema, {'measure': amount, 'unit': unit_label} if obj else amount)
 
-    for ref in ('content.attributes', 'detail.attributes'):
-        measured = physical_measurement(facts.get(ref), measurement, [target], step=step)
-        if measured is not None:
-            value = validated(measured['measure'])
-            if value is not None:
-                return value, [ref]
     field = 'detail.' + ACTUAL_MEASUREMENTS[key]
     unit = 'detail.assembledWeightUnit' if weight else 'detail.assembledLengthUnit'
     amount = converted(facts.get(field), facts.get(unit), target, weight, step)
-    if amount is not None and (value := validated(amount)) is not None:
+    if not weight and amount is not None and (value := validated(amount)) is not None:
         return value, [field, unit]
-    if not weight:
-        sources = (('content.copy.description', (facts.get('content.copy') or {}).get('description')),
-                   ('detail.description', facts.get('detail.description')))
-        for ref, raw in sources:
-            if not isinstance(raw, str) or not raw:
-                continue
-            amounts = {observed['measure'] for label, spec in described_dimensions(raw)
-                       if (observed := physical_measurement({label: spec}, key, [target], step=step))}
-            if len(amounts) > 1:
-                break
-            if amounts and (value := validated(amounts.pop())) is not None:
-                return value, [ref]
+    if weight:
+        sources = ((ref, facts.get(ref)) for ref in ('content.attributes', 'detail.attributes'))
+    else:
+        sources = dimension_sources(facts, key)
+    for ref, attrs in sources:
+        measured = physical_measurement(attrs, measurement, [target], step=step)
+        if measured and (value := validated(measured['measure'])) is not None:
+            return value, [ref]
+    if weight and amount is not None and (value := validated(amount)) is not None:
+        return value, [field, unit]
     return None, []
 
 
@@ -659,6 +654,12 @@ def apply_actual_measurements(row, spec, facts, provenance):
                     refs = []
             else:
                 after, refs = actual_measurement(key, shape, facts)
+                if after is None and before is not None and prior.get('kind') not in ('estimate', 'user_rule'):
+                    # Missing source data must not erase a valid saved dimension.
+                    current = candidate_value(shape, before)
+                    amount = current.get('measure') if isinstance(current, dict) else current
+                    if isinstance(amount, (int, float)) and not isinstance(amount, bool) and amount > 0:
+                        continue
             if before == after:
                 continue
             if after is None:

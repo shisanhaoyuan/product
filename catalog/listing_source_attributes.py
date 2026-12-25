@@ -5,12 +5,13 @@ from html import unescape
 
 
 # 商品实物尺寸的来源标签；包装和发货尺寸不能作为变体尺寸。
+_PRODUCT_LABELS = {'itemdimensions', 'productdimensions', 'overallproductdimensions',
+                   'overallproductdimension', 'assembleddimensions', '商品尺寸', '产品尺寸'}
 _DIMENSION_ORDER = {prefix + suffix: order
-                    for prefix in ('itemdimensions', 'productdimensions', 'overallproductdimensions')
+                    for prefix in _PRODUCT_LABELS
                     for suffix, order in (('lxwxh', 'lwh'), ('dxwxh', 'dwh'),
                                           ('lengthwidthheight', 'lwh'), ('depthwidthheight', 'dwh'))}
-PRODUCT_DIMENSIONS = {'productdimensions', 'itemdimensions', 'overallproductdimensions',
-                      '商品尺寸', '产品尺寸'} | _DIMENSION_ORDER.keys()
+PRODUCT_DIMENSIONS = _PRODUCT_LABELS | _DIMENSION_ORDER.keys()
 
 _LENGTH_UNITS = {
     'cm': ('cm', 'centimetre', 'centimeter', 'centimetres', 'centimeters', '厘米'),
@@ -31,7 +32,7 @@ _MEASURE = re.compile(rf'(\d+(?:\.\d+)?)\s*([dlwh])?\s*({_UNIT_PATTERN})?\s*([dl
 
 
 def physical_measurement(attrs, key, units, *, step=None):
-    """从同一子商品的明确单位和轴标签提取组装尺寸；冲突、包装尺寸和无单位数字不猜测。"""
+    """完整三维规格优先于单轴；不取包装尺寸，不猜测单位。"""
     from .listing_variant_rules import name, text_value
     from .listing_generation import converted
     axes = {'assembledProductLength': 'l', 'assembledProductDepth': 'd',
@@ -65,8 +66,9 @@ def physical_measurement(attrs, key, units, *, step=None):
                 if match and match[3]:
                     labels = {v.casefold() for v in (match[2], match[4]) if v}
                     if not labels or labels == {direct[label]}:
-                        candidates.append((2 if direct[label] == axis else 3, match[1], _UNIT[match[3].lower()]))
-        if label not in PRODUCT_DIMENSIONS or axis == 'weight':
+                        candidates.append((4 if direct[label] == axis else 7, match[1], _UNIT[match[3].lower()]))
+        is_size = label == 'size'
+        if axis == 'weight' or (label not in PRODUCT_DIMENSIONS and not is_size):
             continue
         parts = re.split(r'\s*[x×✕]\s*', text.casefold())
         matches = [_MEASURE.fullmatch(part) for part in parts]
@@ -80,15 +82,21 @@ def physical_measurement(attrs, key, units, *, step=None):
             continue
         stated = [(m[2] or m[4] or '') for m in matches]
         order = _DIMENSION_ORDER.get(label)
+        # Amazon often supplies only "75 x 25 x 15 inches". Keep source order,
+        # including when a separate Item Depth happens to equal the height.
+        implicit = not order and not all(stated)
+        if implicit:
+            order = 'dwh' if 'd' in stated else 'lwh'
         labels = stated if all(stated) else list(order or '')
         if set(labels) not in ({'l', 'w', 'h'}, {'d', 'w', 'h'}):
-            continue  # Do not guess the order of an unlabelled Size value.
+            continue
         if any(stated[i] and stated[i] != v for i, v in enumerate(labels)):
             continue
+        priority = 5 if is_size else (2 if implicit else 0)
         if axis in labels:
-            candidates.append((0, matches[labels.index(axis)][1], unit))
+            candidates.append((priority, matches[labels.index(axis)][1], unit))
         elif alternate in labels:
-            candidates.append((1, matches[labels.index(alternate)][1], unit))
+            candidates.append((priority + 1, matches[labels.index(alternate)][1], unit))
     priority = min((rank for rank, _, _ in candidates), default=None)
     for unit in units:
         values = {converted(number, source_unit, unit, axis == 'weight', step)
@@ -99,6 +107,43 @@ def physical_measurement(attrs, key, units, *, step=None):
     return None
 
 
+def dimension_sources(facts, key):
+    """Use product data first, then Size, then a single Length/Depth alias."""
+    from .listing_variant_rules import name
+    sizes, aliases = [], []
+    alternate = {'assembledProductLength': {'itemdepth', 'productdepth'},
+                 'assembledProductDepth': {'itemlength', 'productlength'}}.get(key, set())
+    for ref in ('content.attributes', 'detail.attributes'):
+        attrs = facts.get(ref)
+        if not isinstance(attrs, dict):
+            continue
+        primary = {}
+        for label, value in attrs.items():
+            token = name(label)
+            if token == 'size':
+                sizes.append((ref, {label: value}))
+            elif token in alternate:
+                aliases.append((ref, {label: value}))
+            else:
+                primary[label] = value
+        yield ref, primary
+    source = facts.get('content.copy') or {}
+    for ref, raw in (('content.copy.description', source.get('description')),
+                     ('detail.description', facts.get('detail.description')),
+                     ('content.copy.features', source.get('features'))):
+        if isinstance(raw, list):
+            raw = '\n'.join(s for s in raw if isinstance(s, str))
+        if not isinstance(raw, str) or not raw:
+            continue
+        for label, spec in described_dimensions(raw):
+            if label == 'size':
+                sizes.append((ref, {label: spec}))
+            else:
+                yield ref, {label: spec}
+    yield from sizes
+    yield from aliases
+
+
 def described_dimensions(description):
     """Allow explicitly labelled product dimensions in the original source copy."""
     from .listing_content import description_sections
@@ -106,8 +151,9 @@ def described_dimensions(description):
     for lines in description_sections(description or '').values():
         for line in lines:
             label, sep, value = line.partition(':')
-            if sep and name(label) in PRODUCT_DIMENSIONS and value.strip():
-                yield label, value.strip()
+            label = name(label)
+            if sep and (label in PRODUCT_DIMENSIONS or label == 'size') and value.strip():
+                yield label, value.strip().rstrip('.。')
 
 
 def product_dimension(attrs):

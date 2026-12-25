@@ -30,9 +30,11 @@ def test_collapsed_facts_supply_dimensions_instead_of_default_22():
 def test_conflicting_measurements_and_package_dimensions_are_not_guessed():
     schema={'type':'object','properties':{'unit':{'enum':['in']},'measure':{'type':'number'}}}
     for attrs in [{'Package Dimensions':'13 x 17 x 26 inches'},
-                  {'Item Dimensions':'13 x 17 x 26 inches'},
-                  {'Item Height':'22 inches','Product Dimensions':'13"D x 17"W x 26"H'}]:
+                  {'Item Dimensions':'13 x 17 x 26'},
+                  {'Item Height':'22 inches','Product Height':'26 inches'}]:
         assert mapped_value('assembledProductHeight',schema,{'content.attributes':attrs})[0] is None
+    attrs = {'Item Height':'22 inches','Product Dimensions':'13"D x 17"W x 26"H'}
+    assert mapped_value('assembledProductHeight',schema,{'content.attributes':attrs})[0] == dict(unit='in',measure=26)
 
 
 def test_selected_color_replaces_default_color_alias():

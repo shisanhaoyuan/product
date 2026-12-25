@@ -26,7 +26,8 @@ def test_only_product_measurements(actual, expected):
     facts = {'content.shipping_weight': 19, 'content.attributes': {
         'Package Weight': '19 pounds', 'Package Dimensions': '23 L x 22 W x 21 H inches',
         **({'Item Weight': '4.25 pounds', 'Product Dimensions': '12 L x 8 W x 6 H inches'} if actual else {})}}
-    apply_actual_measurements(row, schema, facts, {})
+    audit = {'visible.assembledProductLength': {'kind': 'user_rule', 'value': row['visible']['assembledProductLength']}}
+    apply_actual_measurements(row, schema, facts, audit)
     assert row['orderable'].get('ShippingWeight') == expected
     assert row['visible'].get('assembledProductWeight') == (measure_value(expected, 'lb') if actual else None)
     for axis, n in [('Length', 12), ('Width', 8), ('Height', 6)]:
@@ -35,6 +36,57 @@ def test_only_product_measurements(actual, expected):
 
 def measure_value(amount, unit):
     return {'measure': amount, 'unit': unit}
+
+
+@pytest.mark.parametrize('manual', [False, True])
+def test_cot_generation_and_repair_use_same_sku_dimensions(manual):
+    from catalog.listing_generation import fill_row
+    from catalog.listing_repair import repair_row
+    from test_listing_generation import AI, listing
+    from test_walmart_publishing import spec
+
+    schema = spec()
+    visible = sections(schema, PT)['visible']
+    keys = ['assembledProduct' + k for k in ('Length', 'Width', 'Height')]
+    visible['properties'].update({key: measure('in') for key in keys})
+    visible['required'].extend(keys[:2])
+    row, audit = listing(), {}
+    row['source_sku'] = 'B0GVN2521B'
+    facts = {'content.attributes': {'Item Depth': '15 inches', 'Size': '75"x25"x15"',
+                                   'Item Dimensions': '75 x 25 x 15 inches'}}
+    if manual:
+        row['visible'][keys[0]] = measure_value(75, 'in')
+        audit['visible.'+keys[0]] = dict(kind='manual', manual_locked=True, value=row['visible'][keys[0]])
+    filled, issues = fill_row(row, schema, facts, AI(), audit)
+    expected = {key: measure_value(n, 'in') for key, n in zip(keys, [75, 25, 15])}
+    assert {k: filled['visible'][k] for k in keys} == expected
+    assert not any('assembledProduct' in issue['path'] for issue in issues)
+    assert audit['visible.'+keys[0]]['kind'] == ('manual' if manual else 'source')
+    assert not apply_actual_measurements(filled, sections(schema, PT), facts, audit)
+    filled['visible'].pop(keys[1])
+    repaired, report = repair_row(filled, schema, [{'path':'visible.'+keys[1], 'message':'缺少宽度'}],
+                                  facts, AI(), audit, 1)
+    assert report['state'] == 'changed'
+    assert {k: repaired['visible'][k] for k in keys} == expected
+
+
+@pytest.mark.parametrize('facts', [
+    {'content.attributes': {'Size': '75"x25"x15"'}},
+    {'content.attributes': {'Product Dimensions': '190.5 × 63.5 × 38.1 cm'}},
+    {'content.copy': {'features': ['Item Dimensions: 75 x 25 x 15 inches.']}},
+    {'content.copy': {'description': '<p>1. Item Dimensions: 75 x 25 x 15 inches</p>'},
+     'content.attributes': {'Item Depth': '15 inches'}},
+    {'content.attributes': {'Item Dimensions': '15"H x 75"L x 25"W', 'Size': '10 x 20 x 30 in'}},
+])
+def test_same_dimensions_across_sources_and_saved_values_survive_missing_source(facts):
+    keys = ['assembledProduct' + k for k in ('Length', 'Width', 'Height')]
+    spec = {'visible': {'properties': {k: measure('in') for k in keys}}, 'orderable': {}}
+    row, audit = {'visible': {}, 'orderable': {}}, {}
+    apply_actual_measurements(row, spec, facts, audit)
+    expected = {key: measure_value(n, 'in') for key, n in zip(keys, [75, 25, 15])}
+    assert row['visible'] == expected
+    assert not apply_actual_measurements(row, spec, {}, audit)
+    assert row['visible'] == expected
 
 
 @pytest.mark.parametrize('source', ['attributes', 'description', 'no_actual_specs'])
@@ -48,7 +100,8 @@ def test_fill_record_stand_depth_width_and_height_from_current_source(source):
     props = sections(schema, PT)['visible']['properties']
     props.update({f'assembledProduct{axis}': measure('in') for axis in ('Depth', 'Width', 'Height')})
     facts = {'content.copy': {'title': 'Record Player Stand'},
-             'content.attributes': {'Package Dimensions': dimensions, 'Size': '23.62 x 13.38 x 26.22 inches'}}
+             'content.attributes': {'Package Dimensions': dimensions, 'Size': 'Large' if source == 'no_actual_specs'
+                                    else '23.62 x 13.38 x 26.22 inches'}}
     if source == 'attributes':
         facts['content.attributes'].update({'Product Dimensions': dimensions, 'Item Length': '23.62 inches',
                                             'Item Width': '13.38 inches', 'Item Height': '26.22 inches'})
