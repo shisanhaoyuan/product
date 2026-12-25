@@ -27,6 +27,13 @@ describe('variant table sorting', () => {
       .toEqual(['b', 'a', 'c', 'd', 'e', 'f', 'g']);
     expect(rows.map(r => r.sku)).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
   });
+  it('orders numeric parts in dimensions and finish labels, leaving blank attributes last', () => {
+    const sizes = ['10 x 12 in', '', '2.5 x 8 in', '2.25 x 10 in', '2.25 x 2 in', '0'];
+    expect(sortVariantRows(sizes, 'ascending', v => v))
+      .toEqual(['0', '2.25 x 2 in', '2.25 x 10 in', '2.5 x 8 in', '10 x 12 in', '']);
+    expect(sortVariantRows(['Matte 2', '', 'matte 10', 'Glossy'], 'descending', v => v))
+      .toEqual(['matte 10', 'Matte 2', 'Glossy', '']);
+  });
   it('sorts actual prices numerically with stable ties and invalid prices last', () => {
     const price = (row: typeof rows[number]) => Number(row.price);
     expect(sortVariantRows(rows, 'ascending', price).map(r => r.sku))

@@ -108,15 +108,13 @@ const members = computed(() =>
   }),
 );
 const columns = computed(() => (props.pricesOnly ? [] : variantEditorColumns(axes.value)));
-const sort = ref<{ key: string; direction: 'ascending' | 'descending' }>();
-const editingColor = ref<{ sku: string; text: string }>();
-function isColor(key: string) {
-  return /colou?r(name)?$/i.test(key.replace(/[ _-]/g, ''));
-}
-function direction(key: string) {
+// null 表示上架价，避免和类目动态属性的字段名冲突。
+const sort = ref<{ key: string | null; direction: 'ascending' | 'descending' }>();
+const editingAxis = ref<{ sku: string; key: string; text: string }>();
+function direction(key: string | null) {
   return sort.value?.key === key ? sort.value.direction : 'none';
 }
-function toggleSort(key: string) {
+function toggleSort(key: string | null) {
   const current = direction(key);
   sort.value = current === 'descending' ? undefined
     : { key, direction: current === 'ascending' ? 'descending' : 'ascending' };
@@ -127,7 +125,10 @@ const sortHints = {
   descending: { icon: '↓', action: '恢复原始顺序' },
 };
 watch(columns, keys => {
-  if (sort.value && sort.value.key !== 'price' && !keys.includes(sort.value.key)) sort.value = undefined;
+  if (sort.value?.key != null && !keys.includes(sort.value.key)) {
+    sort.value = undefined;
+    editingAxis.value = undefined;
+  }
 });
 const stockDialog = ref<HTMLDialogElement>();
 const stockInput = ref<HTMLInputElement>();
@@ -136,7 +137,7 @@ const stockCount = computed(() => members.value.filter(m => m.editable).length);
 const pendingStock = ref<{ sku: string; text: string }>();
 watch(() => props.group.listing_id, () => {
   sort.value = undefined;
-  editingColor.value = undefined;
+  editingAxis.value = undefined;
   pendingStock.value = undefined;
   stockDialog.value?.close();
 });
@@ -174,9 +175,10 @@ const visibleMembers = computed(() => {
   if (!sort.value) return rows;
   const { key, direction } = sort.value;
   return sortVariantRows(rows, direction, member => {
-    if (key === 'price') return Number(member.price?.selling);
-    // 颜色按键即写入草稿，失焦前仍按编辑前的值定位，避免输入中整行跳动。
-    if (editingColor.value?.sku === member.platform_sku) return editingColor.value.text;
+    if (key === null) return Number(member.price?.selling);
+    // 属性按键即写入草稿，失焦前仍按编辑前的值定位，避免输入中整行跳动。
+    const editing = editingAxis.value;
+    if (editing?.key === key && editing.sku === member.platform_sku) return editing.text;
     return attributeText(member.values[key], props.labels);
   });
 });
@@ -392,22 +394,21 @@ function editCalculation(event: MouseEvent) {
             v-for="(key, i) in columns"
             :key="key"
             :title="key"
-            :aria-sort="isColor(key) ? direction(key) : undefined"
+            :aria-sort="direction(key)"
             :data-section="i === 0 ? 'variants' : undefined"
           >
-            <button v-if="isColor(key)" type="button" class="sheet-sort"
+            <button type="button" class="sheet-sort"
               :title="sortHints[direction(key)].action" @click="toggleSort(key)">
               {{ axisLabel(key) }} <span aria-hidden="true">{{ sortHints[direction(key)].icon }}</span>
             </button>
-            <template v-else>{{ axisLabel(key) }}</template>
           </th>
           <th class="sheet-images" :data-section="!columns.length ? 'variants' : undefined">
             图片
           </th>
-          <th data-section="prices" :aria-sort="direction('price')">
+          <th data-section="prices" :aria-sort="direction(null)">
             <button type="button" class="sheet-sort"
-              :title="sortHints[direction('price')].action" @click="toggleSort('price')">
-              当前上架价 <span aria-hidden="true">{{ sortHints[direction('price')].icon }}</span>
+              :title="sortHints[direction(null)].action" @click="toggleSort(null)">
+              当前上架价 <span aria-hidden="true">{{ sortHints[direction(null)].icon }}</span>
             </button>
           </th>
           <th>目标库存
@@ -479,8 +480,8 @@ function editCalculation(event: MouseEvent) {
             v-for="key in columns"
             :key="key"
             class="variant-edit-cell"
-            @focusin="sort?.key === key && (editingColor = { sku: member.platform_sku, text: attributeText(member.values[key], labels) })"
-            @focusout="editingColor = undefined"
+            @focusin="sort?.key === key && (editingAxis = { sku: member.platform_sku, key, text: attributeText(member.values[key], labels) })"
+            @focusout="editingAxis = undefined"
             :data-variant-key="member.navigable && fieldSchema(member.platform_sku, key) ? key : undefined"
             :class="{ 'missing-cell': member.row && !attributeText(member.values[key], labels) }"
             :data-listing-path="member.platform_sku === activeSku ? 'visible.' + key : undefined"

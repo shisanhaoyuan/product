@@ -68,9 +68,20 @@ export function variantEditorColumns(axes: string[]) {
   return [...new Set(axes)];
 }
 
-const colorOrder = new Intl.Collator('en', { sensitivity: 'base', numeric: true });
+const attributeOrder = new Intl.Collator('en', { sensitivity: 'base' });
 
-// 只重排展示行。空颜色和无效售价在两个方向都排最后，同值沿用原顺序。
+// 分段比较规格里的数字，避免把 2.25 in 排在 2.5 in 后面。
+function compareAttribute(a: string, b: string) {
+  const number = /(\d+(?:\.\d+)?)/;
+  const left = a.split(number), right = b.split(number);
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    const diff = i % 2 ? Number(left[i]) - Number(right[i]) : attributeOrder.compare(left[i], right[i]);
+    if (diff) return diff;
+  }
+  return left.length - right.length;
+}
+
+// 只重排展示行。空属性和无效售价在两个方向都排最后，同值沿用原顺序。
 export function sortVariantRows<T>(
   rows: T[],
   direction: 'ascending' | 'descending',
@@ -84,7 +95,7 @@ export function sortVariantRows<T>(
   }).sort(({ key: a }, { key: b }) => {
     if (!a || !b) return Number(!a) - Number(!b);
     return sign * (typeof a === 'number' && typeof b === 'number'
-      ? a - b : colorOrder.compare(String(a), String(b)));
+      ? a - b : compareAttribute(String(a), String(b)));
   }).map(({ row }) => row);
 }
 

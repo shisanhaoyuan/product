@@ -95,7 +95,18 @@ describe('variant review table', () => {
     expect(text).toBe('琴颈宽度（String Instrument Neck Width）内部材质（Interior Material）Custom Fit Type');
     expect(html).toContain('data-variant-key="' + key + '"');
     expect(html).toContain('aria-label="琴颈宽度（String Instrument Neck Width）"');
-    expect(html.replace(/<!--.*?-->/g, '')).toMatch(/<th[^>]*title="string_instrument_neck_width"[^>]*>\s*琴颈宽度（String Instrument Neck Width）\s*<\/th>/);
+    expect(html).toMatch(/<th[^>]*title="string_instrument_neck_width"[^>]*aria-sort="none"[^>]*>\s*<button[^>]*>\s*琴颈宽度（String Instrument Neck Width）/);
+  });
+  it('offers sorting on every selected axis and the selling price only', async () => {
+    const axes = ['finish', 'size', 'color'];
+    const data = structuredClone(rows);
+    for (const row of data) row.visible.variantAttributeNames = axes;
+    const html = await renderToString(createSSRApp(ListingVariantGroup, {
+      ...props, rows: data, group: { ...group, axes, allowed_axes: [...axes, 'material'] },
+    }));
+    const header = html.slice(html.indexOf('<thead'), html.indexOf('</thead>'));
+    const buttons = [...header.matchAll(/<button[^>]*class="sheet-sort"[^>]*>([^<]*)/g)];
+    expect(buttons.map(m => m[1].trim())).toEqual(['饰面（Finish）', '尺寸（Size）', '颜色（Color）', '当前上架价']);
   });
   // 未选属性、规格缺失或整组只读都不能隐藏价格；用不同价格验证逐行关联。
   it('always shows each SKU price without selected axes, including locked and missing-price rows', async () => {
