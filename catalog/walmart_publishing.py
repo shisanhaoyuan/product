@@ -172,6 +172,10 @@ class Revision(Input):
     revision: int = Field(ge=1)
 
 
+class KeepaFill(Revision):
+    skus: list[str] = Field(min_length=1, max_length=5)
+
+
 class FillMissingStock(Revision):
     """将运营指定的数量应用于本次校验中缺少目标库存的可编辑行。"""
     validation_id: str = Field(min_length=32, max_length=64)
@@ -1186,6 +1190,11 @@ def publishing_routes(catalog):
             # Do not let the client attach its pending edits to a version it has not edited.
             raise HTTPException(409,'本次保存已处理，但批次资料随后被更新，请刷新后继续编辑')
         return saved
+
+    @router.post('/fill-keepa-prices')
+    def fill_keepa_prices(bid: str, data: KeepaFill, request: Request):
+        from .listing_keepa import fill_missing
+        return fill_missing(catalog, bid, data.revision, data.skus, request)
 
     @router.post('/fill-missing-stock')
     def fill_missing_stock(bid: str, data: FillMissingStock, request: Request):

@@ -48,6 +48,16 @@ export function amazonSellingPrice(cost: AmazonCost, multiplier: string) {
   return dollars < 10000000n ? Number(dollars) + 0.99 : null;
 }
 
+// The price column acts on the entire batch, independent of table filters and selection.
+export function missingKeepaSkus(doc: ListingDocument) {
+  const amazon = new Set(doc.basis.items.filter(item => ['Amazon', 'Amazon_CA'].includes(item.source || ''))
+    .map(item => item.listing_id));
+  return doc.rows.filter(row => amazon.has(row.listing_id) &&
+    ['unsubmitted', 'failed', 'rejected', 'unpublished'].includes(doc.results[row.platform_sku]?.status || 'unsubmitted') &&
+    ['', '0', '0.0', '0.00'].includes(String(row.orderable.price ?? '').trim()))
+    .map(row => row.platform_sku);
+}
+
 export type VariantPriceDisplay = ReturnType<typeof listingVariantPrices>[string];
 
 /** 没有平台变体组时仍列出同一来源商品的全部草稿行，仅作为价格展示，不写入分组字段。 */

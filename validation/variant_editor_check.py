@@ -28,6 +28,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix='jiwu-variant-editor-') as directory, pytest.MonkeyPatch.context() as patch:
         for key in ('CATALOG_AUTH_ENABLED', 'CATALOG_LISTING_AI_ENABLED', 'CATALOG_LISTING_RESULT_WORKER'):
             patch.setenv(key, '0')
+        from test_keepa import response as keepa_response
+        from catalog import keepa
+        patch.setenv('KEEPA_API_KEY', 'offline')
+        patch.setenv('KEEPA_AUTO_PATROL', '0')
+        keepa_calls = []
+        def quote(key, market, asin):
+            keepa_calls.append(asin)
+            return keepa_response(asin, stats={'current': [-1, 4000 + 100 * int(asin[-1])]})
+        patch.setattr(keepa, '_request', quote)
         key = vault.__wrapped__(Path(directory), patch)
         fixture = variant_publishing_fixture(Path(directory), key, count=6)
         client, catalog, _, _, batch, base, remote = fixture
@@ -64,6 +73,8 @@ def main():
         # Six reviewed children: conflicting saved choices mixed with blanks.
         incomplete = copy.deepcopy(doc['rows'])
         incomplete[1]['visible']['size'] = '18 in'
+        for row in incomplete[-2:]:
+            row['orderable'].pop('price', None)
         for row, pt in zip(incomplete, [PT, other_type, '', '', PT, '']):
             row['product_type'] = pt
         with catalog.connect() as db:
@@ -113,6 +124,20 @@ def main():
                     cell.click(position=corner, timeout=4000)
                 output = Path(os.environ.get('CATALOG_TEST_OUTPUT', '/tmp/jiwu-variant-editor'))
                 output.mkdir(parents=True, exist_ok=True)
+                button = table.get_by_role('button', name='Keepa 批量补价（2）')
+                expect(button).to_be_visible()
+                table.get_by_role('button', name='价格与库存').click()
+                table.locator('.sheet-viewport').screenshot(path=str(output / 'keepa-empty-prices.png'))
+                button.click()
+                expect(page.locator('.keepa-feedback')).to_contain_text('已补价并回写 2 个')
+                expect(table.locator('.listing-price input').last).to_have_value('54.99')
+                expect(button).to_have_count(0)
+                page.reload()
+                expect(table.locator('.listing-price input').nth(4)).to_have_value('52.99')
+                expect(table.locator('.listing-price input').last).to_have_value('54.99')
+                assert keepa_calls == ['B000000004', 'B000000005'], keepa_calls
+                assert client.get(base).json()['rows'][0]['orderable']['price'] == first['orderable']['price']
+                print('Keepa: two empty prices filled, persisted and reloaded, existing prices preserved.', flush=True)
                 selected_fill = page.get_by_role('button', name='AI 填充选中')
                 expect(selected_fill).to_have_count(1)
                 expect(page.get_by_role('button', name='整批 AI 填充')).to_be_disabled()

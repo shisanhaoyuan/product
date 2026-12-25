@@ -46,7 +46,7 @@ import ProductImage from './ProductImage.vue';
 import ListingProductDetails from './ListingProductDetails.vue';
 import ListingCardSource from './ListingCardSource.vue';
 import { listingCardSource } from '../utils/listingCardSource';
-import { amazonSellingPrice, listingVariantPrices, priceOnlyGroup } from '../utils/listingVariantPrices';
+import { amazonSellingPrice, listingVariantPrices, missingKeepaSkus, priceOnlyGroup } from '../utils/listingVariantPrices';
 import { assertTargetStockPreserved } from '../utils/listingStock';
 import ProductStoreHistory from './ProductStoreHistory.vue';
 import ListingVariantDialog, { type VariantEditorField } from './ListingVariantDialog.vue';
@@ -1342,6 +1342,56 @@ async function validate() {
   });
   validationStage.value = '';
 }
+const keepaTargets = computed(() => doc.value ? missingKeepaSkus(doc.value) : []);
+const keepaProgress = ref<{ total: number; done: number; filled: number; cached: number; running: boolean;
+  stop: boolean; note: string; issues: Record<string, string> }>();
+async function fillKeepaPrices() {
+  if (props.reviewTarget || generating.value || allocatingCodes.value || !canEdit.value) return;
+  await run(async () => {
+    await save();
+    if (!doc.value || dirty.value || !live || !keepaTargets.value.length) return;
+    const bid = props.bid, snapshot = doc.value;
+    const pending = new Set(keepaTargets.value);
+    let revision = snapshot.revision, waits = 0;
+    keepaProgress.value = { total: pending.size, done: 0, filled: 0, cached: 0, running: true, stop: false, note: '', issues: {} };
+    const report = keepaProgress.value;
+    try {
+      while (pending.size && live && !report.stop && bid === props.bid) {
+        const skus = Array.from(pending).slice(0, 5);
+        const result = await publishingApi.fillKeepaPrices(bid, revision, skus);
+        revision = result.revision;
+        const done = [...Object.keys(result.prices), ...Object.keys(result.issues)];
+        done.forEach(sku => pending.delete(sku));
+        report.done = report.total - pending.size;
+        report.filled += Object.keys(result.prices).length;
+        report.cached += Object.values(result.prices).filter(p => p.cached).length;
+        Object.assign(report.issues, result.issues);
+        report.note = result.pause;
+        message.value = 'Keepa 已处理 ' + report.done + '/' + report.total + ' · 已补价 ' + report.filled;
+        if (done.length) waits = 0;
+        if (result.pause) {
+          if (!result.retry_after || ++waits > 12 || !live || report.stop) break;
+          report.note = '等待 Keepa 额度恢复…';
+          await new Promise(resolve => setTimeout(resolve, result.retry_after * 1000));
+        } else if (!done.length) throw new Error('未取得补价进度，请稍后重试');
+      }
+    } finally {
+      report.running = false;
+      if (live && bid === props.bid) {
+        // A fresh read does not recalculate the other rows as refresh-source would.
+        const updated = await publishingApi.read(bid);
+        if (live && bid === props.bid && updated) {
+          if (dirty.value || snapshot !== doc.value) {
+            draftConflict.value = '补价期间资料已变化，请核对本地编辑并读取服务器版本。';
+          } else install(updated);
+        }
+        message.value = 'Keepa 已补价并回写商品库 ' + report.filled + ' 个 SKU，未填 ' +
+          (report.total - report.filled) + ' 个。' + (report.stop ? '已停止。' : report.note);
+      }
+    }
+  });
+}
+
 /** 先保存编辑再重新读取来源和计算价格，展示仍待处理的问题。 */
 async function refreshSource() {
   await run(/* 保存草稿再刷新来源，使用服务端返回的当前版本。 */ async () => {
@@ -1696,6 +1746,15 @@ onBeforeUnmount(() => {
             :disabled="busy && generation?.state !== 'running'" @click="cancelGeneration">
             停止 AI 生成
           </button>
+        </div>
+        <div v-if="keepaProgress" class="keepa-feedback">
+          <span role="status">Keepa · 已处理 {{ keepaProgress.done }}/{{ keepaProgress.total }} 个 SKU ·
+            已补价并回写 {{ keepaProgress.filled }} 个（复用缓存 {{ keepaProgress.cached }} 个）
+            {{ keepaProgress.stop ? (keepaProgress.running ? '· 正在停止' : '· 已停止') : keepaProgress.note }}</span>
+          <details v-if="Object.keys(keepaProgress.issues).length">
+            <summary>查看未填原因（{{ Object.keys(keepaProgress.issues).length }}）</summary>
+            <p v-for="(reason, sku) in keepaProgress.issues" :key="sku">{{ sku }} · {{ asins[sku] }} · {{ reason }}</p>
+          </details>
         </div>
         <div v-if="generation || collectionMessage || optionsLoading || !aiReady || awaitingSources" class="generation-status" role="status">
           <span v-if="collectionMessage || awaitingSources || generation">{{ collectionMessage ||
@@ -2073,6 +2132,16 @@ onBeforeUnmount(() => {
             </section>
             <ListingVariantGroup v-bind="groupEditorProps" :group="displayedVariantGroup" :prices-only="!variantGroup"
               :comparison="comparison" :matching="sheetMatches" @attribute="(sku, path, variant) => attributeEditor = { sku, path, variant }" v-on="groupEvents">
+              <template #keepa v-if="canEdit && !reviewTarget && (keepaTargets.length || keepaProgress?.running)">
+                <button v-if="keepaProgress?.running" type="button" class="keepa-fill" :disabled="keepaProgress.stop"
+                  @click.stop="keepaProgress.stop = true">
+                  {{ keepaProgress.stop ? '正在停止' : '停止补价' }} {{ keepaProgress.done }}/{{ keepaProgress.total }}
+                </button>
+                <button v-else type="button" class="keepa-fill"
+                  :disabled="busy || saving || generating || allocatingCodes || !!draftConflict"
+                  title="本批全部空价 SKU，含筛选外商品。Keepa 含运费价按倍率计算，同时回写商品库，保留已有售价和库存。"
+                  @click.stop="fillKeepaPrices">Keepa 批量补价（{{ keepaTargets.length }}）</button>
+              </template>
               <template #scope v-if="filterActive">
                 <button type="button" class="btn small" @click="showFamily = !showFamily">
                   {{ showFamily ? '只看命中' : '对照整组' }}
@@ -2769,6 +2838,22 @@ onBeforeUnmount(() => {
 .product-type-matches button:disabled { color: #7d8b99; cursor: default; }
 .product-type-matches small { color: #718194; }
 .product-type-matches p { margin: 6px 10px; color: #718194; font-size: 13px; }
+.keepa-fill {
+  display: block;
+  margin-top: 4px;
+  border: 1px solid #a5c6ed;
+  border-radius: 6px;
+  padding: 4px 6px;
+  font-size: 12px;
+  color: #174b91;
+  background: #eaf3ff;
+  cursor: pointer;
+}
+.keepa-fill:enabled:hover { background: #d4e7ff; }
+.keepa-fill:disabled { opacity: .6; cursor: default; }
+.keepa-feedback { margin: 8px 0; font-size: 13px; color: #23466f; }
+.keepa-feedback details { max-height: 180px; overflow: auto; color: #9c3d14; }
+.keepa-feedback summary { cursor: pointer; }
 .batch-lag { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 16px; margin: 12px 0; font-size: 13px; }
 .batch-lag label { display: flex; align-items: center; gap: 8px; font-weight: 600; }
 .batch-lag input { width: 76px; padding: 7px 10px; border: 1px solid #cbdbe7; border-radius: 8px; }

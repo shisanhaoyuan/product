@@ -410,6 +410,7 @@ function editCalculation(event: MouseEvent) {
               :title="sortHints[direction(null)].action" @click="toggleSort(null)">
               当前上架价 <span aria-hidden="true">{{ sortHints[direction(null)].icon }}</span>
             </button>
+            <slot name="keepa" />
           </th>
           <th>目标库存
             <button v-if="group.skus.length > 1" type="button" class="stock-batch"

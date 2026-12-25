@@ -21,7 +21,10 @@ def review_key(basis, item, variant, row):
         return ''
     return fingerprint(dict(store_id=basis['store']['id'], brand=basis['brand'],
         listing_id=row['listing_id'], source_sku=row['source_sku'], platform_sku=row['platform_sku'],
-        source_digest=item['source_digest'], variant=variant, price=str(price.normalize())))
+        # A Keepa fill on a sibling advances the product digest only. A full
+        # source refresh discards this anchor; the variant and price always bind the review.
+        source_digest=item.get('price_review_digest', item['source_digest']),
+        variant=variant, price=str(price.normalize())))
 
 
 def reviews(db, doc):

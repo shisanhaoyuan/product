@@ -319,6 +319,14 @@ export const publishingApi = {
     for (const [key, value] of Object.entries(filters)) if (value !== undefined) params.set(key, String(value));
     return request<CanadaTaxCodes>(path(bid) + '/canada/tax-codes?' + params, { signal });
   },
+  fillKeepaPrices: (bid: string, revision: number, skus: string[]) =>
+    request<{
+      revision: number;
+      prices: Record<string, { asin: string; base: string; price: string; currency: string; cached: boolean }>;
+      issues: Record<string, string>;
+      pause: string;
+      retry_after: number;
+    }>(path(bid) + '/fill-keepa-prices', body('POST', { revision, skus })),
   /** 按草稿版本确认指定 SKU 的来源价格。POST 请求，返回 ListingDocument。 */
   verifySourcePrice: (
     bid: string,
