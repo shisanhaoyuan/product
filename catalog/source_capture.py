@@ -166,7 +166,8 @@ def fulfillment(root):
         if (n.attrs.get('id') == 'aod-offer-shipsFrom'
                 or n.attrs.get('tabular-attribute-name', '').casefold() in ('ships from', 'ships from and sold by')):
             values.append(re.sub(r'^Ships from(?: and sold by)?\s*:?\s*', '', n.text(), flags=re.I))
-    for n in root.ids('merchant-info', 'merchantInfoFeature_feature_div'):
+    # 新版购买框将 Ships from 与 Sold by 分开，不能用卖家名推断配送方式。
+    for n in root.ids('fulfillerInfoFeature_feature_div', 'merchant-info', 'merchantInfoFeature_feature_div'):
         value = re.search(r'\b(?:ships from(?: and sold by)?|(?:fulfilled|shipped) by)\s*:?\s+(.+?)'
                           r'(?=\s+(?:and sold by|sold by|and fulfilled by)|[.!](?:\s|$)|$)', n.text(), re.I)
         if value:

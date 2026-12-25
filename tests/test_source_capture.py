@@ -71,6 +71,43 @@ def test_source_offer_original_price_and_shipping():
     assert result['delivery'] == 'FREE delivery Friday, November 6'
 
 
+def canadian_buybox(shipper, price='349.99', extra=''):
+    return f'''<input id="ASIN" value="B0HNRYCFDN"><span id="glow-ingress-line2">M5V 3L9</span>
+        <section id="catalog-main-offer">
+          <span class="a-price"><span class="a-offscreen">${price}</span></span>
+          <div id="availability">In Stock</div><div id="deliveryBlockMessage">FREE delivery Monday</div>
+          <div id="fulfillerInfoFeature_feature_div"><div>Ships from</div><div>{shipper}</div></div>
+          <div id="merchantInfoFeature_feature_div"><div>Sold by</div><a id="sellerProfileTriggerId">LONTEK_4</a></div>
+        </section>{extra}'''
+
+
+@pytest.mark.parametrize('shipper, expected', [('Amazon', 'FBA'), ('Amazon.ca', 'FBA'), ('LONTEK_4', 'FBM')])
+def test_canadian_separate_shipper_and_seller(shipper, expected):
+    result = amazon_source(canadian_buybox(shipper), 'B0HNRYCFDN', 'CA')
+    assert (result['seller'], result['price'], result['shipping']) == ('LONTEK_4', '349.99', '0.00')
+    assert result['price_source'] == expected
+    assert result['selected_price'] == result[expected.lower() + '_price'] == 349.99
+
+
+def test_canadian_fba_buybox_still_prefers_valid_fbm_offer():
+    drawer = '''<div id="aod-offer-list"><div id="aod-offer"><div id="aod-offer-heading">New</div>
+        <div id="aod-offer-shipsFrom">Ships from Local Store</div>
+        <span class="a-price"><span class="a-offscreen">$359.00</span></span>
+        <div id="aod-offer-delivery">$5.00 delivery</div><div id="availability">In Stock</div></div></div>'''
+    result = amazon_source(canadian_buybox('Amazon', extra=drawer), 'B0HNRYCFDN', 'CA')
+    assert (result['fba_price'], result['fbm_price'], result['fbm_shipping']) == (349.99, 359, 5)
+    assert (result['price_source'], result['selected_price']) == ('FBM', 364)
+
+
+def test_unknown_shipper_does_not_inherit_seller_or_look_like_missing_price():
+    unknown = amazon_source(canadian_buybox(''), 'B0HNRYCFDN', 'CA')
+    assert unknown['price'] == '349.99' and unknown['seller'] == 'LONTEK_4'
+    assert unknown['price_source'] == 'NONE' and unknown['selected_price'] is None
+    assert '无法识别发货方' in unknown['price_reason']
+    missing = amazon_source(canadian_buybox('Amazon', price=''), 'B0HNRYCFDN', 'CA')
+    assert missing['selected_price'] is None and '未取得有效商品价格' in missing['price_reason']
+
+
 # 无明确运费时保留未知。
 @pytest.mark.parametrize('delivery, expected', [
     ('FREE returns', None), ('FREE delivery on orders over $35', None),

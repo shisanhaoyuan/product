@@ -148,7 +148,7 @@ globalThis.jiwuOfferReader = function () {
     }
     appendReferences(mainReference, mainReferenceTexts);
     const selectors = ['#corePriceDisplay_desktop_feature_div', '#corePrice_feature_div', '#apex_desktop', '#apex_mobile', '#corePrice_desktop', '#corePrice_mobile_feature_div', '#desktop_buybox', '#buybox', '#buybox_feature_div', '#mobile_buybox',
-      '#merchant-info', '#merchantInfoFeature_feature_div', '#tabular-buybox', '#sellerProfileTriggerId', '#availability', '#outOfStock',
+      '#merchant-info', '#merchantInfoFeature_feature_div', '#fulfillerInfoFeature_feature_div', '#tabular-buybox', '#sellerProfileTriggerId', '#availability', '#outOfStock',
       '[tabular-attribute-name="Ships from"]', '[tabular-attribute-name="Ships from and sold by"]', '[tabular-attribute-name="Sold by"]', '#deliveryBlockMessage', '#deliveryMessageMirId',
       '#price_inside_buybox', '#newBuyBoxPrice', '#priceblock_ourprice', '#priceblock_dealprice',
       '[id^="mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE"]'];

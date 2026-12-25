@@ -44,9 +44,16 @@ PRICE_KEYS.update(FULFILLMENT_QUOTE_KEYS)
 def select_fulfillment_offer(offers):
     """Select minimum available landed cost within each class, then prefer FBM."""
     best, issues = {}, []
+    has_price = unknown_fulfillment = False
     for quote in offers:
+        if not valid_price(quote.get('price')):
+            continue
+        has_price = True
         kind = quote.get('fulfillment')
-        if kind not in ('FBM', 'FBA') or not quote.get('sellable') or not valid_price(quote.get('price')):
+        if kind not in ('FBM', 'FBA'):
+            unknown_fulfillment = True
+            continue
+        if not quote.get('sellable'):
             continue
         try:
             fee = Decimal(str(quote.get('shipping')))
@@ -62,8 +69,18 @@ def select_fulfillment_offer(offers):
     fba, fbm = best.get('FBA'), best.get('FBM')
     chosen = fbm or fba
     kind = 'FBM' if fbm else 'FBA' if fba else 'NONE'
+    if chosen:
+        reason = '双价存在，优先 FBM' if fbm and fba else f'仅 {kind} 有效'
+    elif issues:
+        reason = '已取得商品价格，运费无法核验'
+    elif unknown_fulfillment:
+        reason = '已取得商品价格，无法识别发货方（FBA/FBM）'
+    elif has_price:
+        reason = '已取得商品价格，未确认可售'
+    else:
+        reason = '未取得有效商品价格'
     snapshot = dict(fba_price=float(fba[1]) if fba else None, fbm_price=float(fbm[1]) if fbm else None,
                     fba_shipping=float(fba[2]) if fba else None, fbm_shipping=float(fbm[2]) if fbm else None,
                     selected_price=float(chosen[0]) if chosen else None, price_source=kind,
-                    price_reason=('双价存在，优先 FBM' if fbm and fba else f'仅 {kind} 有效' if chosen else '无有效报价'))
+                    price_reason=reason)
     return snapshot, chosen[3] if chosen else None, issues
