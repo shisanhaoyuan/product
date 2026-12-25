@@ -15,19 +15,19 @@ def reference(value='119.99', asin=ASIN, section='catalog-selected-variant-refer
 
 
 @pytest.mark.parametrize('section', ['catalog-selected-variant-reference', 'catalog-main-reference'])
-@pytest.mark.parametrize('amount,expected', [('5.00', None), ('29.99', None), ('39.99', '39.99')])
-def test_supplemental_reference_must_exceed_the_same_offer(section, amount, expected):
+@pytest.mark.parametrize('amount', ['5.00', '29.99', '39.99'])
+def test_old_plugin_reference_fragments_are_ignored(section, amount):
     main = '<span class="a-price"><span class="a-offscreen">$29.99</span></span>'
     result = amazon_source(page(reference(amount, section=section), main), ASIN)
-    assert result['price'] == '29.99' and result.get('original_price') == expected
-    assert result['basis_price'] == (expected or '29.99')
+    assert result['price'] == '29.99' and result.get('original_price') is None
+    assert result['basis_price'] is None  # no Ships from
 
 
 @pytest.mark.parametrize('section', ['catalog-selected-variant-reference', 'catalog-main-reference'])
-def test_reference_alone_can_price_without_inventing_current_offer(section):
+def test_reference_alone_cannot_price(section):
     result = amazon_source(page(reference(section=section)), ASIN)
-    assert result['original_price'] == result['basis_price'] == '119.99'
-    assert result['currency'] == 'USD'
+    assert result['original_price'] is result['basis_price'] is None
+    assert result['selected_price'] is None and result['stock'] == '0'
     assert result.get('price') is None and result.get('seller') is None
 
 
@@ -38,10 +38,10 @@ def test_wrong_asin_conflicting_or_foreign_reference_not_used(fragment, section)
     assert not amazon_source(page(fragment), ASIN).get('original_price')
 
 
-def test_prime_current_price_is_not_used_but_reference_survives():
+def test_prime_current_price_and_struck_reference_are_not_used():
     main = 'Prime exclusive price <span class="a-price"><span class="a-offscreen">$99.99</span></span><s><span class="a-offscreen">$119.99</span></s>'
     result = amazon_source(page('', main), ASIN)
-    assert result['original_price'] == '119.99'
+    assert result['selected_price'] is None and result['stock'] == '0'
     assert result.get('price') is None
 
 
@@ -49,7 +49,7 @@ from test_amazon_import import local_import, new, action
 
 
 @pytest.mark.parametrize('section', ['catalog-selected-variant-reference', 'catalog-main-reference'])
-def test_reference_survives_import_and_drives_prelisting_price(local_import, section):
+def test_reference_cannot_drive_prelisting_price(local_import, section):
     from decimal import Decimal
     from catalog.amazon_pricing import price_plan
     client, catalog = local_import
@@ -59,13 +59,13 @@ def test_reference_survives_import_and_drives_prelisting_price(local_import, sec
     action(client, jid, 'page', dict(**task, html=markup, source_url='https://www.amazon.com/dp/' + ASIN))
     lid = action(client, jid, 'finish')['result']['listing_ids'][0]
     item = catalog.get(lid)
-    assert item['source_facts']['original_price'] == '119.99'
+    assert item['price'] is None and item['stock'] == '0'
     variant = item['variants'][0]
-    assert variant['source_facts']['original_price'] == '119.99'
+    assert variant['price'] is None and variant['stock'] == '0'
     with catalog.connect() as db:
         result = price_plan(db, lid, item, variant, Decimal('1.4'))
-    assert not result['error'], result
-    assert result['original'] == '119.99' and result['price'] == '167.99'
+    assert result['error'] and result['capture_required']
+    assert result['original'] is result['price'] is None
     from catalog.listing_shared_collection import plan_amazon_sources
     basis = {'items': [{'listing_id': lid, 'source': 'Amazon', 'variants': [{
         **result, 'platform_sku': 'MYTEST01', 'asin': ASIN, 'sku': ASIN,
@@ -74,8 +74,7 @@ def test_reference_survives_import_and_drives_prelisting_price(local_import, sec
     }]}]}
     with catalog.connect() as db:
         targets, rows = plan_amazon_sources(db, basis, {}, {})
-    assert targets == []  # 有原价和商品资料时，AI 生成直接复用，不再进入采集队列。
-    assert rows['MYTEST01']['source_collection']['state'] == 'catalog'
+    assert [t['platform_sku'] for t in targets] == ['MYTEST01']
 
 
 
@@ -87,7 +86,8 @@ def test_legacy_complete_amazon_snapshot_does_not_recapture_only_for_subtitle(lo
     client, catalog = local_import
     jid = new(client, ASIN)
     task = action(client, jid, 'claim')['task']
-    markup = page(reference(section='catalog-main-reference')) + '<h1 id="productTitle">Desk 55 Inch Vintage</h1>'
+    from test_source_capture import verified_offer
+    markup = page(reference(section='catalog-main-reference'), verified_offer()) + '<h1 id="productTitle">Desk 55 Inch Vintage</h1>'
     action(client, jid, 'page', dict(**task, html=markup, source_url='https://www.amazon.com/dp/' + ASIN))
     lid = action(client, jid, 'finish')['result']['listing_ids'][0]
     item = catalog.get(lid)
@@ -102,10 +102,13 @@ def test_legacy_complete_amazon_snapshot_does_not_recapture_only_for_subtitle(lo
         targets, _ = plan_amazon_sources(db, basis, {}, {})
     assert targets == []
 
-def test_live_regular_offer_is_not_erased_by_prime_signup_ad():
-    """真实页面的普通价旁存在会员推广，不能因此清空普通价。"""
+def test_prime_price_label_and_unrelated_signup_ad_are_distinct():
+    """明确标为会员专享时不取价；普通会员推广不影响普通报价。"""
     from pathlib import Path
     markup = (Path(__file__).parent / 'fixtures/amazon/b0g1mzycv5-price.html').read_text()
-    result = amazon_source(markup.replace('id="apex_desktop"', 'id="catalog-main-offer"'), ASIN)
+    main = markup.replace('id="apex_desktop"', 'id="catalog-main-offer"')
+    result = amazon_source(main, ASIN)
+    assert result['price'] is result['selected_price'] is None
+    result = amazon_source(main.replace('Exclusive Prime price', 'Join Prime for free delivery'), ASIN)
     assert result['price'] == '119.99', result
     assert result.get('original_price') is None  # 变体卡片未经插件归一化，不从任意全页金额猜价。

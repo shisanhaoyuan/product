@@ -129,9 +129,11 @@ def public_job(db,jid,uid):
     rows=[]
     for r in db.execute('SELECT * FROM amazon_import_items WHERE job_id=? ORDER BY root_asin,asin',(jid,)):
         data=json.loads(r['data_json']); quote=data.get('quote',{})
-        missing=[key for key in ('price','seller','delivery','shipping') if quote.get(key) in (None,'')]
-        # A captured reference price is sufficient for multiplier pricing.
-        if quote.get('original_price') and 'price' in missing: missing.remove('price')
+        missing=[key for key in ('seller','delivery') if not quote.get(key)]
+        if not quote.get('selected_price'):
+            missing.append('price')
+        if data.get('stock') == '0':
+            missing.append('stock')
         rows.append({k:r[k] for k in ('root_asin','asin','state','message')} | {
             'needs_review':r['state']=='done' and bool(missing),
             'missing_fields':missing if r['state']=='done' else []})
@@ -203,9 +205,7 @@ def verified_page(catalog,root,asin,html,url,method,marketplace="US"):
     category=' > '.join(n.text() for n in doc.ids('wayfinding-breadcrumbs_feature_div'))
     attrs=facts['content.attributes']
     if category:attrs['category']=category[:1000]
-    # An available offer does not reveal actual sellable stock quantity.
-    availability=' '.join(n.text() for n in doc.ids('availability'))
-    stock='0' if re.search(r'currently unavailable|out of stock',availability,re.I) else None
+    stock=quote['stock']
     from .source_images import collect_amazon_images
     lid=hashlib.sha256(f'{config["namespace"]}:{root}'.encode()).hexdigest()[:24]
     collection=collect_amazon_images(catalog,lid,asin,asin,html)
@@ -215,7 +215,6 @@ def verified_page(catalog,root,asin,html,url,method,marketplace="US"):
     if not evidence.get('complete'):
         warnings.append('仅采集已发现的子 ASIN，页面未证明变体列表完整')
     if collection['state']!='complete':warnings.append(collection['message'])
-    if stock is None:warnings.append('页面未提供可核验的库存数量，请在预上架时核对填写')
     mapped={r['source_url']:r['url'] for r in collection.get('saved',[])}
     images=list(dict.fromkeys(mapped.get(url,url) for url in urls)) or collection['images']
     report=getattr(html,'wraith_test',None)

@@ -37,8 +37,33 @@ def newer_import_price(item, product, change):
 
 FULFILLMENT_PRICE_KEYS = ('fba_price', 'fbm_price', 'fbm_shipping', 'selected_price',
                           'price_source', 'price_reason')
-FULFILLMENT_QUOTE_KEYS = (*FULFILLMENT_PRICE_KEYS, 'fba_shipping')
+FULFILLMENT_QUOTE_KEYS = (*FULFILLMENT_PRICE_KEYS, 'fba_shipping', 'web_adjustment')
 PRICE_KEYS.update(FULFILLMENT_QUOTE_KEYS)
+
+
+def homepage_quote(offer, currency, location_ok):
+    """Only a regular, direct Buy Box offer. Keep actual shipping as evidence, not a fee."""
+    kind = offer.get('fulfillment')
+    if not location_ok:
+        reason = '配送地区未核验，未采用报价'
+    elif not valid_price(offer.get('price')):
+        reason = '首页未取得有效商品价格（无普通报价）'
+    elif kind not in ('FBA', 'FBM'):
+        reason = '已取得商品价格，无法识别发货方（FBA/FBM）'
+    elif offer.get('unavailable'):
+        reason = '首页普通报价明确不可售'
+    else:
+        item = Decimal(offer['price'])
+        adjustment = 7 if kind == 'FBA' else 0
+        fee = offer.get('shipping')
+        return dict(fba_price=float(item) if kind == 'FBA' else None,
+                    fbm_price=float(item) if kind == 'FBM' else None,
+                    fba_shipping=float(fee) if kind == 'FBA' and fee else None,
+                    fbm_shipping=float(fee) if kind == 'FBM' and fee else None,
+                    web_adjustment=adjustment, selected_price=float(item + adjustment),
+                    price_source=kind, price_reason=('首页普通价 · FBA 固定加 7.00 ' + currency
+                                                     if adjustment else '首页普通价 · FBM 不加价'))
+    return dict.fromkeys(FULFILLMENT_QUOTE_KEYS) | dict(price_source='NONE', price_reason=reason)
 
 
 def select_fulfillment_offer(offers):

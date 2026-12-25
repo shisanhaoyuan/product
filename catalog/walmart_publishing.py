@@ -1279,9 +1279,12 @@ def publishing_routes(catalog):
             defaults={r['platform_sku']:r for r in default_rows(basis)}
             from .amazon_pricing import legacy_offer
             keep_price = {v['platform_sku'] for i in basis['items'] for v in i['variants'] if legacy_offer(v)}
+            zero_stock = {v['platform_sku'] for i in basis['items'] for v in i['variants'] if v.get('web_stock') == '0'}
             rows=json.loads(doc['rows_json'])
             for r in rows:
                 if latest.get(r['platform_sku'],{}).get('status','unsubmitted') in EDITABLE:
+                    if r['platform_sku'] in zero_stock:
+                        r['target_stock'] = 0
                     if 'price' in defaults[r['platform_sku']]['orderable']:
                         r['orderable']['price']=defaults[r['platform_sku']]['orderable']['price']
                     elif r['platform_sku'] not in keep_price:

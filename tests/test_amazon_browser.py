@@ -112,7 +112,7 @@ def test_dynamic_offer_page_gets_one_browser_attempt(monkeypatch):
         return html
     monkeypatch.setattr(amazon_browser,'fetch_page',fallback)
     _,quote,method=collect_quote_page(ASIN,lambda _:html)
-    assert quote['status']=='browser_required' and calls==[ASIN]
+    assert quote['status']=='partial' and quote['stock']=='0' and calls==[ASIN]
     assert method=='wraith_background'  # Still unavailable, never counted as a valid quote.
 
 

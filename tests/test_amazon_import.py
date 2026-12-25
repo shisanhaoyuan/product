@@ -66,7 +66,7 @@ def test_variants_atomic_import_idempotence_and_independent_prices(local_import)
     stored=catalog.get(result['listing_ids'][0])
     assert {v['asin']:v['price'] for v in stored['variants']}=={A:'37.99',B:'41.99'}
     assert stored['variants'][0]['attributes']['color name']=='Brown'
-    assert stored['stock'] is None and not stored['fill_complete']
+    assert stored['stock'] == '10' and stored['source_facts']['selected_price'] == 44.99
     assert action(client,jid,'finish')['result']==result
     with catalog.connect() as db:
         assert db.execute('SELECT COUNT(*) FROM source_captures').fetchone()[0]==2
@@ -330,7 +330,7 @@ def test_canada_same_asin_isolated_prices_families_context_and_filters(local_imp
         with catalog.connect() as db:
             planned=price_plan(db,lid,p,p['variants'][0],Decimal('1.4'))
         assert not planned['error'],planned
-        assert planned['price']==('81.99' if source=='Amazon_CA' else '53.99')
+        assert planned['price']==('90.99' if source=='Amazon_CA' else '62.99')
     assert client.get('/api/products',params={'deduplicate':True}).json()['total']==2
     assert client.get('/api/stats').json()['unique_counts']['all_products']==2
     require_sources([{'source':'Amazon_CA'}],'CA')
@@ -474,6 +474,7 @@ def test_canada_unread_offer_list_keeps_location_and_continues_batch(local_impor
     listings=[catalog.get(lid) for lid in finished['result']['listing_ids']]
     desk=next(item for item in listings if item['asin']==A)
     assert desk['copy']['title']=='Desk' and desk['price'] is None
+    assert desk['stock'] == desk['variants'][0]['stock'] == '0'
 
 
 def test_pause_reason_survives_reload_and_tracks_current_pause(local_import):

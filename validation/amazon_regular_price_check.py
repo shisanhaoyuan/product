@@ -24,6 +24,7 @@ def markup():
       <div id="newAccordionRow_1"><label>Regular Price</label>
         <div id="corePrice_feature_div">{amount('85.49')}</div>
         <div id="desktop_buybox"><a id="sellerProfileTriggerId">Giantex</a>
+          <div tabular-attribute-name="Ships from">Giantex</div><div id="availability">In Stock</div>
           <div id="deliveryBlockMessage">FREE delivery November 25 - 30</div>
           <div class="hidden-price"><span class="a-offscreen">$0.00</span></div>
         </div>
@@ -71,6 +72,81 @@ with sync_playwright() as p:
         assert result['currency']=='USD' and result['status']=='captured', (name,result)
         assert '76.49' not in html and '$0.00' not in html
         print(f'{name}: current=85.49, original=89.99, Prime and hidden prices excluded')
+    # No test below contacts Amazon. Confirm the action boundary as well as returned HTML.
+    for label, succeeds in [('One-time purchase', True), ('Buy new', True), ('Regular Price', False), ('', False)]:
+        tab = context.new_page()
+        tab.clock.install()
+        tab.set_content(f"""
+            <input id="ASIN" value="{ASIN}"><span id="glow-ingress-line2">10001</span>
+            <div id="desktop_buybox">
+              <div id="buyBoxAccordion">
+                <div class="a-accordion-row" aria-expanded="true">Subscribe &amp; Save {amount('4.00')}
+                  <div tabular-attribute-name="Ships from">Wrong Seller</div><div id="availability">Out of Stock</div>
+                </div>
+                <div id="newAccordionRow_0">
+                  <div class="a-accordion-row" aria-expanded="false">{label}</div>
+                  <div id="ordinary" hidden>{amount('26.10')}<div id="availability">In Stock</div>
+                    <div tabular-attribute-name="Ships from">Amazon.com</div>
+                    <div id="coupon_feature_div">{amount('1.00')} after coupon</div>
+                  </div>
+                </div>
+              </div>
+              <div id="buybox-see-all-buying-choices"><a>See All Buying Options</a></div>
+              <div id="olpLinkWidget_feature_div"><a>New (3) from $1</a></div>
+              <a id="aod-ingress-link" data-action="show-all-offers-display">Other Sellers on Amazon</a>
+              <div id="aod-offer-list">{amount('2.00')}<button id="aod-show-more-offers">More</button></div>
+            </div>""")
+        tab.evaluate("""succeeds => {
+            window.clicks = [];
+            document.addEventListener('click', e => {
+              clicks.push(e.target.innerText);
+              if (succeeds && e.target.closest('#newAccordionRow_0')) setTimeout(() => {
+                e.target.setAttribute('aria-expanded','true');
+                document.getElementById('ordinary').hidden = false;
+              }, 500);
+            });
+        }""", succeeds)
+        tab.add_script_tag(path=str(ROOT/'browser-helper/offers.js'))
+        tab.evaluate("window.readQuote = jiwuOfferReader()")
+        assert not tab.evaluate("readQuote()")
+        tab.clock.run_for(600 if succeeds else 31000)
+        for _ in range(4):
+            snippet = tab.evaluate("readQuote()")
+            if snippet:
+                break
+        assert snippet and 'aod-offer-list' not in snippet
+        assert tab.evaluate("clicks") == ([label] if label else [])
+        result = amazon_source(f'<input id="ASIN" value="{ASIN}">' + snippet, ASIN)
+        assert result['stock'] == ('10' if succeeds else '0'), result
+        assert result['selected_price'] == (33.10 if succeeds else None), result
+        print(label or 'drawer only', 'clicks:', tab.evaluate("clicks"), 'price:', result['selected_price'], 'stock:', result['stock'])
+        tab.close()
+    # aria-controls may target a separate ordinary panel, never a drawer or unrelated box.
+    for target in ('ordinary', 'aod-offer-list', 'outside'):
+        tab = context.new_page()
+        tab.clock.install()
+        body = amount('21.99') + '<div tabular-attribute-name="Ships from">Store</div><div id="availability">In Stock</div>'
+        tab.set_content(f"""
+            <input id="ASIN" value="{ASIN}"><span id="glow-ingress-line2">10001</span>
+            <div id="desktop_buybox">
+              <button type="button" aria-controls="{target}" aria-expanded="false">Buy new</button>
+              <div id="ordinary" hidden>{body}</div>
+              <div id="aod-offer-list">{body}</div>
+            </div><div id="outside">{body}</div>
+            <script>window.clicks = 0; document.querySelector('button').onclick = e => {{
+              clicks++; e.target.setAttribute('aria-expanded', 'true');
+              document.getElementById('ordinary').hidden = false;
+            }};</script>""")
+        tab.add_script_tag(path=str(ROOT/'browser-helper/offers.js'))
+        tab.evaluate('window.readQuote = jiwuOfferReader(); readQuote()')
+        tab.clock.run_for(31000)
+        snippet = tab.evaluate('readQuote()')
+        result = amazon_source(f'<input id="ASIN" value="{ASIN}">' + snippet, ASIN)
+        assert tab.evaluate('clicks') == int(target == 'ordinary'), target
+        assert result['selected_price'] == (21.99 if target == 'ordinary' else None), result
+        assert result['stock'] == ('10' if target == 'ordinary' else '0')
+        tab.close()
+    print('aria-controls: ordinary panel only; outside and AOD clicks: 0')
     # 加拿大普通价标题的 aria-expanded 在子节点，促销倒计时每秒刷新。
     # 用可控的页面时钟覆盖“展开有价格”和“只展示购物车提示”两种结果。
     for show_amount in (True, False):
@@ -83,6 +159,7 @@ with sync_playwright() as p:
             <div id="newAccordionRow_1"><div role="button" class="a-accordion-row" aria-expanded="false">
               <span>Non-Deal Price</span><span class="ordinary" hidden>{amount('18.99') if show_amount else 'To see product details, add this item to your cart.'}</span>
             </div><a id="sellerProfileTriggerId">Store</a>
+            <div tabular-attribute-name="Ships from">Amazon.ca</div><div id="availability">In Stock</div>
             <div id="deliveryBlockMessage">FREE delivery tomorrow</div><span id="clock"></span></div></div></div>
             <script>let seconds = 1000;
             setInterval(() => document.getElementById('clock').textContent = --seconds, 1000);
@@ -105,6 +182,7 @@ with sync_playwright() as p:
         assert parsed['seller'] == 'Store' and '12.99' not in submissions[0], parsed
         assert parsed['price'] == ('18.99' if show_amount else None), parsed
         assert parsed['status'] == ('captured' if show_amount else 'partial'), parsed
+        assert parsed['selected_price'] == (25.99 if show_amount else None), parsed
         if not show_amount:
             assert any('购物车' in issue for issue in parsed['issues'])
         print('CA dynamic non-deal row:', parsed['status'], parsed['price'])

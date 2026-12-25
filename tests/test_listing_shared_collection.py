@@ -11,7 +11,7 @@ from test_walmart_publishing import publishing
 from test_giga_prelisting import warehouse
 from test_giga import settings
 from test_walmart_accounts import vault
-from test_source_capture import page, offer
+from test_source_capture import page, verified_offer as offer
 
 
 # 创建等待员工端来源回执的生成任务。
@@ -58,7 +58,7 @@ def test_catalog_browser_quotes_are_used_without_a_second_collection(amazon,monk
     status=c.get(base+'/generation').json()['job']
     assert status['state']=='complete',status
     doc=c.get(base).json()
-    assert all(row['orderable']['price']==107.99 for row in doc['rows'])
+    assert all(row['orderable']['price']==110.99 for row in doc['rows'])
     assert all(row['source_collection']['method']=='browser' for row in status['report']['rows'].values())
     with catalog.connect() as db:
         assert db.execute('SELECT COUNT(*) FROM source_captures').fetchone()[0]==2
@@ -111,7 +111,7 @@ def test_same_product_receipts_are_shared_across_collectors_and_runs(amazon, old
     assert status['state']=='complete',status
     for sku,receipt in receipts.items():
         assert status['report']['rows'][sku]['source_collection']['capture_id']==receipt
-    assert all(row['orderable']['price']==107.99 for row in c.get(base).json()['rows'])
+    assert all(row['orderable']['price']==110.99 for row in c.get(base).json()['rows'])
     with catalog.connect() as db:
         assert db.execute('SELECT count(1) FROM source_captures').fetchone()[0]==len(receipts)
 
@@ -476,7 +476,7 @@ def test_collect_only_finishes_without_model_or_dispatch(amazon, monkeypatch):
     finished=resume_sources(catalog,c.app.state.walmart_publisher,batch['id'],job['id'],captures)
     assert finished['state']=='complete' and finished['report']['source_mode']=='collect'
     assert all(r['state']=='pending' for r in finished['report']['rows'].values())
-    assert all(r['orderable']['price']==107.99 for r in c.get(base).json()['rows'])
+    assert all(r['orderable']['price']==110.99 for r in c.get(base).json()['rows'])
     reused=c.post(base+'/generation',json={'mode':'collect'}).json()
     assert reused['state']=='complete' and not reused['report']['source_targets']
 

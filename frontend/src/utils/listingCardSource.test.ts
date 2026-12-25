@@ -34,6 +34,17 @@ describe('listing card source details', () => {
       sourceAmount: '25', shippingIncluded: false, shippingAmount: '5',
     });
   });
+  it('labels the website adjustment separately from a manual shipping fee', () => {
+    const { row, item } = sample();
+    Object.assign(item.variants[1]!, { price_source: 'FBA', original: null, selected_price: 27,
+      web_adjustment: 7, fba_shipping: 4.99, shipping_fee: '7.00' });
+    expect(listingCardSource(row, item, 'CAD')).toMatchObject({
+      sourceAmount: '20', feeLabel: '固定加价', shippingAmount: '7.00', fulfillment: { selected: 'CAD 27.00' },
+    });
+    expect(listingCardSource(row, item, 'CAD', '22', '1.99')).toMatchObject({
+      feeLabel: '来源运费', shippingAmount: '1.99',
+    });
+  });
   it('shows captured shipping including zero and flags missing or invalid amounts', () => {
     const { row, item } = sample();
     for (const [fee, expected, known] of [['9.99', 'CAD 9.99', true], ['0.00', 'CAD 0.00', true],

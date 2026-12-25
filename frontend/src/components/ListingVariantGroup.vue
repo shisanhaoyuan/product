@@ -433,7 +433,7 @@ function editCalculation(event: MouseEvent) {
           <th>运输重量（Shipping Weight）</th>
           <th>商品类型</th>
           <th data-section="cost">{{ prices?.[activeSku]?.sourceHeading || '亚马逊价格' }}</th>
-          <th>来源运费</th>
+          <th>固定加价 / 运费</th>
           <th>倍率计算价</th>
         </tr>
       </thead>
@@ -556,7 +556,7 @@ function editCalculation(event: MouseEvent) {
             </label>
             <strong v-else>{{ member.price?.listingPrice || '—' }}</strong>
           </td>
-          <td :class="{ 'missing-cell': member.row && (member.stock == null || member.stock === '') }" :data-listing-path="member.platform_sku === activeSku ? 'target_stock' : undefined">
+          <td :class="{ 'missing-cell': member.row && (member.stock == null || member.stock === '' || (member.price?.amazon && Number(member.stock) === 0)) }" :data-listing-path="member.platform_sku === activeSku ? 'target_stock' : undefined">
             <input
               v-if="member.editable"
               type="number"
@@ -658,7 +658,7 @@ function editCalculation(event: MouseEvent) {
               @click="emit('inspect', member.platform_sku, 'product_type')">{{ member.type || '待填写' }}</button>
             <span v-else>{{ member.type || '—' }}</span>
           </td>
-          <td class="price-cell source-cost">
+          <td class="price-cell source-cost" :class="{ 'missing-cell': member.price?.fulfillment?.kind === 'NONE' && !member.price.amount }">
             <label v-if="member.editable && member.price?.amazon && !member.price.shippingIncluded" class="amount">
               {{ member.price.sourceCurrency }}
               <input
@@ -697,7 +697,7 @@ function editCalculation(event: MouseEvent) {
               {{ member.price.sourceCurrency }}
               <input
                 inputmode="decimal"
-                :aria-label="member.platform_sku + ' 来源运费'"
+                :aria-label="member.platform_sku + ' ' + member.price.feeLabel"
                 placeholder="须人工核实"
                 :value="member.price.shipping"
                 @input="
@@ -713,6 +713,7 @@ function editCalculation(event: MouseEvent) {
             <strong v-else :class="{ 'shipping-unknown': !member.price?.shippingKnown }">{{
               member.price?.shippingPrice || '须人工核实'
             }}</strong>
+            <small v-if="member.price?.amazon && !member.price.shippingIncluded">{{ member.price.feeLabel }}</small>
           </td>
           <td class="price-cell">
             <template v-if="member.price?.invalidCost">
@@ -747,7 +748,7 @@ function editCalculation(event: MouseEvent) {
         >点击单元格空白处即可编辑或查看该行资料。点击 SKU 切换商品。</template
       >
       <template v-if="prices?.[activeSku]?.amazon"
-        >右侧核价按（商品价 ＋ 运费）× 倍率计算，保留整数部分并以 .99 结尾。包邮请填 0。</template
+        >右侧核价按（商品价 ＋ 固定加价或手填运费）× 倍率计算，保留整数部分并以 .99 结尾。包邮请填 0。</template
       >
       上架价和目标库存随草稿保存。
     </p>

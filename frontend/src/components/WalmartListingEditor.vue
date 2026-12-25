@@ -2274,7 +2274,7 @@ onBeforeUnmount(() => {
             <p v-else class="notice">先选择商品类型，加载该类目的价格、运输重量和原产国等要求。</p>
             <details class="listing-raw">
               <summary>来源价格及库存依据 · 倍率 ×{{ doc.basis.multiplier }}</summary>
-              <p>商品价 {{ variantPrices[activeSku]?.sourcePrice }} ＋ 运费 {{ variantPrices[activeSku]?.shippingPrice }}
+              <p>商品价 {{ variantPrices[activeSku]?.sourcePrice }} ＋ {{ variantPrices[activeSku]?.feeLabel }} {{ variantPrices[activeSku]?.shippingPrice }}
                 · 计算售价 {{ variantPrices[activeSku]?.calculatedPrice }}</p>
               <pre>{{ sourceVariant }}</pre>
             </details>

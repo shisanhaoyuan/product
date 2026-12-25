@@ -96,7 +96,7 @@ function importTime(value: string) {
                 : '售价'
             }}
             / {{ product.currency ?? 'USD' }}</span
-          ><span class="price"
+          ><span class="price" :class="{ 'seller-risk-label': product.source?.startsWith('Amazon') && !product.prices.length }"
             >{{
               priceRange(
                 ['GigaB2B', 'GigaB2B_CA'].includes(product.source || '')

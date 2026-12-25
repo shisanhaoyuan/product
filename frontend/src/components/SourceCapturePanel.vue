@@ -41,6 +41,16 @@ function stopCurrentRequest() {
 const disabled = computed(
   () => busy.value || loading.value || !!editing?.busy.value || !!editing?.active.value,
 );
+const keepaActive = ref(false);
+const keepaUnavailable = computed(() => {
+  if (!/^[A-Z0-9]{10}$/.test(props.asin || ''))
+    return props.sku ? '当前子 SKU 缺少有效 ASIN，请切换子 SKU 或补齐来源资料。' : '缺少有效 ASIN，请补齐商品来源资料。';
+  if (editing?.active.value) return '请先保存或取消当前编辑。';
+  if (loading.value) return '正在读取报价…';
+  if (busy.value && keepaActive.value) return '正在查询新品最低含运费总价…';
+  if (disabled.value) return '正在处理商品，请稍候。';
+  return '';
+});
 const currency = computed(
   () => record.value?.currency || (props.source === 'Amazon_CA' ? 'CAD' : 'USD'),
 );
@@ -61,7 +71,10 @@ const facts = computed(() => [
     ...(record.value?.price_source ? [
       ['FBA 商品价', money(record.value.fba_price ?? null, currency.value)],
       ['FBM 商品价', money(record.value.fbm_price ?? null, currency.value)],
-      ['FBM 运费', money(record.value.fbm_shipping ?? null, currency.value)],
+      ...(record.value.stock != null
+        ? [['固定加价', money(record.value.web_adjustment, currency.value)],
+           ['采集库存', record.value.stock === '0' ? '0 · 待核对' : '10 · In Stock（默认量）']]
+        : [['FBM 运费', money(record.value.fbm_shipping ?? null, currency.value)]]),
       ['采用报价', money(record.value.selected_price ?? null, currency.value) + ' · ' +
         (record.value.price_source === 'NONE' ? '未采用' : record.value.price_source)],
       ['选价说明', record.value.price_reason || '—'],
@@ -72,7 +85,7 @@ const facts = computed(() => [
       record.value?.price ? money(record.value.price, currency.value) : '未核验',
     ],
     [
-      `运费 · ${currency.value}`,
+      record.value?.stock != null ? '页面运费（不计入）' : `运费 · ${currency.value}`,
       record.value?.shipping != null ? money(record.value.shipping, currency.value) : '未核验',
     ],
     ['配送时间', record.value?.delivery || '未核验'],
@@ -89,6 +102,7 @@ watch(
   () => [props.listingId, props.sku, props.asin, props.refreshKey],
   async () => {
     stopCurrentRequest();
+    keepaActive.value = false;
     const request = new AbortController();
     controller = request;
     record.value = null;
@@ -109,6 +123,7 @@ watch(
 
 async function capture(action: 'collect' | 'sync' | 'browser' | 'keepa') {
   if (disabled.value) return;
+  keepaActive.value = action === 'keepa';
   const request = new AbortController();
   controller = request;
   busy.value = true;
@@ -175,16 +190,32 @@ onBeforeUnmount(stopCurrentRequest);
 </script>
 
 <template>
+  <!-- 单品用主商品面板，多变体只用当前子 SKU 面板，沿用同一请求和编辑锁。 -->
+  <Teleport
+    v-if="editing?.enabled.value && (sku || !variants?.length) && (source === 'Amazon' || source === 'Amazon_CA')"
+    defer
+    to="#product-keepa-actions"
+  >
+    <button
+      type="button"
+      class="btn primary keepa-query"
+      :disabled="!!keepaUnavailable"
+      :title="keepaUnavailable || '1 token 起，7 天内复用查价；异常时自动用 Offers 复核，最多另耗 12 tokens。基础价不逐笔核验会员资格。'"
+      @click="capture('keepa')"
+    >
+      <AppIcon name="Search" />{{ busy && keepaActive ? 'Keepa 查询中…' : 'Keepa 查价' }}
+    </button>
+    <span v-if="keepaUnavailable" role="status">{{ keepaUnavailable }}</span>
+    <span v-else-if="keepaActive && error" class="inline-error" role="alert">{{ error }}</span>
+    <span v-else-if="record?.keepa" role="status">
+      最近报价（含运费）<strong>{{ money(record.selected_price, currency) }}</strong> ·
+      {{ new Date(record.keepa.updated_at).toLocaleString('zh-CN', { hour12: false }) }}
+    </span>
+    <span v-else>仅查当前{{ sku ? '子 SKU' : '商品' }}含运费价 · 1 token 起</span>
+  </Teleport>
   <div class="source-capture">
     <div class="source-capture-head">
       <h3>来源采集</h3>
-      <button
-        v-if="editing?.enabled.value && (sku || !variants?.length) && (source === 'Amazon' || source === 'Amazon_CA')"
-        class="btn small"
-        :disabled="disabled || !asin"
-        title="7 天内复用查价；异常时自动用 Offers 复核，最多另耗 12 tokens。基础价不逐笔核验会员资格。"
-        @click="capture('keepa')"
-      >Keepa 查价 · 1 token 起</button>
       <button
         v-if="editing?.enabled.value && record"
         class="btn small"
@@ -235,7 +266,8 @@ onBeforeUnmount(stopCurrentRequest);
       <dl class="source-capture-grid">
         <div v-for="[label, value] in facts" :key="label">
           <dt>{{ label }}</dt>
-          <dd>{{ value }}</dd>
+          <dd :class="{ 'quote-alert': (label === '采集库存' && record.stock === '0') ||
+            (label === '采用报价' && record.price_source === 'NONE') }">{{ value }}</dd>
         </div>
       </dl>
       <p v-if="record.image_collection" class="source-capture-meta" role="status">
@@ -278,3 +310,23 @@ onBeforeUnmount(stopCurrentRequest);
     <p v-if="error" role="alert" class="inline-error">{{ error }}</p>
   </div>
 </template>
+
+<style scoped>
+.source-capture-grid dd.quote-alert { color: #b42318; font-weight: 700; }
+.btn.keepa-query {
+  min-height: 38px;
+  padding: 9px 18px;
+  font-size: 14px;
+  font-weight: 600;
+  background: #185bbb;
+  border-color: #185bbb;
+}
+.btn.keepa-query:enabled:hover { background: #10458f; }
+.btn.keepa-query:disabled {
+  opacity: 1;
+  background: #dceafb;
+  color: #365e8e;
+  border-color: #b2cae7;
+  cursor: not-allowed;
+}
+</style>

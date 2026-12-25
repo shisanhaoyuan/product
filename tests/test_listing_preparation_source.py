@@ -9,7 +9,7 @@ from test_walmart_publishing import publishing, submission
 from test_giga_prelisting import warehouse
 from test_giga import settings
 from test_walmart_accounts import vault
-from test_source_capture import page, offer
+from test_source_capture import page, verified_offer as offer
 
 
 # 读取当前草稿、应用指定行变更，再按版本保存。
@@ -47,7 +47,7 @@ def test_filling_collects_missing_children_and_reuses_them_on_next_run(amazon,mo
     # 记录各子项请求顺序并返回最新报价。
     def fetch(asin):
         fetched.append(asin)
-        return page(asin,offer(original=('72.89' if asin.endswith('70') else '80.00') if len(fetched)<=2 else '90.00'))
+        return page(asin,offer(price=('65.89' if asin.endswith('70') else '73.00') if len(fetched)<=2 else '90.00'))
     monkeypatch.setattr('catalog.images.fetch_amazon_page',fetch)
     ai=AI()
     # 在 AI 首次请求时断言两个子项均已采完。
@@ -80,7 +80,7 @@ def test_captcha_does_not_block_other_child_or_ai(amazon,monkeypatch):
     # 仅让指定子项需人工接管，另一项正常报价。
     def fetch(asin):
         if asin.endswith('70'): raise HumanVerificationRequired('captcha')
-        return page(asin,offer(original='80.00'))
+        return page(asin,offer(price='73.00'))
     monkeypatch.setattr('catalog.images.fetch_amazon_page',fetch)
     doc,status=execute(amazon)
     assert status['state']=='complete',status
@@ -102,7 +102,7 @@ def test_fresh_capture_reprices_manual_draft_but_preserves_msrp_and_submitted_ro
         rows[1]['orderable'].update(price=222,msrp=250)
     before=patch_rows(c,base,change)
     # 提供可核对的划线原价。
-    monkeypatch.setattr('catalog.images.fetch_amazon_page',lambda asin:page(asin,offer(original='72.89')))
+    monkeypatch.setattr('catalog.images.fetch_amazon_page',lambda asin:page(asin,offer(price='65.89')))
     doc,status=execute(amazon)
     assert status['state']=='complete',status
     assert [(r['orderable']['price'],r['orderable']['msrp']) for r in doc['rows']]==[(87.99,150),(87.99,250)]
@@ -139,7 +139,7 @@ def test_capture_saved_in_catalog_before_generation_rebases_old_document(amazon,
     # 记录生成前再次读取来源的具体 ASIN。
     def fetch(asin):
         fetched.append(asin)
-        return page(asin,offer(original='72.89' if len(fetched)<=2 else '80.00'))
+        return page(asin,offer(price='65.89' if len(fetched)<=2 else '80.00'))
     monkeypatch.setattr('catalog.images.fetch_amazon_page',fetch)
     monkeypatch.setattr('catalog.source_capture.fetch_amazon_page',fetch)
     for row in before['rows']:
@@ -174,17 +174,17 @@ def test_two_variants_of_one_product_use_their_own_captured_prices(publishing,mo
     # 给两个变体提供不同的实际报价。
     def fetch(asin):
         fetched.append(asin)
-        return page(asin,offer(original='72.89', delivery='$9.99 delivery Friday, November 6')
-                    if asin.endswith('70') else offer(original='80.00'))
+        return page(asin,offer(price='65.89', delivery='$9.99 delivery Friday, November 6')
+                    if asin.endswith('70') else offer(price='73.00'))
     monkeypatch.setattr('catalog.images.fetch_amazon_page',fetch)
     doc,status=execute(env)
     assert status['state']=='complete',status
     assert len(fetched)==2
-    assert {r['source_sku']:r['orderable']['price'] for r in doc['rows']}=={'child-70':99.99,'child-71':96.99}
+    assert {r['source_sku']:r['orderable']['price'] for r in doc['rows']}=={'child-70':87.99,'child-71':96.99}
     assert len({r['listing_id'] for r in doc['rows']})==1
 
 
-def test_refresh_source_applies_known_shipping_to_existing_draft(amazon):
+def test_refresh_source_uses_fixed_fba_adjustment_instead_of_page_shipping(amazon):
     c, _, _, _, _, base, _ = amazon
     before = c.get(base).json()
     row = before['rows'][0]
@@ -201,8 +201,8 @@ def test_refresh_source_applies_known_shipping_to_existing_draft(amazon):
     variant = next(v for i in updated['basis']['items'] for v in i['variants']
                    if v['platform_sku'] == row['platform_sku'])
     assert (variant['original'], variant['shipping_fee'], variant['base'], variant['price']) == (
-        '99.99', '9.99', '109.98', '131.99')
-    assert updated['rows'][0]['orderable']['price'] == 131.99
+        None, '7.00', '44.99', '53.99')
+    assert updated['rows'][0]['orderable']['price'] == 53.99
     assert not updated['validation']['current']
 
 
@@ -215,7 +215,7 @@ def test_wraith_recovery_flows_into_pricing_and_ai(amazon,monkeypatch):
     monkeypatch.setattr('catalog.images.fetch_amazon_page',blocked)
     monkeypatch.setenv('CATALOG_AMAZON_BROWSER_PYTHON','configured')
     # 准备重复填充可读取的正常原价。
-    monkeypatch.setattr('catalog.amazon_browser.fetch_page',lambda asin:page(asin,offer(original='72.89')))
+    monkeypatch.setattr('catalog.amazon_browser.fetch_page',lambda asin:page(asin,offer(price='65.89')))
     doc,status=execute(amazon)
     assert status['state']=='complete',status
     assert all(row['orderable']['price']==87.99 for row in doc['rows'])
@@ -234,7 +234,7 @@ def test_confirmed_manual_price_is_reused_when_filling_again(amazon,monkeypatch)
     # 记录价格已确认后是否仍重新读取来源。
     def fetch(asin):
         fetched.append(asin)
-        return page(asin,offer(original='80.00'))
+        return page(asin,offer(price='73.00'))
     monkeypatch.setattr('catalog.images.fetch_amazon_page',fetch)
     after,status=execute(amazon)
     assert status['state']=='complete',status
@@ -297,7 +297,7 @@ def test_quote_and_image_collection_complete_before_ai_for_each_child(amazon,mon
 
 # 来源网页随后不可用时，已完整入库的商品仍按已保存的价格生成，不会因再次填充失去报价。
 def test_complete_catalog_prices_survive_unavailable_source_site(amazon,monkeypatch):
-    monkeypatch.setattr('catalog.images.fetch_amazon_page',lambda asin:page(asin,offer(original='89.99')))
+    monkeypatch.setattr('catalog.images.fetch_amazon_page',lambda asin:page(asin,offer(price='82.99')))
     before,_=execute(amazon)
     assert all(r['orderable']['price']==107.99 for r in before['rows'])
     calls=[]
@@ -318,8 +318,8 @@ def test_fresh_ordinary_offer_without_reference_fills_price(amazon,monkeypatch):
     monkeypatch.setattr('catalog.images.fetch_amazon_page',lambda asin:page(asin,content))
     doc,status=execute(amazon)
     assert status['state']=='complete',status
-    assert all(r['orderable']['price']==172.99 for r in doc['rows'])
-    assert all(v['price_basis']=='amazon_regular_no_reference_v2' and v['original'] is None
+    assert all(r['orderable']['price']==181.99 for r in doc['rows'])
+    assert all(v['price_basis']=='amazon_fulfillment_offer_v1' and v['original'] is None
                for item in doc['basis']['items'] for v in item['variants'])
 
 
@@ -334,3 +334,31 @@ def test_fresh_quote_and_ai_preserve_manual_target_inventory(amazon,monkeypatch)
     doc,status=execute(amazon)
     assert status['state']=='complete',status
     assert all(row['target_stock']==17 for row in doc['rows'])
+
+
+def test_recapture_without_stock_only_zeroes_affected_draft_sku(amazon, monkeypatch):
+    def fetch(asin):
+        body = offer()
+        if asin.endswith('70'):
+            body = body.replace('In Stock', 'Add to Cart')
+        return page(asin, body)
+    monkeypatch.setattr('catalog.images.fetch_amazon_page', fetch)
+    doc, status = execute(amazon)
+    assert status['state'] == 'complete', status
+    assert {r['source_sku']: r['target_stock'] for r in doc['rows']} == {'child-70': 0, 'child-71': 10}
+
+
+def test_refresh_source_without_homepage_price_drops_old_stock(amazon):
+    client, _, _, _, _, base, _ = amazon
+    doc = client.get(base).json()
+    row = doc['rows'][0]
+    asin = next(v['asin'] for i in doc['basis']['items'] for v in i['variants']
+                if v['platform_sku'] == row['platform_sku'])
+    client.post(f"/api/products/{row['listing_id']}/source-capture/browser", json={
+        'variant_sku': row['source_sku'], 'source_url': 'https://www.amazon.com/dp/' + asin,
+        'html': page(asin, '<a id="aod-ingress-link">See All Buying Options</a>'),
+    }).raise_for_status()
+    updated = client.post(base+'/refresh-source', json={'revision': doc['revision']}).json()
+    assert updated['rows'][0]['target_stock'] == 0
+    assert 'price' not in updated['rows'][0]['orderable']
+    assert updated['rows'][1]['target_stock'] == doc['rows'][1]['target_stock']

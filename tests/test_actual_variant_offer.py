@@ -131,31 +131,30 @@ def test_amazon_theme_and_duplicate_labels(axis, values, expected):
 
 def offer_html(kind, price, shipping='FREE delivery', *, listed='99.90', available=True):
     merchant = {'FBA': 'Amazon.com', 'FBM': 'Garden Store'}[kind]
-    return f"""<div id="aod-offer"><div id="aod-offer-heading">New</div>
-      <div id="aod-offer-shipsFrom">Ships from {merchant}</div>
+    return f"""<div id="desktop_buybox">
+      <div tabular-attribute-name="Ships from">Ships from {merchant}</div>
       <span class="a-price"><span class="a-offscreen">${price}</span></span>
       <span class="a-text-price"><span class="a-offscreen">${listed}</span></span>
-      <div id="aod-offer-delivery">{shipping}</div>
+      <div id="deliveryBlockMessage">{shipping}</div>
       <div id="availability">{'In Stock' if available else 'Out of stock'}</div></div>"""
 
 
-def quote(asin, *offers):
+def quote(asin, markup):
     return amazon_source(f'<input id="ASIN" value="{asin}"><span id="glow-ingress-line2">10001</span>'
-                         + '<div id="aod-offer-list">' + ''.join(offers) + '</div>', asin)
+                         + markup, asin)
 
 
-@pytest.mark.parametrize('offers,expected', [
-    ([('FBA', '18.50'), ('FBA', '19.00'), ('FBM', '16.00', '$6.50 delivery'),
-       ('FBM', '20.00', '$1.50 delivery')], (18.50, 20.00, 1.50, 21.50, 'FBM')),
-    ([('FBM', '15.00')], (None, 15.00, 0.00, 15.00, 'FBM')),
-    ([('FBA', '17.00')], (17.00, None, None, 17.00, 'FBA')),
-    ([('FBA', '17.00'), ('FBM', '0.00'), ('FBM', 'unknown'), ('FBM', '3.00', 'FREE returns')],
-     (17.00, None, None, 17.00, 'FBA')),
-    ([], (None, None, None, None, 'NONE')),
+@pytest.mark.parametrize('kind,price,shipping,expected', [
+    ('FBA', '18.50', '$6.50 delivery', (18.50, None, 6.50, None, 25.50, 'FBA')),
+    ('FBM', '15.00', '$4.50 delivery', (None, 15.00, None, 4.50, 15.00, 'FBM')),
+    ('FBA', '17.00', '', (17.00, None, None, None, 24.00, 'FBA')),
+    ('FBM', '17.00', '', (None, 17.00, None, None, 17.00, 'FBM')),
+    ('FBM', '0.00', 'FREE delivery', (None, None, None, None, None, 'NONE')),
+    ('FBA', 'unknown', 'FREE delivery', (None, None, None, None, None, 'NONE')),
 ])
-def test_fulfillment_quotes(offers, expected):
-    result = quote('B000000000', *(offer_html(*offer) for offer in offers))
-    assert tuple(result[key] for key in ('fba_price', 'fbm_price', 'fbm_shipping',
+def test_fulfillment_quotes(kind, price, shipping, expected):
+    result = quote('B000000000', offer_html(kind, price, shipping))
+    assert tuple(result[key] for key in ('fba_price', 'fbm_price', 'fba_shipping', 'fbm_shipping',
         'selected_price', 'price_source')) == expected
 
 
@@ -171,7 +170,7 @@ def test_refresh_clears_disappeared_fbm_from_capture_and_catalog(local):
         product = json.loads(stored)
         child = product['variants'][0]
         asin, sku = child['asin'], child['sku']
-        first = quote(asin, offer_html('FBA', '29.00'), offer_html('FBM', '16.00', '$5.00 delivery'))
+        first = quote(asin, offer_html('FBM', '16.00', '$5.00 delivery'))
         second = quote(asin, offer_html('FBA', '29.00'))
         for i, result in enumerate((first, second), 1):
             saved = save_capture(catalog, db, lid, sku, asin, result, None, f'https://www.amazon.com/dp/{asin}',
@@ -179,11 +178,11 @@ def test_refresh_clears_disappeared_fbm_from_capture_and_catalog(local):
             assert saved['price_source'] == ('FBM' if i == 1 else 'FBA')
         latest = price_plan(db, lid, product, child, Decimal('1.4'))
         assert (latest['fbm_price'], latest['fbm_shipping'], latest['price_source'],
-                latest['selected_price'], latest['price']) == (None, None, 'FBA', 29.0, '40.99')
+                latest['selected_price'], latest['price']) == (None, None, 'FBA', 36.0, '50.99')
     current = catalog.get(lid)
     facts = next(v for v in current['variants'] if v['sku'] == sku)['source_facts']
     assert facts['fbm_price'] is facts['fbm_shipping'] is None
-    assert facts['price_source'] == 'FBA' and facts['selected_price'] == 29.0
+    assert facts['price_source'] == 'FBA' and facts['selected_price'] == 36.0
 
 
 
@@ -195,7 +194,7 @@ def test_labeled_list_price_without_strikethrough_is_never_a_sale():
     assert result['selected_price'] is None and result['price_source'] == 'NONE'
 
 
-def test_main_offer_is_not_selected_until_the_drawer_is_read():
+def test_main_offer_is_selected_without_opening_the_drawer():
     asin = 'B000000000'
     markup = (f'<input id="ASIN" value="{asin}"><span id="glow-ingress-line2">10001</span>'
               '<div id="desktop_buybox"><div tabular-attribute-name="Ships from">Amazon.com</div>'
@@ -203,8 +202,8 @@ def test_main_offer_is_not_selected_until_the_drawer_is_read():
               '<div id="availability">In Stock</div><div id="deliveryBlockMessage">FREE delivery</div></div>'
               '<a id="aod-ingress-link">See All Buying Options</a>')
     result = amazon_source(markup, asin)
-    assert result['offers_need_browser'] is True
-    assert result['selected_price'] is None and result['price_source'] == 'NONE'
+    assert result['offers_need_browser'] is False
+    assert result['selected_price'] == 24 and result['price_source'] == 'FBA'
 
 
 @pytest.mark.parametrize('values,axes', [(('Oak', 'White', 'Brown', 'Black'), ['color']),

@@ -99,7 +99,7 @@ def local_product(raw, changes_json, revision, updated, edited_source, source_di
                 from .source_prices import PRICE_KEYS, PRICE_ALIASES, newer_import_price
                 if newer_import_price(item, data, change):
                     # 仅跳过旧报价覆盖，图片、卖家和人工编辑仍保留各自的来源。
-                    if (change['field'] == 'price' and data['evidence_kind'] == 'source_only'
+                    if (change['field'] in ('price', 'stock') and data['evidence_kind'] == 'source_only'
                             or change['field'] == 'source_facts' and key in PRICE_KEYS
                             or change['field'] in ('fields', 'attributes') and key.casefold() in PRICE_ALIASES):
                         continue

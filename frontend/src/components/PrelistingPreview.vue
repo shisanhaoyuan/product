@@ -81,7 +81,10 @@ function money(value: string | number | null | undefined) {
           item.source === 'Saleyee' ? '采购价（不另加运费）' : '（来源商品单价 ＋ 配送运费）'
         }}× {{ preview.multiplier }}，结果保留两位小数。
       </p>
-      <p v-if="item.variants.some((v) => v.price_basis?.startsWith('amazon_') && v.price_basis.endsWith('_v2'))" class="subtitle">
+      <p v-if="item.variants.some(v => v.web_adjustment != null)" class="subtitle">
+        网页普通价：FBA 固定加 {{ money(7) }}，FBM 不加价。计价基准 × {{ preview.multiplier }}，保留整数部分，尾价为 .99。
+      </p>
+      <p v-else-if="item.variants.some((v) => v.price_basis?.startsWith('amazon_') && v.price_basis.endsWith('_v2'))" class="subtitle">
         （划线原价或普通售价 ＋ 已知运费）× {{ preview.multiplier }}。保留整数部分，尾价为 .99。运费未知时须人工核实。
       </p>
       <p v-else-if="item.variants.some((v) => v.price_basis?.startsWith('amazon_'))" class="subtitle">
@@ -103,11 +106,12 @@ function money(value: string | number | null | undefined) {
                       : '当前售价'
                 }}
               </th>
-              <th>来源含运费</th>
+              <th>{{ item.variants.some(v => v.web_adjustment != null) ? '采用报价' : '来源含运费' }}</th>
               <th>
                 {{
                   isSupplier(item.source)
                     ? '配送运费'
+                    : item.variants.some(v => v.web_adjustment != null) ? '固定加价'
                     : item.variants.some((v) => v.price_basis?.startsWith('amazon_'))
                       ? '来源采集原价'
                       : '历史 ERP 原价'
@@ -162,11 +166,11 @@ function money(value: string | number | null | undefined) {
                   <small v-if="v.keepa?.review_reason" :title="v.price_reason">Keepa · Offers 复核（含运费）</small>
                   <small v-else-if="v.keepa">Keepa · 普通 Buy Box 含运费</small>
                   <small>FBA {{ money(v.fba_price) }} · FBM {{ money(v.fbm_price) }}</small>
-                  <small>采用 {{ v.price_source === 'NONE' ? '无有效报价' : v.price_source }} {{ money(v.selected_price) }}</small>
+                  <small :class="{ 'seller-risk-label': v.price_source === 'NONE' }">采用 {{ v.price_source === 'NONE' ? '无有效报价' : v.price_source }} {{ money(v.selected_price) }}</small>
                 </template>
               </td>
               <td>{{ money(v.landed) }}</td>
-              <td>{{ money(isSupplier(item.source) ? v.shipping_fee : v.original) }}</td>
+              <td>{{ money(isSupplier(item.source) ? v.shipping_fee : v.web_adjustment ?? v.original) }}</td>
               <td>
                 {{ money(v.base)
                 }}<small v-if="v.price_basis?.startsWith('amazon_regular_no_reference_')" class="muted"
@@ -178,7 +182,7 @@ function money(value: string | number | null | undefined) {
                 <strong>{{ money(v.price) }}</strong>
                 <p v-if="v.error" class="seller-risk-label">{{ v.error }}</p>
               </td>
-              <td>
+              <td :class="{ 'seller-risk-label': !isSupplier(item.source) && v.stock === '0' }">
                 <template v-if="isSupplier(item.source)"
                   >{{ v.source_stock ?? '未记录' }} / </template
                 >{{ v.stock ?? '未记录' }}

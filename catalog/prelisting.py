@@ -452,6 +452,9 @@ def build_preview(catalog, db, data, exclude_batch=None, *, actor_id=None):
             priced = [dict(sku=d['sku'], asin=d['asin'], current_price=d['price'], stock=d['stock'],
                            **(amazon_price(db, row['id'], d, d, data.multiplier) if d['source'] in ('Amazon', 'Amazon_CA')
                               else planned_price(d, checks[0] if len(checks) == 1 else {}, data.multiplier, False)))]
+        for variant in priced:
+            if variant.get('web_stock') == '0':
+                variant['stock'] = '0'
         identities = [platform_sku.identity(d['source'], v) for v in priced]
         if len(set(identities)) != len(identities) or seen_variants.intersection(identities):
             errors.append('多个子 SKU 对应同一商品身份，无法分配唯一平台 SKU')

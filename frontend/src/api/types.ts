@@ -26,6 +26,7 @@ export interface FulfillmentPricing {
   };
   fba_price?: number | null;
   fba_shipping?: number | null;
+  web_adjustment?: number | null;
   fbm_price?: number | null;
   fbm_shipping?: number | null;
   selected_price?: number | null;
@@ -33,6 +34,7 @@ export interface FulfillmentPricing {
   price_reason?: string;
 }
 export interface SourceCapture extends FulfillmentPricing {
+  stock?: string;
   wraith_test?: {
     status?: string;
     location_verified?: boolean;

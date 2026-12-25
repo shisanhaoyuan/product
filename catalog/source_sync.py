@@ -120,6 +120,7 @@ def sync_capture(catalog, db, lid, sku, asin, result, actor_id):
         prior = next((c for c in changes if identity(c) == identity(change)), None)
         if prior and not prior.get('capture_asin') and not (
                 field == 'source_facts' and refresh_price(key)
+                or field == 'stock' and snapshot and result.get('stock') == '0' and current['evidence_kind'] == 'source_only'
                 or field == 'price' and current['evidence_kind'] == 'source_only' and (snapshot or quote_valid)
                 or field in ('fields', 'attributes') and refresh_price(next(
                     (name for name, names in ALIASES.items() if key.casefold() in names), ''))):
@@ -135,6 +136,9 @@ def sync_capture(catalog, db, lid, sku, asin, result, actor_id):
         # 自有采集库的 price 是来源售价；ERP 证据中的 price 则可能是上架价，不能混改。
         if not shared_seller and (snapshot or quote_valid) and current['evidence_kind'] == 'source_only' and item.get('price') != result['price']:
             add(target_sku, 'price', '', result['price'])
+        if (snapshot and not shared_seller and result.get('stock') in ('0', '10')
+                and current['evidence_kind'] == 'source_only' and item.get('stock') != result['stock']):
+            add(target_sku, 'stock', '', result['stock'])
         collection = result.get('image_collection') or {}
         if not shared_seller and collection.get('images'):
             mapping = {r['source_url']: r['url'] for r in collection.get('saved', [])}

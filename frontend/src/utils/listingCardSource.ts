@@ -26,6 +26,7 @@ export function listingCardSource(row: ListingRow, item: SourceItem | undefined,
     url,
     amazon,
     shippingIncluded,
+    feeLabel: reviewedPrice == null && variant?.web_adjustment != null ? '固定加价' : '来源运费',
     fulfillment: variant?.price_source && variant.price_source !== 'KEEPA_NEW' ? {
       kind: variant.price_source, reason: variant.price_reason, legacy: variant.legacy_offer,
       fba: money(variant.fba_price, sourceCurrency), fbm: money(variant.fbm_price, sourceCurrency),

@@ -18,8 +18,8 @@ def test_automatic_selling_price_ends_in_99_without_rounding_up_dollar(basis, mu
 
 
 @pytest.mark.parametrize('references,original,expected', [
-    ('', None, '113.99'), ('70.99', None, '113.99'), ('80.99', None, '113.99'),
-    ('70.99 95.99', '95.99', '113.99'), ('95.99 105.99', None, '113.99'),
+    ('', None, '123.99'), ('70.99', None, '123.99'), ('80.99', None, '123.99'),
+    ('70.99 95.99', '95.99', '123.99'), ('95.99 105.99', None, '123.99'),
 ])
 def test_fulfillment_prices_use_current_price_regardless_of_reference(local, references, original, expected):
     from catalog.source_capture import amazon_source
@@ -64,7 +64,7 @@ def test_canadian_struck_price_does_not_replace_current_fulfillment_price(local,
         capture(db, row['id'], v['sku'], **quote)
         result = price_plan(db, row['id'], p, v, Decimal('1.4'))
         assert result['original'] is None
-        assert result['price'] == (None if extra_prices else '113.99')
+        assert result['price'] == (None if extra_prices else '123.99')
         assert result['capture_required'] == bool(extra_prices)
 
 

@@ -467,9 +467,12 @@ onBeforeUnmount(() => {
         <div v-if="showDetails">
           <label><input v-model="onlyIssues" type="checkbox" />只看缺项和失败</label>
           <div class="collector-results">
-            <p v-for="item in visibleItems" :key="item.root_asin + item.asin">
+            <p v-for="item in visibleItems" :key="item.root_asin + item.asin"
+              :class="{ 'quote-alert': item.missing_fields?.some(field => field === 'stock' || field === 'price') }">
               <strong>{{ item.asin }}</strong
-              ><span>{{ item.needs_review ? '已采集 · 待补齐' : labels[item.state] }}</span
+              ><span>{{ item.missing_fields?.includes('price') ? '无可用报价 · 库存 0'
+                : item.missing_fields?.includes('stock') ? '库存 0 · 待核对'
+                : item.needs_review ? '已采集 · 待补齐' : labels[item.state] }}</span
               ><small>{{ item.message }}</small>
             </p>
             <p v-if="!visibleItems.length">暂无匹配记录</p>
@@ -757,6 +760,7 @@ onBeforeUnmount(() => {
   padding: 10px 0;
   border-bottom: 1px solid #dce4ee;
 }
+.collector-results .quote-alert { color: #b42318; background: #fff1f0; }
 .collector-results small {
   width: 100%;
   overflow-wrap: anywhere;

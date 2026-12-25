@@ -63,7 +63,7 @@ watch(
 const selected = computed(() =>
   props.variants.find((variant) => variant.sku === selectedSku.value),
 );
-defineExpose({ selectVariant });
+defineExpose({ selectVariant, selectedSku });
 </script>
 <template>
   <VariantSheet v-if="variants.length" catalog class="catalog-sheet" :count="variants.length">
@@ -169,7 +169,7 @@ defineExpose({ selectVariant });
           <VariantImages :images="variant.images" :sku="variant.sku" :asin="variant.asin" />
           <span class="muted" v-if="!variant.images.length">暂无图片</span>
         </td>
-        <td>
+        <td :class="{ 'quote-alert': variant.source_facts.price_source === 'NONE' }">
           <InlineEdit
             :value="variant.price"
             :target="{ field: 'price', variant_sku: variant.sku }"
@@ -178,14 +178,19 @@ defineExpose({ selectVariant });
             ><span class="price">{{
               money(variant.price, source === 'Amazon_CA' ? 'CAD' : 'USD')
             }}</span></InlineEdit
-          ><span
+          >
+          <small v-if="variant.source_facts.web_adjustment != null">
+            {{ variant.source_facts.price_source }} · 计价 {{ money(Number(variant.source_facts.selected_price), source === 'Amazon_CA' ? 'CAD' : 'USD') }}
+          </small>
+          <small v-else-if="variant.source_facts.price_source === 'NONE'">无可用报价</small>
+          <span
             v-if="variant.price_check.status"
             class="check-state"
             :class="{ bad: variant.price_check.status !== 'verified' }"
             >{{ variant.price_check.status === 'verified' ? '✓ 历史核验通过' : '△ 核验异常' }}</span
           >
         </td>
-        <td>
+        <td :class="{ 'quote-alert': variant.stock === '0' && (source === 'Amazon' || source === 'Amazon_CA') }">
           <InlineEdit
             :value="variant.stock"
             :target="{ field: 'stock', variant_sku: variant.sku }"
@@ -383,6 +388,7 @@ defineExpose({ selectVariant });
 </template>
 
 <style scoped>
+td.quote-alert, td.quote-alert :deep(.price) { color: #b42318; background: #fff1f0; font-weight: 700; }
 .catalog-sheet {
   padding: 0 16px 16px;
 }

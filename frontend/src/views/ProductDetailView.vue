@@ -309,6 +309,26 @@ onBeforeUnmount(() => {
     {{ error }} <button class="btn small" @click="load">重试</button>
   </div>
   <template v-else-if="product">
+    <section
+      v-if="canEdit && (product.source === 'Amazon' || product.source === 'Amazon_CA')"
+      class="keepa-bar"
+      aria-label="Keepa 查价"
+    >
+      <label v-if="product.variants.length">
+        当前子 SKU
+        <select
+          :value="variantPanel?.selectedSku"
+          :disabled="!!editActive || editBusy"
+          @change="variantPanel?.selectVariant(($event.target as HTMLSelectElement).value)"
+        >
+          <option v-for="row in product.variants" :key="row.sku" :value="row.sku">
+            {{ row.sku }} · {{ row.asin || '缺少 ASIN' }}
+          </option>
+        </select>
+      </label>
+      <strong v-else>ASIN：{{ product.asin || '未记录' }}</strong>
+      <div id="product-keepa-actions"></div>
+    </section>
     <ProductStoreHistory :entries="product.store_history" />
     <div class="page-heading detail-heading">
       <div>
@@ -471,7 +491,7 @@ onBeforeUnmount(() => {
                 label="主商品售价"
                 kind="money"
                 :readonly="!!product.variants.length"
-                ><strong>{{
+                ><strong :class="{ 'quote-alert': !product.variants.length && product.source_facts.price_source === 'NONE' }">{{
                   priceRange(
                     product.variants.length
                       ? product.variants.map((variant) => variant.price)
@@ -523,7 +543,7 @@ onBeforeUnmount(() => {
                 :target="{ field: 'stock' }"
                 label="主商品库存"
                 kind="stock"
-                ><strong>{{ product.stock ?? '—' }}</strong></InlineEdit
+                ><strong :class="{ 'quote-alert': !isSupplier(product.source) && product.stock === '0' }">{{ product.stock ?? '—' }}</strong></InlineEdit
               >
             </div>
           </div>
@@ -800,3 +820,37 @@ onBeforeUnmount(() => {
     />
   </template>
 </template>
+
+<style scoped>
+.detail-fact strong.quote-alert { color: #b42318; background: #fff1f0; }
+.keepa-bar,
+.keepa-bar label,
+#product-keepa-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+.keepa-bar {
+  padding: 12px 16px;
+  margin-bottom: 18px;
+  border: 1px solid #c8ddf9;
+  border-radius: 8px;
+  background: #eef6ff;
+  color: #23466f;
+  font-size: 13px;
+}
+.keepa-bar label { font-weight: 600; }
+.keepa-bar select {
+  max-width: min(100%, 360px);
+  min-width: 0;
+  height: 38px;
+  padding: 0 10px;
+  border: 1px solid #b2cae7;
+  border-radius: 5px;
+  background: white;
+  color: inherit;
+  font-weight: 400;
+}
+</style>

@@ -55,6 +55,10 @@ def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_skus=
             # Other rows retain deliberate overrides; submitted rows are never changed.
             automatic=row['platform_sku'] in refreshed_skus or not positive(price) or (positive(previous.get('price')) and Decimal(str(price))==Decimal(str(previous['price'])))
             before=copy.deepcopy(row['orderable'])
+            prior_stock = row.get('target_stock')
+            if new.get('web_stock') == '0' and (
+                    row['platform_sku'] in refreshed_skus or previous.get('web_stock') != '0'):
+                row['target_stock'] = 0
             if automatic:
                 if positive(new.get('price')):
                     row['orderable']['price']=float(new['price'])
@@ -62,8 +66,9 @@ def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_skus=
                     row['orderable'].pop('price',None)
             from .listing_prices import fill_msrp
             fill_msrp(row['orderable'])
-            if before!=row['orderable']:
-                changes.append(dict(platform_sku=row['platform_sku'],before=before,after=row['orderable']))
+            if before!=row['orderable'] or prior_stock != row.get('target_stock'):
+                changes.append(dict(platform_sku=row['platform_sku'],before=before,after=row['orderable'],
+                                    stock_before=prior_stock, stock_after=row.get('target_stock')))
         basis['items'][n]=revised
     if basis!=old or changes:
         from .source_prices import FULFILLMENT_QUOTE_KEYS

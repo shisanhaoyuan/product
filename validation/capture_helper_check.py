@@ -156,6 +156,7 @@ with tempfile.TemporaryDirectory(prefix='capture-helper-test-') as tmp:
                   <div id="desktop_buybox"><div id="corePrice_feature_div">
                     <span class="a-offscreen">$37.99</span></div>
                     <a id="sellerProfileTriggerId">Main Seller</a>
+                    <div tabular-attribute-name="Ships from">Amazon.com</div><div id="availability">In Stock</div>
                     <div id="deliveryBlockMessage">FREE delivery Friday, November 6</div></div>
                   <a id="aod-ingress-link" href="#" onclick="document.querySelector('#offers').hidden=false;return false">Other sellers on Amazon</a>
                   <div id="offers" hidden><div id="aod-offer-list"><div id="aod-offer">
@@ -175,14 +176,13 @@ with tempfile.TemporaryDirectory(prefix='capture-helper-test-') as tmp:
             amazon.goto('https://www.amazon.com/dp/B000000000?th=1&psc=1')
             expect(parent_panel.get_by_role('status')).to_contain_text('设置配送邮编 10001')
             amazon.get_by_role('button', name='模拟人工验证完成').click()
-            expect(parent_panel.locator('dd').first).to_have_text('Actual Seller', timeout=25000)
-            expect(parent_panel.locator('dd').nth(1)).to_have_text('$54.00')
-            expect(parent_panel.locator('dd').nth(2)).to_have_text('$7.99')
-            expect(parent_panel.locator('dd').nth(3)).to_contain_text('November 9')
-            expect(parent_panel.locator('dd').nth(4)).to_have_text('$60.00')
+            expect(parent_panel).to_contain_text('Main Seller', timeout=25000)
+            expect(parent_panel).to_contain_text('$37.99')
+            expect(parent_panel).to_contain_text('$44.99')
+            expect(parent_panel).not_to_contain_text('Actual Seller')
             page.evaluate("localStorage.setItem('jiwu-source-browser-v2','no')")
             page.reload()
-            expect(parent_panel.locator('dd').first).to_have_text('Actual Seller')
+            expect(parent_panel).to_contain_text('Main Seller')
             parent_panel.scroll_into_view_if_needed()
             page.screenshot(path=str(ROOT / 'validation/source-capture-desktop.png'))
             page.set_viewport_size({'width': 390, 'height': 844})
@@ -197,7 +197,7 @@ with tempfile.TemporaryDirectory(prefix='capture-helper-test-') as tmp:
             amazon = opened.value
             amazon.goto('https://www.amazon.com/dp/B000000000?th=1&psc=1')
             amazon.get_by_role('button', name='模拟人工验证完成').click()
-            expect(child_panel.locator('dd').first).to_have_text('Actual Seller', timeout=25000)
+            expect(child_panel).to_contain_text('Main Seller', timeout=25000)
             assert app.state.catalog.export() == before
             with app.state.catalog.connect() as db:
                 rows = db.execute('SELECT variant_sku,asin FROM source_captures').fetchall()

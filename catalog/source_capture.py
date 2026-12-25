@@ -2,7 +2,7 @@
 """ASIN-bound source observations, stored separately from ERP prices and evidence."""
 from .amazon_markets import product_path_matches, market_config, source_market, location_matches, product_url
 from .amazon_pricing import usable_quote
-from .source_prices import select_fulfillment_offer
+from .source_prices import homepage_quote
 import json
 import logging
 import re
@@ -165,8 +165,7 @@ def fulfillment(root):
     """Only explicit ships-from or fulfillment labels identify this offer."""
     values = []
     for n in root.nodes():
-        if (n.attrs.get('id') == 'aod-offer-shipsFrom'
-                or n.attrs.get('tabular-attribute-name', '').casefold() in ('ships from', 'ships from and sold by')):
+        if n.attrs.get('tabular-attribute-name', '').casefold() in ('ships from', 'ships from and sold by'):
             values.append(re.sub(r'^Ships from(?: and sold by)?\s*:?\s*', '', n.text(), flags=re.I))
     # 新版购买框将 Ships from 与 Sold by 分开，不能用卖家名推断配送方式。
     for n in root.ids('fulfillerInfoFeature_feature_div', 'merchant-info', 'merchantInfoFeature_feature_div'):
@@ -174,6 +173,8 @@ def fulfillment(root):
                           r'(?=\s+(?:and sold by|sold by|and fulfilled by)|[.!](?:\s|$)|$)', n.text(), re.I)
         if value:
             values.append(value[1])
+        elif n.attrs.get('id') == 'fulfillerInfoFeature_feature_div':
+            values.append(n.text())
     kinds = set()
     for val in values:
         val = val.strip().casefold()
@@ -184,12 +185,113 @@ def fulfillment(root):
     return next(iter(kinds)) if len(kinds) == 1 else None
 
 
-def sellable(root):
-    for n in root.ids('availability', 'outOfStock', 'aod-offer-availability'):
-        if re.search(r'currently unavailable|out of stock|cannot be shipped|not available', n.text(), re.I):
-            return False
-    return bool(root.ids('add-to-cart-button', 'buy-now-button', 'aod-atc-button', 'aod-offer-add-to-cart')
-                or re.search(r'\b(?:add to cart|buy now|in stock|only \d+ left)\b', root.text(), re.I))
+RESTRICTED_PRICE = re.compile(
+    r'\b(?:prime(?: members?)?|members?)[\s-]*(?:exclusive|only|price|deal)\b|'
+    r'\b(?:prime members? only|prime members? save|exclusive prime|members?[- ]only|used\s*[-:])|'
+    r'\b(?:price|deal|offer)\s*(?:exclusive to|for|with)\s*(?:prime|members?)\b|'
+    r'join prime to buy|subscribe\s*(?:&|and)\s*save|business (?:price|pricing)|buy used|'
+    r'after coupon|with coupon|coupon price|\$\s*[\d,.]+\s+with prime\b', re.I)
+REGULAR_ROW = re.compile(r'\b(?:one[-\s]?time (?:purchase|payment)|buy new|(?:regular|non[-\s]deal) price)\b', re.I)
+
+
+def ordinary_buybox(root, asin):
+    """Prune unrelated offers before reading any prices, availability or seller labels."""
+    for n in list(root.nodes()):
+        ident = n.attrs.get('id', '')
+        markers = ident + ' ' + n.attrs.get('class', '')
+        # A visible Prime-only label can be a sibling of the price. Keep the
+        # label as evidence, but never read an amount from a member-only block.
+        if re.search(r'primeExclusive|pep_feature_div', markers, re.I):
+            if not RESTRICTED_PRICE.search(n.text()) or re.search(r'\$\s*\d', n.text()):
+                n.attrs['hidden'] = ''
+        if (re.search(r'recommend|sponsored|aod-|all-offers|buybox-see-all|olpLinkWidget|otherSellers|'
+                      r'primeSavings|prime-signup|subscribeAndSave|'
+                      r'snsAccordion|sns[-_]|usedAccordion|usedBuyBox|businessPrice|coupon|^variation_|twister', markers, re.I)
+                or n.attrs.get('data-action') == 'show-all-offers-display'
+                or n.attrs.get('data-asin') not in (None, '', asin)
+                or n.tag in ('a','button') and re.search(r'Other sellers on Amazon|See All Buying Options|New \(\d+\) from', n.text(), re.I)):
+            n.attrs['hidden'] = ''
+    if root.attrs.get('id') == 'ppd':
+        # HTTP pages also contain unrelated prices, descriptions and stock messages.
+        # Mirror the extension's main offer regions, retaining document order.
+        regions = root.ids('desktop_buybox', 'buybox', 'buybox_feature_div', 'mobile_buybox',
+                           'buyBoxAccordion', 'corePriceDisplay_desktop_feature_div', 'corePrice_feature_div',
+                           'apex_desktop', 'apex_mobile', 'corePrice_desktop', 'corePrice_mobile_feature_div',
+                           'pep_feature_div', 'primeExclusivePricingMessage', 'availability', 'outOfStock', 'merchant-info', 'tabular-buybox',
+                           'merchantInfoFeature_feature_div', 'fulfillerInfoFeature_feature_div',
+                           'deliveryBlockMessage', 'deliveryMessageMirId', 'price_inside_buybox',
+                           'newBuyBoxPrice', 'priceblock_ourprice', 'priceblock_dealprice')
+        selected = set(regions)
+        def top_level(n):
+            parent = n.parent
+            while parent is not None:
+                if parent in selected:
+                    return False
+                parent = parent.parent
+            return True
+        root = Node('section')
+        root.parts = [n for n in regions if top_level(n)]
+        for n in root.parts:
+            n.parent = root
+    active = []
+    for n in list(root.nodes()):
+        if 'a-accordion-row' not in n.attrs.get('class', '').split():
+            if not ('aria-expanded' in n.attrs and REGULAR_ROW.search(n.text())):
+                continue
+            ancestor = n.parent
+            while ancestor and 'a-accordion-row' not in ancestor.attrs.get('class', '').split():
+                ancestor = ancestor.parent
+            if ancestor:
+                continue
+        indicator = next((c for c in n.nodes() if 'aria-expanded' in c.attrs), n)
+        state = indicator.attrs.get('aria-expanded')
+        holder = n
+        while holder is not root and not (holder.attrs.get('id','').startswith('newAccordionRow')
+                                           or 'a-box' in holder.attrs.get('class','').split()):
+            holder = holder.parent
+        if holder is root and not holder.attrs.get('id', '').startswith('newAccordionRow'):
+            holder = n
+        expanded = state == 'true' or state is None and any(
+            'a-accordion-active' in c.attrs.get('class', '').split() for c in (n, holder, n.parent) if c)
+        if REGULAR_ROW.search(n.text()):
+            if not expanded:
+                return None
+            if controls := indicator.attrs.get('aria-controls'):
+                box = n
+                while box is not root and box.attrs.get('id') not in (
+                        'buyBoxAccordion', 'desktop_buybox', 'buybox', 'buybox_feature_div', 'mobile_buybox'):
+                    box = box.parent
+                panels = box.ids(controls)
+                if len(panels) != 1:
+                    return None
+                holder = panels[0]
+            active.append(holder)
+        elif not expanded or RESTRICTED_PRICE.search(n.text()):
+            holder.attrs['hidden'] = ''
+    if active:
+        if len(active) != 1:
+            return None
+        root = active[0]
+    if root.attrs.get('data-regular-unconfirmed') == 'true':
+        return None
+    # Labelled promotional siblings are not ordinary purchase options.
+    for n in list(root.nodes()):
+        if n is root or n.tag not in ('div', 'span', 'section', 'label'):
+            continue
+        if any(isinstance(v, str) and RESTRICTED_PRICE.search(v) for v in n.parts):
+            if not n.ids('availability','desktop_buybox','buybox') and any(
+                    'a-price' in c.attrs.get('class', '').split() or 'a-offscreen' in c.attrs.get('class', '').split()
+                    for c in n.nodes()):
+                n.attrs['hidden'] = ''
+    return root
+
+
+def stock_state(root):
+    text = ' '.join(n.text() for n in root.ids('availability', 'availabilityInsideBuyBox_feature_div',
+                                                 'availability_feature_div', 'outOfStock'))
+    unavailable = bool(re.search(r'currently unavailable|out of stock|cannot be shipped|not available|not in stock|in stock (?:soon|on\b)|back[- ]?ordered', text, re.I))
+    in_stock = bool(re.search(r'\bin\s+stock\b', text, re.I)) and not unavailable
+    return dict(in_stock=in_stock, unavailable=unavailable, availability=text[:200])
 
 
 # 在同一报价区域内区分划线价、现价和单位价；混用不同区域的金额会造成错误定价。
@@ -208,18 +310,8 @@ def parse_offer(root, scope, marketplace="US"):
         else:
             prices.extend(values)
 
-    for node in list(root.nodes()):
-        classes = node.attrs.get('class', '').split()
-        if 'a-accordion-row' in classes:
-            # 新版购买框把展开状态写在标题的 aria-expanded，旧版写在该行或外层盒子的 class。
-            expanded = node.attrs.get('aria-expanded')
-            parent = node
-            while parent and 'a-accordion-active' not in parent.attrs.get('class', '').split():
-                parent = parent.parent
-            if expanded == 'false' or (expanded != 'true' and parent is None):
-                node.attrs['hidden'] = ''
     price_roots = root.ids('corePriceDisplay_desktop_feature_div', 'corePrice_feature_div',
-                           'apex_desktop', 'apex_mobile', 'corePrice_desktop', 'corePrice_mobile_feature_div', 'aod-offer-price') or [root]
+                           'apex_desktop', 'apex_mobile', 'corePrice_desktop', 'corePrice_mobile_feature_div') or [root]
     for price_root in price_roots:
         for n in price_root.nodes():
             if not ({'a-offscreen','apex-pricetopay-accessibility-label','apex-basisprice-offscreen-label'} & set(n.attrs.get('class', '').split()) or n.attrs.get('id')=='apex-pricetopay-accessibility-label'):
@@ -257,7 +349,7 @@ def parse_offer(root, scope, marketplace="US"):
     eligible_originals = [value for value in originals
                           if not price or Decimal(value) > Decimal(price)]
     original = eligible_originals[0] if len(eligible_originals) == 1 else None
-    seller_nodes = root.ids('sellerProfileTriggerId', 'aod-offer-soldBy')
+    seller_nodes = root.ids('sellerProfileTriggerId')
     sellers = []
     for n in seller_nodes:
         links = [c.text() for c in n.nodes() if c.tag == 'a' and c.text()]
@@ -279,7 +371,7 @@ def parse_offer(root, scope, marketplace="US"):
                               'mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE_MEDIUM',
                               'mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE_SMALL',
                               'mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE',
-                              'deliveryBlockMessage', 'deliveryMessageMirId', 'aod-offer-delivery', 'delivery-message')
+                              'deliveryBlockMessage', 'deliveryMessageMirId', 'delivery-message')
     delivery_nodes = [n for n in delivery_nodes if not any(
         n is not other and n in list(other.nodes()) for other in delivery_nodes)]
     delivery = ' '.join(unique(n.text() for n in delivery_nodes))
@@ -307,7 +399,7 @@ def parse_offer(root, scope, marketplace="US"):
                 original_price=original, basis_price=price, shipping=shipping,
                 original_price_state=('verified' if original else 'ambiguous' if originals else 'not_displayed'),
                 delivery=delivery or None, currency=market_config(marketplace)['currency'] if price or original else None,
-                fulfillment=fulfillment(root), sellable=sellable(root),
+                fulfillment=fulfillment(root), **stock_state(root),
                 offer_scope=scope, price_text=' | '.join(prices), shipping_text=delivery)
 
 
@@ -320,101 +412,45 @@ def amazon_source(html, asin, marketplace="US"):
     if identity.asins != {asin}:
         raise ValueError('网页 ASIN 与当前商品不一致，未保存采集结果')
     doc = Document(html).root
-    incomplete = any(n.attrs.get('data-offers-incomplete') == 'true' for n in doc.nodes())
-    panels = doc.ids('aod-offer-list')
-    entrances = doc.ids('aod-ingress-link', 'buybox-see-all-buying-choices', 'buybox-see-all-buying-choices-announce')
-    entrances += [n for n in doc.nodes() if n.tag in {'a', 'button'} and (
-        'aod' in n.attrs.get('href', '') or n.attrs.get('data-action') == 'show-all-offers-display'
-        or re.search('Other sellers on Amazon|See All Buying Options', n.text(), re.I))]
     issues = []
-    # 从主报价区域挑选可信的商品价格，避免混入推荐商品或其他卖家。
-    def main_offer():
-        roots = Document(html).root.ids('catalog-main-offer', 'ppd', 'desktop_buybox', 'buybox', 'buybox_feature_div', 'mobile_buybox')
-        # The complete buybox keeps seller, price, delivery in one offer container.
-        if roots:
-            root = roots[0]
-            # Ignore panels/recommendations when locating buybox facts in #ppd.
-            for node in list(root.nodes()):
-                ident = node.attrs.get('id', '')
-                if (re.search(r'recommend|sponsored|aod-|all-offers|primeSavings', ident, re.I)
-                        or ident in ('pep_feature_div', 'primeExclusivePricingMessage')
-                        or 'prime-signup-ingress' in node.attrs.get('class', '').split()):
-                    node.attrs['hidden'] = ''
-        if roots:
-            ids = {n.attrs.get('value', '') for n in roots[0].nodes()
-                   if n.attrs.get('name', '').lower() in ('asin', 'items[0.base][asin]')}
-            if ids and ids != {asin}:
-                raise ValueError('主报价 ASIN 不匹配，未保存采集结果')
-        result = parse_offer(roots[0], 'main_offer', marketplace) if roots else {}
-        if roots and re.search(r'(?:prime|members?)[ -]*(?:exclusive|only|price)|join prime to buy|prime members', roots[0].text(), re.I):
-            # 会员价不参与选价，划线价仅保留作来源诊断。
-            original = result.get('original_price')
-            result = dict(original_price=original, basis_price=None,
-                          original_price_state='verified', currency=market_config(marketplace)['currency'],
-                          offer_scope='main_offer_reference') if original else {}
-            issues.append('尚未切换到可核验的普通报价')
-        return result
-    primary = main_offer()
-    # 插件单独回传主报价或选中卡片的划线价；再次核对 ASIN、币种和唯一金额。
-    # 此片段只补原价，不能用其他颜色卡片的会员价推断当前售价或库存。
-    for section, scope in (('catalog-main-reference', 'main_offer_reference'),
-                           ('catalog-selected-variant-reference', 'selected_variant_reference')):
-        references = [parse_offer(n, scope, marketplace) for n in doc.ids(section)
-                      if n.attrs.get('data-asin') == asin]
-        originals = unique(r.get('original_price') for r in references)
-        # A separate reference fragment has no current price of its own.
-        # Recheck it against the same ASIN's main offer, including old plugins.
-        if (not primary.get('original_price') and len(originals) == 1
-                and (not primary.get('price') or Decimal(originals[0]) > Decimal(primary['price']))):
-            primary.update(original_price=originals[0],
-                           original_price_state='verified', currency=market_config(marketplace)['currency'],
-                           reference_scope=scope)
-    # The visible main offer is the selected product's quote. Other sellers
-    # must not erase it just because their drawer has multiple/incomplete rows.
+    roots = doc.ids('catalog-main-offer', 'ppd', 'desktop_buybox', 'buybox', 'buybox_feature_div',
+                    'mobile_buybox', 'buyBoxAccordion', 'newAccordionRow_0', 'newAccordionRow_1')
+    def inside_drawer(node):
+        while node:
+            if (node.attrs.get('id', '').startswith(('aod-', 'olpLinkWidget', 'buybox-see-all-buying-choices'))
+                    or node.attrs.get('data-action') == 'show-all-offers-display'):
+                return True
+            node = node.parent
+        return False
+    roots = [root for root in roots if not inside_drawer(root)]
+    root = ordinary_buybox(roots[0], asin) if roots else None
+    primary = {}
+    if root:
+        ids = {n.attrs.get('value', '') for n in root.nodes()
+               if n.attrs.get('name', '').lower() in ('asin', 'items[0.base][asin]')}
+        if ids and ids != {asin}:
+            raise ValueError('主报价 ASIN 不匹配，未保存采集结果')
+        primary = parse_offer(root, 'main_offer', marketplace)
+        if RESTRICTED_PRICE.search(root.text()):
+            primary = {}
+            issues.append('未确认首页普通购买价，已排除专享或非普通报价')
+    elif roots:
+        issues.append('首页普通购买面板未确认展开')
     location = ' '.join(unique(n.text() for n in doc.ids('glow-ingress-line2', 'contextualIngressPtLabel_deliveryShortLine')))
-    main_usable = bool(primary.get('original_price') or primary.get('price'))
-    result = primary if main_usable else None
-    offers = []
-    if incomplete:
-        issues.append('卖家报价列表尚未加载完整')
-    elif panels:
-        for panel in panels:
-            for i, node in enumerate(panel.ids('aod-offer')):
-                ancestor = node
-                excluded = False
-                while ancestor is not panel:
-                    if re.search(r'aod-pinned-offer|recommend|sponsored', ancestor.attrs.get('id', ''), re.I):
-                        excluded = True
-                    ancestor = ancestor.parent
-                heading = ' '.join(n.text() for n in node.ids('aod-offer-heading'))
-                if excluded or heading.strip().casefold() != 'new' or re.search(r'(?:prime|members?)[ -]*(?:exclusive|only|price)|(?:price|deal|offer)\s*(?:exclusive to|for)\s*(?:prime|members)|join prime to buy|prime members', node.text(), re.I):
-                    continue
-                ids = {n.attrs.get('value', n.attrs.get('data-asin', '')) for n in node.nodes()
-                       if n.attrs.get('name', '').lower() in ('asin', 'items[0.base][asin]') or n.attrs.get('data-asin')}
-                if ids and ids != {asin}:
-                    raise ValueError('报价行 ASIN 不匹配，未保存采集结果')
-                offers.append(parse_offer(node, f'sellers_on_amazon_list:{i + 1}', marketplace))
-    selection, selected, selection_issues = select_fulfillment_offer([primary, *offers])
-    issues.extend(selection_issues)
-    needs_drawer = bool(entrances and not panels and not incomplete)
-    if needs_drawer and not main_usable:
-        return dict(status='browser_required', asin=asin, delivery_location=location, offers_need_browser=True,
-                    reason='需展开 Sellers on Amazon 报价列表核对', **selection)
-    if incomplete or needs_drawer or not location_matches(location, marketplace):
-        selection, selected, _ = select_fulfillment_offer([])
-        selection['price_reason'] = ('报价列表尚未加载完整，请重新采集' if incomplete or needs_drawer
-                                     else '配送地区未核验，未采用报价')
-    if selected:
-        result = selected
-    elif not main_usable and len(offers) == 1:
-        result = offers[0]  # Preserve unclassified observation for diagnosis only.
-    elif not main_usable and len(offers) > 1:
-        issues.append('Sellers on Amazon 存在多条未取得有效履约价格的报价')
-    if not selected:
-        logging.getLogger(__name__).error('Amazon 无有效报价 asin=%s market=%s reason=%s', asin, marketplace, selection['price_reason'])
-    if result is None:
-        result = primary
-    for key, label in [('seller', '卖家'), ('price', '商品价格'), ('delivery', '配送时间'), ('shipping', '运费')]:
+    selection = homepage_quote(primary, market_config(marketplace)['currency'], location_matches(location, marketplace))
+    result = dict(price=None, seller=None, shipping=None, delivery=None, basis_price=None,
+                  original_price=None, original_price_state='not_displayed', offer_scope='main_offer') | primary
+    if selection['selected_price'] is None:
+        result['basis_price'] = None
+        logging.getLogger(__name__).warning('Amazon 无有效报价 asin=%s market=%s reason=%s', asin, marketplace, selection['price_reason'])
+        issues.append(selection['price_reason'])
+    else:
+        result['basis_price'] = f"{selection['selected_price']:.2f}"
+    # 10 is the catalog's existing in-stock default, never an Amazon quantity estimate.
+    result['stock'] = '10' if primary.get('in_stock') and selection['selected_price'] is not None else '0'
+    if not primary.get('in_stock'):
+        issues.append('首页普通购买区未显示 In Stock，库存按 0 处理')
+    for key, label in [('seller', '卖家'), ('price', '商品价格'), ('delivery', '配送时间')]:
         if not result.get(key):
             issues.append(('当前售价读取到多个金额：' + result['price_text'] + '；需区分普通价与会员价')
                           if key == 'price' and ' | ' in result.get('price_text', '')
@@ -429,7 +465,7 @@ def amazon_source(html, asin, marketplace="US"):
         elif diagnostics[0]['state'] == 'price_missing_after_wait':
             issues.append('报价区域等待加载后仍未取得价格；商品资料保留入库，可稍后补采')
     return dict(status='partial' if issues else 'captured', asin=asin, **result,
-                **selection, offers_need_browser=needs_drawer or incomplete,
+                **selection, offers_need_browser=False,
                 delivery_location=location or None, issues=issues, offer_diagnostics=diagnostics)
 
 
@@ -634,7 +670,9 @@ def source_routes(catalog):
             if (url.scheme != 'https' or url.netloc not in {market_config(v['_marketplace'])['host'], market_config(v['_marketplace'])['host']+':443'}
                     or not product_path_matches(url.path, v['asin'])):
                 raise ValueError('浏览器页面与当前商品 ASIN 不匹配')
-            if not Document(data.html).root.ids('catalog-main-offer', 'ppd', 'desktop_buybox', 'buybox', 'aod-offer-list'):
+            if not Document(data.html).root.ids('catalog-main-offer', 'ppd', 'desktop_buybox', 'buybox',
+                    'buyBoxAccordion', 'buybox_feature_div', 'mobile_buybox', 'buybox-see-all-buying-choices',
+                    'aod-ingress-link', 'olpLinkWidget_feature_div', 'aod-offer-list'):
                 raise ValueError('浏览器未返回报价区域；请更新集物采集插件后重新采集')
             result = amazon_source(data.html, v['asin'],v['_marketplace'])
             from .listing_source_evidence import amazon_details

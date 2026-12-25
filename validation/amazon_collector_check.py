@@ -147,7 +147,7 @@ with tempfile.TemporaryDirectory(prefix='jiwu-collector-') as folder:
             markup=tab.evaluate('jiwuProductDetails()');doc=Document(markup).root
             assert json.loads(doc.ids('jiwu-variants')[0].text())==[B,A]
             assert json.loads(doc.ids('jiwu-variant-evidence')[0].text())['complete']
-            # Lazy sellers list: second quote appears only after clicking show more.
+            # Already open drawer must neither be read nor expanded.
             row='<div id="aod-offer"><div id="aod-offer-heading">New</div><span class="a-price"><span class="a-offscreen">$45.00</span></span></div>'
             tab.set_content(html()+f'<div id="aod-container"><div id="aod-offer-list">{row}</div><button id="aod-show-more-offers">More</button></div>')
             tab.evaluate('row => document.querySelector("#aod-show-more-offers").onclick=()=>{document.querySelector("#aod-offer-list").insertAdjacentHTML("beforeend",row);document.querySelector("#aod-show-more-offers").remove();}',row)
@@ -158,8 +158,9 @@ with tempfile.TemporaryDirectory(prefix='jiwu-collector-') as folder:
                 result=tab.evaluate('read()')
                 if result:break
             quote=amazon_source(f'<input id="ASIN" value="{A}">'+result,A)
-            assert quote.get('price') is None and any('多条' in m for m in quote['issues'])
+            assert quote['selected_price'] == 44.99 and 'aod-offer-list' not in result
+            assert tab.locator('#aod-show-more-offers').count() == 1
             browser.close()
-            print('PASS: US/CA isolated imports, CAD prices, Canadian library entry, real extension, XLSX drop, child discovery, separate prices/attributes, import, mobile, lazy offers, unrelated map exclusion')
+            print('PASS: US/CA isolated imports, CAD prices, Canadian library entry, real extension, XLSX drop, child discovery, separate prices/attributes, import, mobile, ignored seller drawer, unrelated map exclusion')
     finally:
         server.should_exit=True

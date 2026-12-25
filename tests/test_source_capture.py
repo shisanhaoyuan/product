@@ -23,9 +23,9 @@ def test_unit_price_does_not_conflict_with_struck_original(marketplace, unit_pri
     if marketplace == 'US':
         html = html.replace('M5V 3L9', '10001')
     result = amazon_source(html, 'B0FRG4YN3M', marketplace)
-    assert result['status'] == 'captured'
+    assert result['status'] == 'partial' and result['stock'] == '0'
     assert result['price'] == '80.99'
-    assert result['original_price'] == '95.99' and result['basis_price'] == '80.99'
+    assert result['original_price'] == '95.99' and result['basis_price'] is None
     assert result['original_price_state'] == 'verified'
 
 
@@ -66,7 +66,7 @@ def test_source_offer_original_price_and_shipping():
     assert result['status'] == 'captured'
     assert result['seller'] == 'Garden Store'
     assert result['price'] == '37.99'
-    assert result['original_price'] == '43.99' and result['basis_price'] == '37.99'
+    assert result['original_price'] == '43.99' and result['basis_price'] == '44.99'
     assert result['shipping'] == '0.00'
     assert result['delivery'] == 'FREE delivery Friday, November 6'
 
@@ -86,17 +86,18 @@ def test_canadian_separate_shipper_and_seller(shipper, expected):
     result = amazon_source(canadian_buybox(shipper), 'B0HNRYCFDN', 'CA')
     assert (result['seller'], result['price'], result['shipping']) == ('LONTEK_4', '349.99', '0.00')
     assert result['price_source'] == expected
-    assert result['selected_price'] == result[expected.lower() + '_price'] == 349.99
+    assert result[expected.lower() + '_price'] == 349.99
+    assert result['selected_price'] == (356.99 if expected == 'FBA' else 349.99)
 
 
-def test_canadian_fba_buybox_still_prefers_valid_fbm_offer():
+def test_canadian_fba_buybox_ignores_fbm_drawer():
     drawer = '''<div id="aod-offer-list"><div id="aod-offer"><div id="aod-offer-heading">New</div>
         <div id="aod-offer-shipsFrom">Ships from Local Store</div>
         <span class="a-price"><span class="a-offscreen">$359.00</span></span>
         <div id="aod-offer-delivery">$5.00 delivery</div><div id="availability">In Stock</div></div></div>'''
     result = amazon_source(canadian_buybox('Amazon', extra=drawer), 'B0HNRYCFDN', 'CA')
-    assert (result['fba_price'], result['fbm_price'], result['fbm_shipping']) == (349.99, 359, 5)
-    assert (result['price_source'], result['selected_price']) == ('FBM', 364)
+    assert (result['fba_price'], result['fbm_price'], result['fbm_shipping']) == (349.99, None, None)
+    assert (result['price_source'], result['selected_price']) == ('FBA', 356.99)
 
 
 def test_unknown_shipper_does_not_inherit_seller_or_look_like_missing_price():
@@ -125,20 +126,21 @@ def test_shipping_is_never_guessed(delivery, expected):
 # 报价面板不得误取置顶或任意其他报价。
 def test_offer_panel_never_uses_pinned_or_arbitrary_offer():
     base = page(content='') + '<a id="aod-ingress-link">Other sellers on Amazon</a>'
-    assert amazon_source(base, 'B000000000')['status'] == 'browser_required'
+    missing = amazon_source(base, 'B000000000')
+    assert missing['status'] == 'partial' and missing['stock'] == '0'
+    assert not missing['offers_need_browser']
     row = '<div id="aod-offer"><div id="aod-offer-heading">New</div>' + offer('Actual Seller', '$7.99 delivery November 9', '54.00', '60.00') + '</div>'
     pinned = '<div id="aod-pinned-offer">' + offer('Pinned', price='1.00') + '</div>'
     single = amazon_source(base + pinned + '<div id="aod-offer-list">' + row + '</div>', 'B000000000')
-    assert single['seller'] == 'Actual Seller' and single['price'] == '54.00'
-    assert single['shipping'] == '7.99'
+    assert single.get('seller') is single.get('price') is single.get('shipping') is None
+    assert single['stock'] == '0' and single['price_source'] == 'NONE'
     multiple = amazon_source(base + '<div id="aod-offer-list">' + row * 2 + '</div>', 'B000000000')
     assert multiple['status'] == 'partial' and not multiple.get('price')
     unreadable = row.replace('$54.00', 'unavailable').replace('$60.00', 'unavailable')
     multiple = amazon_source(base + '<div id="aod-offer-list">' + row + unreadable + '</div>', 'B000000000')
     assert multiple['status'] == 'partial' and not multiple.get('price')
     wrong = row.replace('New</div>', 'New</div><input name="ASIN" value="B999999999">')
-    with pytest.raises(ValueError, match='ASIN'):
-        amazon_source(base + '<div id="aod-offer-list">' + wrong + '</div>', 'B000000000')
+    assert amazon_source(base + '<div id="aod-offer-list">' + wrong + '</div>', 'B000000000')['stock'] == '0'
     excluded = row.replace('New</div>', 'Used</div>')
     assert not amazon_source(base + '<div id="aod-offer-list">' + excluded + '</div>', 'B000000000').get('price')
 
@@ -166,7 +168,7 @@ def test_price_requires_complete_parts_and_ignores_pinned_inside_list():
     assert amazon_source(page(content=missing), 'B000000000')['price'] is None
     row = '<div id="aod-offer"><div id="aod-offer-heading">New</div>' + offer(price='18.00') + '</div>'
     panel = '<div id="aod-offer-list"><div id="aod-pinned-offer">' + row + '</div>' + row + '</div>'
-    assert amazon_source(page(content='') + panel, 'B000000000')['price'] == '18.00'
+    assert amazon_source(page(content='') + panel, 'B000000000')['price'] is None
 
 
 # 筛除推荐内容并按商品身份和币种匹配。
@@ -339,7 +341,7 @@ def test_legacy_prices_inactive_accordion_and_unloaded_offers():
     result=amazon_source(incomplete,'B000000000')
     assert result['price'] == '35.00'
     result=amazon_source(incomplete.replace('$35.00',''), 'B000000000')
-    assert result['price'] is None and '完整' in result['issues'][0]
+    assert result['price'] is None and '无普通报价' in result['issues'][0]
     assert result['seller'] == 'Store' and result['shipping'] == '0.00'
     with pytest.raises(ValueError,match='ASIN'):
         amazon_source(page(content=body+'<input name="items[0.base][asin]" value="B999999999">'),'B000000000')
@@ -351,7 +353,7 @@ def test_legacy_prices_inactive_accordion_and_unloaded_offers():
 @pytest.mark.parametrize('market', ['US', 'CA'])
 @pytest.mark.parametrize('drawer', ['entrance', 'multiple', 'incomplete'])
 def test_main_quote_survives_other_seller_drawer(market, drawer):
-    html = page(content=offer(price='85.49', original='95.99'))
+    html = page(content=verified_offer(price='85.49', original='95.99'))
     if drawer == 'entrance':
         html += '<a id="aod-ingress-link">Other sellers on Amazon</a>'
     else:
@@ -364,7 +366,7 @@ def test_main_quote_survives_other_seller_drawer(market, drawer):
     result = amazon_source(html, 'B000000000', market)
     assert result['price'] == '85.49' and result['original_price'] == '95.99'
     assert result['offer_scope'] == 'main_offer'
-    assert result['status'] == ('partial' if drawer == 'incomplete' else 'captured')
+    assert result['status'] == 'captured' and result['selected_price'] == 92.49
 
 
 # 读取新价格区域的无障碍文本及卖家入口。
@@ -383,3 +385,44 @@ def test_partial_quote_keeps_wait_diagnostic():
     result=amazon_source(markup,'B000000000')
     assert result['offer_diagnostics']==[{'state':'price_missing_after_wait','nodes':'0'}]
     assert any('商品资料保留入库' in issue for issue in result['issues'])
+
+
+@pytest.mark.parametrize('label', ['Prime Exclusive', 'Prime members only', 'Prime Member Price',
+                                   'Subscribe & Save', 'Buy Used', 'Business Price', 'Price with coupon'])
+def test_homepage_restricted_offer_never_supplies_price_or_inventory(label):
+    result = amazon_source(page(content=label + verified_offer()), 'B000000000')
+    assert result['price'] is result['selected_price'] is None
+    assert result['price_source'] == 'NONE' and result['stock'] == '0'
+
+
+@pytest.mark.parametrize('text,stock', [('In Stock.', '10'), ('Only 3 left in stock', '10'),
+                                        ('', '0'), ('Only 3 left', '0'), ('Not in stock', '0'),
+                                        ('Add to Cart', '0'), ('In stock soon', '0')])
+def test_homepage_requires_explicit_current_stock(text, stock):
+    body = verified_offer().replace('In Stock', text)
+    body += '<span id="add-to-cart-button">Buy now</span><div hidden id="availability">In Stock</div>'
+    body += '<div id="aod-container"><div id="availability">In Stock</div></div>'
+    result = amazon_source(page(content=body), 'B000000000')
+    assert result['stock'] == stock
+    if not text:
+        assert result['selected_price'] == 44.99
+
+
+def test_http_buybox_requires_confirmed_ordinary_row_and_ignores_external_prices():
+    html = page(content='<div id="buyBoxAccordion"><div id="snsAccordionRow">Subscribe & Save'
+                + verified_offer(price='5.00') + '</div><div id="newAccordionRow_1">'
+                '<div class="a-accordion-row" aria-expanded="false">One-time purchase</div>'
+                + verified_offer(price='26.10') + '<span class="coupon-price"><span class="a-offscreen">$1.00</span></span>'
+                '</div></div>')
+    assert amazon_source(html, 'B000000000')['selected_price'] is None
+    result = amazon_source(html.replace('expanded="false"', 'expanded="true"'), 'B000000000')
+    assert (result['price'], result['selected_price'], result['stock']) == ('26.10', 33.1, '10')
+
+
+def test_non_buybox_price_or_drawer_cannot_supply_a_missing_ordinary_price():
+    markup = '<div id="ppd">' + page(content='<div id="availability">In Stock</div>'
+        '<div tabular-attribute-name="Ships from">Amazon</div>'
+        '<a data-action="show-all-offers-display">New (3) from <span class="a-offscreen">$1.00</span></a>') + (
+        '<span class="a-offscreen">$4.99</span><div id="aod-container">' + verified_offer() + '</div></div>')
+    result = amazon_source(markup, 'B000000000')
+    assert result['selected_price'] is None and result['stock'] == '0'

@@ -183,6 +183,8 @@ def price_plan(db, listing_id, product, variant, multiplier):
             raise ValueError(f'来源配送地区尚未核验为 {config["postal_code"]}，请重新采集')
         if facts.get('currency') not in (None, '', config['currency']) or facts.get('offer_ambiguous'):
             raise ValueError('来源报价币种或报价归属异常，请重新采集')
+        if facts.get('stock') in ('0', '10') and facts.get('method') != 'keepa':
+            result['web_stock'] = facts['stock']
         if facts.get('offers_need_browser'):
             raise ValueError('报价列表尚未加载完整，请重新采集')
         if facts.get('price_source') in (None, ''):
@@ -208,9 +210,15 @@ def price_plan(db, listing_id, product, variant, multiplier):
             raise ValueError(result['price_reason'] + '，请重新采集')
         base = money(result['selected_price'])
         item = money(result['fbm_price'] if kind == 'FBM' else result['fba_price'])
-        fee = money(result['fbm_shipping'] if kind == 'FBM' else result['fba_shipping'], zero=True)
-        if base != item + fee:
-            raise ValueError('选用报价与商品价及运费不一致，请重新采集')
+        if result.get('web_adjustment') is not None:
+            fee = money(result['web_adjustment'], zero=True)
+            if fee != (7 if kind == 'FBA' else 0) or base != item + fee:
+                raise ValueError('首页普通价与固定加价不一致，请重新采集')
+        else:
+            # Keepa Offers and captures predating the homepage policy use actual shipping.
+            fee = money(result['fbm_shipping'] if kind == 'FBM' else result['fba_shipping'], zero=True)
+            if base != item + fee:
+                raise ValueError('选用报价与商品价及运费不一致，请重新采集')
         final = money(selling_price(base, multiplier))
         result.update(base=f'{base:.2f}', landed=f'{base:.2f}', price=f'{final:.2f}',
                       source_price=f'{item:.2f}', shipping_fee=f'{fee:.2f}', price_basis=FULFILLMENT_PRICE_RULE)
