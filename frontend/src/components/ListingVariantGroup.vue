@@ -184,14 +184,6 @@ const visibleMembers = computed(() => {
 });
 const shown = computed(() => props.comparison.filter(field => field.different));
 const optionalPaths = computed(() => new Set(props.comparison.map(f => f.path)));
-const missingBySku = computed(() => {
-  const counts = new Map<string, number>();
-  for (const field of shown.value) {
-    for (const [sku, cell] of field.cells)
-      if (!cell.text) counts.set(sku, (counts.get(sku) || 0) + 1);
-  }
-  return counts;
-});
 // 已有独立列的选填字段不再重复列入其他差异。
 const differences = computed(() => {
   const rows = props.group.members.flatMap((member) => {
@@ -418,24 +410,22 @@ function editCalculation(event: MouseEvent) {
           </th>
           <th v-if="$slots.source">商品资料</th>
           <th v-if="differences.length" data-section="diff">其他差异属性</th>
-          <th v-for="field in shown" :key="field.path" class="optional-column" data-section="optional" :title="field.path">
-            {{ field.label }} <small>选填差异</small>
-            <div class="column-markers">
-              <span v-if="field.missing" class="optional-missing-label">整组缺 {{ field.missing }}</span>
-              <span v-if="field.flagged" class="check-label">待核对</span>
-            </div>
-          </th>
           <th data-section="codes">商品编码类型</th>
           <th>商品编码</th>
-          <th>色样属性（Swatch Variant Attribute）</th>
+          <th v-if="!optionalPaths.has('visible.swatchImages')">色样属性（Swatch Variant Attribute）</th>
           <th data-section="copy" class="sheet-title">标题</th>
           <th>详细描述</th>
           <th>商品卖点（Key Features）</th>
-          <th>运输重量（Shipping Weight）</th>
+          <th v-if="!optionalPaths.has('orderable.ShippingWeight')">运输重量（Shipping Weight）</th>
           <th>商品类型</th>
           <th data-section="cost">{{ prices?.[activeSku]?.sourceHeading || '亚马逊价格' }}</th>
           <th>固定加价 / 运费</th>
           <th>倍率计算价</th>
+          <th v-for="(field, i) in shown" :key="field.path" class="optional-column"
+            :class="{ 'optional-start': i === 0 }" :data-section="i === 0 ? 'optional' : undefined" :title="field.path">
+            {{ field.label }} <small>选填</small>
+            <small v-if="field.flagged" class="check-label">待核对</small>
+          </th>
         </tr>
       </thead>
       <tbody>
@@ -467,9 +457,6 @@ function editCalculation(event: MouseEvent) {
               <small v-if="asins[member.platform_sku]">{{ member.platform_sku }}</small>
             </span>
             <slot v-if="member.navigable && member.row" name="status" :row="member.row" />
-            <small v-if="missingBySku.get(member.platform_sku)" class="optional-missing-label">
-              选填缺 {{ missingBySku.get(member.platform_sku) }} 项
-            </small>
             <small class="primary-mark" v-if="!pricesOnly && member.platform_sku === primary"
               >主变体</small
             >
@@ -594,18 +581,6 @@ function editCalculation(event: MouseEvent) {
             </template>
             <span v-else>—</span>
           </td>
-          <td v-for="field in shown" :key="field.path" class="optional-column" :data-attribute="field.path"
-            :class="{ 'optional-missing-cell': field.cells.has(member.platform_sku) && !field.cells.get(member.platform_sku)?.text }">
-            <button v-if="field.cells.has(member.platform_sku)" type="button" class="sheet-link attribute-value"
-              aria-haspopup="dialog" :aria-label="member.platform_sku + ' ' + field.label"
-              :title="field.cells.get(member.platform_sku)?.text || '未填写'"
-              @click="emit('attribute', member.platform_sku, field.path)">
-              <span>{{ field.cells.get(member.platform_sku)?.text || '未填写' }}</span>
-              <small v-for="warning in field.cells.get(member.platform_sku)?.warnings" :key="warning"
-                :title="warning" class="check-label">{{ warning }}</small>
-            </button>
-            <span v-else class="muted">—</span>
-          </td>
           <td class="sheet-code-type">
             <button v-if="member.navigable" type="button" class="sheet-link"
               @click="emit('inspect', member.platform_sku, 'identification.type')">{{ member.codeType || '待填写' }}</button>
@@ -621,10 +596,10 @@ function editCalculation(event: MouseEvent) {
               {{ member.code || (member.in_batch ? '待填写' : '—') }}
             </component>
           </td>
-          <td class="sheet-swatch">
+          <td v-if="!optionalPaths.has('visible.swatchImages')" class="sheet-swatch">
             <button v-if="member.navigable && fieldSchema(member.platform_sku, 'swatchImages')"
               type="button" class="sheet-link" aria-haspopup="dialog"
-              @click="emit('attribute', member.platform_sku, 'visible.swatchImages')">{{ member.swatch || '未填写' }}</button>
+              @click="emit('attribute', member.platform_sku, 'visible.swatchImages')">{{ member.swatch || '—' }}</button>
             <span v-else>{{ member.swatch || '—' }}</span>
           </td>
           <td
@@ -646,7 +621,7 @@ function editCalculation(event: MouseEvent) {
               >{{ field.count }} 个字符</span
             >
           </td>
-          <td class="sheet-weight" :class="{ 'missing-cell': member.row && member.weight === '—' }">
+          <td v-if="!optionalPaths.has('orderable.ShippingWeight')" class="sheet-weight" :class="{ 'missing-cell': member.row && member.weight === '—' }">
             <button v-if="member.navigable && member.type && specs[member.type]?.sections.orderable?.properties?.ShippingWeight"
               type="button" class="sheet-link" aria-haspopup="dialog"
               @click="emit('attribute', member.platform_sku, 'orderable.ShippingWeight')">
@@ -727,6 +702,21 @@ function editCalculation(event: MouseEvent) {
             </button>
             <strong v-else>{{ member.price?.calculatedPrice || '—' }}</strong>
             <small>倍率 ×{{ prices?.[member.platform_sku]?.multiplier || '—' }}</small>
+          </td>
+          <td v-for="(field, i) in shown" :key="field.path" class="optional-column" :data-attribute="field.path"
+            :class="{ 'optional-start': i === 0, 'sheet-swatch': field.path === 'visible.swatchImages',
+              'sheet-weight': field.path === 'orderable.ShippingWeight' }">
+            <button v-if="field.cells.has(member.platform_sku)" type="button" class="sheet-link attribute-value"
+              aria-haspopup="dialog" :aria-label="member.platform_sku + ' ' + field.label"
+              :title="field.cells.get(member.platform_sku)?.text"
+              @click="emit('attribute', member.platform_sku, field.path)">
+              <span v-if="field.path === 'visible.swatchImages'">{{ member.swatch }}</span>
+              <span v-else-if="field.path === 'orderable.ShippingWeight'">{{ member.weight }}</span>
+              <span v-else>{{ field.cells.get(member.platform_sku)?.text }}</span>
+              <small v-for="warning in field.cells.get(member.platform_sku)?.warnings" :key="warning"
+                :title="warning" class="check-label">{{ warning }}</small>
+            </button>
+            <span v-else class="muted">—</span>
           </td>
         </tr>
       </tbody>
@@ -965,17 +955,13 @@ td .image-count {
 }
 .sheet-grid .optional-column { min-width: 155px; max-width: 210px; }
 .optional-column small { display: inline; color: #687b8c; }
-.column-markers { display: flex; gap: 6px; font-size: 12px; color: #325f92; }
+.sheet-grid .optional-start { border-left: 3px solid #34495e; }
 .sheet-grid .attribute-value { width: 100%; min-height: 48px; color: #24567e; }
 .attribute-value span, .attribute-value small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
 .sheet-grid .check-label { color: #a55206; font-weight: 600; }
 .sheet-grid .missing-cell { background: #fff0f0; box-shadow: inset 3px 0 #e36767; }
 .sheet-grid .missing-label, .sheet-grid .missing-cell, .sheet-grid .missing-cell .sheet-link {
   color: #bb252e; font-weight: 600;
-}
-.sheet-grid .optional-missing-cell { background: #fff8e8; box-shadow: inset 3px 0 #e2a13b; }
-.sheet-grid .optional-missing-label, .sheet-grid .optional-missing-cell .sheet-link {
-  color: #a55206; font-weight: 600;
 }
 .sheet-grid td.missing-cell :deep(input:not([type=checkbox])),
 .sheet-grid td.missing-cell :deep(select) { border-color: #e48080; background: #fff8f8; }

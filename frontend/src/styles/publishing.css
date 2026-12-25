@@ -367,7 +367,7 @@
 .listing-inline-controls .btn {
   flex-shrink: 0;
 }
-.shared-attributes { margin: 12px 0 16px; }
+.listing-form-section + .shared-attributes { border-top: 3px solid #34495e; }
 .shared-attributes header {
   display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px;
   color: #294c69; font-size: 14px; margin-bottom: 8px;
@@ -391,7 +391,6 @@
   text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
 }
 .shared-values button b { margin-left: auto; min-width: 42px; color: #205380; text-align: right; }
-.shared-values button .empty { color: #a55206; font-weight: 500; }
 .shared-values button.flagged { border-color: #e9b07a; }
 .shared-values button small { flex-shrink: 0; color: #a55206; }
 .listing-object-fields {

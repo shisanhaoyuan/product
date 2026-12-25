@@ -34,11 +34,11 @@ function moveTo(section: string) {
       <nav :aria-label="single ? '商品列定位' : '子商品列定位'">
         <button type="button" @click="moveTo('variants')">规格与图片</button>
         <button type="button" @click="moveTo('prices')">价格与库存</button>
-        <button v-if="optional" type="button" @click="moveTo('optional')">选填差异</button>
         <button v-if="differences" type="button" @click="moveTo('diff')">其他差异</button>
         <button type="button" @click="moveTo('codes')">商品编码</button>
         <button type="button" @click="moveTo('copy')">标题与卖点</button>
         <button v-if="!catalog" type="button" @click="moveTo('cost')">来源核价</button>
+        <button v-if="optional" type="button" @click="moveTo('optional')">选填差异</button>
       </nav>
       <slot name="actions" />
       <button v-if="expandable" type="button" class="btn small sheet-expand" :aria-pressed="wide" @click="toggleSize">

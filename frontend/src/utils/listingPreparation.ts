@@ -35,13 +35,13 @@ export function pendingFilledReview(doc: ListingDocument, job: GenerationJob | n
 export const listingFilters = {
   pending_validation: '填写完整待校验', issues: '资料待补齐', failed: '处理异常',
   missingImage: '缺主图', missingPrice: '缺价格', missingStock: '缺库存', missingCode: '缺商品编码',
-  missingCopy: '缺标题 / 描述 / 卖点', missingOptional: '同组选填缺失（提醒）', review: 'AI 待核对', generationFailed: '生成或采集异常',
+  missingCopy: '缺标题 / 描述 / 卖点', review: 'AI 待核对', generationFailed: '生成或采集异常',
   platformFailed: '平台处理异常', unchecked: '未校验 / 待复查', passed: '校验通过', processing: '处理中 / 待发布', published: '已发布',
 };
 export type ListingFilter = keyof typeof listingFilters;
 
 // A retry can have a previous platform failure and a newly corrected draft at the same time.
-export function listingRowFlags(doc: ListingDocument, job: GenerationJob | null, row: ListingRow, stock?: string | null, missingOptional = false) {
+export function listingRowFlags(doc: ListingDocument, job: GenerationJob | null, row: ListingRow, stock?: string | null) {
   const sku = row.platform_sku;
   const result = doc.results[sku];
   const status = result?.status || 'unsubmitted';
@@ -80,6 +80,6 @@ export function listingRowFlags(doc: ListingDocument, job: GenerationJob | null,
   const processing = ['processing', 'queued', 'sending', 'ingested'].includes(status) ||
     (!!live && ['running', 'queued', 'pending'].includes(generated?.state || ''));
   return { pending_validation: pending, issues, failed, review, platformFailed, generationFailed,
-    missingImage, missingPrice, missingStock, missingCode, missingCopy, missingOptional,
+    missingImage, missingPrice, missingStock, missingCode, missingCopy,
     unchecked: editable && !passed && !pending && !issues && !processing, passed, processing, published: status === 'published' };
 }

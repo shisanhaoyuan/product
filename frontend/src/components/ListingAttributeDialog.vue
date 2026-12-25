@@ -52,7 +52,7 @@ onBeforeUnmount(() => dialog.value?.close());
     </header>
     <div class="attribute-body">
       <p v-if="!readonly && field.optional && !field.optional.different && field.optional.cells.size > 1" class="muted">
-        {{ canada && field.path === 'orderable.productTaxCode' ? '税务编码将按同组规则同步。' : '只修改当前 SKU。属性值不一致时，将在下方子变体表中分行显示。' }}
+        {{ canada && field.path === 'orderable.productTaxCode' ? '税务编码将按同组规则同步。' : '只修改当前 SKU。属性值不一致时，将在子变体表右侧分行显示。' }}
       </p>
       <p v-if="changed" role="alert">此属性已更新，请关闭后重新打开。</p>
       <p v-for="warning in warnings" :key="warning" class="seller-risk-label">{{ warning }}</p>

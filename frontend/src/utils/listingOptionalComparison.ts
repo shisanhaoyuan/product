@@ -19,7 +19,6 @@ export type ComparisonField = OptionalAttribute & {
   cells: Map<string, { text: string; warnings: string[] }>;
   different: boolean;
   flagged: boolean;
-  missing: number;
 };
 
 // Shared by the form and the comparison table, including SKU-specific conditional requirements.
@@ -27,8 +26,8 @@ export function optionalFields(spec: ListingSpec | undefined, required: string[]
   const fields: OptionalAttribute[] = [];
   for (const section of ['visible', 'orderable'] as const) {
     const excluded = new Set(section === 'visible'
-      ? [...basic, ...copyKeys, ...groupFields, ...required]
-      : [...hiddenOrderable, 'price', 'msrp', ...orderable]);
+      ? ['brand', ...copyKeys, ...groupFields, ...required]
+      : [...hiddenOrderable, 'price', ...orderable]);
     for (const [key, schema] of Object.entries(spec?.sections[section]?.properties || {})) {
       if (!excluded.has(key))
         fields.push({ section, key, schema, recommended: /@group=Recommended/i.test(schema.comments || '') });
@@ -64,31 +63,6 @@ function optionalForRow(doc: ListingDocument, specs: Record<string, ListingSpec>
   };
 }
 
-// Index only populated paths. Entirely empty columns and unrelated families
-// must never contribute to the batch's missing-attribute filter.
-export function optionalGaps(doc: ListingDocument, specs: Record<string, ListingSpec>) {
-  const fieldsFor = optionalForRow(doc, specs);
-  const groups = new Map(doc.variant_groups?.map(group => [group.listing_id, group]));
-  const filled = new Map<string, Set<string>>();
-  const gaps = new Set<string>();
-  for (const row of doc.rows) {
-    if (!filled.has(row.listing_id)) filled.set(row.listing_id, new Set());
-    const siblings = filled.get(row.listing_id)!;
-    for (const { section, key } of fieldsFor(row)) {
-      if (attributeText(row[section][key], doc.labels)) siblings.add(section + '.' + key);
-    }
-  }
-  for (const row of doc.rows) {
-    const group = groups.get(row.listing_id);
-    const axes = group && (Array.isArray(row.visible.variantAttributeNames) ? row.visible.variantAttributeNames : group.axes);
-    const siblings = filled.get(row.listing_id)!;
-    if (fieldsFor(row).some(({ section, key }) =>
-      !(section === 'visible' && axes?.includes(key)) && siblings.has(section + '.' + key) &&
-      !attributeText(row[section][key], doc.labels))) gaps.add(row.platform_sku);
-  }
-  return gaps;
-}
-
 export function compareOptional(rows: ListingRow[], doc: ListingDocument, specs: Record<string, ListingSpec>,
   generation: GenerationJob | null, axes: string[]) {
   const columns = new Map<string, ComparisonField>();
@@ -116,16 +90,15 @@ export function compareOptional(rows: ListingRow[], doc: ListingDocument, specs:
       if (section === 'visible' && axes.includes(key)) continue;
       const path = section + '.' + key;
       if (!columns.has(path)) columns.set(path, { ...item, path, label: attributeLabel(key, doc.labels, schema.title),
-        cells: new Map(), different: false, flagged: false, missing: 0 });
+        cells: new Map(), different: false, flagged: false });
       const field = columns.get(path)!;
       const text = attributeText(row[section][key], doc.labels);
-      const flags = [...(warnings.get(path.toLowerCase()) || [])];
+      const flags = text ? [...(warnings.get(path.toLowerCase()) || [])] : [];
       field.cells.set(sku, { text, warnings: flags });
       field.flagged ||= !!flags.length;
-      if (!text) field.missing++;
     }
   }
-  const priority = (f: ComparisonField) => +f.flagged * 4 + +(f.missing > 0) * 2 + +f.recommended;
+  const priority = (f: ComparisonField) => +f.flagged * 2 + +f.recommended;
   for (const field of columns.values())
     field.different = new Set([...field.cells.values()].map(cell => cell.text)).size > 1;
   return [...columns.values()].sort((a, b) => priority(b) - priority(a));

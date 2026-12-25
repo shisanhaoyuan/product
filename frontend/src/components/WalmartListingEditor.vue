@@ -38,7 +38,7 @@ import { listingIssuePath } from '../utils/reviewIssues';
 import ListingSchemaField from './ListingSchemaField.vue';
 import ListingVariantGroup from './ListingVariantGroup.vue';
 import ListingAttributeDialog from './ListingAttributeDialog.vue';
-import { basic, copyKeys, groupFields, hiddenOrderable, compareOptional, optionalGaps } from '../utils/listingOptionalComparison';
+import { basic, copyKeys, groupFields, hiddenOrderable, compareOptional } from '../utils/listingOptionalComparison';
 import ListingPriceRecovery from './ListingPriceRecovery.vue';
 import CanadaTaxCodeField from './CanadaTaxCodeField.vue';
 import ListingStatusNotices from './ListingStatusNotices.vue';
@@ -849,10 +849,10 @@ const mandatoryKeys = computed(() =>
 // 筛出须展示的可订购字段。
 const orderableKeys = computed(() =>
   Object.keys(currentSpec.value?.sections.orderable.properties || {}).filter(
-    // 列出未隐藏的必填可订购项及售价和建议价。
+    // 选填建议价与其他选填属性一起展示。
     (k) =>
-      !hiddenOrderable.includes(k) &&
-      (requiredOrderable.value.includes(k) || ['price', 'msrp'].includes(k)),
+      k !== 'price' && !hiddenOrderable.includes(k) &&
+      (requiredOrderable.value.includes(k) || (props.reviewTarget && k === 'msrp')),
   ),
 );
 // 按输入关键词筛选官方商品类型。
@@ -896,13 +896,12 @@ function toggleSubmission(sku: string, event: Event) {
 const selectedValid = computed(() => selected.value.filter(/* 取已勾选与当前可提交集合的交集。 */ (s) => validSkus.value.includes(s)));
 // Keep the last saved classification while typing; a cell must not disappear mid-edit.
 type RowFlags = ReturnType<typeof listingRowFlags>;
-const optionalMissing = computed(() => doc.value ? optionalGaps(doc.value, specs.value) : new Set<string>());
 const flags = computed<Map<string, RowFlags>>(previous => {
   const draft = doc.value;
   if (!draft) return new Map();
   if (dirty.value && previous?.size) return previous;
   const stock = new Map(draft.basis.items.flatMap(item => item.variants.map(v => [v.platform_sku, v.stock] as const)));
-  return new Map(draft.rows.map(row => [row.platform_sku, listingRowFlags(draft, generation.value, row, stock.get(row.platform_sku), optionalMissing.value.has(row.platform_sku))]));
+  return new Map(draft.rows.map(row => [row.platform_sku, listingRowFlags(draft, generation.value, row, stock.get(row.platform_sku))]));
 });
 const counts = computed(() => {
   const keys = Object.keys(listingFilters) as ListingFilter[];
@@ -2050,6 +2049,7 @@ onBeforeUnmount(() => {
             <button @click="goSection('fulfillment')">发货与编码</button>
             <button @click="goSection('content')">图片与文案</button>
             <button @click="goSection('required')">必填属性 <span>{{ mandatoryKeys.length }}</span></button>
+            <button v-if="optionalQuery || sharedAttributes.length" @click="goSection('optional')">选填属性</button>
             <button v-if="!reviewTarget" :class="{ active: tab === 'results' }" @click="goSection('results')">处理结果</button>
           </nav>
           <section v-if="tab === 'basic'" id="listing-basic" class="listing-form-section">
@@ -2111,25 +2111,6 @@ onBeforeUnmount(() => {
                 <small v-if="variantGroup" class="muted">变更类目将同步整组。</small>
               </div>
             </div>
-            <section v-if="optionalQuery || sharedAttributes.length" class="shared-attributes" aria-label="商品选填属性">
-              <header>
-                <strong>选填属性</strong>
-                <small v-if="displayedVariantGroup.skus.length > 1">同组相同的属性只显示一次，差异见下表</small>
-                <input v-model="optionalQuery" type="search" placeholder="搜索名称或属性值" aria-label="搜索选填属性" />
-              </header>
-              <div class="shared-values">
-                <button v-for="{ field, cell } in sharedAttributes" type="button" :key="field.path"
-                  :data-attribute="field.path" :title="field.label + ' · ' + (cell.text || '未填写')"
-                  :class="{ flagged: field.flagged }" aria-haspopup="dialog"
-                  @click="attributeEditor = { sku: activeSku, path: field.path }">
-                  <span>{{ field.label }}</span>
-                  <b v-if="cell.text">{{ cell.text }}</b>
-                  <b v-else class="empty">未填写</b>
-                  <small v-if="field.flagged">待核对</small>
-                </button>
-                <span v-if="!sharedAttributes.length" class="muted">没有匹配的选填属性</span>
-              </div>
-            </section>
             <ListingVariantGroup v-bind="groupEditorProps" :group="displayedVariantGroup" :prices-only="!variantGroup"
               :comparison="comparison" :matching="sheetMatches" @attribute="(sku, path, variant) => attributeEditor = { sku, path, variant }" v-on="groupEvents">
               <template #keepa v-if="canEdit && !reviewTarget && (keepaTargets.length || keepaProgress?.running)">
@@ -2278,7 +2259,7 @@ onBeforeUnmount(() => {
             </div>
             <ListingSchemaField
               v-for="key in basic.filter(
-                /* 仅渲染类目支持的基础字段和固定身份字段。 */ (k) => visibleProperties[k] || k === 'brand',
+                /* 仅渲染类目支持的基础字段和固定身份字段。 */ (k) => k === 'brand' || (visibleProperties[k] && (required.includes(k) || reviewTarget)),
               )"
               :key="key"
               :name="key"
@@ -2313,7 +2294,7 @@ onBeforeUnmount(() => {
               @confirm="verifySourcePrice"
             />
             <template v-if="currentSpec">
-              <template v-for="key in orderableKeys.filter(k => k !== 'price')" :key="key">
+              <template v-for="key in orderableKeys" :key="key">
                 <CanadaTaxCodeField
                   v-if="doc.marketplace === 'CA' && key === 'productTaxCode'"
                   :key="current.platform_sku"
@@ -2493,6 +2474,25 @@ onBeforeUnmount(() => {
                   :path="'extra.' + key"
                   @update:model-value="current!.extra[key] = $event" /></template
             ></template>
+          </section>
+          <section v-if="tab === 'basic' && (optionalQuery || sharedAttributes.length)"
+            id="listing-optional" class="listing-form-section shared-attributes" aria-label="商品选填属性">
+            <header>
+              <strong>选填属性</strong>
+              <small v-if="displayedVariantGroup.skus.length > 1">同组相同的属性只显示一次，差异见子商品表右侧</small>
+              <input v-model="optionalQuery" type="search" placeholder="搜索名称或属性值" aria-label="搜索选填属性" />
+            </header>
+            <div class="shared-values">
+              <button v-for="{ field, cell } in sharedAttributes" type="button" :key="field.path"
+                :data-attribute="field.path" :title="cell.text ? field.label + ' · ' + cell.text : field.label"
+                :class="{ flagged: field.flagged }" aria-haspopup="dialog"
+                @click="attributeEditor = { sku: activeSku, path: field.path }">
+                <span>{{ field.label }}</span>
+                <b v-if="cell.text">{{ cell.text }}</b>
+                <small v-if="field.flagged">待核对</small>
+              </button>
+              <span v-if="!sharedAttributes.length" class="muted">没有匹配的选填属性</span>
+            </div>
           </section>
           <section v-if="tab === 'results'" class="listing-form-section listing-results">
             <div class="listing-subheading">
