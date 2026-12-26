@@ -41,6 +41,7 @@ _INFLIGHT = set()
 _JOB_STOP_LOCK = threading.Lock()
 _JOB_STOP_EVENTS = {}
 logger = logging.getLogger(__name__)
+SOURCE_POLICY = 'catalog_content_only'
 
 
 @contextmanager
@@ -271,7 +272,12 @@ def public_job(row, db=None, *, detail_sku=None):
 # 按批次定位最近的生成任务，供刷新、重进或恢复页面使用。
 def latest(db, bid, recover=False):
     row = db.execute('SELECT * FROM listing_generation_jobs WHERE batch_id=? ORDER BY started_at DESC,id DESC LIMIT 1', (bid,)).fetchone()
-    legacy = row and row['state'] == 'awaiting_sources' and 'source_policy' not in json.loads(row['report_json'])
+    legacy = False
+    if row and row['state'] == 'awaiting_sources':
+        report = json.loads(row['report_json'])
+        # 旧补价清单仅在浏览器不再执行时重排，保留已入库回执。
+        legacy = (report.get('source_policy') != SOURCE_POLICY and
+                  (report.get('source_lease') or {}).get('until', 0) <= time.time())
     if not recover:
         # 查询只展示旧清单的重新生成指引；实际迁移与新任务创建在同一个写事务中进行。
         return (dict(row) | dict(state='interrupted', message='采集策略已更新，请重新生成以复用商品库资料')
@@ -401,7 +407,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
             state = 'awaiting_sources' if targets else 'complete'
             message = (f'已复用 {len(catalog_rows)} 个 SKU 的商品库资料，待补采 {len(targets)} 个 SKU'
                        if targets else '无需补采，已使用商品库资料。可手动开始 AI 填充')
-            report = dict(source_mode='collect', source_policy='catalog_first', source_targets=targets,
+            report = dict(source_mode='collect', source_policy=SOURCE_POLICY, source_targets=targets,
                           collected_sources={}, rows=catalog_rows, total=len(targets)+len(catalog_rows),
                           source_digests=source_digests, resources_digest=resources,
                           previous_job=prior_report.get('previous_job') if prior_report.get('source_mode') == 'collect'
@@ -432,11 +438,10 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         targets, catalog_rows = plan_amazon_sources(db, basis, statuses, reviews(db,stored),
                                                    processed=processed | (all_skus - scope if scope else set()),
                                                    allow_capture=source_mode != 'fill')
-        if source_mode == 'fill':
-            # 继续生成时采用最新库内回执，不让旧任务的待处理行覆盖刚补采的资料。
-            for sku, entry in catalog_rows.items():
-                if sku in resume_rows:
-                    resume_rows[sku]['source_collection'] = entry['source_collection']
+        # 继续生成时采用最新库内回执，不让旧任务的待处理行覆盖刚补采的资料。
+        for sku, entry in catalog_rows.items():
+            if sku in resume_rows:
+                resume_rows[sku]['source_collection'] = entry['source_collection']
         target_skus = {target['platform_sku'] for target in targets}
         receipts = {sku: receipt for sku, receipt in resume_report.get('collected_sources', {}).items()
                     if sku in target_skus}
@@ -471,18 +476,23 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
                         if old[sku].get(section,{}).get(key) != after:
                             evidence_map[section+'.'+key]=dict(value=after,kind='manual',manual_locked=True,
                                                               refs=[],reason='已人工核对实物规格')
-        state='awaiting_sources' if targets and source_mode=='shared' else 'queued'
-        if state=='awaiting_sources':
+        needs_browser = bool(targets and source_mode == 'shared')
+        ready_first = needs_browser and bool(catalog_rows)
+        state = 'awaiting_sources' if needs_browser and not ready_first else 'queued'
+        if needs_browser:
             # Earlier validation cannot authorize submission while new quotes are pending.
             db.execute('UPDATE walmart_listing_documents SET validation_json=? WHERE batch_id=?',('{}',bid))
         message = (f'已复用 {len(catalog_rows)} 个 SKU 的商品库资料，待补采 {len(targets)} 个 SKU'
                    if targets else '已加入生成队列，使用商品库资料计算售价、AI 填充与校验')
         if processed:
             message = f'已保留 {len(processed)} 个已处理 SKU，' + (f'待补采 {len(targets)} 个 SKU' if targets else '继续未完成项及最终校验')
+        if ready_first:
+            message = f'先生成 {len(catalog_rows)} 个资料齐全的 SKU，再补采 {len(targets)} 个 SKU 的图文'
         report = dict(rules_version=RULES_VERSION, model=ai.settings.model,
                       ai_channel=getattr(ai.settings,'channel',''), rows={**catalog_rows, **resume_rows},
                       previous_fields=previous_fields, report_rows=resume_rows, resources_digest=resources,
-                      source_mode=source_mode, source_policy='catalog_first', source_targets=targets,
+                      source_mode=source_mode, source_policy=SOURCE_POLICY, source_targets=targets,
+                      ready_first=ready_first,
                       collected_sources=receipts, total=len(scope or all_skus),
                       selected_skus=sorted(scope) if scope else None, source_digests=source_digests)
         params = (jid,bid,state,stored['revision'],basis['store']['id'],bound['partner_id'],bound['revision'],
@@ -725,7 +735,10 @@ def run_job(catalog, publisher, jid, ai):
                     return registered_history
 
         from .listing_preparation_source import collect_before_generation
-        stored=collect_before_generation(catalog,job,report,progress,checked_context)
+        # 混合批次先保存现有图文能生成的行。两段共用同一任务和断点，避免浏览器与 AI 同时写草稿。
+        waiting = {t['platform_sku'] for t in report['source_targets']} if report.get('ready_first') else set()
+        if not waiting:
+            stored=collect_before_generation(catalog,job,report,progress,checked_context)
         basis=json.loads(stored['basis_json']);rows=json.loads(stored['rows_json'])
         draft = dict(stored)
         positions = {r['platform_sku']: n for n, r in enumerate(rows)}
@@ -1085,6 +1098,7 @@ def run_job(catalog, publisher, jid, ai):
             # enter collecting/generating again during this continuation.
             remaining=iter([row for row in rows
                             if (scope is None or row['platform_sku'] in scope)
+                            and row['platform_sku'] not in waiting
                             and report['rows'].get(row['platform_sku'], {}).get('state') not in PROCESSED_GENERATION_STATES])
             pending=set()
             try:
@@ -1115,6 +1129,16 @@ def run_job(catalog, publisher, jid, ai):
 
             if deferred:
                 raise ListingAIError(f'数据库繁忙，{len(deferred)} 个 SKU 未完成，其余进度已保留。请点击继续生成')
+
+            if waiting:
+                report['ready_first'] = False
+                with generation_connection(catalog, stopped, batch_id=job['batch_id']) as db:
+                    guarded_context(db, job)
+                    db.execute("""UPDATE listing_generation_jobs SET state='awaiting_sources',
+                        report_json=?,message=?,updated_at=? WHERE id=? AND state='running' AND revision=?""",
+                        (encoded(report), f'已保存就绪商品，待补采 {len(waiting)} 个 SKU 的图文',
+                         int(time.time()), jid, job['revision']))
+                return
 
             # This is exactly the validation used by the explicit Validate button.
             with generation_connection(catalog, stopped, batch_id=job['batch_id']) as db:

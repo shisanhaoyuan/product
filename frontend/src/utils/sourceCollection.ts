@@ -258,7 +258,7 @@ export async function collectProductSources(
 // Both catalog and filling use collectSource, including its remembered browser and manual handoff.
 /** 按刊登任务目标逐个采集来源，按平台 SKU 返回回执 ID 供恢复生成。 */
 export async function collectListingSources(
-  targets: { platform_sku: string; listing_id: string; sku: string; asin: string }[],
+  targets: { platform_sku: string; listing_id: string; sku: string; asin: string; missing?: string[] }[],
   signal: AbortSignal,
   progress: /* 将逐 SKU 的当前采集情况反馈给任务界面。 */ (message: string) => void,
   foregroundFirst = false,
@@ -280,7 +280,7 @@ export async function collectListingSources(
     // A valid Canadian page may have currency=null when its offer is unavailable.
     const context = await catalogApi.sourceContext(target.listing_id, signal, jobId);
     signal.throwIfAborted();
-    progress(`正在补采 ${target.sku || target.asin} · ${index + 1}/${remaining.length}`);
+    progress(`正在补采${target.missing?.join('、') || ''} ${target.sku || target.asin} · ${index + 1}/${remaining.length}`);
     const job = jobId ? { jobId, platformSku: target.platform_sku, ...(token ? { token } : {}) } : undefined;
     // 同一目标复用刚读取的站点；提示带上子项身份，便于多商品并行时定位。
     const options: BrowserOptions = { context, onAttention: message => progress(`${target.asin} · ${message}`) };

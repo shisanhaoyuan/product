@@ -51,9 +51,8 @@ def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_skus=
                 continue
             previous=old_variants[row['platform_sku']];new=new_variants[row['platform_sku']]
             price=row['orderable'].get('price')
-            # An explicit filling run recalculates its freshly captured SKU, including old manual prices.
-            # Other rows retain deliberate overrides; submitted rows are never changed.
-            automatic=row['platform_sku'] in refreshed_skus or not positive(price) or (positive(previous.get('price')) and Decimal(str(price))==Decimal(str(previous['price'])))
+            # 图文补采也会带回报价，仅更新空价或此前按来源自动计算的售价。
+            automatic=not positive(price) or (positive(previous.get('price')) and Decimal(str(price))==Decimal(str(previous['price'])))
             before=copy.deepcopy(row['orderable'])
             prior_stock = row.get('target_stock')
             if new.get('web_stock') == '0' and (

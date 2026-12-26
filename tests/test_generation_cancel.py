@@ -6,8 +6,7 @@ import pytest
 
 from catalog import listing_generation_jobs as jobs
 from test_listing_generation import AI, generation_image_downloads
-from test_listing_price_review import amazon
-from test_listing_shared_collection import begin, capture_all, resume_sources
+from test_listing_shared_collection import amazon, begin, capture_all, resume_sources
 from test_walmart_publishing import publishing
 from test_giga import settings
 from test_giga_prelisting import warehouse
@@ -15,10 +14,11 @@ from test_walmart_accounts import vault
 
 
 def test_cancel_marks_queued_job_interrupted_and_resume_carries_saved_rows(publishing):
-    client, catalog, _, _, batch, _, _ = publishing
+    client, catalog, _, _, batch, base, _ = publishing
     ai = AI()
     first = jobs.start_job(catalog, client.app.state.walmart_publisher, batch['id'], ai=ai, schedule=False)
-    checkpoint = {'W1': {'state': 'complete', 'preparation_state': 'ready', 'issues': [],
+    sku = client.get(base).json()['rows'][0]['platform_sku']
+    checkpoint = {sku: {'state': 'complete', 'preparation_state': 'ready', 'issues': [],
                          'fields': {'visible.color': {'value': 'Red'}}}}
     with catalog.connect() as db:
         db.execute("UPDATE listing_generation_jobs SET report_json=?,state='interrupted' WHERE id=?",
@@ -26,7 +26,7 @@ def test_cancel_marks_queued_job_interrupted_and_resume_carries_saved_rows(publi
     with catalog.connect() as db:
         report = json.loads(db.execute(
             'SELECT report_json FROM listing_generation_jobs WHERE id=?', (first['id'],)).fetchone()[0])
-    assert report['rows']['W1']['preparation_state'] == 'ready'
+    assert report['rows'][sku]['preparation_state'] == 'ready'
 
     second = jobs.start_job(catalog, client.app.state.walmart_publisher, batch['id'], ai=ai, schedule=False)
     assert second['id'] != first['id']

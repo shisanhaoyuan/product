@@ -183,11 +183,15 @@ export async function runBatchPreparation(
       update({ id, state: 'failed', message: errorMessage(error) });
     }
   });
-  // Enqueue all selected batches first. Local browser collection is serial, sharing
-  // the employee's existing browser session rather than starting server browsers.
-  // 各批次先入队，再依次使用员工浏览器采集所缺来源。
-  // 回执连同原任务 ID 交回服务端恢复生成。
+  await resumeBatchSources(sources, signal, update, sourcesStopped);
+}
+
+// 全部缺资料的批次直接采集；混合批次先生成，轮询到同一任务等待图文时再串行采集。
+export async function resumeBatchSources(
+  sources: { id: string; job: GenerationJob }[], signal: AbortSignal, update: Update, sourcesStopped = false,
+) {
   for (const { id, job } of sources) {
+    if (job.state !== 'awaiting_sources' || job.batch_id !== id || job.report.source_busy) continue;
     if (sourcesStopped || signal.aborted) {
       update({
         ...generationResult(id, job),

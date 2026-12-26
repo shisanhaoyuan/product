@@ -6,7 +6,7 @@ from catalog.listing_ai_client import ListingAISettings, ListingAIError, public_
 from test_giga import settings
 from test_giga_prelisting import warehouse, plan
 from test_prelisting import create
-from test_listing_price_review import amazon
+from test_listing_shared_collection import amazon
 from test_walmart_publishing import publishing
 from test_walmart_accounts import vault
 
@@ -61,7 +61,7 @@ def test_create_batch_prepares_catalog_draft_and_waits_for_model(publishing, cha
         child.copy.features = ['Solid wood frame']
         child.images = ['https://example.com/chair.jpg']
     if missing_price:
-        goods[1].variants[0].source_facts.pop('original_price')
+        goods[1].variants[0].source_facts = {'price_source': 'NONE', 'price_reason': '无法识别发货方'}
     catalog.ingest(ImportBundle(namespace='auto-prepare', label='test', listings=goods))
     scheduled = []
     monkeypatch.setattr(jobs, 'schedule_job', lambda c, p, jid, ai: scheduled.append(ai.settings.channel) or True)
@@ -86,17 +86,19 @@ def test_create_batch_prepares_catalog_draft_and_waits_for_model(publishing, cha
     assert job['report']['model'] == 'gemini-4-neon'
     by_source = {row['source_sku']: row['platform_sku'] for row in doc['rows']}
     targets = job['report']['source_targets']
-    assert [target['platform_sku'] for target in targets] == ([by_source['child-71']] if missing_price else [])
+    assert not targets
+    child = next(r for r in doc['rows'] if r['source_sku'] == 'child-71')
+    assert (not child['orderable'].get('price')) == missing_price
     reused = job['report']['rows']
     assert set(reused) == set(by_source.values()) - {target['platform_sku'] for target in targets}
     assert all(row['source_collection']['method'] == 'catalog' for row in reused.values())
-    assert job['state'] == ('awaiting_sources' if missing_price else 'queued')
-    assert scheduled == ([] if missing_price else ['gemini'])
+    assert job['state'] == 'queued'
+    assert scheduled == ['gemini']
 
     retry = client.post('/api/prelisting/batches', json=payload)
     assert retry.json()['id'] == batch['id']
     assert client.get(path+'/generation').json()['job']['id'] == job['id']
-    assert scheduled == ([] if missing_price else ['gemini'])
+    assert scheduled == ['gemini']
 
 
 def test_api_and_queued_dispatch_keep_selected_channel(publishing, channels, monkeypatch):

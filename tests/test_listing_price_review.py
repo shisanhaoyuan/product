@@ -14,13 +14,18 @@ from test_auth import team, login
 
 @pytest.fixture
 def amazon(publishing):
+    return amazon_batch(publishing)
+
+
+def amazon_batch(publishing, *, missing_title=False):
     c,catalog,fake,settings,_,_,remote=publishing
     goods=[]
     for index in (70,71):
         p=product(index,brand='NewBrand')
         v=p.variants[0];v.source_facts={'asin':v.asin,'currency':'USD'}
         v.ean='012345678905' if index==70 else '012345678912'
-        v.copy.title='Wood chair';v.copy.description='Wooden chair for home';v.copy.features=['Wood frame']
+        v.copy.title='' if missing_title else 'Wood chair'
+        v.copy.description='Wooden chair for home';v.copy.features=['Wood frame']
         v.images=['https://example.com/chair.jpg']
         goods.append(p)
     catalog.ingest(ImportBundle(namespace='test-amazon',label='test',listings=goods))
@@ -29,8 +34,9 @@ def amazon(publishing):
     assert c.post(base+'/prepare').status_code==200
     env=(c,catalog,fake,settings,b,base,remote)
     doc=c.get(base).json()
-    for row in doc['rows']: row['orderable']['price']=102.05
-    assert c.patch(base,json={k:doc[k] for k in ('revision','version','rows')}).status_code==200
+    if not missing_title:
+        for row in doc['rows']: row['orderable']['price']=102.05
+        assert c.patch(base,json={k:doc[k] for k in ('revision','version','rows')}).status_code==200
     ready(env)
     return env
 

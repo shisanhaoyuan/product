@@ -9,7 +9,7 @@ defineProps<{
 }>();
 const labels = { awaiting_sources: '等待或正在补采', queued: '已排队', running: '生成中',
   complete: '生成结束', failed: '生成失败', interrupted: '已中断' };
-const stages = [{ key: 'sources', label: '采集' }, { key: 'filled', label: 'AI 填充' }] as const;
+const stages = [{ key: 'sources', label: '来源资料' }, { key: 'filled', label: 'AI 填充' }] as const;
 </script>
 
 <template>

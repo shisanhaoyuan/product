@@ -33,7 +33,40 @@ def has_listing_content(content, facts=None):
                  or not empty(content.get('attributes')) or not empty(saved.get('content.attributes'))))
 
 
-# 按每个可编辑子项检查库内报价、资料和图库；保存可复用的证据，让执行线程无需再次访问商品页。
+def common_copy(product):
+    """Amazon 主体往往也是某个颜色的子项，仅复用跨 ASIN 一致的主体文案。"""
+    from .listing_generation import empty
+    parent = product.get('copy') or {}
+    result = {}
+    for key in ('title', 'features', 'description'):
+        value = parent.get(key)
+        if empty(value):
+            continue
+        seen = {product.get('asin')}
+        for child in product.get('variants') or []:
+            other = (child.get('copy') or {}).get(key)
+            if empty(other):
+                continue
+            if other != value:
+                break
+            seen.add(child.get('asin'))
+        else:
+            if len(seen - {None, ''}) > 1:
+                result[key] = value
+    return result
+
+
+def copy_gaps(content, facts, shared):
+    from .listing_generation import empty
+    own = content.get('copy') or {}
+    saved = facts.get('content.copy') or {}
+    additions = {k: v for k, v in shared.items() if empty(own.get(k)) and empty(saved.get(k))}
+    if additions:
+        return {**facts, 'content.copy': {**saved, **additions}}
+    return facts
+
+
+# 图文完整即可生成。报价仍由定价、人工 Keepa 补价和提交校验独立处理。
 def plan_amazon_sources(db, basis, statuses, price_reviews, *, processed=(), allow_capture=True):
     from .amazon_pricing import latest_capture, legacy_offer
     from .walmart_publishing import EDITABLE
@@ -47,31 +80,37 @@ def plan_amazon_sources(db, basis, statuses, price_reviews, *, processed=(), all
         lid = item['listing_id']
         product = json.loads(db.execute('SELECT data_json FROM current_listings WHERE id=?', (lid,)).fetchone()[0])
         market = source_market(item['source'])
+        shared = common_copy(product)
         for variant in variants:
             sku, asin = variant['platform_sku'], variant['asin']
             if statuses.get(sku, {}).get('status', 'unsubmitted') not in EDITABLE:
                 continue
-            record = latest_capture(db, lid, product, variant)
+            record = latest_capture(db, lid, product, variant, web_only=True)
             quote = json.loads(record[0]) if record else {}
             if quote.get('asin') != asin or not location_matches(quote.get('delivery_location'), market):
                 quote = {}
             facts = quote.get('listing_facts') or {}
             gallery = quote.get('image_collection') or {}
             content = variant.get('content') or {}
-            # 亚马逊页面通常没有可核实的库存数量，缺库存交给库存校验，反复抓同一网页不能补出数量。
-            needs_capture = ((variant.get('price') is None and sku not in price_reviews and not legacy_offer(variant))
-                             or not has_listing_content(content, facts)
-                             or not (content.get('images') or gallery.get('images')))
-            if allow_capture and needs_capture and re.fullmatch('[A-Z0-9]{10}', asin or ''):
+            if not has_listing_content(content, facts):
+                facts = copy_gaps(content, facts, shared)
+            gaps = []
+            if not has_listing_content(content, facts):
+                gaps.append('文案')
+            if not (content.get('images') or gallery.get('images')):
+                gaps.append('图片')
+            if allow_capture and gaps and re.fullmatch('[A-Z0-9]{10}', asin or ''):
                 targets.append(dict(platform_sku=sku, listing_id=lid, sku=variant.get('capture_sku') or '',
-                                    asin=asin, marketplace=market))
+                                    asin=asin, marketplace=market, missing=gaps))
             else:
                 clean_facts = {key: value for key, value in facts.items() if key != 'capture_checks'}
                 collection = dict(state='catalog', method='catalog', asin=asin, facts=clean_facts,
                                   image_collection=gallery, capture_id=quote.get('capture_id'),
-                                  message=('按已有资料填充，缺失项请另行补采或手动补齐' if needs_capture and not allow_capture
-                                           else '缺少可定位的 ASIN，请核对该商品的来源资料' if needs_capture
-                                           else '使用商品库已保存的同 SKU 资料'))
+                                  message=('按已有资料填充，缺失项请另行补采或手动补齐' if gaps and not allow_capture
+                                           else '缺少可定位的 ASIN，请核对该商品的来源资料' if gaps
+                                           else '使用商品库已保存的图文资料'))
+                if variant.get('price') is None and sku not in price_reviews and not legacy_offer(variant):
+                    collection['message'] += '；来源报价待核对，空白售价可用 Keepa 批量补价'
                 rows[sku] = dict(state='pending', issues=[], fields={}, rounds=[], source_collection=collection)
     return targets, rows
 

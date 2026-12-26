@@ -74,7 +74,8 @@ def test_reference_cannot_drive_prelisting_price(local_import, section):
     }]}]}
     with catalog.connect() as db:
         targets, rows = plan_amazon_sources(db, basis, {}, {})
-    assert [t['platform_sku'] for t in targets] == ['MYTEST01']
+    assert not targets
+    assert 'Keepa' in rows['MYTEST01']['source_collection']['message']
 
 
 

@@ -1,7 +1,7 @@
 // 多批次在本地采集前入队，分别返回采集回执；检查并发限制、已有任务复用及批次归属。
 import { beforeEach, expect, it, vi } from 'vitest';
 import type { GenerationJob, ListingDocument } from '../api/publishing';
-import { generationResult, runBatchPreparation, validationResult } from './batchPreparation';
+import { generationResult, resumeBatchSources, runBatchPreparation, validationResult } from './batchPreparation';
 import type { BatchPreparationResult } from './batchPreparation';
 
 const mock = vi.hoisted(/* 预先创建各批次接口与采集函数替身。 */ () => ({
@@ -84,6 +84,18 @@ it('queues all batches before local capture, reuses an active job, and hands rec
   expect(mock.collect.mock.calls[0]![0]).toEqual(job('a').report.source_targets);
   expect(mock.resumeSources).toHaveBeenCalledWith('a', 'job-a', { 'sku-a': 'capture-a' }, expect.any(String), {});
   expect(mock.submit).not.toHaveBeenCalled();
+});
+
+it('only hands off the waiting job after the ready rows have finished', async () => {
+  const { results, update } = record();
+  const signal = new AbortController().signal;
+  const busy = job('b', 'awaiting_sources');
+  busy.report.source_busy = true;
+  await resumeBatchSources([{ id: 'a', job: job('a', 'running') }, { id: 'b', job: busy }], signal, update);
+  expect(mock.collect).not.toHaveBeenCalled();
+  await resumeBatchSources([{ id: 'a', job: job('a', 'awaiting_sources') }], signal, update);
+  expect(mock.collect).toHaveBeenCalledTimes(1);
+  expect(results.get('a')?.state).toBe('queued');
 });
 
 it('starts selected batches with Gemini and skips a batch already running GPT', async () => {

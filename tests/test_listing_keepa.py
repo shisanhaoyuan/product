@@ -7,6 +7,7 @@ from test_giga import settings
 from test_giga_canada import canada
 from test_giga_prelisting import warehouse
 from test_keepa import response
+from test_listing_generation import AI, generation_image_downloads
 from test_listing_price_review import amazon
 from test_prelisting import inputs, create
 from test_walmart_accounts import vault
@@ -34,6 +35,37 @@ def save(client, base, doc):
 def fill(client, base, doc, skus=None):
     return client.post(base+'/fill-keepa-prices', json=dict(revision=doc['revision'],
         skus=skus or [r['platform_sku'] for r in doc['rows']]))
+
+
+def test_missing_price_generates_before_manual_keepa_and_never_reopens_browser(amazon, lookups, monkeypatch):
+    from catalog.listing_generation_jobs import start_job, run_job
+    c, catalog, _, _, batch, base, _ = amazon
+    doc = c.get(base).json()
+    first, second = doc['rows']
+    first['orderable'].pop('price')
+    save(c, base, doc)
+    publisher = c.app.state.walmart_publisher
+    ai = AI()
+    monkeypatch.setattr('catalog.source_images.recover_imported_images', lambda *a: pytest.fail('意外重抓'))
+    for mode in ('collect', 'shared'):
+        job = start_job(catalog, publisher, batch['id'], ai=ai, schedule=False, source_mode=mode)
+        assert not job['report']['source_targets']
+        assert job['state'] == ('complete' if mode == 'collect' else 'queued')
+    run_job(catalog, publisher, job['id'], ai)
+    done = c.get(base + '/generation').json()['job']
+    assert done['state'] == 'complete' and not lookups
+    generated = c.get(base).json()
+    assert not generated['rows'][0]['orderable'].get('price')
+    assert generated['rows'][1]['orderable']['price'] == 102.05
+    assert not generated['validation']['rows'][first['platform_sku']]['valid']
+    assert not any(row['state'] == 'skipped' for row in done['report']['rows'].values())
+    outcome = fill(c, base, generated).json()
+    assert list(outcome['prices']) == [first['platform_sku']]
+    assert len(lookups) == 1
+    updated = c.get(base).json()
+    assert updated['rows'][0]['orderable']['price'] == 41.99
+    assert updated['rows'][0]['visible'] == generated['rows'][0]['visible']
+    assert updated['rows'][1] == generated['rows'][1]
 
 
 @pytest.mark.parametrize('market', ['US', 'CA'])

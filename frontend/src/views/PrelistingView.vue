@@ -19,6 +19,7 @@ import {
   activeGeneration,
   forEachBatch,
   generationResult,
+  resumeBatchSources,
   runBatchPreparation,
   validationResult,
 } from '../utils/batchPreparation';
@@ -103,13 +104,15 @@ async function pollPreparation() {
   pollingPreparation = true;
   clearTimeout(preparationTimer);
   preparationTimer = undefined;
+  const controller = preparationController;
+  const sources: Parameters<typeof resumeBatchSources>[0] = [];
   try {
     await forEachBatch(
       preparationResults.value.filter(/* 筛出生成状态仍活跃的批次。 */ (row) => activeGeneration(row.state)),
       // 按并发额度逐批获取服务端最新生成记录。
       async (row) => {
         try {
-          const value = await publishingApi.generation(row.id);
+          const value = await publishingApi.generation(row.id, undefined, '');
           if (
             !live ||
             !preparationResults.value.some(
@@ -118,9 +121,15 @@ async function pollPreparation() {
             )
           )
             return;
-          if (value.job && value.job.id === row.jobId)
+          if (value.job && value.job.id === row.jobId) {
+            if (value.job.state === 'awaiting_sources' && value.job.report.source_mode === 'shared' &&
+                !value.job.report.source_busy && controller && !controller.signal.aborted) {
+              // 原来的串行采集仍在使用本机浏览器，留到下轮接手。
+              if (bulkRunning.value) return;
+              sources.push({ id: row.id, job: value.job });
+            }
             updatePreparation(generationResult(row.id, value.job));
-          else
+          } else
             updatePreparation({
               ...row,
               state: 'failed',
@@ -142,6 +151,14 @@ async function pollPreparation() {
         }
       },
     );
+    if (sources.length && live && controller && controller === preparationController && !controller.signal.aborted) {
+      bulkRunning.value = true;
+      try {
+        await resumeBatchSources(sources, controller.signal, updatePreparation);
+      } finally {
+        bulkRunning.value = false;
+      }
+    }
   } finally {
     pollingPreparation = false;
   }

@@ -143,15 +143,21 @@ def regular_price_basis(facts):
 
 
 # 定价和资料生成使用相同的 ASIN/子 SKU 范围。仅唯一对应父 ASIN 的子项能复用父级回执。
-def latest_capture(db, listing_id, product, variant):
+def latest_capture(db, listing_id, product, variant, *, web_only=False):
     asin = variant.get('asin')
     children = product.get('variants') or []
     scopes = [variant['sku'] if children else '']
     if children and product.get('asin') == asin and sum(v.get('asin') == asin for v in children) == 1:
         scopes.append('')
     marks = ','.join('?' for _ in scopes)
+    # 只查图文时跳过 Keepa 巡价回执，定价仍严格取最新记录。
+    condition = ''
+    if web_only:
+        from .database import is_postgres, stored_jsonb
+        method = f"{stored_jsonb('data_json')}->>'method'" if is_postgres(db) else "json_extract(data_json,'$.method')"
+        condition = f"AND COALESCE({method},'') <> 'keepa'"
     return db.execute(f"""SELECT data_json FROM source_captures WHERE listing_id=? AND asin=?
-        AND variant_sku IN ({marks}) ORDER BY captured_at DESC,id DESC LIMIT 1""",
+        AND variant_sku IN ({marks}) {condition} ORDER BY captured_at DESC,id DESC LIMIT 1""",
         (listing_id, asin, *scopes)).fetchone()
 
 

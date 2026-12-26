@@ -6,12 +6,18 @@ from fastapi import HTTPException
 from catalog.listing_generation_jobs import start_job, run_job
 from catalog.listing_shared_collection import resume_sources
 from test_listing_generation import AI, generation_image_downloads
-from test_listing_price_review import amazon
+from test_listing_price_review import amazon_batch
 from test_walmart_publishing import publishing
 from test_giga_prelisting import warehouse
 from test_giga import settings
 from test_walmart_accounts import vault
 from test_source_capture import page, verified_offer as offer
+
+
+@pytest.fixture
+def amazon(publishing):
+    # 补采会话使用确实缺少标题的商品，单独缺价已不再触发浏览器。
+    return amazon_batch(publishing, missing_title=True)
 
 
 # 创建等待员工端来源回执的生成任务。
@@ -30,6 +36,7 @@ def capture_all(env,job,location='10001',other_sellers=False):
     receipts={}
     for target in job['report']['source_targets']:
         html=page(target['asin'],offer(price='85.49',original='89.99')).replace('10001',location)
+        html += '<h1 id="productTitle">Wood chair</h1>'
         if other_sellers:
             row='<div id="aod-offer"><div id="aod-offer-heading">New</div>'+offer(price='20.00')+'</div>'
             html += '<div id="aod-offer-list">'+row*2+'</div>'
@@ -210,7 +217,7 @@ def test_partial_progress_is_durable_scoped_and_counted_once(amazon):
     assert len(saved())==1
 
 
-# 旧回执可跨生成任务复用，未取得同 SKU 报价的商品独立补采，补采后原样交接到 AI。
+# 旧图文可跨任务复用，先生成有资料的行，再补采缺少标题的行。
 @pytest.mark.parametrize('cached_count', [1, 2])
 def test_generation_reuses_catalog_and_requests_only_missing_skus(amazon, cached_count, monkeypatch):
     from catalog.source_capture import amazon_source, save_capture
@@ -222,6 +229,7 @@ def test_generation_reuses_catalog_and_requests_only_missing_skus(amazon, cached
         listing = catalog.get(row['listing_id'])
         asin = next(v['asin'] for v in listing['variants'] if v['sku'] == sku)
         quote = amazon_source(page(asin, offer(original='89.99')), asin)
+        quote['listing_facts'] = {'content.copy': {'title': 'Wood chair'}}
         with catalog.connect() as db:
             save_capture(catalog, db, row['listing_id'], sku, asin, quote, None,
                          f'https://www.amazon.com/dp/{asin}', 'browser',
@@ -238,7 +246,12 @@ def test_generation_reuses_catalog_and_requests_only_missing_skus(amazon, cached
         raise AssertionError('资料已在商品库中')
     monkeypatch.setattr('catalog.images.fetch_amazon_page', unexpected_fetch)
     if cached_count < len(rows):
+        assert job['state'] == 'queued'
+        run_job(catalog, publisher, job['id'], AI())
+        job = c.get(base + '/generation').json()['job']
         assert job['state'] == 'awaiting_sources'
+        assert {sku for sku, entry in job['report']['rows'].items()
+                if entry['state'] in ('complete', 'review')} == cached
         receipts = capture_all(amazon, job)
         job = resume_sources(catalog, publisher, batch['id'], job['id'], receipts, ai=AI(), schedule=False)
     assert job['state'] == 'queued'
@@ -250,6 +263,55 @@ def test_generation_reuses_catalog_and_requests_only_missing_skus(amazon, cached
         assert db.execute('SELECT COUNT(*) FROM source_captures').fetchone()[0] == len(rows)
 
 
+def test_keepa_does_not_hide_web_copy_or_supply_missing_images(amazon):
+    from catalog.listing_shared_collection import plan_amazon_sources
+    from catalog.amazon_pricing import latest_capture
+    from catalog.source_capture import save_capture
+    c, catalog, _, _, _, base, _ = amazon
+    basis = c.get(base).json()['basis']
+    item, other = basis['items']
+    child = item['variants'][0]
+    other['variants'][0]['content']['images'] = []
+    lid = item['listing_id']
+    product = catalog.get(lid)
+    with catalog.connect() as db:
+        for method, data in [('browser', {'delivery_location': '10001',
+                'listing_facts': {'content.copy': {'title': 'Child chair'}}}), ('keepa', {})]:
+            save_capture(catalog, db, lid, child['sku'], child['asin'], dict(data, asin=child['asin']),
+                         None, '', method, sync_to_catalog=False)
+        assert json.loads(latest_capture(db, lid, product, child)[0])['method'] == 'keepa'
+        targets, rows = plan_amazon_sources(db, basis, {}, {})
+    assert rows[child['platform_sku']]['source_collection']['facts']['content.copy']['title'] == 'Child chair'
+    assert [t['missing'] for t in targets] == [['文案', '图片']]
+
+
+def test_common_parent_copy_only_fills_blanks_without_crossing_color_or_price():
+    from catalog.listing_shared_collection import common_copy, copy_gaps, has_listing_content
+    parent = {'title': 'Red chair', 'description': 'Folding wood frame', 'features': ['Red finish']}
+    shared = common_copy(dict(asin='B000000001', copy=parent, variants=[
+        dict(asin='B000000001', copy=parent),
+        dict(asin='B000000002', copy=dict(parent, title='Blue chair', features=['Blue finish'])),
+        dict(asin='B000000003', copy={'title': 'Green chair'})]))
+    content = {'copy': {'title': 'Green chair'}}
+    facts = copy_gaps(content, {}, shared)
+    assert facts == {'content.copy': {'description': 'Folding wood frame'}}
+    assert has_listing_content(content, facts)
+    assert not has_listing_content({}, facts)
+    assert copy_gaps(content, {'content.copy': {'description': 'Green version'}}, shared)['content.copy']['description'] == 'Green version'
+
+
+def test_graphics_capture_does_not_overwrite_operator_price(amazon):
+    c, catalog, _, _, batch, base, _ = amazon
+    doc = c.get(base).json()
+    doc['rows'][0]['orderable']['price'] = 123.45
+    c.patch(base, json={k: doc[k] for k in ('revision','version','rows')}).raise_for_status()
+    job = begin(amazon)
+    receipts = capture_all(amazon, job)
+    resume_sources(catalog, c.app.state.walmart_publisher, batch['id'], job['id'], receipts,
+                   ai=AI(), schedule=False)
+    assert [r['orderable']['price'] for r in c.get(base).json()['rows']] == [123.45, 110.99]
+
+
 # 升级时终止仍等待全量回执的旧清单，下次生成使用已经采集入库的子项。
 def test_legacy_waiting_job_replans_from_saved_catalog(amazon):
     c, catalog, _, _, batch, base, _ = amazon
@@ -257,7 +319,7 @@ def test_legacy_waiting_job_replans_from_saved_catalog(amazon):
     first, second = old['report']['source_targets']
     capture_all(amazon, {'report': {'source_targets': [first]}})
     report = old['report'].copy()
-    report.pop('source_policy')
+    report['source_policy'] = 'catalog_first'
     with catalog.connect() as db:
         db.execute('UPDATE listing_generation_jobs SET report_json=? WHERE id=?',
                    (json.dumps(report), old['id']))
@@ -375,7 +437,7 @@ def test_five_operators_collect_independently_and_recover_one_session(publishing
     async def run_five():
         """在同一个 ASGI 事件循环并发发送五个独立用户会话，与实际服务的连接模型一致。"""
         http = [httpx.AsyncClient(transport=httpx.ASGITransport(app=team), base_url=ORIGIN,
-                                  cookies=client.cookies, headers=client.headers) for client in clients]
+                                  cookies=dict(client.cookies), headers=dict(client.headers)) for client in clients]
         barrier = asyncio.Barrier(5)
         try:
             return await asyncio.gather(*(work(i, http, barrier) for i in range(5)))
