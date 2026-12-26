@@ -299,6 +299,33 @@ def test_prelisting_search_includes_prepared_document_fields(publishing):
     assert [r['id'] for r in response.json()['items']] == [batch['id']]
 
 # 审核页按原尝试和单个 SKU 重试；双击、跨行或使用已有新回执的旧页面均不能多发 feed。
+def test_pg_retry_scopes_history_but_checks_other_batches(publishing):
+    from catalog.walmart_review import require_retryable_rows
+    from fastapi import HTTPException
+    _, catalog, _, _, batch, _, _ = publishing
+    if not catalog.postgres:
+        pytest.skip('PostgreSQL retry query')
+    original = send(publishing, ready(publishing))
+    sku = original['skus'][0]
+    outcome(catalog, original['id'], 'failed')
+    with catalog.connect() as db:
+        def check():
+            require_retryable_rows(db, True, batch['id'], original['store_id'],
+                                   original['partner_id'], {sku: original['id']})
+        db.execute("INSERT INTO prelisting_batches VALUES('other','other','','draft','','',NULL,'{}','{}')")
+        # The unrelated partner's old payload must not even be decoded.
+        db.execute("""INSERT INTO walmart_listing_attempts SELECT 'other','other',store_id,
+            'unrelated',binding_revision,document_revision,'other',request_hash,state,'',
+            'unreadable',rows_json,results_json,message,created_at,updated_at
+            FROM walmart_listing_attempts WHERE id=?""", (original['id'],))
+        check()
+        db.execute("""UPDATE walmart_listing_attempts SET partner_id=?,created_at='9999',
+            payload_json='{}' WHERE id='other'""", (original['partner_id'],))
+        with pytest.raises(HTTPException) as stale:
+            check()
+        assert stale.value.status_code == 409
+
+
 def test_retry_only_selected_failed_sku_and_reject_stale_action(publishing):
     c, catalog, _, _, _, base, remote = publishing
     original = send(publishing, ready(publishing))

@@ -30,7 +30,7 @@ def queue_sql(postgres):
         field = lambda name: f"entry.value->>'{name}'"
         title = "entry.value->'visible'->>'productName'"
         image = "entry.value->'visible'->>'mainImageUrl'"
-        brand = "a.parsed_brand"
+        brand = "''"  # Retry eligibility never reads the original preview.
         result = "a.parsed_results->(entry.value->>'platform_sku')"
         state = "result_json->>'status'"
         published = "result_json->>'published_status'"
@@ -52,10 +52,14 @@ def queue_sql(postgres):
             SELECT a.id,a.batch_id,a.store_id,a.partner_id,a.state,a.feed_id,a.message,a.created_at,a.updated_at,
                 {stored_jsonb('a.rows_json')} AS parsed_rows,
                 {stored_jsonb('a.results_json')} AS parsed_results,
-                {stored_jsonb('b.preview_json')}->>'brand' AS parsed_brand,
                 CASE WHEN {stored_jsonb('a.payload_json')}->'MPItemFeedHeader'->>'mart'='WALMART_CA'
                      THEN 'CA' ELSE 'US' END AS parsed_market
-            FROM walmart_listing_attempts a JOIN prelisting_batches b ON b.id=a.batch_id
+            FROM walmart_listing_attempts a
+            WHERE a.store_id=? AND a.partner_id=? AND a.created_at >= (
+                SELECT min(created_at) FROM walmart_listing_attempts
+                WHERE store_id=? AND partner_id=? AND id=ANY(?::text[]))
+            AND EXISTS (SELECT 1 FROM jsonb_array_elements({stored_jsonb('a.rows_json')}) AS candidate
+                        WHERE candidate->>'platform_sku'=ANY(?::text[]))
         ), expanded AS MATERIALIZED ("""
         attempts = 'parsed_attempts a'
     else:
@@ -116,10 +120,13 @@ def require_retryable_rows(db, postgres, bid, store_id, partner_id, attempts):
     if not attempts:
         raise HTTPException(409, '请选择要重试的商品')
     marks = ','.join('?' for _ in attempts)
+    # A newer attempt in *another batch* must still disqualify the original.
+    # Apply these bounds before the materialized JSON expansion, not after it.
+    scope = (store_id, partner_id, store_id, partner_id, list(set(attempts.values())), list(attempts)) if postgres else ()
     rows = db.execute(queue_sql(postgres) + f"""
         SELECT platform_sku,batch_id,attempt_id,status,binding_matches FROM ranked
         WHERE store_id=? AND partner_id=? AND platform_sku IN ({marks}) AND position=1
-    """, (store_id, partner_id, *attempts)).fetchall()
+    """, (*scope, store_id, partner_id, *attempts)).fetchall()
     eligible = {r['platform_sku']:r['attempt_id'] for r in rows
                 if r['batch_id'] == bid and r['binding_matches'] and r['status'] in RETRYABLE}
     if eligible != attempts:
