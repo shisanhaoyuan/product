@@ -85,6 +85,27 @@ def queue_catalog_lock(db):
         write_lock(db)
 
 
+def poll_lock(db, store_id, aid, *, sku=None, batch_id=None):
+    """Lease/stock writes share the store fence; submission owns it exclusively.
+
+    Only a change to visible submission results also needs the draft's batch
+    lock. Different attempts in one store may poll in parallel. A binding
+    change or legacy sync still takes the exclusive catalog lock.
+    """
+    if not is_postgres(db):
+        write_lock(db)
+        return
+    if batch_id is not None:
+        write_lock(db, batch_id=batch_id)
+    else:
+        queue_catalog_lock(db)
+    db.execute('SELECT pg_advisory_xact_lock_shared(hashtextextended(?,0))',
+               ('jiwu:' + store_scope(store_id),))
+    write_lock(db, f'walmart-poll:{aid}')
+    if sku is not None:
+        write_lock(db, f'walmart-inventory:{store_id}:{sku}')
+
+
 def initialize_positions(db):
     if is_postgres(db):
         db.execute('CREATE SEQUENCE IF NOT EXISTS walmart_submit_position_seq AS BIGINT')

@@ -69,6 +69,23 @@ def test_batch_and_global_lock_compatibility(pg_catalog):
                                   ('jiwu:catalog',)).fetchone()[0]
 
 
+def test_poll_isolated_by_attempt_and_store_sku(pg_catalog):
+    from catalog.listing_submit_queue import poll_lock, store_scope, submit_lock
+    take = "SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))"
+    with pg_catalog.connect() as busy, pg_catalog.connect() as first, pg_catalog.connect() as other:
+        submit_lock(busy, 'busy', 1, 'submission')
+        first.execute("SET LOCAL lock_timeout='250ms'")
+        other.execute("SET LOCAL lock_timeout='250ms'")
+        poll_lock(first, 2, 'a', sku='same')
+        poll_lock(other, 2, 'b', sku='different', batch_id='other')
+        # Binding changes, the same SKU, and replacing the feed lease must wait.
+        for name in ('catalog', store_scope(2), 'walmart-inventory:2:same', 'walmart-poll:a'):
+            assert not other.execute(take, ('jiwu:'+name,)).fetchone()[0]
+        poll_lock(other, 3, 'c', sku='same')
+        with pg_catalog.connect() as check:
+            assert not check.execute(take, ('jiwu:listing-batch:other',)).fetchone()[0]
+
+
 def test_overlapping_batches_save_in_parallel(pg_catalog):
     count, rounds = 8, 12
     with pg_catalog.connect() as db:

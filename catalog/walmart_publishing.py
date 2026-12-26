@@ -25,6 +25,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .listing_content import normalize as normalize_content
+from .listing_submit_queue import poll_lock
 from .product_store_history import histories
 from . import platform_sku, listing_oss
 from .listing_titles import source_title, source_brands, normalize_copy_brand, brand_errors, BRAND_POLICY
@@ -1794,7 +1795,14 @@ def read_feed(remote, feed_id):
 def refresh_attempt(catalog,bid,aid,request,*,inventory_mode: Literal["manual","initial","read"]="manual"):
     token=uuid.uuid4().hex
     with catalog.connect() as db:
-        write_lock(db);attempt(db,bid,aid)
+        owner=db.execute('SELECT store_id FROM walmart_listing_attempts WHERE batch_id=? AND id=?',(bid,aid)).fetchone()
+        if not owner:
+            raise HTTPException(404, '提交记录不存在')
+        store_id=owner['store_id']
+        poll_lock(db,store_id,aid)
+        if not db.execute('SELECT 1 FROM walmart_listing_attempts WHERE batch_id=? AND id=? AND store_id=?',
+                          (bid,aid,store_id)).fetchone():
+            raise HTTPException(404, '提交记录不存在')
         prior=db.execute('SELECT * FROM walmart_listing_polls WHERE attempt_id=?',(aid,)).fetchone()
         if prior and prior['started_at']>time.time()-180:
             raise HTTPException(409,'此提交记录正在查询，请稍后刷新')
@@ -1804,7 +1812,7 @@ def refresh_attempt(catalog,bid,aid,request,*,inventory_mode: Literal["manual","
         return _refresh_attempt(catalog,bid,aid,request,token,inventory_mode=inventory_mode)
     finally:
         with catalog.connect() as db:
-            write_lock(db)
+            poll_lock(db,store_id,aid)
             db.execute('DELETE FROM walmart_listing_polls WHERE attempt_id=? AND token=?',(aid,token))
 
 
@@ -1861,7 +1869,7 @@ def initial_inventory_result(catalog, remote, a, row, poll_token, mode):
         if not claim or claim['attempt_id']!=a['id']:
             retry=False
             raise WalmartError('库存同步已停止：查询或 SKU 归属已变化')
-        _,bound=binding(db,a['store_id'],a['partner_id'])
+        _,bound=binding(db,a['store_id'],a['partner_id'],include_spec=False)
         if market_of(bound)!='CA' or bound['revision']!=a['binding_revision']:
             retry=False
             raise WalmartError('库存同步已停止：店铺绑定版本已变化')
@@ -1882,7 +1890,7 @@ def initial_inventory_result(catalog, remote, a, row, poll_token, mode):
     retry=True
     try:
         with catalog.connect() as db:
-            write_lock(db)
+            poll_lock(db,a['store_id'],a['id'],sku=sku)
             record=checked_record(db)
         if record and record['state']=='verified':
             return dict(stock_verified=True,stock_message=f"首次库存已核验：{record['target']}")
@@ -1898,7 +1906,7 @@ def initial_inventory_result(catalog, remote, a, row, poll_token, mode):
                 retry=False
                 raise WalmartError('当前来源库存与刊登目标不一致，请核对库存后手动处理')
             with catalog.connect() as db:
-                write_lock(db)
+                poll_lock(db,a['store_id'],a['id'],sku=sku)
                 checked_record(db)
                 db.execute('UPDATE walmart_listing_polls SET started_at=? WHERE attempt_id=? AND token=?',
                            (int(time.time()),a['id'],poll_token))
@@ -1911,7 +1919,7 @@ def initial_inventory_result(catalog, remote, a, row, poll_token, mode):
                 # 只有明确拒绝才撤销本次发送意图；此前已有不确定写入时保留原保护。
                 if not record:
                     with catalog.connect() as db:
-                        write_lock(db)
+                        poll_lock(db,a['store_id'],a['id'],sku=sku)
                         checked_record(db)
                         db.execute("DELETE FROM walmart_initial_inventory WHERE store_id=? AND partner_id=? AND platform_sku=? AND attempt_id=? AND state='sent'",(*key,a['id']))
                 raise
@@ -1920,7 +1928,7 @@ def initial_inventory_result(catalog, remote, a, row, poll_token, mode):
             if read_amount()!=target:
                 raise WalmartError('首次库存已发送，等待平台回读确认')
         with catalog.connect() as db:
-            write_lock(db)
+            poll_lock(db,a['store_id'],a['id'],sku=sku)
             checked_record(db)
             db.execute("""INSERT INTO walmart_initial_inventory VALUES(?,?,?,?,?,'verified')
                 ON CONFLICT(store_id,partner_id,platform_sku) DO UPDATE SET state='verified'""",(*key,a['id'],target))
@@ -1951,7 +1959,7 @@ def _refresh_attempt(catalog,bid,aid,request,poll_token,*,inventory_mode: Litera
             feed_errors=upstream_reason(summary.get('ingestionErrors',{}).get('ingestionError',[]))
             for sku,row in submitted.items():
                 with catalog.connect() as db:
-                    write_lock(db)
+                    poll_lock(db,a['store_id'],aid,sku=sku)
                     lease=db.execute('SELECT token FROM walmart_listing_polls WHERE attempt_id=?',(aid,)).fetchone()
                     if not lease or lease['token']!=poll_token:
                         raise WalmartError('查询任务归属已变化，暂停库存写入，请重新查询')
@@ -2004,7 +2012,7 @@ def _refresh_attempt(catalog,bid,aid,request,poll_token,*,inventory_mode: Litera
                         # A GET can take time; recheck source and ownership immediately
                         # before a potentially consequential inventory PUT.
                         with catalog.connect() as db:
-                            write_lock(db)
+                            poll_lock(db,a['store_id'],aid,sku=sku)
                             lease=db.execute('SELECT token FROM walmart_listing_polls WHERE attempt_id=?',(aid,)).fetchone()
                             claim=db.execute('SELECT attempt_id FROM walmart_listing_claims WHERE store_id=? AND platform_sku=?',(a['store_id'],sku)).fetchone()
                             if not lease or lease['token']!=poll_token or not claim or claim['attempt_id']!=aid:
@@ -2029,11 +2037,11 @@ def _refresh_attempt(catalog,bid,aid,request,poll_token,*,inventory_mode: Litera
             terminal=all(r.get('status') in ('failed','published','unpublished') for r in results.values())
             state='complete' if terminal else 'processing'
         with catalog.connect() as db:
-            write_lock(db)
+            poll_lock(db,a['store_id'],aid,batch_id=bid)
             # Only update the same bound identity; never merge a response into another attempt.
             if not db.execute('SELECT 1 FROM walmart_listing_polls WHERE attempt_id=? AND token=?',(aid,poll_token)).fetchone():
                 raise HTTPException(409,'查询任务已变化，请刷新')
-            _,current=binding(db,a['store_id'],a['partner_id'])
+            _,current=binding(db,a['store_id'],a['partner_id'],include_spec=False)
             if current['revision']!=bound['revision']:
                 raise HTTPException(409,'查询期间店铺绑定变化，请重新查询')
             db.execute('UPDATE walmart_listing_attempts SET state=?,results_json=?,message=?,updated_at=? WHERE id=?',

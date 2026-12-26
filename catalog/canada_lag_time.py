@@ -4,7 +4,7 @@ import time
 
 from fastapi import HTTPException
 
-from .database import write_lock
+from .listing_submit_queue import poll_lock
 from .prelisting import encoded
 from .walmart_client import WalmartError
 from .walmart_publishing_client import SubmissionUnknown
@@ -76,7 +76,7 @@ def sync_lag(catalog, remote, attempt, token, targets, accepted, results, mode):
     # worker restart can only trigger reads, never a duplicate submission.
     from .walmart_publishing import binding
     with catalog.connect() as db:
-        write_lock(db)
+        poll_lock(db, attempt['store_id'], attempt['id'], batch_id=attempt['batch_id'])
         lease = db.execute('UPDATE walmart_listing_polls SET started_at=? WHERE attempt_id=? AND token=?',
                            (int(time.time()), attempt['id'], token))
         if lease.rowcount != 1:
