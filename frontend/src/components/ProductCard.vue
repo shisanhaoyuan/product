@@ -89,11 +89,15 @@ function importTime(value: string) {
       </div>
       <div class="card-footer">
         <div>
+          <template v-if="product.source?.startsWith('Amazon')">
+            <span class="price-caption">采购价 / {{ product.currency }}</span>
+            <span class="price">{{ priceRange(product.purchase_prices ?? [], product.currency) }}</span>
+          </template>
           <span class="price-caption"
             >{{
               ['GigaB2B', 'GigaB2B_CA'].includes(product.source || '')
                 ? '预计总额（含打包）'
-                : '售价'
+                : product.evidence_kind === 'source_only' && product.source?.startsWith('Amazon') ? '来源原价' : '售价'
             }}
             / {{ product.currency ?? 'USD' }}</span
           ><span class="price" :class="{ 'seller-risk-label': product.source?.startsWith('Amazon') && !product.prices.length }"

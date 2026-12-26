@@ -17,6 +17,7 @@ from .editing import initialize as initialize_editing, register as register_edit
 from .database import DatabaseBusy, PostgresConnection, row_factory, write_lock, read_snapshot
 from .concurrency import setting
 from .product_search import identifier_sql, keyword_sql
+from .amazon_pricing import purchase_price
 
 
 def encoded(data):
@@ -370,10 +371,13 @@ class Catalog:
             return counts
 
     def filter_sql(self, q="", store="", brand="", status="", date="", category="", seller_status="",
-                   listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, importer="", import_hour="", *, actor_id=None):
+                   listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, importer="", import_hour="", import_method="", import_batch="", keepa_status="", *, actor_id=None):
         scope, args = visibility(actor_id)
         clauses = [scope]
-        from .product_filters import normalize_multi
+        from .product_filters import normalize_multi, import_clauses
+        conditions, params = import_clauses(import_method, import_batch, keepa_status, self.postgres)
+        clauses.extend(conditions)
+        args.extend(params)
         groups = json.loads(normalize_multi(multi) or '{}')
         if source:
             clauses.append("listings.product_id IN (SELECT id FROM products WHERE source=?)")
@@ -484,17 +488,22 @@ class Catalog:
 
     # 在同一筛选条件下取总数与当前页摘要，并补上展示所需的商品关联。
     def find(self, q="", store="", brand="", status="", date="", page=1, page_size=24, category="", seller_status="", deduplicate=False,
-             listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, sort="", importer="", import_hour="", *, actor_id=None):
+             listing_count_min=None, listing_count_max=None, source="", inventory_status="", identifiers="", listed_store="", price_change="", multi="", shipping_address="", return_address="", stock_min=None, stock_max=None, price_min=None, price_max=None, sort="", importer="", import_hour="", import_method="", import_batch="", keepa_status="", *, actor_id=None):
         query, args = self.selection_sql(keys_only=True,q=q,store=store,brand=brand,status=status,date=date,
                                          category=category,seller_status=seller_status,deduplicate=deduplicate,
-                                         listing_count_min=listing_count_min,listing_count_max=listing_count_max,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,stock_min=stock_min,stock_max=stock_max,price_min=price_min,price_max=price_max,importer=importer,import_hour=import_hour,actor_id=actor_id)
+                                         listing_count_min=listing_count_min,listing_count_max=listing_count_max,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,stock_min=stock_min,stock_max=stock_max,price_min=price_min,price_max=price_max,importer=importer,import_hour=import_hour,import_method=import_method,import_batch=import_batch,keepa_status=keepa_status,actor_id=actor_id)
         with self.connect() as db:
             read_snapshot(db)
             order = 'listings.uploaded_at DESC, listings.id'
-            prefix, joins, count_column = '', '', ''
+            prefix, joins, sort_column = '', '', ''
             related_scope, related_args = visibility(actor_id, 'l')
             prefix_args = []
-            if sort in ('template_stores_desc', 'published_stores_desc'):
+            if sort in ('import_desc', 'import_asc'):
+                joins = (' LEFT JOIN (SELECT listing_id,MAX(imported_at) AS imported_at '
+                         'FROM listing_import_attribution GROUP BY listing_id) ia ON ia.listing_id=listings.id')
+                sort_column = ', ia.imported_at AS import_time'
+                order = 'import_time ' + ('ASC' if sort == 'import_asc' else 'DESC') + ' NULLS LAST, listings.id'
+            elif sort in ('template_stores_desc', 'published_stores_desc'):
                 # 无 ASIN 的档案独立排序，同一来源主商品的其他可见模板参与计数。
                 prefix_args = related_args
                 prefix = f"""WITH product_keys AS (
@@ -512,12 +521,12 @@ class Catalog:
                     JOIN product_keys k ON k.id=s.listing_id GROUP BY k.group_key
                 ) """
                 joins = ' JOIN product_keys k ON k.id=listings.id LEFT JOIN coverage c ON c.group_key=k.group_key'
-                count_column = ', COALESCE(c.n,0) AS ranked_store_count'
+                sort_column = ', COALESCE(c.n,0) AS ranked_store_count'
                 order = 'ranked_store_count DESC, ' + order
             # 对轻量的 ID 分页并同时计数，取到本页后才加载大的档案 JSON。
-            page_query = (f"SELECT listings.id,listings.uploaded_at,COUNT(*) OVER () AS total{count_column} "
+            page_query = (f"SELECT listings.id,listings.uploaded_at,COUNT(*) OVER () AS total{sort_column} "
                           f"FROM ({query}) AS listings{joins} ORDER BY {order} LIMIT ? OFFSET ?")
-            page_order = ('page_rows.ranked_store_count DESC, ' if count_column else '') + 'page_rows.uploaded_at DESC,page_rows.id'
+            page_order = order.replace('listings.', 'page_rows.')
             rows = db.execute(f"{prefix}SELECT page_rows.*,listings.data_json,{self.category_sql} AS category "
                               f"FROM ({page_query}) AS page_rows JOIN current_listings AS listings ON listings.id=page_rows.id "
                               f"ORDER BY {page_order}", [*prefix_args,*args,page_size,(page-1)*page_size]).fetchall()
@@ -552,6 +561,8 @@ class Catalog:
                     stock_min=stock_min, stock_max=stock_max, inventory_status=inventory_status, multi=multi)
                 prices=[v.get('price') for v in children] if d['variants'] else [d['price']]
                 prices=[p for p in prices if p not in (None,'')]
+                costs = [cost for child in (children if d['variants'] else [d])
+                         if (cost := purchase_price(child, d['source'])) is not None]
                 review = d.get('manual_review') or {}
                 items.append({k:d[k] for k in ('asin','sku','source','source_url','seller','store','brand',
                     'template','creator','uploaded_at','observed_at','evidence_kind','save_succeeded',
@@ -561,10 +572,11 @@ class Catalog:
                     saleyee_summary={k:d.get('source_facts',{}).get(k) for k in ('inventory','shipping','landed','warnings')} if d['source']=='Saleyee' else None,
                     giga_summary=giga_summary(d.get('source_facts')) if d['source'] in ('GigaB2B', 'GigaB2B_CA') else None,
                     variant_count=len(children),
+                    purchase_prices=costs,
                     **({'matching_variant_skus': [v['sku'] for v in children]} if d['variants'] and (price_min is not None or price_max is not None) else {}),
                     prices=prices,currency=(d.get('source_facts',{}).get('currency') or '') if d['source'] in ('GigaB2B','GigaB2B_CA','Saleyee') else ('CAD' if d['source']=='Amazon_CA' else 'USD'),issue_count=0 if review.get('valid') and review.get('complete') else len(d['issues']),category=r['category'],seller_blacklist=matches(d, entries),
                     listing_count=sum(s['count'] for s in coverage.get((d['source'], d['asin']), [])) or 1,
-                    **({'ranked_store_count': r['ranked_store_count']} if count_column else {}),
+                    **({'ranked_store_count': r['ranked_store_count']} if sort in ('template_stores_desc', 'published_stores_desc') else {}),
                     store_history=store_history[r['id']],listing_stores=coverage.get((d['source'], d['asin']), [dict(store=d['store'],count=1)])))
             return dict(items=items,total=total,page=page,page_size=page_size)
 

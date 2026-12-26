@@ -173,7 +173,7 @@ class Superseded(Exception):
 def build(catalog, session, request, sid, metric, job, bound, end):
     """后台分页读取完整数据，再原子替换排行。失败时不会发布部分结果。"""
     key = (sid, metric, job)
-    message = '读取销售订单' if metric == 'sales' else '读取退货单'
+    message = {'sales': '读取销售订单', 'catalog': '读取店铺商品'}.get(metric, '读取退货单')
     page_count = 0
 
     def progress():
@@ -194,7 +194,10 @@ def build(catalog, session, request, sid, metric, job, bound, end):
             start = (end - timedelta(days=30)).strftime('%Y-%m-%dT%H:%M:%SZ')
             finish = end.strftime('%Y-%m-%dT%H:%M:%SZ')
             refunded, unknown_refunds = Counter(), set()
-            if metric == 'sales':
+            if metric == 'catalog':
+                # A price refresh only needs the complete item list, not orders or returns.
+                totals = Counter()
+            elif metric == 'sales':
                 totals = sales(remote, start, finish, progress)
             else:
                 totals, refunded, unknown_refunds = returns(remote, start, finish, progress)
@@ -225,7 +228,8 @@ def build(catalog, session, request, sid, metric, job, bound, end):
                 WHERE store_id=? AND metric=? AND job=?""", (int(time()), f'{message}失败：{reason}', *key))
 
 
-def ranking(catalog, session, request, background, sid, metric, direction, page, sku, refresh, retry_failed):
+def ranking(catalog, session, request, background, sid, metric, direction, page, sku, refresh, retry_failed,
+            advice='', stock=''):
     """同店同指标复用一次完整快照，先全店排序再分页，允许查询零销量商品。"""
     from .walmart_publishing import binding
     from .store_items import attach_images
@@ -258,13 +262,33 @@ def ranking(catalog, session, request, background, sid, metric, direction, page,
         if sku:
             where += ' AND sku=?'
             args.append(sku)
-        total = db.execute(f'SELECT COUNT(*) FROM walmart_store_rank_items WHERE {where}', args).fetchone()[0]
+        snapshot = dict(row)
+    # Release the ranking lock before comparing with local catalog data.
+    from .store_price_watch import compare
+    from .database import read_snapshot
+    with catalog.connect() as db:
+        read_snapshot(db)
+        _, current = binding(db, sid, bound['partner_id'], include_spec=False)
+        if current['revision'] != bound['revision'] or not db.execute("""SELECT 1 FROM walmart_store_rankings
+                WHERE store_id=? AND metric=? AND job=? AND state='ready'""",
+                (sid, metric, snapshot['job'])).fetchone():
+            return dict(state='loading', message='正在更新商品列表')
         order = 'DESC' if direction == 'desc' else 'ASC'
+        filtered = bool(advice or stock)
+        limit = '' if filtered else ' LIMIT 50 OFFSET ?'
         rows = db.execute(f"""SELECT units,refunded,item_json FROM walmart_store_rank_items WHERE {where}
-            ORDER BY {column} {order} NULLS LAST,sku LIMIT 50 OFFSET ?""", [*args, (page-1)*50])
+            ORDER BY {column} {order} NULLS LAST,sku{limit}""", args if filtered else [*args, (page-1)*50])
         items = [dict(json.loads(r['item_json']), units=r['units'], refunded=r['refunded']) for r in rows]
+        compare(db, request, sid, bound['partner_id'], bound['marketplace'], items)
+        if filtered:
+            items = [i for i in items if (not advice or i['comparison']['advice'] == advice)
+                     and (not stock or i['comparison']['stock'] == stock)]
+            total = len(items)
+            items = items[(page-1)*50:page*50]
+        else:
+            total = db.execute(f'SELECT COUNT(*) FROM walmart_store_rank_items WHERE {where}', args).fetchone()[0]
         attach_images(db, items, sid, bound['partner_id'])
-        return dict(state='ready', as_of=row['as_of'], items=items, total=total,
+        return dict(state='ready', as_of=snapshot['as_of'], items=items, total=total,
                     cursor=str(page+1) if page*50 < total else '', partner=bound['partner_id'],
                     revision=bound['revision'], marketplace=bound['marketplace'],
                     currency='CAD' if bound['marketplace']=='CA' else 'USD')

@@ -92,6 +92,7 @@ export interface EvidenceStatus {
   };
 }
 export interface Variant {
+  purchase_price?: string | null;
   seller_origin?: 'parent' | 'direct';
   sku: string;
   asin: string;
@@ -159,11 +160,13 @@ export interface ProductSummary extends EvidenceStatus {
   image_fallbacks?: string[];
   variant_count: number;
   prices: (string | null)[];
+  purchase_prices?: string[];
   currency?: string;
   issue_count: number;
   import_history?: { importer: string; imported_at: string }[];
 }
 export interface ProductDetail extends EvidenceStatus {
+  purchase_price?: string | null;
   catalog_visible?: boolean;
   store_history?: StoreHistory[];
   giga_summary?: GigaSummary | null;

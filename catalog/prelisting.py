@@ -127,6 +127,9 @@ class StoreState(StoreCodeInput):
 class Filters(StrictInput, ProductRanges):
     source: Literal['', 'Amazon', 'Amazon_CA', 'GigaB2B', 'GigaB2B_CA', 'Saleyee'] = ''
     deduplicate: bool = False
+    import_method: Literal['', 'browser', 'keepa', 'json'] = ''
+    import_batch: Literal['', 'myz-us-20261225'] = ''
+    keepa_status: Literal['', 'checked', 'missing', 'pending'] = ''
     q: str = Field(default='', max_length=300)
     identifiers: str = Field(default='', max_length=6000)
     inventory_status: Literal['', 'out_of_stock', 'in_stock'] = ''

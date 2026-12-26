@@ -55,6 +55,7 @@ const variants = computed(() =>
             <span v-else class="muted">未记录变体规格</span>
           </div>
           <div class="variant-preview-numbers">
+            <span v-if="variant.purchase_price">采购价 · {{ money(variant.purchase_price, product.currency) }}</span>
             <strong :class="{ 'variant-preview-no-stock': !variant.price && product.source?.startsWith('Amazon') }">{{ money(variant.price, product.currency ?? 'USD') }}</strong>
             <span
               :class="{

@@ -33,6 +33,7 @@ export const router = createRouter({
     { path: '/account-activity-stats', component: () => import('./views/AccountActivityStatsView.vue') },
     { path: '/store-orders', component: () => import('./views/StoreOrdersView.vue') },
     { path: '/store-items', component: () => import('./views/StoreItemsView.vue') },
+    { path: '/store-price-settings', component: () => import('./views/StorePriceSettingsView.vue') },
     { path: '/listing-quality', component: () => import('./views/ListingQualityView.vue') },
     { path: '/listing-stores', component: () => import('./views/ListingStoresView.vue') },
     { path: '/blacklist', component: () => import('./views/BlacklistView.vue') },

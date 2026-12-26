@@ -130,6 +130,9 @@ const filters = computed(() => {
     'date',
     'importer',
     'import_hour',
+    'import_method',
+    'import_batch',
+    'keepa_status',
     'category',
     'seller_status',
     'listing_count_min',
@@ -143,6 +146,7 @@ const filters = computed(() => {
   if (['out_of_stock', 'in_stock'].includes(String(route.query.inventory_status)))
     params.set('inventory_status', String(route.query.inventory_status));
   params.set('source', source.value);
+  params.set('deduplicate', !isWarehouse.value && route.query.deduplicate === 'false' ? 'false' : 'true');
   params.set('page_size', String(pageSize.value));
   return params;
 });
@@ -153,11 +157,12 @@ function changeImportDate(date: string) {
   return changeFilter('import_hour', date ? date + 'T' + importHour.value : '');
 }
 const sortOptions = computed(() => [
-  { value: '', label: '按上传时间排序' },
+  { value: '', label: isWarehouse.value ? '按上传时间排序' : '原上架时间' },
+  ...(!isWarehouse.value ? [{ value: 'import_desc', label: '最新入库' }, { value: 'import_asc', label: '最早入库' }] : []),
   ...(!isWarehouse.value ? [{ value: 'template_stores_desc', label: '模板覆盖店铺数 ↓' }] : []),
   { value: 'published_stores_desc', label: '沃尔玛已发布店铺数 ↓' },
 ]);
-const rankedLabel = computed(() => sortOptions.value.find(option => option.value === filters.value.get('sort'))?.label.replace(' ↓', '') || '');
+const rankedLabel = computed(() => !filters.value.get('sort')?.endsWith('stores_desc') ? '' : sortOptions.value.find(option => option.value === filters.value.get('sort'))?.label.replace(' ↓', '') || '');
 const categoryOptions = computed(() => {
   const currentCategory = filters.value.get('category') || '';
   const categories = stats.value?.categories || [];
@@ -219,7 +224,6 @@ const selectionFilters = computed(() => {
   values.delete('page');
   values.delete('page_size');
   values.delete('sort');
-  values.set('deduplicate', 'true');
   return Object.fromEntries(values);
 });
 const selectedCount = computed(() =>
@@ -509,7 +513,6 @@ async function load() {
   error.value = '';
   try {
     const params = new URLSearchParams(filters.value);
-    params.set('deduplicate', 'true');
     const result = await catalogApi.products(params.toString(), request.signal);
     if (!request.signal.aborted) data.value = result;
   } catch (reason) {
@@ -753,6 +756,21 @@ onBeforeUnmount(() => {
         @change="changeListingCount"
       />
       <FilterSelect
+        v-if="!isWarehouse" label="导入方式" :model-value="filterValue('import_method')"
+        :options="[{ value: '', label: '全部导入方式' }, { value: 'browser', label: '浏览器采集' },
+          { value: 'keepa', label: 'Keepa 导入' }, { value: 'json', label: 'JSON 导入' }]"
+        @update:model-value="changeFilter('import_method', $event)" />
+      <FilterSelect v-if="source === 'Amazon'" label="导入批次" :model-value="filterValue('import_batch')"
+        :options="[{ value: '', label: '全部批次' }, { value: 'myz-us-20261225', label: 'MYZ 20261225 美国站在售商品' }]"
+        @update:model-value="changeFilter('import_batch', $event)" />
+      <FilterSelect v-if="!isWarehouse" label="Keepa 状态" :model-value="filterValue('keepa_status')"
+        :options="[{ value: '', label: '全部查价状态' }, { value: 'checked', label: '已查价' },
+          { value: 'missing', label: '无有效报价' }, { value: 'pending', label: '待查价' }]"
+        @update:model-value="changeFilter('keepa_status', $event)" />
+      <FilterSelect v-if="!isWarehouse" label="去重方式" :model-value="filterValue('deduplicate')"
+        :options="[{ value: 'true', label: 'ASIN 去重' }, { value: 'false', label: '展示全部店铺 SKU' }]"
+        @update:model-value="changeFilter('deduplicate', $event)" />
+      <FilterSelect
         label="商品排序"
         :model-value="filters.get('sort') || ''"
         :options="sortOptions"
@@ -852,6 +870,7 @@ onBeforeUnmount(() => {
         >{{
           isWarehouse
             ? '按供应商账号与 SKU 独立建档'
+            : filters.get('deduplicate') === 'false' ? '展示全部店铺 SKU · 按入库档案逐条显示'
             : '按 ASIN 去重 · 来源记录数包含直接采集，不代表沃尔玛发布次数'
         }}</span
       >
@@ -982,6 +1001,10 @@ onBeforeUnmount(() => {
                   </div>
                 </td>
                 <td>
+                  <template v-if="product.source.startsWith('Amazon')">
+                    <div><strong>采购价 {{ priceRange(product.purchase_prices ?? [], product.currency) }}</strong></div>
+                    {{ product.evidence_kind === 'source_only' ? '来源原价' : '售价' }}
+                  </template>
                   <span v-if="isGiga" class="giga-table-price">预计总额（含打包）</span
                   >{{
                     priceRange(

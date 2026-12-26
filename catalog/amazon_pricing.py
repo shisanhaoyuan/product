@@ -41,6 +41,41 @@ def selling_price(basis, multiplier):
     return (basis * multiplier).to_integral_value(rounding=ROUND_FLOOR) + Decimal('.99')
 
 
+def purchase_cost(facts, market, asin):
+    """Read a single current catalog quote, never the editable Walmart price."""
+    from .giga_presentation import money, number
+    if (not asin or facts.get('asin') not in (None, '', asin) or facts.get('offer_ambiguous')
+            or facts.get('currency') != market_config(market)['currency']
+            or facts.get('status') in ('verification_required', 'browser_required')):
+        return None
+    kind = facts.get('price_source')
+    if kind == 'KEEPA_NEW':
+        total = facts.get('selected_price')
+        if valid_price(total):
+            return Decimal(str(total)), 'Keepa 含运费'
+        return None
+    if kind not in ('FBA', 'FBM') or facts.get('unavailable'):
+        return None
+    item = facts.get(kind.lower() + '_price')
+    fee = number(facts.get(kind.lower() + '_shipping'))
+    if fee is None:
+        fee = number(facts.get('shipping'))
+    label = '运费'
+    if fee is None and kind == 'FBA' and facts.get('web_adjustment') == 7:
+        fee, label = Decimal(7), '固定加价'
+    if not valid_price(item) or fee is None or fee > 10000000:
+        return None
+    item = Decimal(str(item))
+    return item + fee, f'{kind} {money(item)} + {label} {money(fee)}'
+
+
+def purchase_price(item, source):
+    if source in ('Amazon', 'Amazon_CA'):
+        cost = purchase_cost(item.get('source_facts') or {}, source_market(source), item.get('asin'))
+        if cost:
+            return f'{cost[0]:.2f}'
+
+
 def invalid_reference(reference, sale):
     """Old browser captures could mark the per-unit amount as a verified list price."""
     return (valid_price(reference) and valid_price(sale)

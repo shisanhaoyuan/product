@@ -468,6 +468,11 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="detail-facts">
+            <div v-if="product.source.startsWith('Amazon')" class="detail-fact">
+              <label>采购价 · {{ product.source === 'Amazon_CA' ? 'CAD' : 'USD' }}</label>
+              <strong>{{ priceRange((product.variants.length ? product.variants : [product])
+                .map(item => item.purchase_price ?? null), product.source === 'Amazon_CA' ? 'CAD' : 'USD') }}</strong>
+            </div>
             <div class="detail-fact">
               <label
                 >{{

@@ -179,6 +179,9 @@ defineExpose({ selectVariant, selectedSku });
               money(variant.price, source === 'Amazon_CA' ? 'CAD' : 'USD')
             }}</span></InlineEdit
           >
+          <small v-if="variant.purchase_price">
+            {{ variant.source_facts.price_source === 'KEEPA_NEW' ? 'Keepa ' : '' }}采购价 · {{ money(variant.purchase_price, source === 'Amazon_CA' ? 'CAD' : 'USD') }}
+          </small>
           <small v-if="variant.source_facts.web_adjustment != null">
             {{ variant.source_facts.price_source }} · 计价 {{ money(Number(variant.source_facts.selected_price), source === 'Amazon_CA' ? 'CAD' : 'USD') }}
           </small>

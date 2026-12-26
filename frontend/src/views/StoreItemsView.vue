@@ -14,6 +14,20 @@ interface Store {
   marketplace: 'US' | 'CA';
 }
 interface Item extends StoreItemImage {
+  comparison: {
+    advice: 'up' | 'down' | 'same' | 'unmatched' | 'unknown';
+    multiplier: string;
+    asin?: string;
+    reason?: string;
+    cost?: string;
+    basis?: string;
+    at?: string;
+    suggested?: string;
+    difference?: string;
+    stock: 'lost' | 'restored' | 'same' | 'unknown';
+    current_stock?: 'in' | 'out' | 'unknown';
+    stock_at?: string;
+  };
   amazon_url?: string;
   units?: number;
   refunded?: number | null;
@@ -100,6 +114,10 @@ const post = (data: unknown) => ({
 });
 const base = () => `/api/store-items/${sid.value}`;
 const sort = ref('default');
+const advice = ref('');
+const stock = ref('');
+const recommendations = { up: '售价偏低，建议上调', down: '售价偏高，建议下调', same: '价格一致' };
+const changes = { lost: '有货 → 缺货', restored: '缺货 → 有货', same: '库存状态未变', unknown: '变化未知' };
 const metric = computed(() => sort.value.split('-')[0]!);
 const rankProgress = ref('');
 let listRequest: AbortController | undefined;
@@ -131,14 +149,16 @@ async function load(reset = false, refresh = false) {
   }
   try {
     const params = new URLSearchParams({ cursor: cursor.value, sku: search.value.trim() });
-    if (sort.value === 'default') {
+    if (sort.value === 'default' && !advice.value && !stock.value) {
       if (refresh) params.set('refresh', 'true');
       if (pageKey.value) params.set('page_key', pageKey.value);
       data.value = await request<Page>(base() + '?' + params, { signal });
     } else {
       data.value = undefined;
       rankProgress.value = '正在读取店铺统计…';
-      const query = new URLSearchParams({ metric: metric.value, direction: sort.value.split('-')[1]!,
+      const query = new URLSearchParams({
+        metric: sort.value === 'default' ? 'catalog' : metric.value,
+        direction: sort.value.split('-')[1] || 'asc', advice: advice.value, stock: stock.value,
         page: cursor.value === '*' ? '1' : cursor.value, sku: search.value.trim() });
       if (refresh) query.set('refresh', 'true');
       else if (reset) query.set('retry_failed', 'true');
@@ -304,7 +324,10 @@ onMounted(async () => {
       <h1>店铺商品管理</h1>
       <p class="subtitle">查看绑定店铺的沃尔玛商品，人工调整售价、分仓库存及下架状态。</p>
     </div>
-    <RouterLink to="/listing-stores" class="btn">店铺管理</RouterLink>
+    <div class="actions">
+      <RouterLink to="/store-price-settings" class="btn">寻店价格设置</RouterLink>
+      <RouterLink to="/listing-stores" class="btn">店铺管理</RouterLink>
+    </div>
   </header>
   <form class="live-filters" @submit.prevent="load(true)">
     <label
@@ -326,6 +349,20 @@ onMounted(async () => {
         <option value="refunds-asc">近 30 天已退款件数 · 从低到高</option>
       </select>
     </label>
+    <label>调价建议
+      <select v-model="advice" :disabled="busy && !rankProgress" @change="load(true)">
+        <option value="">全部建议</option>
+        <option v-for="(label, key) in recommendations" :key="key" :value="key">{{ label }}</option>
+        <option value="unknown">报价不足</option>
+        <option value="unmatched">SKU 未匹配或冲突</option>
+      </select>
+    </label>
+    <label>亚马逊货源
+      <select v-model="stock" :disabled="busy && !rankProgress" @change="load(true)">
+        <option value="">全部变化</option>
+        <option v-for="(label, key) in changes" :key="key" :value="key">{{ label }}</option>
+      </select>
+    </label>
     <label class="sku-search"
       >商品 SKU<input v-model="search" placeholder="输入完整店铺 SKU 精确查询" :disabled="busy"
     /></label>
@@ -339,6 +376,9 @@ onMounted(async () => {
   </p>
   <p v-if="sort === 'default' && data?.cached_at" class="muted">更新于 {{ new Date(data.cached_at * 1000).toLocaleString('zh-CN') }}</p>
   <p v-if="rankProgress" class="notice" role="status">{{ rankProgress }}…</p>
+  <p v-if="sort === 'default' && data?.as_of" class="muted">
+    全店商品更新于 {{ new Date(data.as_of).toLocaleString('zh-CN') }} · 按商品库最新采购价对比
+  </p>
   <p v-if="sort !== 'default' && data?.as_of" class="muted">
     截至 {{ new Date(data.as_of).toLocaleString('zh-CN') }} 的近 30 天 ·
     {{ metric === 'sales' ? '按下单时间，统计已发货及已送达件数' : '按申请时间，统计退货申请件数，剔除已取消的退货' }}
@@ -358,7 +398,9 @@ onMounted(async () => {
             <th>商品 / SKU</th>
             <th v-if="sort !== 'default'">{{ metric === 'sales' ? '销量（件）' : '申请退货（件）' }}</th>
             <th v-if="metric === 'returns' || metric === 'refunds'">已退款（件）</th>
-            <th>售价</th>
+            <th>沃尔玛售价</th>
+            <th>调价建议 / {{ currency }}</th>
+            <th>亚马逊货源</th>
             <th>平台状态</th>
             <th>操作</th>
           </tr>
@@ -401,6 +443,29 @@ onMounted(async () => {
             <td v-if="sort !== 'default'">{{ item.units }}</td>
             <td v-if="metric === 'returns' || metric === 'refunds'">{{ item.refunded ?? '未提供' }}</td>
             <td class="live-price">{{ item.currency }} {{ item.price ?? '未知' }}</td>
+            <td class="price-watch">
+              <strong v-if="item.comparison.reason" class="muted">{{ item.comparison.reason }}</strong>
+              <strong v-else-if="item.comparison.advice !== 'unknown' && item.comparison.advice !== 'unmatched'" :class="item.comparison.advice">
+                {{ recommendations[item.comparison.advice] }}
+                {{ item.comparison.advice === 'same' ? '' : item.comparison.difference }}
+              </strong>
+              <template v-if="item.comparison.cost">
+                <div :title="item.comparison.basis">
+                  成本 {{ item.comparison.cost }} × {{ item.comparison.multiplier }}
+                  → 建议 <b>{{ item.comparison.suggested }}</b>
+                </div>
+                <small class="muted">{{ item.comparison.basis }}
+                  <template v-if="item.comparison.at"> · 入库 {{ new Date(item.comparison.at).toLocaleString('zh-CN') }}</template>
+                </small>
+              </template>
+            </td>
+            <td class="price-watch">
+              <strong :class="item.comparison.stock">{{ changes[item.comparison.stock] }}</strong>
+              <div v-if="item.comparison.stock_at" class="muted" :title="new Date(item.comparison.stock_at).toLocaleString('zh-CN')">
+                最近：{{ item.comparison.current_stock === 'in' ? '有货' : item.comparison.current_stock === 'out' ? '缺货' : '未知' }}
+              </div>
+              <small class="muted">{{ item.comparison.asin }}</small>
+            </td>
             <td>
               <span class="live-status" :class="{ retired: item.lifecycle === 'RETIRED' }">{{
                 labels[item.published] || item.published || '未知'
@@ -485,6 +550,11 @@ onMounted(async () => {
         <p>
           沃尔玛当前值：<strong>{{ labels[expected] || expected || '请先读取' }}</strong>
         </p>
+        <button v-if="kind === 'price' && selection.comparison.suggested && !selection.comparison.reason"
+          type="button" class="btn small" :disabled="busy"
+          @click="target = selection.comparison.suggested; pendingRequest = undefined">
+          填入建议价 {{ selection.comparison.suggested }}
+        </button>
         <label v-if="kind !== 'retire'"
           >{{ kind === 'price' ? `新售价（${currency}）` : '新库存数量'
           }}<input
@@ -611,6 +681,15 @@ onMounted(async () => {
 .live-product small {
   color: var(--muted);
 }
+.price-watch {
+  white-space: nowrap;
+  line-height: 1.8;
+  font-variant-numeric: tabular-nums;
+}
+.price-watch .up, .price-watch .lost { color: #b33525; }
+.price-watch .down { color: #155ea8; }
+.price-watch .restored, .price-watch .same { color: #127052; }
+.price-watch .unknown { color: var(--muted); }
 .live-price {
   font-size: 17px;
   font-weight: 650;

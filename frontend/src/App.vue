@@ -26,6 +26,7 @@ const navigation = [
   { path: '/prelisting', name: '预上架', icon: 'Upload' },
   { path: '/walmart-review', name: '审核进度', icon: 'ScanLine' },
   { path: '/store-items', name: '店铺商品管理', icon: 'Package' },
+  { path: '/store-price-settings', name: '寻店价格设置', icon: 'Store' },
   { path: '/listing-quality', name: 'Listing 质量', icon: 'LayoutGrid' },
   { path: '/store-orders', name: '店铺订单', icon: 'List' },
   { path: '/sales-ranking', name: '商品销量总榜', icon: 'Layers' },

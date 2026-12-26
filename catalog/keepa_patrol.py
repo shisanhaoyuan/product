@@ -227,7 +227,11 @@ def _save(catalog, job, target, quote, cached, actor):
         if (old.get('method') == 'keepa' and old.get('variant_sku') == sku
                 and old_time == updated and old.get('offer_scope') == quote['offer_scope']
                 and old.get('selected_price') == quote['selected_price']):
-            return old | {'keepa': receipt['keepa']}
+            # A new import can have removed the price overlay since this capture.
+            # Repair it in the same transaction without a second paid request or capture.
+            from .source_sync import sync_capture
+            synced = sync_capture(catalog, db, lid, sku, asin, old, actor)
+            return old | {'keepa': receipt['keepa'], 'sync': synced}
         return save_capture(catalog, db, lid, sku, asin, receipt, actor, product_url(asin, market), 'keepa')
 
 

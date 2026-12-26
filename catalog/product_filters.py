@@ -5,6 +5,43 @@ import re
 from .database import stored_jsonb
 
 
+MYZ_BATCH = "namespace='digitemperor' AND external_id LIKE 'myz-us-20261225:%'"
+
+
+def import_clauses(method, batch, status, postgres):
+    """MYZ rows are ERP snapshots even before the first Keepa lookup succeeds."""
+    from .catalog_access import COLLECTOR_NAMESPACES
+    clauses, args = [], []
+    if batch or method == 'keepa':
+        clauses.append('(' + MYZ_BATCH + ')')
+    if method in ('browser', 'json'):
+        browser = 'namespace IN (' + ','.join('?' for _ in COLLECTOR_NAMESPACES) + ')'
+        clauses.append(browser if method == 'browser' else f'NOT ({browser} OR ({MYZ_BATCH}))')
+        args.extend(COLLECTOR_NAMESPACES)
+    if status:
+        receipt = "NULLIF(k.receipt,'')"
+        selected = json_text(receipt, 'selected_price', postgres=postgres)
+        positive = (f"CASE WHEN {selected} ~ '^[0-9]+([.][0-9]+)?$' THEN CAST({selected} AS NUMERIC)>0 ELSE FALSE END"
+                    if postgres else f"CAST({selected} AS NUMERIC)>0")
+        valid = f"k.checked>0 AND k.error='' AND k.review='' AND {positive}"
+        clauses.append(f"""listings.id IN (
+            WITH targets AS (
+                SELECT v.listing_id,v.asin FROM variants v
+                UNION ALL SELECT l.id,p.asin FROM listings l JOIN products p ON p.id=l.product_id
+                WHERE NOT EXISTS (SELECT 1 FROM variants v WHERE v.listing_id=l.id)
+            )
+            SELECT t.listing_id FROM targets t JOIN listings l ON l.id=t.listing_id
+            JOIN products p ON p.id=l.product_id
+            LEFT JOIN keepa_checks k ON k.asin=t.asin AND k.market=CASE p.source WHEN 'Amazon_CA' THEN 'CA' ELSE 'US' END
+            WHERE p.source IN ('Amazon','Amazon_CA') AND t.asin<>''
+            AND CASE WHEN k.asin IS NULL OR k.review<>'' THEN 'pending'
+                     WHEN k.error<>'' THEN 'missing'
+                     WHEN {valid} THEN 'checked'
+                     WHEN k.checked>0 THEN 'missing' ELSE 'pending' END = ?)""")
+        args.append(status)
+    return clauses, args
+
+
 def normalize_multi(value):
     if not value:
         return ''

@@ -1,0 +1,158 @@
+"""Run through real local APIs with mocked marketplace responses."""
+from catalog import keepa, keepa_patrol
+from catalog.models import ImportBundle
+from catalog.source_capture import save_capture
+from test_keepa import response
+from test_prelisting import product
+from test_store_items import offers, ca_offers, vault
+from test_store_performance import ranking_store
+from test_auth import login, team
+from test_store_items import ItemsRemote, bind
+
+
+def myz(sku, store, asin='B888888888', sale='81.00'):
+    return product(external_id=f'myz-us-20261225:{store}:{sku}', store=store,
+                   sku=sku, platform_sku=sku, asin=asin, price=sale, evidence_kind='editor_snapshot',
+                   fill_complete=False, save_succeeded=False, readback_verified=False,
+                   variants=[dict(sku=sku, asin=asin, price=sale)])
+
+
+def test_weekly_update_multiple_skus_and_cached_shop(offers, monkeypatch):
+    client, remote, sid, bound = offers
+    catalog = client.app.state.catalog
+    api = f'/api/store-items/{sid}'
+    a, b = myz('REMOTE-ONLY', 'other shop'), myz('SECOND', 'shop two', sale='35.00')
+    catalog.ingest(ImportBundle(namespace='digitemperor', label='test', listings=[a,b]))
+    calls = []
+    def lookup(key, market, asin):
+        calls.append((market, asin))
+        return response(asin, stats={'current': [-1, 2050 if len(calls)==1 else 2350]})
+    monkeypatch.setenv('KEEPA_API_KEY', 'test-only')
+    monkeypatch.setattr(keepa, '_request', lookup)
+    def live():
+        return client.get(api).json()['items'][0]['comparison']
+    assert live()['advice'] == 'unknown'
+    requests = len(remote.calls)
+    keepa_patrol.run_one(catalog)
+    before = live()
+    assert (before['cost'],before['suggested'],before['advice'],before['difference']) == ('20.50','22.99','down','2.01')
+    assert before['stock'] == 'unknown'
+    with catalog.connect() as db:
+        db.execute('UPDATE keepa_checks SET checked=1,due=2')
+        db.execute('UPDATE keepa_budget SET tick=0')
+    keepa_patrol.run_one(catalog)
+    after = live()
+    assert (after['cost'], after['suggested'], after['advice'], after['difference']) == ('23.50','25.99','up','0.99')
+    assert calls == [('US',a.asin)]*2
+    items = client.get('/api/products?keepa_status=checked&import_method=keepa').json()['items']
+    assert {i['sku'] for i in items} == {'REMOTE-ONLY','SECOND'}
+    for i in items:
+        detail = client.get('/api/products/'+i['id']).json()
+        assert i['purchase_prices'] == ['23.50']
+        assert detail['purchase_price'] == detail['variants'][0]['purchase_price'] == '23.50'
+        assert detail['variants'][0]['source_facts']['selected_price'] == 23.5
+        assert detail['variants'][0]['price'] == ('81.00' if i['sku']==a.sku else '35.00')
+    partner = bound['profile']['partnerId']
+    assert client.get('/api/store-items/price-settings').json()[0]['multiplier'] == '1.1'
+    for value in ('0','-1','1.11111'):
+        assert client.post(api+'/price-settings',json=dict(partner=partner,multiplier=value)).status_code == 422
+    assert client.post(api+'/price-settings',json=dict(partner='other',multiplier=2)).status_code == 409
+    assert client.post(api+'/price-settings',json=dict(partner=partner,multiplier='1.2')).status_code == 200
+    assert live()['suggested'] == '28.99'
+    assert len(remote.calls) == requests and not remote.writes
+
+
+def test_catalog_filter_across_pages_and_web_stock(ranking_store):
+    client, api, calls, _ = ranking_store
+    catalog = client.app.state.catalog
+    entry = product(source='Amazon_CA', sku='MY999', variants=[], price='90.00')
+    catalog.ingest(ImportBundle(namespace='test',label='store',listings=[entry]))
+    lid = catalog.find()['items'][0]['id']
+    def capture(day, available):
+        with catalog.connect() as db:
+            save_capture(catalog, db, lid, '', entry.asin, dict(asin=entry.asin, status='captured',
+                price='22.00', shipping='0.80', currency='CAD', delivery_location='Toronto M5V 3L9',
+                price_source='FBM', fbm_price=22, fbm_shipping=0.8, selected_price=22,
+                in_stock=available, unavailable=not available), None, '', 'browser',
+                observed_at=f'2026-11-{day}T12:00:00+00:00')
+    capture(10,True)
+    capture(11,False)
+    path = api+'?metric=catalog&stock=lost'
+    assert client.get(path).json()['state']=='loading'
+    page = client.get(path).json()
+    assert page['total']==1 and page['items'][0]['sku']=='MY999'
+    capture(12,True)
+    page = client.get(api+'?metric=catalog&stock=restored&advice=up').json()
+    assert page['total']==1
+    assert page['items'][0]['comparison']['cost']=='22.80'
+    assert page['items'][0]['comparison']['suggested']=='25.99'
+    assert client.get(api+'?metric=catalog&advice=unmatched').json()['total']==50
+    assert not calls
+
+
+def test_myz_filters_sort_export_and_dedup(offers):
+    client, _, _, _ = offers
+    catalog = client.app.state.catalog
+    catalog.ingest(ImportBundle(namespace='digitemperor', label='test', listings=[
+        myz('A','one'), myz('B','two'), myz('C','two','B111111111'), product()]))
+    with catalog.connect() as db:
+        db.execute("UPDATE keepa_checks SET error='无有效报价' WHERE asin='B111111111'")
+        db.execute("UPDATE listing_import_attribution SET imported_at='2020-01-01' WHERE listing_id IN (SELECT id FROM listings WHERE sku='B')")
+    path = '/api/products?source=Amazon&import_batch=myz-us-20261225'
+    assert client.get(path+'&deduplicate=true').json()['total']==2
+    assert client.get(path+'&keepa_status=missing').json()['items'][0]['sku']=='C'
+    assert client.get(path+'&keepa_status=pending&sort=import_asc').json()['items'][0]['sku']=='B'
+    assert client.get(path+'&sort=import_desc').json()['items'][-1]['sku']=='B'
+    assert client.get('/api/products?import_method=json').json()['total']==1
+    assert len(client.get('/api/export.csv?import_method=keepa&deduplicate=true').text.splitlines())==3
+
+
+def test_cached_receipt_restores_missing_cost_but_not_a_different_market(offers, monkeypatch):
+    client, _, _, _ = offers
+    catalog = client.app.state.catalog
+    entry = myz('XYZ', 'one')
+    catalog.ingest(ImportBundle(namespace='digitemperor', label='test', listings=[entry]))
+    lid = catalog.find()['items'][0]['id']
+    ca = product(asin=entry.asin, source='Amazon_CA', variants=[], price='80.00')
+    catalog.ingest(ImportBundle(namespace='ca', label='test', listings=[ca]))
+    monkeypatch.setenv('KEEPA_API_KEY', 'test-only')
+    calls = []
+    def lookup(key, market, asin):
+        calls.append(market)
+        return response(asin)
+    monkeypatch.setattr(keepa, '_request', lookup)
+    target = ('US', entry.asin, lid, entry.sku)
+    keepa_patrol.run_one(catalog, manual=target)
+    with catalog.connect() as db:
+        # Catalog overlay lost, but original Keepa receipt is still available.
+        db.execute('DELETE FROM product_edits WHERE listing_id=?', (lid,))
+        catalog.refresh(db, lid)
+    assert catalog.find(source='Amazon')['items'][0]['purchase_prices'] == []
+    result = keepa_patrol.run_one(catalog, manual=target)
+    assert result['keepa']['tokens_consumed'] == 0 and calls == ['US']
+    assert catalog.find(source='Amazon')['items'][0]['purchase_prices'] == ['34.99']
+    assert catalog.find(source='Amazon_CA')['items'][0]['purchase_prices'] == []
+    with catalog.connect() as db:
+        assert db.execute('SELECT COUNT(*) FROM source_captures').fetchone()[0] == 1
+
+
+def test_operator_multiplier_is_private_and_ambiguous_sku_never_suggests(team, vault):
+    from catalog.walmart_publishing_client import WalmartPublishingClient
+    import httpx
+    admin, _ = login(team, 'admin')
+    editor, _ = login(team, 'editor')
+    remote = ItemsRemote()
+    remote.install(team)
+    sid = admin.get('/api/listing-stores').json()[0]['id']
+    partner = bind(admin, sid)['profile']['partnerId']
+    team.state.walmart_publisher = WalmartPublishingClient(httpx.MockTransport(remote.handler))
+    api = f'/api/store-items/{sid}'
+    assert editor.post(api+'/price-settings', json=dict(partner=partner, multiplier='1.25')).status_code == 200
+    def compare(client):
+        return client.get(api).json()['items'][0]['comparison']
+    team.state.catalog.ingest(ImportBundle(namespace='test', label='test', listings=[
+        product(platform_sku='REMOTE-ONLY'), product(1, sku='REMOTE-ONLY')]))
+    assert compare(editor)['multiplier'] == '1.25'
+    assert compare(admin)['multiplier'] == '1.1'
+    assert compare(admin)['advice'] == 'unmatched' and 'suggested' not in compare(admin)
+    assert not remote.writes

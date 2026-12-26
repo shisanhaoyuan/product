@@ -63,7 +63,20 @@ class Change(BaseModel):
         return self
 
 
+class PriceSetting(BaseModel):
+    multiplier: Decimal = Field(gt=0, max_digits=8, decimal_places=4)
+    partner: str = Field(min_length=1, max_length=200)
+
+
 def initialize(db):
+    from .store_price_watch import platform_field
+    db.execute("CREATE INDEX IF NOT EXISTS listing_sku ON listings(sku)")
+    db.execute("CREATE INDEX IF NOT EXISTS variant_sku ON variants(sku)")
+    db.execute(f"CREATE INDEX IF NOT EXISTS listing_platform_sku ON listings({platform_field(db, 'data_json')})")
+    db.execute("""CREATE TABLE IF NOT EXISTS store_price_settings(
+        user_id INTEGER NOT NULL, store_id INTEGER NOT NULL, partner TEXT NOT NULL,
+        marketplace TEXT NOT NULL, multiplier TEXT NOT NULL,
+        PRIMARY KEY(user_id,store_id,partner,marketplace))""")
     store_performance.initialize(db)
     store_page_cache.initialize(db)
     db.execute("""CREATE TABLE IF NOT EXISTS walmart_offer_changes(
@@ -389,6 +402,29 @@ def store_item_routes(catalog):
                 "SELECT s.id,s.name,a.partner_id,a.marketplace FROM listing_stores s JOIN walmart_accounts a ON a.store_id=s.id "
                 "WHERE s.active=1 AND a.status='verified' AND a.marketplace IN ('US','CA') AND a.encrypted_credentials<>'' ORDER BY s.name")]
 
+    @router.get('/price-settings')
+    def settings(request: Request):
+        from .store_price_watch import DEFAULT_MULTIPLIER, operator_id
+        items = stores()
+        with catalog.connect() as db:
+            saved = {(r['store_id'], r['partner'], r['marketplace']): r['multiplier']
+                     for r in db.execute('SELECT * FROM store_price_settings WHERE user_id=?', (operator_id(request),))}
+        for item in items:
+            key = (item['id'], item['partner_id'], item['marketplace'])
+            item['multiplier'] = saved.get(key, DEFAULT_MULTIPLIER)
+        return items
+
+    @router.post('/{sid}/price-settings')
+    def save_setting(sid: int, request: Request, data: PriceSetting):
+        from .store_price_watch import operator_id
+        with catalog.connect() as db:
+            _, bound = binding(db, sid, data.partner, include_spec=False)
+            db.execute("""INSERT INTO store_price_settings VALUES(?,?,?,?,?)
+                ON CONFLICT(user_id,store_id,partner,marketplace) DO UPDATE SET multiplier=excluded.multiplier""",
+                (operator_id(request), sid, bound['partner_id'],
+                 bound['marketplace'], str(data.multiplier)))
+        return dict(multiplier=str(data.multiplier))
+
     @router.get('/{sid}')
     def fetch(sid: int, request: Request, cursor: str = Query('*', min_length=1, max_length=8192),
               sku: str = Query('', max_length=200), refresh: bool = False,
@@ -426,12 +462,20 @@ def store_item_routes(catalog):
             return page
 
         if sku:
-            return store_page_cache.cached_page(catalog, sid, 'items', ['exact', sku], refresh, read, cache_empty=False)
+            result = store_page_cache.cached_page(catalog, sid, 'items', ['exact', sku], refresh, read, cache_empty=False)
         # 美站滚动游标有时保持相同；每个已读页另发本地键，避免后一页误命中前页。
-        if cursor != '*' and not page_key:
+        elif cursor != '*' and not page_key:
             with session(request, sid) as (remote, bound), catalog.connect() as db:
-                return fetch_page(db, bound, remote)
-        return store_page_cache.cached_page(catalog, sid, 'items', [sku, cursor, page_key], refresh, read)
+                result = fetch_page(db, bound, remote)
+        else:
+            result = store_page_cache.cached_page(catalog, sid, 'items', [sku, cursor, page_key], refresh, read)
+        # 用户倍率、商品库权限与最新采购信息不能写入共享的沃尔玛页面缓存。
+        from .store_price_watch import compare
+        from .database import read_snapshot
+        with catalog.connect() as db:
+            read_snapshot(db)
+            compare(db, request, sid, result['partner'], result['marketplace'], result['items'])
+        return result
 
     @router.get('/{sid}/quality')
     def quality(sid: int, request: Request, sku: str = Query('', max_length=200),
@@ -483,12 +527,14 @@ def store_item_routes(catalog):
 
     @router.get('/{sid}/ranking')
     def ranking(sid: int, request: Request, background: BackgroundTasks,
-                metric: Literal['sales', 'returns', 'refunds'], direction: Literal['desc', 'asc'] = 'desc',
+                metric: Literal['sales', 'returns', 'refunds', 'catalog'], direction: Literal['desc', 'asc'] = 'desc',
                 page: int = Query(1, ge=1, le=10_000_000), sku: str = Query('', max_length=200),
-                refresh: bool = False, retry_failed: bool = False):
+                refresh: bool = False, retry_failed: bool = False,
+                advice: Literal['', 'up', 'down', 'same', 'unknown', 'unmatched'] = '',
+                stock: Literal['', 'lost', 'restored', 'same', 'unknown'] = ''):
         """读取指定店铺的近 30 天 SKU 排行；首次查询或手动刷新时后台更新。"""
         return store_performance.ranking(catalog, session, request, background, sid, metric,
-                                         direction, page, sku, refresh, retry_failed)
+                                         direction, page, sku, refresh, retry_failed, advice, stock)
 
     @router.get('/{sid}/nodes')
     def nodes(sid: int, request: Request):

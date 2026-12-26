@@ -35,6 +35,7 @@ def initialize(db):
         ON source_captures(listing_id,variant_sku,asin,captured_at)''')
     db.execute('''CREATE INDEX IF NOT EXISTS source_capture_latest_asin
         ON source_captures(listing_id,asin,captured_at DESC,id DESC)''')
+    db.execute('CREATE INDEX IF NOT EXISTS capture_asin_time ON source_captures(asin,captured_at DESC)')
     keepa_patrol.initialize(db)
     db.execute('INSERT INTO migrations VALUES(8) ON CONFLICT DO NOTHING')
 
