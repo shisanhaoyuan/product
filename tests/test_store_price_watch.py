@@ -30,7 +30,9 @@ def test_weekly_update_multiple_skus_and_cached_shop(offers, monkeypatch):
     monkeypatch.setenv('KEEPA_API_KEY', 'test-only')
     monkeypatch.setattr(keepa, '_request', lookup)
     def live():
-        return client.get(api).json()['items'][0]['comparison']
+        item = client.get(api).json()['items'][0]
+        assert item['amazon_url'] == f'https://www.amazon.com/dp/{a.asin}?th=1&psc=1'
+        return item['comparison']
     assert live()['advice'] == 'unknown'
     requests = len(remote.calls)
     keepa_patrol.run_one(catalog)
@@ -81,6 +83,7 @@ def test_catalog_filter_across_pages_and_web_stock(ranking_store):
     assert client.get(path).json()['state']=='loading'
     page = client.get(path).json()
     assert page['total']==1 and page['items'][0]['sku']=='MY999'
+    assert page['items'][0]['amazon_url'] == f'https://www.amazon.ca/dp/{entry.asin}?th=1&psc=1'
     capture(12,True)
     page = client.get(api+'?metric=catalog&stock=restored&advice=up').json()
     assert page['total']==1
@@ -155,4 +158,5 @@ def test_operator_multiplier_is_private_and_ambiguous_sku_never_suggests(team, v
     assert compare(editor)['multiplier'] == '1.25'
     assert compare(admin)['multiplier'] == '1.1'
     assert compare(admin)['advice'] == 'unmatched' and 'suggested' not in compare(admin)
+    assert not admin.get(api).json()['items'][0].get('amazon_url')
     assert not remote.writes

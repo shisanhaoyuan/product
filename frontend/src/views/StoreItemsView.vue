@@ -438,7 +438,13 @@ onMounted(async () => {
               <strong>{{ item.name || '平台未返回名称' }}</strong
               ><code>{{ item.sku }}</code
               ><small v-if="item.gtin">GTIN {{ item.gtin }}</small>
-              <a v-if="item.amazon_url" :href="item.amazon_url" target="_blank" rel="noopener noreferrer">亚马逊原商品 ↗</a>
+              <a
+                v-if="safeUrl(item.amazon_url)"
+                class="amazon-link"
+                :href="safeUrl(item.amazon_url)"
+                target="_blank"
+                rel="noopener noreferrer"
+              >亚马逊原商品<template v-if="item.comparison.asin"> · {{ item.comparison.asin }}</template> ↗</a>
             </td>
             <td v-if="sort !== 'default'">{{ item.units }}</td>
             <td v-if="metric === 'returns' || metric === 'refunds'">{{ item.refunded ?? '未提供' }}</td>
@@ -464,7 +470,6 @@ onMounted(async () => {
               <div v-if="item.comparison.stock_at" class="muted" :title="new Date(item.comparison.stock_at).toLocaleString('zh-CN')">
                 最近：{{ item.comparison.current_stock === 'in' ? '有货' : item.comparison.current_stock === 'out' ? '缺货' : '未知' }}
               </div>
-              <small class="muted">{{ item.comparison.asin }}</small>
             </td>
             <td>
               <span class="live-status" :class="{ retired: item.lifecycle === 'RETIRED' }">{{
@@ -680,6 +685,17 @@ onMounted(async () => {
 .live-product code,
 .live-product small {
   color: var(--muted);
+}
+.amazon-link {
+  display: inline-block;
+  color: #155ea8;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.amazon-link:hover,
+.amazon-link:focus-visible {
+  color: #0a4078;
 }
 .price-watch {
   white-space: nowrap;

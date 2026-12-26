@@ -170,7 +170,8 @@ def attach_images(db, items, store_id, partner):
     missing = {}
     for sku, (market, asin) in identities.items():
         for row in by_sku[sku]:
-            row['amazon_url'] = product_url(asin, market)
+            # 筛选列表先匹配商品库，再加载图片；旧图片来源不能覆盖已核对的子 ASIN。
+            row.setdefault('amazon_url', product_url(asin, market))
             if not row.get('image'):
                 missing.setdefault((MARKETS[market]['source'], asin), []).append(row)
     attach_source_images(db, missing)

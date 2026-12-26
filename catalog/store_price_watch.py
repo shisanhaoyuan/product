@@ -148,6 +148,9 @@ def compare(db, request, sid, partner, market, items):
         info = item['comparison'] = dict(multiplier=str(factor), advice='unknown', stock='unknown')
         ids = mapped[item['sku']]
         if len(ids) != 1:
+            if ids:
+                # Do not let a cached or inferred image source resolve an ambiguous SKU.
+                item['amazon_url'] = ''
             info.update(advice='unmatched', reason='SKU 对应多个 ASIN' if ids else '商品库未匹配')
             continue
         asin = next(iter(ids))
