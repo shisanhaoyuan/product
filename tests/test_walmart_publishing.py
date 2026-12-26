@@ -384,6 +384,51 @@ def test_exact_store_brand_type_gtin_exemption_and_invalid_check_digit(publishin
         assert bool(identifier_errors({'mode':'identifier','type':kind,'value':value})) is not valid
 
 
+@pytest.mark.parametrize('change', ['revision', 'source', 'validation', 'same_request'])
+def test_pg_slow_submission_planning_allows_writes_then_rechecks(publishing, monkeypatch, change):
+    from catalog import walmart_publishing as publishing_api
+    from catalog.database import write_lock
+    c,catalog,_,_,batch,base,remote=publishing
+    if not catalog.postgres:
+        pytest.skip('PostgreSQL read-only submission snapshot')
+    doc=ready(publishing)
+    body=submission(doc)
+    started,release=threading.Event(),threading.Event()
+    prepare=publishing_api.prepare_submission
+    def delayed(*args):
+        result=prepare(*args)
+        if not started.is_set():
+            started.set()
+            assert release.wait(10)
+        return result
+    monkeypatch.setattr(publishing_api,'prepare_submission',delayed)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first=pool.submit(c.post,base+'/submit',json=body)
+        try:
+            assert started.wait(5)
+            with catalog.connect() as db:
+                db.execute("SET LOCAL lock_timeout='300ms'")
+                write_lock(db)
+                if change=='revision':
+                    db.execute('UPDATE walmart_listing_documents SET revision=revision+1 WHERE batch_id=?',(batch['id'],))
+                if change=='validation':
+                    db.execute("UPDATE walmart_listing_documents SET validation_json='{}' WHERE batch_id=?",(batch['id'],))
+                if change=='source':
+                    db.execute("UPDATE current_listings SET digest='new' WHERE id=?",(doc['rows'][0]['listing_id'],))
+            if change=='same_request':
+                other=c.post(base+'/submit',json=body)
+                assert other.status_code==200,other.text
+        finally:
+            release.set()
+        response=first.result(timeout=10)
+    if change=='same_request':
+        assert response.json()['id']==other.json()['id'] and len(remote.posts)==1
+    else:
+        assert response.status_code==409 and not remote.posts
+        with catalog.connect() as db:
+            assert not db.execute('SELECT 1 FROM walmart_submit_queue').fetchone()
+
+
 def test_duplicate_double_click_concurrent_submission(publishing):
     c,_,_,_,_,base,remote=publishing;doc=ready(publishing)
     started=threading.Event();release=threading.Event()
