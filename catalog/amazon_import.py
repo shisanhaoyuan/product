@@ -269,6 +269,15 @@ def run_fallback(catalog):
     from .amazon_browser import fetch_page, configured
     if not configured():return False
     with catalog.connect() as db:
+        # An idle two-second poll should not queue an exclusive catalog writer
+        # behind active submissions. Recheck the real claim under the lock.
+        now = int(time.time())
+        if not db.execute("""SELECT 1 WHERE EXISTS (
+                SELECT 1 FROM amazon_import_execution WHERE runner_id<>'' AND lease_until<=?)
+            OR EXISTS (SELECT 1 FROM amazon_import_items i JOIN amazon_import_jobs j ON j.id=i.job_id
+                       WHERE i.state='fallback_queued' AND j.state='collecting' AND i.lease_until>?)""",
+                          (now, now)).fetchone():
+            return False
         write_lock(db)
         for expired in db.execute("SELECT job_id FROM amazon_import_execution WHERE runner_id<>'' AND lease_until<=?",(int(time.time()),)).fetchall():
             recover_execution(db,expired[0])

@@ -23,6 +23,29 @@ def encoded(data):
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _listing_id(namespace, item):
+    return hashlib.sha256(f"{namespace}:{item.external_id}".encode()).hexdigest()[:24]
+
+
+def _lock_import(db, bundle):
+    from .import_sources import canonical_source
+    # File replays need the global history check. Bound the advisory lock
+    # footprint for large bundles and preserve legacy source identity rules.
+    if (bundle.import_context is None and 0 < len(bundle.listings) <= 25
+            and sum(len(item.variants) for item in bundle.listings) <= 100):
+        keys = set()
+        for item in bundle.listings:
+            source = canonical_source(bundle.namespace, item.source)
+            if source not in ('Amazon', 'Amazon_CA'):
+                break
+            keys.add(f'{source}:{item.asin}')
+            keys.update(f'{source}:{v.asin}' for v in item.variants if v.asin)
+        else:
+            ids = {_listing_id(bundle.namespace, item) for item in bundle.listings}
+            return write_lock(db, listing_ids=ids, source_keys=keys)
+    write_lock(db)
+
+
 class Catalog:
     def __init__(self, path):
         self._pool = None
@@ -213,7 +236,7 @@ class Catalog:
         with (nullcontext(connection) if connection is not None else self.connect()) as db:
             # An injected connection belongs to the already-locked caller transaction.
             if connection is None:
-                write_lock(db)
+                _lock_import(db, bundle)
             from .import_history import context_data, previous_result
             context = context_data(bundle.import_context, actor_id)
             imported_at = datetime.now(timezone.utc).isoformat()
@@ -236,7 +259,7 @@ class Catalog:
                 previous = previous_result(db, self.postgres, context, bundle_digest)
                 if previous is not None:
                     for item in bundle.listings:
-                        lid = hashlib.sha256(f"{bundle.namespace}:{item.external_id}".encode()).hexdigest()[:24]
+                        lid = _listing_id(bundle.namespace, item)
                         if db.execute('SELECT 1 FROM listings WHERE id=?', (lid,)).fetchone():
                             record_importer(lid)
                     return previous
@@ -251,7 +274,7 @@ class Catalog:
                 data = item.model_dump()
                 raw = encoded(data)
                 digest = hashlib.sha256(raw.encode()).hexdigest()
-                lid = hashlib.sha256(f"{bundle.namespace}:{item.external_id}".encode()).hexdigest()[:24]
+                lid = _listing_id(bundle.namespace, item)
                 identity = f"{bundle.namespace}:{item.sku}" if item.source in ("GigaB2B", "GigaB2B_CA", "Saleyee") and not item.asin else item.asin
                 pid = hashlib.sha256(f"{item.source}:{identity}".encode()).hexdigest()[:24]
                 old = db.execute("SELECT * FROM listings WHERE id=?", (lid,)).fetchone()

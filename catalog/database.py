@@ -78,7 +78,22 @@ def is_postgres(db):
     return getattr(db, 'dialect', '') == 'postgresql'
 
 
-def write_lock(db, scope='catalog', *, batch_id=None):
+def _lock_listings(db, listing_ids, source_keys):
+    # The shared catalog fence prevents new batch memberships while we look
+    # them up. Take all identities before any batch, in a stable order even
+    # when two imports list the same products in reverse order.
+    keys = {'jiwu:listing-write:' + lid for lid in listing_ids}
+    keys.update('jiwu:source-write:' + key for key in source_keys)
+    db.execute('''SELECT pg_advisory_xact_lock(hashtextextended(k,0))
+                  FROM unnest(?::text[]) WITH ORDINALITY AS locks(k,n) ORDER BY n''',
+               (sorted(keys),))
+    db.execute("""SELECT pg_advisory_xact_lock(hashtextextended('jiwu:listing-batch:' || batch_id,0))
+                  FROM (SELECT DISTINCT batch_id FROM prelisting_items
+                        WHERE listing_id=ANY(?::text[])) batches ORDER BY batch_id""",
+               (list(listing_ids),))
+
+
+def write_lock(db, scope='catalog', *, batch_id=None, listing_ids=None, source_keys=()):
     """Serialize related decisions across workers, without blocking readers.
 
 Catalog writes share a lock so batch confirmation sees consistent edits, seller
@@ -88,15 +103,22 @@ Authentication has an independent lock.
 """
     if batch_id is not None and (scope != 'catalog' or not batch_id):
         raise ValueError('Invalid batch lock scope')
+    if listing_ids is not None and (scope != 'catalog' or batch_id is not None or not listing_ids):
+        raise ValueError('Invalid listing lock scope')
+    if source_keys and listing_ids is None:
+        raise ValueError('Source locks require listings')
     if is_postgres(db):
         started = time.monotonic()
         acquired = False
         try:
-            if batch_id is None:
+            if batch_id is None and listing_ids is None:
                 db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', ('jiwu:' + scope,))
             else:
                 db.execute('SELECT pg_advisory_xact_lock_shared(hashtextextended(?,0))', ('jiwu:catalog',))
-                db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', ('jiwu:listing-batch:' + batch_id,))
+                if listing_ids is not None:
+                    _lock_listings(db, listing_ids, source_keys)
+                else:
+                    db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', ('jiwu:listing-batch:' + batch_id,))
             acquired = True
         finally:
             # Only log code locations and backend IDs, never SQL, parameters or credentials.
@@ -107,7 +129,7 @@ Authentication has an independent lock.
                     caller = caller.f_back
                 name = f"{caller.f_globals.get('__name__')}.{caller.f_code.co_qualname}:{caller.f_lineno}"
                 pid = getattr(getattr(db.raw, 'info', None), 'backend_pid', None)
-                kind = 'batch' if batch_id is not None else 'catalog'
+                kind = 'listing' if listing_ids is not None else 'batch' if batch_id is not None else 'catalog'
                 if not acquired or now - started >= SLOW_LOCK_SECONDS:
                     logger.warning('Catalog lock wait: pid=%s caller=%s scope=%s seconds=%.2f acquired=%s',
                                    pid, name, kind, now - started, acquired)

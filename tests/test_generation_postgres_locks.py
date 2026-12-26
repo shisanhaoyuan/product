@@ -69,6 +69,60 @@ def test_batch_and_global_lock_compatibility(pg_catalog):
                                   ('jiwu:catalog',)).fetchone()[0]
 
 
+def test_amazon_ingest_and_price_save_only_wait_for_related_batches(pg_catalog, monkeypatch):
+    from contextlib import contextmanager
+    from catalog import amazon_import, keepa, keepa_patrol
+    from catalog.database import DatabaseBusy
+    from catalog.listing_submit_queue import submit_lock
+    from test_catalog import bundle
+    from test_keepa import response
+    from test_prelisting import product
+
+    connect = pg_catalog.connect
+
+    @contextmanager
+    def bounded():
+        with connect() as db:
+            db.execute("SET LOCAL lock_timeout='150ms'")
+            yield db
+
+    monkeypatch.setattr(pg_catalog, 'connect', bounded)
+    monkeypatch.setattr('catalog.amazon_browser.configured', lambda: True)
+    item = product()
+    data = bundle([item])
+    with connect() as busy:
+        submit_lock(busy, 'other', 1, 'in-flight')
+        assert not amazon_import.run_fallback(pg_catalog)
+        assert pg_catalog.ingest(data)['created'] == 1
+        with connect() as db:
+            lid = db.execute('SELECT id FROM listings').fetchone()[0]
+            db.execute("INSERT INTO prelisting_batches VALUES('B','B','','draft','','',NULL,'{}','{}')")
+            db.execute("INSERT INTO prelisting_items VALUES('B',?,'','{}')", (lid,))
+            db.execute("UPDATE keepa_checks SET lease='job' WHERE asin=?", (item.asin,))
+        job = dict(market='US', asin=item.asin, lease='job')
+        quote = keepa.parse(response(item.asin), 'US', item.asin)
+
+        def save():
+            return keepa_patrol._save(pg_catalog, job, (lid, 'child-0'), quote, False, None)
+
+        with connect() as related:
+            submit_lock(related, 'B', 2, 'related')
+            for operation in (lambda: pg_catalog.ingest(data), save):
+                with pytest.raises(DatabaseBusy) as exc:
+                    operation()
+                assert exc.value.reason == 'lock_timeout'
+        with connect() as same:
+            write_lock(same, listing_ids=[lid])
+            with pytest.raises(DatabaseBusy):
+                pg_catalog.ingest(data)
+            assert pg_catalog.ingest(bundle([product(1)]))['created'] == 1
+        assert pg_catalog.ingest(data)['unchanged'] == 1
+        assert save()['selected_price'] == 34.99
+        assert save()['selected_price'] == 34.99
+    with connect() as db:
+        assert db.execute('SELECT count(*) FROM source_captures').fetchone()[0] == 1
+
+
 def test_poll_isolated_by_attempt_and_store_sku(pg_catalog):
     from catalog.listing_submit_queue import poll_lock, store_scope, submit_lock
     take = "SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))"

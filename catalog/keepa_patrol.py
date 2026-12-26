@@ -209,8 +209,11 @@ def _save(catalog, job, target, quote, cached, actor):
     lid, sku = target
     market, asin = job['market'], job['asin']
     with catalog.connect() as db:
-        write_lock(db)
-        lease = db.execute('SELECT lease FROM keepa_checks WHERE market=? AND asin=?', (market, asin)).fetchone()
+        write_lock(db, listing_ids=[lid])
+        # Keep the claim stable until the capture commits, even if the lease
+        # expired while waiting for another writer on this listing.
+        sql = 'SELECT lease FROM keepa_checks WHERE market=? AND asin=?'
+        lease = db.execute(sql + (' FOR UPDATE' if catalog.postgres else ''), (market, asin)).fetchone()
         if not lease or lease[0] != job['lease']:
             raise HTTPException(409, '查价任务已被重新领取')
         old = _previous(db, lid, sku, market, asin)
