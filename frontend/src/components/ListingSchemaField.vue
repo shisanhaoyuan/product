@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import type { JsonSchema } from '../api/publishing';
 import ListingRichText from './ListingRichText.vue';
 import { attributeLabel } from '../utils/listingAttributeLabel';
+import { requiredValueMissing } from '../utils/listingPreparation';
 const props = defineProps<{
   schema: JsonSchema;
   name: string;
@@ -15,6 +16,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ 'update:modelValue': [value: unknown] }>();
 const label = computed(() => attributeLabel(props.name, props.labels, props.schema.title));
+const missing = computed(() => props.required && requiredValueMissing(props.modelValue, props.schema));
 const titleField = computed(() => props.name === 'productName' || /(?:^|\.)productName(?:\.|$)/.test(props.path));
 const textLimit = computed(() => titleField.value ? Math.min(200, props.schema.maxLength ?? 200) : props.schema.maxLength);
 const object = computed(() =>
@@ -87,13 +89,13 @@ function parseJson() {
 <template>
   <div
     class="listing-field"
-    :class="{ 'listing-field-invalid': issues?.length }"
+    :class="{ 'listing-field-invalid': issues?.length, 'listing-field-missing': missing }"
     :data-listing-path="path"
   >
     <label class="listing-field-label" :title="name">
       <span
         ><i v-if="required" class="listing-required">*</i
-        >{{ label }}</span
+        >{{ label }} <b v-if="missing" class="required-tag">必填未填</b></span
       >
     </label>
     <div class="listing-field-control">
@@ -105,7 +107,7 @@ function parseJson() {
           :name="key"
           :model-value="object[key]"
           :labels="labels"
-          :required="schema.required?.includes(key)"
+          :required="required && schema.required?.includes(key)"
           :disabled="disabled"
           :path="path + '.' + key"
           @update:model-value="nested(key, $event)"
@@ -224,6 +226,7 @@ function parseJson() {
           </div>
           <ListingSchemaField
             :schema="schema.items"
+            :required="required"
             :name="name"
             :model-value="value"
             :labels="labels"

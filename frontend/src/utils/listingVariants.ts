@@ -7,14 +7,17 @@ export function axisTargets(group: ListingVariantGroup, editable: string[]) {
 }
 
 // A read-only primary may still carry the old axes after a sibling was corrected.
-export function displayedAxes(group: ListingVariantGroup, rows: ListingRow[], activeSku: string) {
+export function displayedAxes(group: ListingVariantGroup, rows: ListingRow[], _activeSku: string) {
   const targets = new Set(group.axis_editable_skus ?? group.skus);
   const reviewed = rows.find(row => targets.has(row.platform_sku) &&
     row.variant_manual && row.variant_reviewed_fields?.includes('variantAttributeNames'));
-  const row = reviewed ?? (group.locked && group.axis_editable_skus ? undefined :
-    rows.find(row => row.platform_sku === activeSku));
-  const value = row?.visible.variantAttributeNames;
-  return (Array.isArray(value) && (reviewed || value.length) ? value : group.axes).filter(
+  // A selection belongs to the family. Only an explicit edit (including clearing it) overrides the server.
+  const value = reviewed?.visible.variantAttributeNames;
+  const fallback = !group.locked && !group.axes.length && rows.find(row =>
+    targets.has(row.platform_sku) && Array.isArray(row.visible.variantAttributeNames) &&
+    row.visible.variantAttributeNames.length);
+  const saved = fallback && fallback.visible.variantAttributeNames;
+  return (Array.isArray(value) ? value : Array.isArray(saved) ? saved : group.axes).filter(
     (key): key is string => typeof key === 'string' && group.allowed_axes.includes(key),
   );
 }

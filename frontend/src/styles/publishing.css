@@ -259,6 +259,49 @@
   font-weight: 600;
 }
 .listing-tabs button:hover { background: #ecf2f7; }
+.walmart-listing .required-tag {
+  display: inline-block;
+  background: #b42332;
+  color: white;
+  border: 0;
+  border-radius: 5px;
+  padding: 3px 7px;
+  margin-block: 4px;
+  min-height: auto;
+  line-height: 1.55;
+  font-family: inherit;
+  font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.walmart-listing button.required-tag { cursor: pointer; }
+.walmart-listing button.required-tag:hover { background: #891424; }
+.listing-gaps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  background: #fff1f1;
+  color: #991a29;
+  border-left: 4px solid #b42332;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+}
+.listing-gaps button {
+  background: white;
+  color: inherit;
+  border: 1px solid #dc939b;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.listing-gaps button:hover { text-decoration: underline; }
+.listing-field-missing > .listing-field-label { color: #a21e2c; }
+.walmart-listing .listing-field-missing > .listing-field-control > :is(input, select, textarea, .listing-array-fields, .listing-object-fields) {
+  outline: 2px solid #ce3b49;
+  outline-offset: 1px;
+  background-color: #fff6f6;
+}
 .listing-tabs button.active {
   border-bottom-color: #376896;
   color: #255887;

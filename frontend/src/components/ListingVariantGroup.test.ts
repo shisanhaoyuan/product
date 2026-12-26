@@ -79,6 +79,29 @@ const props = {
 };
 
 describe('variant review table', () => {
+  it('keeps the same group selection across siblings and hides the empty loading menu', async () => {
+    const data = structuredClone(rows);
+    data[1].visible.variantAttributeNames = ['finish'];
+    for (const activeSku of ['red', 'blue']) {
+      const html = await renderToString(createSSRApp(ListingVariantGroup, { ...props, rows: data, activeSku }));
+      expect(html).toMatch(/title="color"[^>]*><input[^>]*checked/);
+      expect(html).not.toMatch(/title="finish"[^>]*><input[^>]*checked/);
+    }
+    const loading = await renderToString(createSSRApp(ListingVariantGroup, {
+      ...props, axesLoading: true, group: { ...group, allowed_axes: [], spec_ready: false },
+    }));
+    expect(loading).toContain('正在加载规格属性');
+    expect(loading).not.toContain('axis-menu');
+  });
+  it('highlights incomplete required weight only, including its missing value', async () => {
+    const schema = { type: 'object', required: ['unit', 'measure'],
+      properties: { unit: { type: 'string' }, measure: { type: 'number' } } };
+    const render = (required: boolean) => renderToString(createSSRApp(ListingSchemaField, {
+      schema, labels: {}, name: 'weight', path: 'visible.weight', modelValue: { unit: 'lb' }, required,
+    }));
+    expect(await render(false)).not.toContain('必填未填');
+    expect(await render(true)).toMatch(/listing-field-missing[^>]*data-listing-path="visible.weight.measure"/);
+  });
   it('shows readable names once and keeps the official keys for editing', async () => {
     const key = 'string_instrument_neck_width';
     const data = structuredClone(rows);

@@ -1,6 +1,45 @@
-import type { GenerationJob, ListingDocument, ListingRow } from '../api/publishing';
+import type { GenerationJob, JsonSchema, ListingDocument, ListingRow, ListingSpec } from '../api/publishing';
+import { attributeLabel } from './listingAttributeLabel';
+import { groupFields, hiddenOrderable } from './listingOptionalComparison';
 
 import { plain } from './display';
+
+export function requiredValueMissing(value: unknown, schema?: JsonSchema): boolean {
+  if (value == null) return true;
+  if (typeof value === 'string') return !(value.includes('<') || value.includes('&') ? plain(value) : value.trim());
+  if (Array.isArray(value)) return !value.length || value.some(item => requiredValueMissing(item, schema?.items));
+  if (typeof value !== 'object') return false;
+  const fields = value as Record<string, unknown>;
+  return Object.values(fields).every(item => requiredValueMissing(item)) ||
+    !!schema?.required?.some(key => requiredValueMissing(fields[key], schema.properties?.[key]));
+}
+
+// Only editor-owned fields: generated group IDs, inventory payloads and identifiers have separate controls.
+export function missingRequired(doc: ListingDocument, row: ListingRow, spec: ListingSpec | undefined,
+  stock?: string | null, axes: string[] = []) {
+  const result = new Map<string, string>();
+  if (!row.product_type) result.set('product_type', '商品类型');
+  if (!(Number(row.orderable.price) > 0)) result.set('orderable.price', '售价');
+  if (requiredValueMissing(row.target_stock ?? stock)) result.set('target_stock', '目标库存');
+  if (doc.marketplace !== 'CA' && !row.fulfillment_center_id) result.set('fulfillment_center_id', '发货仓');
+  if (requiredValueMissing(row.identification.mode === 'exemption' ? row.identification.submission_id : row.identification.value))
+    result.set('identification.value', '商品编码');
+  const requirements = doc.requirements?.[row.platform_sku];
+  for (const section of ['visible', 'orderable'] as const) {
+    const definition = spec?.sections[section];
+    const keys = new Set([...(definition?.required || []), ...(requirements?.[section] || []),
+      ...(section === 'visible' ? ['productName', 'brand', 'mainImageUrl', ...axes] : [])]);
+    for (const key of keys) {
+      if (section === 'visible' ? groupFields.includes(key) : hiddenOrderable.includes(key) || key === 'price') continue;
+      const schema = definition?.properties?.[key];
+      const value = section === 'visible' && axes.includes(key) && Object.hasOwn(row.variant_values || {}, key)
+        ? row.variant_values![key] : row[section][key];
+      if (requiredValueMissing(value, schema))
+        result.set(section + '.' + key, attributeLabel(key, doc.labels, schema?.title));
+    }
+  }
+  return [...result].map(([path, label]) => ({ path, label }));
+}
 
 // Called once on entry/prepare, never from the status polling loop.
 export function shouldPrepareOnEntry(doc: ListingDocument | null, job: GenerationJob | null) {
@@ -41,7 +80,7 @@ export const listingFilters = {
 export type ListingFilter = keyof typeof listingFilters;
 
 // A retry can have a previous platform failure and a newly corrected draft at the same time.
-export function listingRowFlags(doc: ListingDocument, job: GenerationJob | null, row: ListingRow, stock?: string | null) {
+export function listingRowFlags(doc: ListingDocument, job: GenerationJob | null, row: ListingRow, stock?: string | null, requiredMissing = false) {
   const sku = row.platform_sku;
   const result = doc.results[sku];
   const status = result?.status || 'unsubmitted';
@@ -62,8 +101,8 @@ export function listingRowFlags(doc: ListingDocument, job: GenerationJob | null,
   const missingCopy = !hasText(row.visible.productName) || !hasText(row.visible.shortDescription || row.visible.longDescription) ||
     !Array.isArray(row.visible.keyFeatures) || !row.visible.keyFeatures.some(hasText);
   const noBasics = !row.product_type || missingImage || missingPrice || missingStock || missingCode || missingCopy;
-  const pending = !passed && (!!check || !generationProblem) && pendingFilledReview(doc, job, sku);
-  const issues = editable && !passed && !pending && (generationProblem || !!check?.errors.length ||
+  const pending = !requiredMissing && !passed && (!!check || !generationProblem) && pendingFilledReview(doc, job, sku);
+  const issues = editable && !passed && !pending && (requiredMissing || generationProblem || !!check?.errors.length ||
     (!check && noBasics) || (!!check && !check.valid && !check.diagnostic_only && !doc.validation.refresh_error));
   const platformFailed = ['failed', 'rejected', 'unknown', 'unpublished', 'stock_pending', 'error'].includes(status) ||
     !!result?.errors?.length || ['unknown', 'unconfirmed', 'failed'].includes(result?.lag_time?.state || '') ||

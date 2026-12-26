@@ -188,13 +188,18 @@ function moveTo(section: string) {
 .sheet-grid td.sheet-sku {
   background: var(--cell-bg, white);
 }
-.sheet-grid tr:is(.active, .selected) {
+.sheet-grid tr.active .sheet-number {
+  box-shadow: inset 3px 0 #3878ac;
+}
+.sheet-grid tr.selected,
+.sheet-grid tr:has(.variant-select:checked) {
   --cell-bg: #fff9f1;
 }
 .sheet-grid tbody tr:hover {
-  --cell-bg: #fff5e8;
+  --cell-bg: #f4f8fc;
 }
-.sheet-grid tr:is(.active, .selected) .sheet-number {
+.sheet-grid tr.selected .sheet-number,
+.sheet-grid tr:has(.variant-select:checked) .sheet-number {
   background: #ffebd2;
   color: #943c03;
   box-shadow: inset 3px 0 #eb771c;

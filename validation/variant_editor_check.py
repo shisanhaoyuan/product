@@ -107,9 +107,15 @@ def main():
                     for key, label in [('gpt', 'GPT'), ('gemini', 'Gemini')]
                 ]
                 configuration = dict(ai=channels[0], channels=channels)
+                spec_requests = []
+                page.on('request', lambda req: spec_requests.append(req.url) if req.url.endswith('/walmart/spec') else None)
                 def prepare_editor(route):
                     response = route.fetch()
-                    route.fulfill(response=response, json={**response.json(), **configuration})
+                    data = response.json()
+                    if not spec_requests:
+                        # Simulate an expired group menu even though a spec is cached in the editor.
+                        data['document']['variant_groups'][0].update(spec_ready=False, allowed_axes=[])
+                    route.fulfill(response=response, json={**data, **configuration})
                 page.route(origin + '/api/prelisting/batches/' + batch['id'] + '/walmart/prepare*', prepare_editor)
                 page.route(origin + '/api/prelisting/ai-models', lambda route: route.fulfill(json=configuration))
                 page.route(origin + '/api/prelisting/batches/' + batch['id'] + '/walmart/generation*',
@@ -124,6 +130,19 @@ def main():
                     cell.click(position=corner, timeout=4000)
                 output = Path(os.environ.get('CATALOG_TEST_OUTPUT', '/tmp/jiwu-variant-editor'))
                 output.mkdir(parents=True, exist_ok=True)
+                menu = table.locator('.axis-menu')
+                expect(menu).to_be_visible()
+                assert len(spec_requests) == 1
+                expect(table.locator('tr.active input.variant-select')).not_to_be_checked()
+                page.mouse.move(0, 0)
+                expect(table.locator('tr.active td.sheet-sku')).to_have_css('background-color', 'rgb(255, 255, 255)')
+                missing_price = table.locator('tbody tr').last
+                missing_price.locator('.required-tag').click()
+                expect(missing_price).to_have_class('active')
+                expect(page.locator('.listing-tabs .required-tag')).to_be_visible()
+                expect(page.locator('.listing-gaps')).to_contain_text('售价')
+                table.locator('tbody tr').first.locator('.sheet-sku button.sheet-link').click()
+                print('Expired axis menu recovered once, first row neutral, required badge navigated to missing SKU.', flush=True)
                 button = table.get_by_role('button', name='Keepa 批量补价（2）')
                 expect(button).to_be_visible()
                 table.get_by_role('button', name='价格与库存').click()

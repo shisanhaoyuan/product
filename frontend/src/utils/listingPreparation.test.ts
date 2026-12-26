@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { GenerationJob, ListingDocument } from '../api/publishing';
-import { listingRowFlags, pendingFilledReview, shouldPrepareOnEntry } from './listingPreparation';
+import { listingRowFlags, missingRequired, pendingFilledReview, shouldPrepareOnEntry } from './listingPreparation';
 
 function document(): ListingDocument {
   return {
@@ -21,6 +21,29 @@ function document(): ListingDocument {
   } as unknown as ListingDocument;
 }
 const completed = { state: 'complete' } as GenerationJob;
+
+it('locates required and conditional gaps without warning on blank optional fields, false or zero', () => {
+  const doc = document(), row = doc.rows[0]!;
+  doc.labels = {};
+  doc.marketplace = 'CA';
+  doc.requirements = { sku: { visible: ['material', 'enabled'] } };
+  row.visible = { ...row.visible, brand: 'Brand', material: ' ', enabled: false, weight: { unit: 'lb' },
+    productName: '<p>&nbsp;</p>', optional: {}, color: 'Red' };
+  row.orderable.price = 2;
+  row.variant_values = { color: '' };
+  const spec = { digest: 'v', labels: {}, sections: {
+    visible: { required: ['weight', 'variantGroupId'], properties: {
+      weight: { required: ['unit', 'measure'] }, optional: { required: ['measure'] },
+    } }, orderable: { required: ['sku', 'productIdentifiers', 'inventory'] },
+  } };
+  const gaps = () => missingRequired(doc, row, spec, null, ['color']).map(entry => entry.path);
+  expect(gaps()).toEqual(['visible.weight', 'visible.material', 'visible.productName', 'visible.color']);
+  Object.assign(row.visible, { weight: { measure: 2, unit: 'lb' }, material: 'Steel', productName: 'Chair' });
+  row.variant_values.color = 'Blue';
+  expect(gaps()).toEqual([]);
+  doc.validation = { revision: 4, current: false, rows: { sku: { valid: true, errors: [] } } };
+  expect(listingRowFlags(doc, null, row, null, true)).toMatchObject({ issues: true, pending_validation: false });
+});
 
 describe('automatic preparation on editor entry', () => {
   it('does not repeat collection after an earlier generation attempt', () => {

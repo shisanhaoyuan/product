@@ -20,6 +20,8 @@ const props = withDefaults(
     asins: Record<string, string>;
     labels: Record<string, string>;
     disabled: boolean;
+    axesLoading?: boolean;
+    requiredGaps?: Map<string, { path: string }[]>;
     selectable?: boolean;
     comparison?: ComparisonField[];
     matching?: Set<string>;
@@ -49,6 +51,9 @@ const emit = defineEmits<{
 const rowsBySku = computed(() => new Map(props.rows.map((row) => [row.platform_sku, row])));
 const targets = computed(() => axisTargets(props.group, props.editableSkus));
 const axes = computed(() => displayedAxes(props.group, props.rows, props.activeSku));
+function missingField(sku: string, path: string, fallback: boolean) {
+  return props.requiredGaps?.get(sku)?.some(entry => entry.path === path) ?? fallback;
+}
 function weight(value: unknown) {
   if (value == null || value === '') return '—';
   if (typeof value === 'object') {
@@ -297,7 +302,8 @@ function editCalculation(event: MouseEvent) {
       <div class="sheet-controls">
         <div data-listing-path="visible.variantAttributeNames" class="axis-control">
           <strong>管理多属性组合</strong>
-          <details class="axis-menu">
+          <span v-if="axesLoading" role="status">正在加载规格属性…</span>
+          <details v-else-if="group.allowed_axes.length" :key="group.listing_id" class="axis-menu">
             <summary>
               {{ axes.map(axisLabel).join(' / ') || '选择规格属性' }}
             </summary>
@@ -314,7 +320,7 @@ function editCalculation(event: MouseEvent) {
           </details>
           <button
             type="button"
-            v-if="!selectable || !group.allowed_axes.length"
+            v-if="!axesLoading && (!selectable || !group.allowed_axes.length)"
             class="refresh-fields"
             :disabled="disabled"
             @click="emit('refresh')"
@@ -339,7 +345,7 @@ function editCalculation(event: MouseEvent) {
           </select></label
         >
       </div>
-      <p v-if="!group.allowed_axes.length" class="field-notice">
+      <p v-if="!axesLoading && !group.allowed_axes.length" class="field-notice">
         {{
           group.spec_ready === false
             ? '类目规格尚未加载或已过期，请刷新后选择。'
@@ -573,10 +579,10 @@ function editCalculation(event: MouseEvent) {
                 :is="member.navigable ? 'button' : 'span'"
                 type="button"
                 class="sheet-link"
-                :class="{ 'missing-label': !field.values.get(member.platform_sku) }"
+                :class="{ 'missing-label': missingField(member.platform_sku, field.path, !field.values.get(member.platform_sku)) }"
                 @click="member.navigable && emit('inspect', member.platform_sku, field.path)"
               >
-                <b>{{ field.label }}：</b>{{ field.values.get(member.platform_sku) || '未填写' }}
+                <b>{{ field.label }}：</b>{{ field.values.get(member.platform_sku) || (missingField(member.platform_sku, field.path, true) ? '未填写' : '—') }}
               </component>
             </template>
             <span v-else>—</span>
@@ -605,7 +611,7 @@ function editCalculation(event: MouseEvent) {
           <td
             v-for="field in member.copy"
             :key="field.key"
-            :class="{ 'sheet-title': field.key === 'productName', 'missing-cell': member.row && field.missing }"
+            :class="{ 'sheet-title': field.key === 'productName', 'missing-cell': member.row && missingField(member.platform_sku, 'visible.' + field.key, field.missing) }"
           >
             <component
               :is="member.navigable ? 'button' : 'span'"
@@ -615,17 +621,18 @@ function editCalculation(event: MouseEvent) {
               :data-field="field.key"
               @click="member.navigable && emit('edit', member.platform_sku, field.key)"
             >
-              {{ member.in_batch ? field.text : '—' }}
+              {{ member.in_batch && (!field.missing || missingField(member.platform_sku, 'visible.' + field.key, true)) ? field.text : '—' }}
             </component>
             <span v-if="field.key === 'productName' && field.count" class="sheet-count"
               >{{ field.count }} 个字符</span
             >
           </td>
-          <td v-if="!optionalPaths.has('orderable.ShippingWeight')" class="sheet-weight" :class="{ 'missing-cell': member.row && member.weight === '—' }">
+          <td v-if="!optionalPaths.has('orderable.ShippingWeight')" class="sheet-weight"
+            :class="{ 'missing-cell': member.row && missingField(member.platform_sku, 'orderable.ShippingWeight', member.weight === '—') }">
             <button v-if="member.navigable && member.type && specs[member.type]?.sections.orderable?.properties?.ShippingWeight"
               type="button" class="sheet-link" aria-haspopup="dialog"
               @click="emit('attribute', member.platform_sku, 'orderable.ShippingWeight')">
-              {{ member.weight === '—' ? '未填写' : member.weight }}
+              {{ member.weight === '—' && missingField(member.platform_sku, 'orderable.ShippingWeight', true) ? '未填写' : member.weight }}
             </button>
             <span v-else>{{ member.weight }}</span>
           </td>
@@ -959,7 +966,7 @@ td .image-count {
 .sheet-grid .attribute-value { width: 100%; min-height: 48px; color: #24567e; }
 .attribute-value span, .attribute-value small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
 .sheet-grid .check-label { color: #a55206; font-weight: 600; }
-.sheet-grid .missing-cell { background: #fff0f0; box-shadow: inset 3px 0 #e36767; }
+.sheet-grid td.missing-cell { background: #ffe6e6; box-shadow: inset 0 0 0 2px #cc333c; }
 .sheet-grid .missing-label, .sheet-grid .missing-cell, .sheet-grid .missing-cell .sheet-link {
   color: #bb252e; font-weight: 600;
 }

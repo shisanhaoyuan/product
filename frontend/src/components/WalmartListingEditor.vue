@@ -6,7 +6,7 @@ import PrelistingChangeNotice from './PrelistingChangeNotice.vue';
 import CollectorPluginLinks from './CollectorPluginLinks.vue';
 import { sourceInfo } from '../utils/productSources';
 import { collectAndResume, localSourceSession } from '../utils/listingSourceSession';
-import { computed, nextTick, onMounted, ref, watch, onBeforeUnmount } from 'vue';
+import { computed, nextTick, onMounted, ref, watch, onBeforeUnmount, type ComputedRef } from 'vue';
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router';
 import {
   publishingApi,
@@ -29,7 +29,7 @@ import { errorMessage, plain, money as formatMoney } from '../utils/display';
 import { listingSourceImages } from '../utils/listingSourceImages';
 import { listingAsins, listingIdentityLabel } from '../utils/listingIdentity';
 import { listingProductGroups } from '../utils/listingProductGroups';
-import { listingFilters, listingRowFlags, type ListingFilter } from '../utils/listingPreparation';
+import { listingFilters, listingRowFlags, missingRequired, type ListingFilter } from '../utils/listingPreparation';
 import { filterProductTypes } from '../utils/productTypes';
 import { axisTargets, displayedAxes, completeGroupCandidates, toggleVariantSelection, reviewVariantValue, reviewedVariantAttributes } from '../utils/listingVariants';
 import { collectMissingPrices, preferLocalSourceBrowser } from '../utils/sourceCollection';
@@ -527,7 +527,10 @@ const variantPrices = computed(() => doc.value ? listingVariantPrices(doc.value,
 // 问题侧栏与完整表单共用组级编辑和逐行版本保存逻辑。
 const groupEditorProps = computed(() => ({
   rows: doc.value!.rows, activeSku: activeSku.value, specs: specs.value, asins: asins.value,
-  labels: doc.value!.labels, disabled: busy.value || generating.value || allocatingCodes.value || !canEdit.value,
+  labels: doc.value!.labels, disabled: busy.value || generating.value || allocatingCodes.value || !!draftConflict.value || !canEdit.value,
+  axesLoading: !!current.value?.product_type && (loadingSpec.value === current.value.product_type ||
+    (optionsLoading.value && variantGroup.value?.spec_ready === false)),
+  requiredGaps: requiredGaps.value,
   editableSkus: eligible.value.map(row => row.platform_sku),
   prices: variantPrices.value,
   fallbackStock: Object.fromEntries((source.value?.variants || []).map(v => [v.platform_sku, v.stock])),
@@ -894,14 +897,44 @@ function toggleSubmission(sku: string, event: Event) {
 }
 // 勾选范围仅保留当前可提交项。
 const selectedValid = computed(() => selected.value.filter(/* 取已勾选与当前可提交集合的交集。 */ (s) => validSkus.value.includes(s)));
+const sourceStock = computed(() => new Map(doc.value?.basis.items.flatMap(item =>
+  item.variants.map(v => [v.platform_sku, v.stock] as const))));
+// Cache each SKU independently: typing in one row must not reparse all descriptions in a large batch.
+const gapChecks = computed(() => {
+  const draft = doc.value;
+  const gaps = new Map<string, ComputedRef<ReturnType<typeof missingRequired>>>();
+  if (!draft) return gaps;
+  const rows = new Map(draft.rows.map(row => [row.platform_sku, row]));
+  const axes = new Map<string, string[]>();
+  for (const group of draft.variant_groups || []) {
+    const members = group.skus.flatMap(sku => rows.get(sku) || []);
+    axes.set(group.listing_id, displayedAxes(group, members, group.primary_sku));
+  }
+  for (const row of draft.rows) {
+    const sku = row.platform_sku;
+    if (!eligibleSkus.value.has(sku)) continue;
+    const fields = computed(() => missingRequired(draft, row, specs.value[row.product_type],
+      sourceStock.value.get(sku), axes.get(row.listing_id)));
+    gaps.set(sku, fields);
+  }
+  return gaps;
+});
+const requiredGaps = computed(() => new Map([...gapChecks.value].map(([sku, fields]) => [sku, fields.value])));
+const currentGaps = computed(() => requiredGaps.value.get(activeSku.value) || []);
+async function showMissing(sku: string, path?: string) {
+  if (busy.value) return;
+  await locateSku(sku);
+  const target = path || requiredGaps.value.get(sku)?.[0]?.path;
+  if (target && activeSku.value === sku) await jump({ path: target, message: '' });
+}
 // Keep the last saved classification while typing; a cell must not disappear mid-edit.
 type RowFlags = ReturnType<typeof listingRowFlags>;
 const flags = computed<Map<string, RowFlags>>(previous => {
   const draft = doc.value;
   if (!draft) return new Map();
   if (dirty.value && previous?.size) return previous;
-  const stock = new Map(draft.basis.items.flatMap(item => item.variants.map(v => [v.platform_sku, v.stock] as const)));
-  return new Map(draft.rows.map(row => [row.platform_sku, listingRowFlags(draft, generation.value, row, stock.get(row.platform_sku))]));
+  return new Map(draft.rows.map(row => [row.platform_sku, listingRowFlags(draft, generation.value, row,
+    sourceStock.value.get(row.platform_sku), !!requiredGaps.value.get(row.platform_sku)?.length)]));
 });
 const counts = computed(() => {
   const keys = Object.keys(listingFilters) as ListingFilter[];
@@ -945,6 +978,7 @@ const visibleGroups = computed(() => {
       || group.rows.find(row => row === cover) || group.rows[0]!;
     return {
       ...group, skus, selectedCount, destination,
+      missing: skus.filter(sku => requiredGaps.value.get(sku)?.length),
       image: String(cover?.visible.mainImageUrl || ''),
       identity: item?.asin ? 'ASIN ' + item.asin : item?.sku,
       title: plain(item?.title || (group.total === 1 ? cover?.visible.productName : '')),
@@ -1004,8 +1038,10 @@ function rowStatus(sku: string) {
   if (result) labels.push(statusLabels[result.status] || '待确认');
   if (state?.generationFailed) labels.push('生成或采集异常');
   if (state?.issues) labels.push('资料待补齐');
-  if (state?.pending_validation) labels.push('填写完整待校验');
-  if (state?.passed) labels.push('校验通过');
+  if (!requiredGaps.value.get(sku)?.length) {
+    if (state?.pending_validation) labels.push('填写完整待校验');
+    if (state?.passed) labels.push('校验通过');
+  }
   if (state?.review) labels.push('AI 待核对');
   if (state?.processing && !result) labels.push('处理中');
   return labels.join(' · ') || '未校验';
@@ -1028,7 +1064,7 @@ const completed = computed(
 );
 /** 以服务器返回草稿更新编辑状态、版本及行级结果。 */
 function install(value: ListingDocument) {
-  specs.value = { ...specs.value, ...value.specs };
+  specs.value = { ...(doc.value?.version === value.version ? specs.value : {}), ...value.specs };
   costEdits.value = {};
   initialSelling.clear();
   saved.value = JSON.stringify({ version: value.version, rows: value.rows, amazon_costs: {} });
@@ -1100,8 +1136,6 @@ async function loadEditorOptions() {
   optionsLoading.value = true;
   try {
     await loadMetadata(true);
-    const type = current.value?.product_type;
-    if (live && !busy.value && !generating.value && type && !specs.value[type]) await getSpec();
   } catch (cause) {
     if (live && !generating.value && !busy.value) error.value = errorMessage(cause);
   } finally {
@@ -1251,14 +1285,62 @@ const reviewGroup = computed(() => !!variantGroup.value && !!props.reviewTarget 
   groupFields.includes(listingIssuePath(props.reviewTarget.path).split('.')[1] || ''));
 
 /** 为当前行选中的商品类型加载正式规格。 */
+const specFlights = new Map<string, Promise<ListingSpec>>();
 async function getSpec() {
   if (!live || !current.value?.product_type) return;
   const pt = current.value.product_type;
-  const original = doc.value;
-  const value = await publishingApi.spec(props.bid, JSON.parse(JSON.stringify(current.value)), readLifetime.signal);
-  if (!live || original !== doc.value) return;
-  specs.value[pt] = value;
+  const version = doc.value?.version, bid = props.bid;
+  const key = JSON.stringify([bid, version, pt]);
+  let request = specFlights.get(key);
+  if (!request) {
+    request = publishingApi.spec(bid, JSON.parse(JSON.stringify(current.value)), readLifetime.signal)
+      .finally(() => specFlights.delete(key));
+    specFlights.set(key, request);
+  }
+  const value = await request;
+  if (live && bid === props.bid && version === doc.value?.version) specs.value[pt] = value;
 }
+
+// /spec 缓存正式规格；只有草稿响应才包含过滤后的候选、可编辑成员和条件必填项。
+const loadingSpec = ref('');
+const openingEditor = ref(!props.reviewTarget);
+const pendingSpec = computed(() => {
+  const type = current.value?.product_type;
+  if (!type || !doc.value || openingEditor.value || !canEdit.value || busy.value || saving.value || dirty.value ||
+      draftConflict.value || generating.value || optionsLoading.value || loadingSpec.value) return '';
+  if (currentSpec.value && variantGroup.value?.spec_ready !== false) return '';
+  return JSON.stringify([props.bid, doc.value.version, type]);
+});
+let attemptedSpec = '';
+watch(pendingSpec, async key => {
+  if (!live || !key || key === attemptedSpec || !doc.value || !current.value) return;
+  const original = doc.value, type = current.value.product_type, bid = props.bid;
+  const stale = () => !live || bid !== props.bid || original !== doc.value || dirty.value ||
+    saving.value || busy.value || generating.value || draftConflict.value;
+  loadingSpec.value = type;
+  attemptedSpec = key;
+  try {
+    await getSpec();
+    if (stale()) {
+      attemptedSpec = '';
+      return;
+    }
+    const fresh = await publishingApi.read(bid, readLifetime.signal);
+    if (stale()) {
+      attemptedSpec = '';
+      return;
+    }
+    if (!fresh || fresh.revision !== original.revision || fresh.version !== original.version) return;
+    original.variant_groups = fresh.variant_groups;
+    original.requirements = fresh.requirements;
+    specs.value = { ...specs.value, ...fresh.specs };
+    if (currentSpec.value && variantGroup.value?.spec_ready !== false) attemptedSpec = '';
+  } catch (cause) {
+    if (live && current.value?.product_type === type) error.value = errorMessage(cause);
+  } finally {
+    loadingSpec.value = '';
+  }
+});
 /** 切换组内商品类型并刷新依赖类目的字段。 */
 async function changeType(event: Event) {
   const type = (event.target as HTMLSelectElement).value;
@@ -1275,14 +1357,12 @@ async function selectProductType(type: string) {
     if (!dirty.value) await load();
   });
 }
-watch(activeSku, /* 切换子项时关闭旧图片窗口并重置编辑视图。 */ async () => {
+watch(activeSku, /* 切换子项时关闭旧图片窗口并重置编辑视图。 */ () => {
   variantEditor.value = undefined;
   attributeEditor.value = undefined;
   typeQuery.value = '';
-  if (openingEditor) return;
+  if (openingEditor.value) return;
   if (generation.value) void pollGeneration().catch(e => { if (live) error.value = errorMessage(e); });
-  if (!generating.value && current.value?.product_type && !specs.value[current.value.product_type])
-    await run(getSpec);
 });
 // 先按当前选择读取类目规格，再校验目标 SKU。
 // 首发组和重试成员按组规则决定哪些行能进入提交集合。
@@ -1531,7 +1611,9 @@ async function jump(issue: Issue) {
     || controls.find(el => pathOf(el).endsWith('.' + normalizedPath.split('.').at(-1)));
   (match || root.value)?.scrollIntoView({ behavior: props.reviewTarget ? 'instant' : 'smooth', block: 'center' });
   const editable = 'input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[contenteditable="true"]';
-  (match?.matches(editable) ? match : match?.querySelector<HTMLElement>(editable))?.focus({preventScroll:true});
+  const control = match?.querySelector<HTMLElement>('.listing-field-missing :is(' + editable + ')')
+    || (match?.matches(editable) ? match : match?.querySelector<HTMLElement>(editable));
+  control?.focus({preventScroll:true});
 }
 /** 上传本行使用的图片文件并更新图库候选。 */
 async function upload(e: Event) {
@@ -1553,7 +1635,6 @@ async function upload(e: Event) {
   });
   input.value = '';
 }
-let openingEditor = !props.reviewTarget;
 // 打开编辑器时加载草稿并恢复对应的任务状态。
 onMounted(async () => {
   const target = props.reviewTarget;
@@ -1597,7 +1678,7 @@ onMounted(async () => {
     await nextTick();
     if (targetSku && activeSku.value === targetSku && route.query.view === 'results') tab.value = 'results';
   });
-  openingEditor = false;
+  openingEditor.value = false;
   if (!live || !doc.value) return;
   if (doc.value.attempts.some(a => a.polling && ['pending', 'running', 'repair_pending'].includes(a.polling.state))) {
     resultTimer = setTimeout(() => {
@@ -1865,6 +1946,8 @@ onBeforeUnmount(() => {
                 <small v-if="group.pending">{{ group.pending }} 个填写完整待校验</small>
               </span>
             </button>
+            <button v-if="group.missing.length" type="button" class="required-tag" :disabled="busy"
+              @click="showMissing(group.missing[0]!)">{{ group.missing.length }} 个 SKU 缺必填项 ›</button>
           </section>
           <p v-if="!rowsToShow.length" class="muted">没有符合条件的商品</p>
         </aside>
@@ -2045,6 +2128,8 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <nav class="listing-tabs" aria-label="刊登资料分组">
+            <button v-if="currentGaps.length" class="required-tag" type="button" :disabled="busy"
+              @click="showMissing(activeSku)">必填未填 {{ currentGaps.length }} 项 ›</button>
             <button :class="{ active: tab === 'basic' }" @click="goSection('basic')">商品刊登资料</button>
             <button @click="goSection('fulfillment')">发货与编码</button>
             <button @click="goSection('content')">图片与文案</button>
@@ -2053,6 +2138,11 @@ onBeforeUnmount(() => {
             <button v-if="!reviewTarget" :class="{ active: tab === 'results' }" @click="goSection('results')">处理结果</button>
           </nav>
           <section v-if="tab === 'basic'" id="listing-basic" class="listing-form-section">
+            <div v-if="currentGaps.length" class="listing-gaps" aria-label="当前 SKU 缺失的必填项">
+              <strong>待补齐</strong>
+              <button v-for="gap in currentGaps" :key="gap.path" type="button" :disabled="busy"
+                @click="showMissing(activeSku, gap.path)">{{ gap.label }}</button>
+            </div>
             <div class="listing-field" data-listing-path="product_type">
               <label class="listing-field-label"
                 ><span><i class="listing-required">*</i>沃尔玛商品类型</span
@@ -2135,6 +2225,9 @@ onBeforeUnmount(() => {
                   @change="selectReview([row.platform_sku], $event)" />
               </template>
               <template #status="{ row }">
+                <button v-if="requiredGaps.get(row.platform_sku)?.length" type="button" class="required-tag"
+                  :disabled="busy" :title="requiredGaps.get(row.platform_sku)?.map(g => g.label).join('、')"
+                  @click.stop="showMissing(row.platform_sku)">必填未填 {{ requiredGaps.get(row.platform_sku)?.length }} 项 ›</button>
                 <small v-if="filterActive && matchingSkus.has(row.platform_sku)" class="variant-match">筛选命中</small>
                 <small :class="{ 'seller-risk-label': flags.get(row.platform_sku)?.issues || flags.get(row.platform_sku)?.failed }">
                   {{ rowStatus(row.platform_sku) }}
