@@ -19,7 +19,7 @@ from .listing_titles import COPY_FIELDS, branded_title, source_title, source_bra
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v41-sku-weight'
+RULES_VERSION = 'listing-generation-v42-parent-dimensions'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
 BLOCKED = re.compile(r'^manufacturer(?:_?name)?$|prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode|^count_?per_?pack$', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
@@ -566,6 +566,7 @@ def mapped_value(key, schema, facts):
 
 
 WEIGHT_FIELDS = ('ShippingWeight', 'assembledProductWeight', 'productWeight', 'itemWeight')
+PARENT_DIMENSIONS = ('assembledProductLength', 'assembledProductWidth', 'assembledProductHeight')
 ACTUAL_MEASUREMENTS = {
     **dict.fromkeys(WEIGHT_FIELDS, 'assembledWeight'),
     'assembledProductLength': 'assembledLength', 'assembledProductDepth': 'assembledLength',
@@ -634,8 +635,56 @@ def shared_actual_weight(spec, facts):
     return actual_measurement('ShippingWeight', common, facts)
 
 
-def apply_actual_measurements(row, spec, facts, provenance):
-    """Fill from the current SKU's physical specifications, never from packaging."""
+def parent_dimension_sources(source, item, rows):
+    """Snapshot this listing's body before parallel generation. Keep it out of child AI facts."""
+    from .listing_source_attributes import attributes
+    children = source.get('variants') or []
+    if not children or source.get('source') in ('GigaB2B', 'GigaB2B_CA', 'Saleyee'):
+        return ()
+    asin = item.get('asin') or source.get('asin')
+    root_sku = item.get('sku') or source.get('sku')
+    identity, value = ('asin', asin) if asin else ('sku', root_sku)
+    roots = [v for v in children if value and v.get(identity) == value]
+    records = [('listing', source)]
+    if len(roots) == 1:
+        records.append(('root', roots[0]))
+    sources = []
+    for label, record in records:
+        attrs = attributes({'attributes': record.get('fields') or record.get('attributes'),
+                            'source_facts': record.get('source_facts')})
+        sources.append((label, None, {'content.attributes': attrs, 'content.copy': record.get('copy')}))
+    # The Walmart primary can itself be the child missing data. Never pick an arbitrary sibling.
+    family = [row for row in rows if row['listing_id'] == item['listing_id']]
+    root_id = roots[0].get('sku') if len(roots) == 1 else None
+    root = [row for row in family if root_id and row['source_sku'] == root_id]
+    primary = [row for row in family if row['visible'].get('isPrimaryVariant') == 'Yes']
+    drafts = {group[0]['platform_sku']: group[0] for group in (root, primary) if len(group) == 1}
+    for sku, main in drafts.items():
+        dimensions = {k: main['visible'][k] for k in PARENT_DIMENSIONS if k in main['visible']}
+        if dimensions:
+            sources.append(('draft.' + sku, sku, {'content.attributes': dimensions}))
+    return sources
+
+
+def parent_dimension(row, key, shape, sources):
+    for label, sku, data in sources:
+        if sku == row.get('platform_sku') and sku is not None:
+            continue
+        attrs = data.get('content.attributes') or {}
+        stored = attrs.get(key)
+        if isinstance(stored, dict):
+            # Reuse the same schema precision and unit conversion as the child's own dimensions.
+            data = {**data, 'detail.' + ACTUAL_MEASUREMENTS[key]: stored.get('measure', stored.get('value')),
+                    'detail.assembledLengthUnit': stored.get('unit')}
+        value, refs = actual_measurement(key, shape, data)
+        if value is not None:
+            ref = key if refs[0].startswith('detail.') else refs[0]
+            return value, [label + '.' + ref]
+    return None, []
+
+
+def apply_actual_measurements(row, spec, facts, provenance, *, parent_sources=()):
+    """Use SKU measurements first; only missing assembled L/W/H may use the product body."""
     changes = []
     weight = None
     for section in ('orderable', 'visible'):
@@ -648,6 +697,7 @@ def apply_actual_measurements(row, spec, facts, provenance):
                     or key in row.get('variant_reviewed_fields', [])):
                 continue
             shape = props[key]
+            inherited = False
             if key in WEIGHT_FIELDS:
                 if weight is None:
                     weight = shared_actual_weight(spec, facts)
@@ -664,15 +714,19 @@ def apply_actual_measurements(row, spec, facts, provenance):
                     amount = current.get('measure') if isinstance(current, dict) else current
                     if isinstance(amount, (int, float)) and not isinstance(amount, bool) and amount > 0:
                         continue
+                if after is None and section == 'visible' and key in PARENT_DIMENSIONS:
+                    after, refs = parent_dimension(row, key, shape, parent_sources)
+                    inherited = after is not None
             if before == after:
                 continue
             if after is None:
                 row[section].pop(key, None)
             else:
                 row[section][key] = after
-            provenance[path] = dict(kind='source' if refs else 'missing_actual_measurement',
+            provenance[path] = dict(kind='family' if inherited else 'source' if refs else 'missing_actual_measurement',
                 value=after, previous_value=before, refs=refs,
-                reason='按本 SKU 的实物规格换算' if refs else '缺少本 SKU 的实物规格，清除未经核实的自动值')
+                reason='本 SKU 缺少该尺寸，沿用同一商品的主体尺寸' if inherited else
+                       '按本 SKU 的实物规格换算' if refs else '缺少本 SKU 的实物规格，清除未经核实的自动值')
             changes.append(dict(path=path, before=before, after=after))
     return changes
 
@@ -752,7 +806,7 @@ def fill_discovery_attributes(row, definition, facts, provenance, *, section='vi
 
 # 除字段值外还维护其来源，后续修复可以据此判断哪些字段允许调整。
 # 逐轮填充当前 SKU 的规格字段，记录采用的来源、估算及遗留问题。
-def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewrite=None):
+def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewrite=None, parent_sources=()):
     reviewed_original = copy.deepcopy(row)
     row = copy.deepcopy(row)
     if (isinstance(row['visible'].get('color'), str) and '*' in row['visible']['color']
@@ -827,7 +881,7 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
     fill_manufacturer(row, spec, brands, provenance)
     index = source_index(facts)
     enrich_attributes(row, spec, facts, ai, provenance, index)
-    apply_actual_measurements(row, spec, facts, provenance)
+    apply_actual_measurements(row, spec, facts, provenance, parent_sources=parent_sources)
     attempted = set()
     for turn in range(3):
         prior = {s: dict(row[s]) for s in ('visible', 'orderable')}

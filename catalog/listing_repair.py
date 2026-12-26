@@ -77,9 +77,10 @@ def valid_evidence(action,facts):
     return True
 
 
-def repair_row(row,schema,issues,facts,ai,audit,round_number):
+def repair_row(row,schema,issues,facts,ai,audit,round_number, *, parent_sources=()):
     row=copy.deepcopy(row)
-    measurements=apply_actual_measurements(row,sections(schema,row['product_type']),facts,audit)
+    measurements=apply_actual_measurements(row,sections(schema,row['product_type']),facts,audit,
+                                           parent_sources=parent_sources)
     fields=repair_fields(row,schema,issues,audit)
     if not fields:
         return row,dict(state='changed' if measurements else 'not_repairable',changes=measurements,fields=[],issues=issues)

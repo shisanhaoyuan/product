@@ -355,7 +355,7 @@ def variant_publishing(tmp_path, vault):
     return variant_publishing_fixture(tmp_path, vault)
 
 
-def variant_publishing_fixture(tmp_path, vault, count=2):
+def variant_publishing_fixture(tmp_path, vault, count=2, *, parent_fields=None):
     app = create_app(tmp_path/'variants.db'); client = TestClient(app); catalog = app.state.catalog
     children = []
     for n in range(count):
@@ -368,7 +368,8 @@ def variant_publishing_fixture(tmp_path, vault, count=2):
                      images=[f'https://example.com/{n}.jpg'], shipping_weight='10',
                      copy={'title': 'NewBrand Chair', 'description': 'A wooden chair', 'features': ['Wooden seat']})
         children.append(child)
-    catalog.ingest(ImportBundle(namespace='test', label='variants', listings=[product(0, brand='NewBrand', variants=children)]))
+    parent = product(0, brand='NewBrand', variants=children, fields=parent_fields or {})
+    catalog.ingest(ImportBundle(namespace='test', label='variants', listings=[parent]))
     b, _ = create(client, inputs(client))
     Remote().install(app); bind(client, b['preview']['store']['id'])
     remote = PublisherRemote(); remote.schema = variant_spec()
@@ -568,16 +569,21 @@ def test_existing_other_batch_pending_group_can_be_queued_again_with_same_routin
     assert [r['visible']['variantGroupId'] for r in rows] == [r['visible']['variantGroupId'] for r in original]
 
 
-def test_fill_one_child_preserves_the_other_child_in_storage(variant_publishing,monkeypatch):
+@pytest.mark.parametrize('with_dimensions', [False, True])
+def test_fill_one_child_preserves_the_other_child_in_storage(tmp_path, vault, monkeypatch, with_dimensions):
     from test_listing_generation import AI
     from test_images import picture
     from catalog.listing_generation_jobs import start_job, run_job
     from catalog.walmart_publishing import document
-    c,catalog,_,_,batch,base,_=variant_publishing
+    fields = {'Product Dimensions': '30 x 20 x 10 inches'} if with_dimensions else {}
+    c,catalog,_,_,batch,base,_=variant_publishing_fixture(tmp_path, vault, parent_fields=fields)
     monkeypatch.setattr('catalog.listing_vision.fetch_image',lambda url:picture())
     monkeypatch.setenv('CATALOG_PUBLIC_ORIGIN','https://catalog.example.test')
     with catalog.connect() as db:
         target,other=json.loads(document(db,batch['id'])['rows_json'])
+        target['product_type'] = other['product_type'] = PT
+        db.execute('UPDATE walmart_listing_documents SET rows_json=? WHERE batch_id=?',
+                   (json.dumps([target, other]), batch['id']))
     ai=AI()
     publisher=c.app.state.walmart_publisher
     job=start_job(catalog,publisher,batch['id'],ai=ai,schedule=False,source_mode='fill',skus=[target['platform_sku']])
@@ -586,4 +592,8 @@ def test_fill_one_child_preserves_the_other_child_in_storage(variant_publishing,
     assert status['state']=='complete',status
     assert list(status['report']['rows'])==[target['platform_sku']]
     with catalog.connect() as db:
-        assert json.loads(document(db,batch['id'])['rows_json'])[1]==other
+        saved, untouched = json.loads(document(db,batch['id'])['rows_json'])
+        assert untouched == other
+        assert saved['product_type'] == PT
+        height = saved['visible'].get('assembledProductHeight')
+        assert height == ({'measure': 10, 'unit': 'in'} if with_dimensions else None)

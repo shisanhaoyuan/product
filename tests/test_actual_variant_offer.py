@@ -4,7 +4,7 @@ from decimal import Decimal
 import pytest
 
 from catalog.amazon_pricing import price_plan
-from catalog.listing_generation import apply_actual_measurements
+from catalog.listing_generation import apply_actual_measurements, parent_dimension_sources
 from catalog.listing_variants import plan, variant_value
 from catalog.source_capture import amazon_source, save_capture
 from catalog.walmart_listing_schema import feed_item, precise_validator, sections
@@ -36,6 +36,84 @@ def test_only_product_measurements(actual, expected):
 
 def measure_value(amount, unit):
     return {'measure': amount, 'unit': unit}
+
+
+def test_primary_variant_can_fill_and_repair_missing_dimensions_from_listing_only():
+    from catalog.listing_generation import fill_row
+    from catalog.listing_repair import repair_row
+    from test_listing_generation import AI, listing
+    from test_walmart_publishing import spec
+
+    schema = spec()
+    visible = sections(schema, PT)['visible']
+    keys = ['assembledProduct' + k for k in ('Length', 'Width', 'Height')]
+    visible['properties'].update({key: measure('in') for key in keys + ['assembledProductDepth']})
+    visible['properties']['assembledProductWeight'] = measure('lb')
+    visible['required'].extend(keys[:2])
+    row, audit = listing(), {}
+    row['visible']['isPrimaryVariant'] = 'Yes'
+    source = dict(asin='B000000001', variants=[dict(sku='W1'), dict(sku='W2')],
+                  fields={'Product Dimensions': '76.2 x 50.8 x 25.4 cm', 'Item Weight': '99 lb'})
+    parents = parent_dimension_sources(source, {'listing_id': row['listing_id']}, [row])
+    facts = {'content.attributes': {'Item Weight': '11 lb'}}
+    filled, issues = fill_row(row, schema, facts, AI(), audit, parent_sources=parents)
+    assert [filled['visible'][k] for k in keys] == [measure_value(n, 'in') for n in (30, 20, 10)]
+    assert filled['orderable']['ShippingWeight'] == 11
+    assert filled['visible']['assembledProductWeight'] == measure_value(11, 'lb')
+    assert 'assembledProductDepth' not in filled['visible']
+    assert not any(issue['path'].split('.')[-1] in keys for issue in issues)
+    for key in keys:
+        assert audit['visible.' + key]['kind'] == 'family'
+        assert audit['visible.' + key]['refs'] == ['listing.content.attributes']
+    filled['visible'].pop(keys[1])
+    repaired, report = repair_row(filled, schema, [{'path': 'visible.' + keys[1], 'message': '缺少宽度'}],
+                                  facts, AI(), audit, 1, parent_sources=parents)
+    assert report['state'] == 'changed'
+    assert repaired['visible'][keys[1]] == measure_value(20, 'in')
+
+
+def test_dimensions_preserve_child_and_ignore_other_families_packaging_and_arbitrary_siblings():
+    rows, basis, _ = family(('Red', 'Green', 'Blue'))
+    item = basis['items'][0]
+    target, root, sibling = rows
+    target['orderable'] = {}
+    length, width, height = ['assembledProduct' + k for k in ('Length', 'Width', 'Height')]
+    spec = {'visible': {'properties': {k: measure('in') for k in (length, width, height)}}, 'orderable': {}}
+    source = dict(sku='child-1', variants=item['variants'], fields={'Package Dimensions': '91 x 92 x 93 in'})
+    sibling['visible'][width] = measure_value(77, 'in')
+    rows.append(dict(sibling, listing_id='unrelated', visible={width: measure_value(88, 'in'), 'isPrimaryVariant': 'Yes'}))
+    target['visible'][height] = measure_value(6, 'in')
+    audit = {'visible.' + height: {'kind': 'manual', 'manual_locked': True}}
+    facts = {'content.attributes': {'Item Length': '12 inches'}}
+    parents = parent_dimension_sources(source, item, rows)
+    apply_actual_measurements(target, spec, facts, audit, parent_sources=parents)
+    assert width not in target['visible']
+    root['visible'].update({key: measure_value(25.4, 'cm') for key in (length, width, height)})
+    parents = parent_dimension_sources(source, item, rows)
+    apply_actual_measurements(target, spec, facts, audit, parent_sources=parents)
+    assert [target['visible'][k] for k in (length, width, height)] == [measure_value(n, 'in') for n in (12, 10, 6)]
+    assert audit['visible.' + width]['refs'] == ['draft.SKU-1.' + width]
+    assert not apply_actual_measurements(target, spec, {}, audit, parent_sources=parents)
+
+
+def test_only_identified_root_or_primary_can_supply_missing_axes_without_weight():
+    rows, basis, _ = family(('Red', 'Green', 'Blue'))
+    target, root, primary = rows
+    item = basis['items'][0]
+    target['orderable'] = {}
+    length, width, height = ['assembledProduct' + k for k in ('Length', 'Width', 'Height')]
+    spec = {'visible': {'properties': {k: measure('in') for k in (length, width, height)}},
+            'orderable': {'properties': {'ShippingWeight': {'type': 'number'}}}}
+    item['asin'] = 'B000000001'
+    source = dict(variants=[{'sku': root['source_sku'], 'asin': item['asin'],
+                             'attributes': {'Item Length': '12 inches', 'Item Weight': '99 pounds'}}])
+    primary['visible'].update(isPrimaryVariant='Yes', assembledProductWidth=measure_value(9, 'in'))
+    parents = parent_dimension_sources(source, item, rows)
+    apply_actual_measurements(target, spec, {}, {}, parent_sources=parents)
+    assert target['visible'][length] == measure_value(12, 'in')
+    assert target['visible'][width] == measure_value(9, 'in')
+    assert height not in target['visible']
+    assert 'ShippingWeight' not in target['orderable']
 
 
 @pytest.mark.parametrize('manual', [False, True])

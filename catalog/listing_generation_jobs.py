@@ -22,7 +22,7 @@ from .database import write_lock, DatabaseBusy, is_postgres
 from .concurrency import WorkQueueFull, background_call, setting
 from .walmart_markets import session as market_session
 from .listing_ai_client import ListingAIClient, ListingAISettings, ListingAIError, public_channels, public_configuration, client_for_report
-from .listing_generation import (RULES_VERSION, source_facts, choose_type, fill_row,
+from .listing_generation import (RULES_VERSION, source_facts, choose_type, fill_row, parent_dimension_sources,
                                  validate_generated, summarize_generation_issues)
 from .prelisting import PROCESSED_GENERATION_STATES, encoded, fingerprint
 from .walmart_accounts import now
@@ -761,6 +761,8 @@ def run_job(catalog, publisher, jid, ai):
             group_rows = {}
             for member in rows:
                 group_rows.setdefault(member['listing_id'], []).append(member)
+            parent_sources = {i['listing_id']: parent_dimension_sources(
+                sources[i['listing_id']], i, group_rows.get(i['listing_id'], [])) for i in basis['items']}
             preferences = {}
             # 类目按父商品协调。
             # 两个子项可并行生成属性，但首次确定共享类目时需要在同族内同步。
@@ -971,7 +973,8 @@ def run_job(catalog, publisher, jid, ai):
                     title = TitleRewrite(updated, facts, provenance,
                                          extra_brands=[*item.get('source_brands', []), template.get('brand', '')],
                                          frozen_copy=(variant.get('content') or {}).get('copy'), template=bool(template))
-                    updated,issues=fill_row(updated,schema,facts,ai,provenance,family_tax=family_tax,title_rewrite=title)
+                    updated,issues=fill_row(updated,schema,facts,ai,provenance,family_tax=family_tax,
+                                            title_rewrite=title, parent_sources=parent_sources[lid])
                     copy_ready = not blockers and not any(i['path'] in ('visible.productName','visible.keyFeatures') for i in issues)
                     if title.needs_rewrite(updated['visible']):
                         entry['title_warning'] = '标题正文与来源相同或仅被截短，已保留草稿，请核对后改写。'
@@ -1061,7 +1064,8 @@ def run_job(catalog, publisher, jid, ai):
                         db.execute('INSERT INTO listing_preparation_rounds VALUES(?,?,?,?,?,?,?)',
                             (jid,sku,round_number+1,digest,'started',encoded({'errors':current_errors}),int(time.time())))
                     try:
-                        candidate,repair=repair_row(updated,schema,current_errors,facts,ai,provenance,round_number+1)
+                        candidate,repair=repair_row(updated,schema,current_errors,facts,ai,provenance,round_number+1,
+                                                    parent_sources=parent_sources[updated['listing_id']])
                     except ListingAIError as exc:
                         repair=dict(state='failed',message=str(exc),issues=current_errors);candidate=updated
                     with job_lock, generation_connection(catalog, stopped, batch_id=job['batch_id']) as db:
