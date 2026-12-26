@@ -95,6 +95,21 @@ def test_near_title_is_optional_and_does_not_change_features(outcome):
     assert row == before
 
 
+def test_history_rewrite_cleans_original_brand_and_uses_only_supported_equivalents():
+    row, facts = pair()
+    facts['content.copy']['title'] = 'NorthBay Red Oak Folding Dining Chair, 24 Inch'
+    past = {(registry.signature(row['visible'])[0], ())}
+    class Rewrite(AI):
+        def query(self, purpose, payload):
+            assert payload['equivalents']['folding'] == 'foldable'
+            assert 'NorthBay' not in payload['evidence']['content.copy.title']
+            return dict(source_sku=payload['source_sku'], productName=dict(
+                text='Ｎｏｒｔｈ\u200bＢａｙ 24 Inch Foldable Dining Chair, Red Oak', refs=['content.copy.title']))
+    audit = differentiate(row, spec(), facts, Rewrite(), ['NewBrand', 'NorthBay'], {}, past)
+    assert audit['status'] == 'rewritten'
+    assert row['visible']['productName'] == 'NewBrand 24 Inch Foldable Dining Chair, Red Oak'
+
+
 def test_near_title_does_not_interfere_with_exact_feature_rewrite():
     row, facts = pair()
     title, group = registry.signature(row['visible'])

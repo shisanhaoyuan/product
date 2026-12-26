@@ -535,8 +535,9 @@ def test_later_pass_analyzes_new_conditional_fields_without_requerying_old_field
             return result
     ai=Conditional();row,issues=fill_row(listing(),shape,{'content.copy':{'title':'Black chair'},
         'content.attributes':{'Color':'Black', 'Item Height':'32.5 in', 'Item Weight':'10 lb'}},ai,{})
-    assert len(ai.calls)==1
+    assert [purpose for purpose, _ in ai.calls] == ['required_attributes', 'listing_title']
     assert list(ai.calls[0][1]['fields'])==['visible.finish']
+    assert ai.calls[1][1]['fields'] == {}
     assert row['visible']['finish']=='Matte' and not issues
 
 

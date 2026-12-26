@@ -28,7 +28,7 @@ from .listing_content import normalize as normalize_content
 from .listing_submit_queue import poll_lock
 from .product_store_history import histories
 from . import platform_sku, listing_oss
-from .listing_titles import source_title, source_brands, normalize_copy_brand, brand_errors, BRAND_POLICY
+from .listing_titles import source_title, source_brands, listing_brands, normalize_copy_brand, brand_errors, BRAND_POLICY
 from .blacklist import active_entries, matches
 from .credential_vault import VaultError
 from .database import write_lock, is_postgres, read_snapshot
@@ -457,13 +457,14 @@ def default_rows(preview):
             visible = dict(productName=source_title(copy_data,preview['brand'],item.get('source_brands',[])), brand=preview['brand'],
                            shortDescription=copy_data.get('description') or '', keyFeatures=copy_data.get('features') or [],
                            mainImageUrl=images[0] if images else '')
-            from .listing_generation import actual_measurement
+            from .listing_generation import DEFAULT_WEIGHT_LB, actual_measurement
             pounds, _ = actual_measurement('ShippingWeight', {'type': 'number'}, {
                 'content.attributes': c.get('attributes'), 'content.copy': copy_data})
-            if pounds is not None:
-                visible['assembledProductWeight'] = {'measure': pounds, 'unit': 'lb'}
-                orderable['ShippingWeight'] = (dict(visible['assembledProductWeight'])
-                    if preview.get('store', {}).get('marketplace') == 'CA' else pounds)
+            if pounds is None:
+                pounds = DEFAULT_WEIGHT_LB
+            visible['assembledProductWeight'] = {'measure': pounds, 'unit': 'lb'}
+            orderable['ShippingWeight'] = (dict(visible['assembledProductWeight'])
+                if preview.get('store', {}).get('marketplace') == 'CA' else pounds)
             if len(images) > 1:
                 visible['productSecondaryImageURL'] = images[1:]
             from .listing_content import image_policy
@@ -700,7 +701,7 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
         source=db.execute('SELECT data_json FROM current_listings WHERE id=?',(row['listing_id'],)).fetchone()
         if not source:
             errors.append(dict(path='',message='该商品的来源记录已不存在，请核对商品库'))
-        errors.extend(brand_errors(row['visible'],basis['brand'],source_brands(json.loads(source[0])) if source else []))
+        errors.extend(brand_errors(row['visible'],basis['brand'],listing_brands(item, json.loads(source[0]) if source else {})))
         for field,urls in (('mainImageUrl',[row['visible'].get('mainImageUrl')]),
                            ('productSecondaryImageURL',row['visible'].get('productSecondaryImageURL',[])),
                            ('swatchImages',[s.get('swatchImageUrl') for s in row['visible'].get('swatchImages',[]) if isinstance(s,dict)]
@@ -773,6 +774,7 @@ def normalize_titles(db, rows, basis, latest, version=None, *, schemas=None, sou
     from .walmart_canada import DEFAULT_NODE
     canada = market_of(basis['store']) == 'CA'
     brands_by_listing = {}
+    items = {item['listing_id']: item for item in basis['items']}
     schemas = {} if schemas is None else schemas
     bound = db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(basis['store']['id'],)).fetchone() if version and rows else None
     for row in rows:
@@ -784,9 +786,10 @@ def normalize_titles(db, rows, basis, latest, version=None, *, schemas=None, sou
         if lid not in brands_by_listing:
             if sources is None:
                 source=db.execute('SELECT data_json FROM current_listings WHERE id=?',(lid,)).fetchone()
-                brands_by_listing[lid]=source_brands(json.loads(source[0])) if source else []
+                product = json.loads(source[0]) if source else {}
             else:
-                brands_by_listing[lid]=source_brands(sources[lid]) if sources.get(lid) else []
+                product = sources.get(lid) or {}
+            brands_by_listing[lid] = listing_brands(items.get(lid, {}), product)
         brands=brands_by_listing[lid]
         old_content=copy.deepcopy(row['visible'])
         old_orderable=copy.deepcopy(row['orderable'])
@@ -1118,7 +1121,7 @@ def prepare_submission(db,bid,data,bound):
         if not source:
             raise HTTPException(409,f'{sku} 的来源记录已不存在，请核对商品库')
         if lid not in brands_by_listing:
-            brands_by_listing[lid] = source_brands(source)
+            brands_by_listing[lid] = listing_brands(items[lid], source)
         brands = brands_by_listing[lid]
         branding=brand_errors(row['visible'],basis['brand'],brands)
         if branding:

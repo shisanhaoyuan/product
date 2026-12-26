@@ -46,14 +46,28 @@ class Writer(CopyAI):
 
 
 def test_rewrite_alongside_attributes_uses_only_each_variants_own_facts():
-    ai = Writer()
+    from catalog.walmart_listing_schema import sections
+    class AttributeWriter(Writer):
+        def query(self, purpose, payload):
+            response = super().query(purpose, payload)
+            assert list(payload['fields']) == ['visible.finish']
+            response['actions'].append(dict(field='visible.finish', value='Matte', kind='estimate',
+                confidence=.6, refs=['content.copy.title'], reason='当前 SKU 上下文估算'))
+            return response
+    ai = AttributeWriter()
     for color in ('White', 'Black'):
         row, facts = draft(color)
+        facts['content.attributes']['Item Height'] = '30 in'
+        schema = spec()
+        visible = sections(schema, row['product_type'])['visible']
+        visible['properties']['finish'] = {'type':'string', 'enum':['Matte','Glossy']}
+        visible['required'].append('finish')
         row['source_sku'] = color
         before = copy.deepcopy((row, facts))
         audit = {}
-        result, issues = fill_row(row, spec(), facts, ai, audit)
+        result, issues = fill_row(row, schema, facts, ai, audit)
         assert not issues
+        assert result['visible']['finish'] == 'Matte'
         assert result['visible']['productName'] == f'NewBrand Chair, Wood Frame, 24.5 Inch {color}'
         assert audit['visible.productName']['kind'] == 'ai_composed'
         assert (row, facts) == before
@@ -111,7 +125,7 @@ def test_rewrite_with_copy_or_as_single_optional_request():
 
 
 @pytest.mark.parametrize('problem', ['wrong_sku', 'timeout', 'invented', 'missing_color', 'missing_unit', 'injection', 'missing_subtitle', 'bad_type'])
-def test_bad_proposal_falls_back_without_blocking_or_repeating(problem):
+def test_bad_proposal_falls_back_without_blocking_after_bounded_retry(problem):
     class Bad(Writer):
         def query(self, purpose, payload):
             result = super().query(purpose, payload)
@@ -135,20 +149,121 @@ def test_bad_proposal_falls_back_without_blocking_or_repeating(problem):
     row, facts = complete_row()
     ai = Bad()
     result, issues = fill_row(row, spec(), facts, ai, {})
-    assert not issues and len(ai.calls) == 1
+    assert not issues and len(ai.calls) == (1 if problem in ('timeout', 'wrong_sku') else 2)
     assert result['visible']['productName'] == 'NewBrand White 24.5 Inch Chair Wood Frame'
 
 
 @pytest.mark.parametrize('mode', ['manual', 'locked', 'template'])
 def test_manual_and_reused_titles_do_not_trigger_rewrite(mode):
     row, facts = complete_row()
-    row['visible']['productName'] = 'NewBrand ' + ('Custom Chair' if mode == 'manual' else 'White 24.5 Inch Chair Wood Frame')
+    row['visible']['productName'] = 'NewBrand ' + ('Custom Chair' if mode != 'locked' else 'White 24.5 Inch Chair Wood Frame')
     audit = {'visible.productName': {'manual_locked': True}} if mode == 'locked' else {}
     title = TitleRewrite(row, facts, audit, template=mode == 'template')
     ai = Writer()
     result, _ = fill_row(row, spec(), facts, ai, audit, title_rewrite=title)
     assert not ai.calls
     assert result['visible']['productName'] == row['visible']['productName']
+
+
+@pytest.mark.parametrize('repeat_echo', [False, True])
+def test_retry_reorganizes_cot_title_after_source_echo(repeat_echo):
+    from catalog.listing_generation import source_facts
+    from catalog.listing_title_generation import unchanged_title
+    row, _ = complete_row()
+    original = 'Folding Camping Cot for Adults with Mattress,Black'
+    source = dict(source='Amazon', asin='B0GVN2521B', copy={'title': 'Red cot'}, variants=[
+        dict(sku='W1', asin='B0GVN3GKML', copy={'title': original})])
+    facts = source_facts(source, {}, dict(sku='W1', asin='B0GVN3GKML', content={'copy': {'title': ''}}))
+    assert facts['content.copy']['title'] == original
+    assert unchanged_title('Folding Cot for Adults, Black', original)
+    class Echo(CopyAI):
+        def query(self, purpose, payload):
+            answer = super().query(purpose, payload)
+            if 'title_source' in payload:
+                assert payload['title_source']['title'] == original
+                answer['title'] = dict(product='Black Folding Camping Cot with Mattress for Adults') if (
+                    'feedback' in payload and not repeat_echo) else dict(product=original)
+            return answer
+    for current in ('', 'NewBrand ' + original):
+        row['visible']['productName'] = current
+        audit = {} if current else {'visible.productName': dict(manual_locked=True, kind='manual')}
+        ai = Echo()
+        title = TitleRewrite(row, facts, audit, template=True)
+        result, _ = fill_row(row, spec(), facts, ai, audit, title_rewrite=title)
+        expected = ('Black Folding Camping Cot for Adults with Mattress' if repeat_echo else
+                    'Black Folding Camping Cot with Mattress for Adults')
+        assert result['visible']['productName'] == 'NewBrand ' + expected
+        assert audit['visible.productName']['kind'] == ('user_rule' if repeat_echo else 'ai_composed')
+        assert len([p for _, p in ai.calls if 'title_source' in p]) == 2
+        assert not title.needs_rewrite(result['visible'])
+
+
+def test_cleared_title_saved_then_filled_from_catalog_and_manual_sibling_preserved(publishing):
+    from catalog.listing_generation_jobs import start_job, run_job
+    from test_listing_price_review import amazon_batch
+    client, catalog, _, _, batch, base, remote = amazon_batch(publishing)
+    doc = client.get(base).json()
+    doc['rows'][0]['visible']['productName'] = ''
+    doc['rows'][1]['visible']['productName'] = 'NewBrand Custom Seat'
+    client.patch(base, json={k:doc[k] for k in ('revision','version','rows')}).raise_for_status()
+    class Rewrite(CopyAI):
+        def query(self, purpose, payload):
+            result = super().query(purpose, payload)
+            if 'title_source' in payload:
+                assert payload['title_source']['title'] == 'Wood chair'
+                result['title'] = dict(product='Chair', features='Wood')
+            return result
+    ai = Rewrite()
+    publisher = client.app.state.walmart_publisher
+    job = start_job(catalog, publisher, batch['id'], ai=ai, schedule=False, source_mode='fill')
+    run_job(catalog, publisher, job['id'], ai)
+    first, second = client.get(base).json()['rows']
+    assert first['visible']['productName'] == 'NewBrand Chair, Wood'
+    assert second['visible']['productName'] == 'NewBrand Custom Seat'
+    assert not remote.posts
+
+
+@pytest.mark.parametrize('old', ['ＮｏｒｔｈＢａｙ', 'No\u200brth\u2060Bay', 'No<b>rth</b>Bay', 'No.rth‑Bay', 'No&#114;thBay',
+                                 'NortxBay', 'NORTHBAY', 'Nortxbay®'])
+def test_brand_cleanup_survives_obfuscation_and_template_reuse(old):
+    from catalog.listing_titles import listing_brands
+    brands = listing_brands({'source_brands':['PastBrand'], 'reuse_template':{'brand':'LegacyCo'}},
+                            {'attributes':{'Brand':'Visit the NorthBay Store'}})
+    raw = f'NewBrand {old} PastBrand LegacyCo 24.5 Inch NorthBayou Chair'
+    visible = dict(brand='NewBrand', productName=raw)
+    assert len(brand_errors(visible, 'NewBrand', brands)) == 3
+    normalize_copy_brand(visible, 'NewBrand', brands)
+    assert visible['productName'] == 'NewBrand 24.5 Inch NorthBayou Chair'
+    assert not brand_errors(visible, 'NewBrand', brands)
+
+
+def test_similar_ordinary_words_and_target_brand_are_preserved():
+    from catalog.listing_titles import branded_title
+    assert branded_title('Camping Chair', 'NewBrand', ['CAMPINO']) == 'NewBrand Camping Chair'
+    assert not brand_errors(dict(brand='NewBrand', productName='NewBrand Camping Chair'), 'NewBrand', ['NexBrand'])
+
+
+
+@pytest.mark.parametrize('first', ['Waterproof Foldable Chair, Black', 'Folding Chair, Black',
+                                   'Title: Black Foldable Chair', '"Black Foldable Chair"'])
+def test_plain_title_can_use_supported_equivalent_but_not_original_brand(first):
+    row, _ = complete_row()
+    row['visible']['productName'] = ''
+    facts = {'content.copy': {'title':'No<b>rth</b>Bay Folding Chair, Black'},
+             'content.attributes': {'Brand':'NorthBay', 'Style':'ＮｏｒｔｈＢａｙ Folding'}}
+    class Plain(CopyAI):
+        def query(self, purpose, payload):
+            result = super().query(purpose, payload)
+            source = payload['title_source']
+            assert source['title'] == 'Folding Chair, Black'
+            assert source['attributes']['style'] == 'Folding'
+            assert source['equivalents']['folding'] == 'foldable'
+            result['title'] = 'Ｎｏｒ\u200bｔｈＢａｙ Black Foldable Chair' if 'feedback' in payload else first
+            return result
+    ai = Plain()
+    result, issues = fill_row(row, spec(), facts, ai, {})
+    assert not issues and len(ai.calls) == 2
+    assert result['visible']['productName'] == 'NewBrand Black Foldable Chair'
 
 
 def test_unconfirmed_brand_is_warned_only_if_still_present():

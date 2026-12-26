@@ -981,7 +981,7 @@ const visibleGroups = computed(() => {
       missing: skus.filter(sku => requiredGaps.value.get(sku)?.length),
       image: String(cover?.visible.mainImageUrl || ''),
       identity: item?.asin ? 'ASIN ' + item.asin : item?.sku,
-      title: plain(item?.title || (group.total === 1 ? cover?.visible.productName : '')),
+      title: plain(cover?.visible.productName) || (item?.title ? '来源标题：' + plain(item.title) : ''),
       issues: group.rows.filter(row => {
         const state = flags.value.get(row.platform_sku);
         return state?.issues || state?.failed || state?.review;

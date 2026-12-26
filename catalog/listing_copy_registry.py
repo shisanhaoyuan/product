@@ -181,14 +181,17 @@ def recheck_saved(rows, entries, mapping, past, incomplete=()):
 
 def manual_fields(db, bid):
     locked = defaultdict(set)
-    for event in db.execute("SELECT details_json FROM walmart_listing_events WHERE batch_id=? AND action='edit'", (bid,)):
+    for event in db.execute("SELECT details_json FROM walmart_listing_events WHERE batch_id=? AND action='edit' ORDER BY at,id", (bid,)):
         change = json.loads(event[0])
         before = {r['platform_sku']: r['visible'] for r in change.get('before', [])}
         for row in change.get('after', []):
             sku = row['platform_sku']
             for field in FIELDS:
                 if row['visible'].get(field) != before.get(sku, {}).get(field):
-                    locked[sku].add(field)
+                    if field == 'productName' and not normalize(row['visible'].get(field), row['visible'].get('brand', '')):
+                        locked[sku].discard(field)
+                    else:
+                        locked[sku].add(field)
     return locked
 
 

@@ -424,16 +424,20 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
                                (prior_report.get('previous_job'),bid)).fetchone()
             prior_report = json.loads(prior['report_json']) if prior else {}
         same_scope = prior_report.get('selected_skus') == (sorted(scope) if scope else None)
+        draft_rows = json.loads(stored['rows_json'])
         schemas = {pt: cache_value(db,bound,'spec',stored['version'],pt)
-                   for pt in {r['product_type'] for r in json.loads(stored['rows_json']) if r['product_type']}}
+                   for pt in {r['product_type'] for r in draft_rows if r['product_type']}}
         schema_digests = {pt:fingerprint(s) for pt,s in schemas.items() if s}
-        identity = fingerprint(dict(rows=json.loads(stored['rows_json']),basis=basis,
+        identity = fingerprint(dict(rows=draft_rows,basis=basis,
             version=stored['version'],rules=RULES_VERSION,model=vision_identity(ai),channel=getattr(ai.settings,'channel',''),feedback=statuses,
             features=[getattr(ai.settings,'vision',False),getattr(ai.settings,'supplement',False)],resources=resources,
             schemas=schema_digests,partner=bound['partner_id'],binding_revision=bound['revision']))
         resume_report = prior_report if same_scope and prior and prior['state'] in ('failed','interrupted') else {}
         resume_rows = resume_checkpoints(resume_report.get('rows', resume_report.get('report_rows', {})))
-        resume_rows = {sku: entry for sku, entry in resume_rows.items() if sku in (scope or all_skus)}
+        blank_titles = {row['platform_sku'] for row in draft_rows
+                        if not (row['visible'].get('productName') or '').strip()}
+        resume_rows = {sku: entry for sku, entry in resume_rows.items()
+                       if sku in (scope or all_skus) and sku not in blank_titles}
         processed = {sku for sku, entry in resume_rows.items() if entry.get('state') in PROCESSED_GENERATION_STATES}
         targets, catalog_rows = plan_amazon_sources(db, basis, statuses, reviews(db,stored),
                                                    processed=processed | (all_skus - scope if scope else set()),
@@ -448,8 +452,9 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         if (not targets and same_scope and prior and prior['state']=='complete'
                 and prior_report.get('source_mode') == source_mode and prior['input_hash']==identity
                 and validation_current(db,stored,bound,json.loads(stored['validation_json']))
+                and not blank_titles.intersection(scope or all_skus)
                 and all(r['state'] in ('complete','skipped') for r in prior_report['rows'].values())
-                and copy_registry.reusable(db, bid, basis, json.loads(stored['rows_json']), scope)):
+                and copy_registry.reusable(db, bid, basis, draft_rows, scope)):
             return public_job(prior)
         from .listing_generation import ACTUAL_MEASUREMENTS
         previous_fields = {sku: r.get('fields', {}) for sku, r in (prior_report.get('rows', {}) if prior else {}).items()
@@ -1022,6 +1027,9 @@ def run_job(catalog, publisher, jid, ai):
                             for field in pending_fields:
                                 path = 'visible.' + field
                                 if provenance.get(path, {}).get('kind') == 'ai_composed':
+                                    if field == 'productName' and not original['visible'].get(field):
+                                        # Keep the recovered draft visible for review. No duplicate is registered.
+                                        continue
                                     if field in original['visible']:
                                         updated['visible'][field] = original['visible'][field]
                                     else:

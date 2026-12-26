@@ -19,7 +19,7 @@ from .listing_titles import COPY_FIELDS, branded_title, source_title, source_bra
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v42-parent-dimensions'
+RULES_VERSION = 'listing-generation-v44-variant-title-brand-cleanup'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
 BLOCKED = re.compile(r'^manufacturer(?:_?name)?$|prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode|^count_?per_?pack$', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
@@ -230,6 +230,12 @@ def source_facts(source, item, variant):
         else:
             matched = None
         if matched:
+            if empty((facts.get('content.copy') or {}).get('title')):
+                title = (matched.get('copy') or {}).get('title')
+                if empty(title) and variant.get('asin') and variant['asin'] == source.get('asin'):
+                    title = (source.get('copy') or {}).get('title') or item.get('title')
+                if not empty(title):
+                    facts['content.copy'] = {**(facts.get('content.copy') or {}), 'title': title}
             if matched.get('source_facts'):
                 facts['verified_source'] = matched['source_facts']
             from .listing_source_attributes import attributes
@@ -565,6 +571,7 @@ def mapped_value(key, schema, facts):
     return None, []
 
 
+DEFAULT_WEIGHT_LB = 22
 WEIGHT_FIELDS = ('ShippingWeight', 'assembledProductWeight', 'productWeight', 'itemWeight')
 PARENT_DIMENSIONS = ('assembledProductLength', 'assembledProductWidth', 'assembledProductHeight')
 ACTUAL_MEASUREMENTS = {
@@ -693,18 +700,24 @@ def apply_actual_measurements(row, spec, facts, provenance, *, parent_sources=()
             path = section + '.' + key
             before = row[section].get(key)
             prior = provenance.get(path, {})
-            if (prior.get('manual_locked') or prior.get('kind') == 'manual'
+            blank_weight = key in WEIGHT_FIELDS and empty(before.get('measure') if isinstance(before, dict) else before)
+            if ((not blank_weight and (prior.get('manual_locked') or prior.get('kind') == 'manual'))
                     or key in row.get('variant_reviewed_fields', [])):
                 continue
             shape = props[key]
             inherited = False
+            defaulted = False
             if key in WEIGHT_FIELDS:
                 if weight is None:
                     weight = shared_actual_weight(spec, facts)
                 amount, refs = weight
+                if amount is None:
+                    amount = DEFAULT_WEIGHT_LB
+                    defaulted = True
                 value = {'measure': amount, 'unit': 'lb'} if shape.get('type') == 'object' else amount
-                after = candidate_value(shape, value) if amount is not None else None
+                after = candidate_value(shape, value)
                 if after is None:
+                    defaulted = False
                     refs = []
             else:
                 after, refs = actual_measurement(key, shape, facts)
@@ -717,16 +730,22 @@ def apply_actual_measurements(row, spec, facts, provenance, *, parent_sources=()
                 if after is None and section == 'visible' and key in PARENT_DIMENSIONS:
                     after, refs = parent_dimension(row, key, shape, parent_sources)
                     inherited = after is not None
+            if defaulted:
+                provenance[path] = dict(kind='user_rule', value=after, previous_value=before, refs=[],
+                    reason=f'本 SKU 缺少实际商品重量，按运营默认值填写 {DEFAULT_WEIGHT_LB} lb，非实测')
             if before == after:
+                if key in WEIGHT_FIELDS and refs and prior.get('kind') == 'user_rule':
+                    provenance[path] = dict(kind='source', value=after, refs=refs, reason='按本 SKU 的实物规格换算')
                 continue
             if after is None:
                 row[section].pop(key, None)
             else:
                 row[section][key] = after
-            provenance[path] = dict(kind='family' if inherited else 'source' if refs else 'missing_actual_measurement',
-                value=after, previous_value=before, refs=refs,
-                reason='本 SKU 缺少该尺寸，沿用同一商品的主体尺寸' if inherited else
-                       '按本 SKU 的实物规格换算' if refs else '缺少本 SKU 的实物规格，清除未经核实的自动值')
+            if not defaulted:
+                provenance[path] = dict(kind='family' if inherited else 'source' if refs else 'missing_actual_measurement',
+                    value=after, previous_value=before, refs=refs,
+                    reason='本 SKU 缺少该尺寸，沿用同一商品的主体尺寸' if inherited else
+                           '按本 SKU 的实物规格换算' if refs else '缺少本 SKU 的实物规格，清除未经核实的自动值')
             changes.append(dict(path=path, before=before, after=after))
     return changes
 

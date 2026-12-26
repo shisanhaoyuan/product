@@ -3,9 +3,26 @@ import html
 import json
 import re
 
-BRAND_POLICY = 'brand_consistency_title_199_characters_subtitle_v5'
+BRAND_POLICY = 'brand_consistency_title_199_characters_subtitle_v6'
 MAX_TITLE_CHARACTERS = 199
 COPY_FIELDS = ('productName', 'shortDescription', 'longDescription', 'keyFeatures', 'productInformation')
+
+# Fold full-width ASCII without changing fractions, units, or trademark markers.
+_WIDTH = {n: n - 0xfee0 for n in range(0xff01, 0xff5f)}
+_INVISIBLE = re.compile(r'[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]')
+
+
+def brand_text(value):
+    plain = html.unescape(value).translate(_WIDTH)
+    plain = re.sub(r'(?i)</?(?:p|div|br|li|tr|td)\b[^>]*>', ' ', plain)
+    return _INVISIBLE.sub('', re.sub(r'<[^>]*>', '', plain))
+
+
+def listing_brands(item, source):
+    """Keep frozen and template labels even after the source catalog is refreshed."""
+    template = item.get('reuse_template') or {}
+    labels = [*source_brands(source), *(item.get('source_brands') or []), template.get('brand')]
+    return list(dict.fromkeys(b for b in labels if isinstance(b, str) and b.strip()))
 
 
 def limit_title_characters(title):
@@ -41,9 +58,9 @@ def source_brands(source):
     Do not guess brands from titles, sellers, manufacturers or arbitrary prose.
     """
     values = []
-    labels = {'brand', 'brandname', '品牌', '品牌名称'}
+    labels = {'brand', 'brandname', 'sourcebrand', 'sourcebrands', '品牌', '品牌名称'}
     def name(key):
-        return re.sub(r'[\W_]+', '', str(key)).casefold()
+        return re.sub(r'[\W_]+', '', str(key).translate(_WIDTH)).casefold()
     def unpack(value, depth=0):
         if depth > 12:
             return
@@ -54,7 +71,9 @@ def source_brands(source):
                     unpack(json.loads(value), depth+1)
                 except (ValueError, TypeError):
                     pass
-            elif value and value.casefold() not in ('n/a', 'unknown', 'none', '未填写'):
+            elif (value := brand_text(value).strip()) and value.casefold() not in ('n/a', 'unknown', 'none', '未填写'):
+                value = re.sub(r'^(?:brand(?: name)?|品牌(?:名称)?)\s*:\s*', '', value, flags=re.I)
+                value = re.sub(r'^visit the (.+) store$', r'\1', value, flags=re.I)
                 values.append(value)
         elif isinstance(value, list):
             for item in value:
@@ -84,15 +103,16 @@ def source_brands(source):
 def brand_pattern(brand):
     # Known names only. Allow separators at word/CamelCase boundaries, never
     # consume part of an unrelated word (Oak in Oakwood, etc.).
-    name = brand.strip().strip('™®').strip()
+    name = brand_text(brand).strip().strip('™®').strip()
     if not name:
         return r'(?!)'
-    if re.fullmatch(r'[A-Za-z]{6,32}', name) and not re.search(r'[a-z][A-Z]', name):
-        # A compact upper/lower-case label such as NORTHBAY loses its word boundaries.
-        parts = list(name)
+    compact = re.sub(r'[\s_\-‐‑‒–—]+', '', name)
+    if re.fullmatch(r'[A-Za-z0-9]{6,32}', compact):
+        # Labels may be split inside a word, not just at a CamelCase boundary.
+        parts = list(compact)
     else:
         parts = re.split(r'[\s_\-‐‑‒–—]+|(?<=[a-z])(?=[A-Z])', name)
-    pattern = r'[\s_\-‐‑‒–—]*'.join(re.escape(p) for p in parts if p)
+    pattern = r'[\s_\-‐‑‒–—.·]*'.join(re.escape(p) for p in parts if p)
     if not pattern:
         return r'(?!)'
     return ((r'(?<![^\W_])' if name[0].isascii() and name[0].isalnum() else '') + pattern
@@ -119,6 +139,38 @@ def replace_brand(value, brands, target):
     return ''.join(parts)
 
 
+def brand_spellings(value, brands):
+    """Only accept a one-letter typo with strong brand cues, not ordinary product words."""
+    known = {re.sub(r'[\s_\-‐‑‒–—]+', '', brand_text(b)).strip('™®').casefold(): b
+             for b in brands if isinstance(b, str) and b}
+    aliases = {}
+    for match in re.finditer(r'(?<!\w)([A-Za-z]{7,32})([™®]?)(?!\w)', value):
+        word, mark = match.groups()
+        if not (mark or re.search(r'[a-z][A-Z]', word) or word.isupper()):
+            continue
+        token = word.casefold()
+        if token in known:
+            continue
+        for label, brand in known.items():
+            if (len(label) == len(token) and label.isascii() and label.isalpha()
+                    and sum(a != b for a, b in zip(label, token)) == 1):
+                aliases[word] = brand
+                break
+    return aliases
+
+
+def title_body(value, brands):
+    """Strip verified labels even when removing one exposes another."""
+    body = brand_text(value).strip()
+    brands = [*brands, *brand_spellings(body, brands)]
+    while body:
+        cleaned = replace_brand(body, brands, '').strip()
+        if cleaned == body:
+            break
+        body = cleaned
+    return re.sub(r'\s+', ' ', body).strip(' \t\r\n-|:;,·–—™®')
+
+
 def normalize_copy_brand(visible, target, brands):
     if 'productName' in visible:
         visible['productName'] = branded_title(visible['productName'], target, brands)
@@ -140,9 +192,12 @@ def brand_errors(visible, target, brands):
             for key, item in value.items():
                 check(item, f'{path}.{key}')
         elif isinstance(value, str):
-            plain = html.unescape(re.sub(r'<[^>]*>', '', value))
+            plain = brand_text(value)
             if target:
-                plain = re.sub(brand_pattern(target), '', plain, flags=re.I)
+                plain = re.sub(brand_pattern(target), ' ', plain, count=1 if path=='visible.productName' else 0, flags=re.I)
+            if path == 'visible.productName':
+                for alias, brand in brand_spellings(plain, brands).items():
+                    errors.append(dict(path=path, message=f'标题仍含来源品牌「{brand}」的拼写变体「{alias}」，请核对后提交'))
             for brand in brands:
                 if brand and brand.casefold() != target.casefold() and re.search(brand_pattern(brand), plain, re.I):
                     errors.append(dict(path=path, message=f'文案仍含来源品牌「{brand}」，目标店铺品牌为「{target}」，禁止提交'))
@@ -164,9 +219,8 @@ def branded_title(title, brand, brands=()):
     """
     if not isinstance(title, str) or not isinstance(brand, str) or not brand.strip():
         return limit_title_characters(title)
-    body = html.unescape(re.sub(r'<[^>]*>', ' ', title)).strip()
     brand = brand.strip()
-    body = replace_brand(body, [brand, *brands], '')
+    body = title_body(title, [brand, *brands])
     body = re.sub(r'\(\s*\)|\[\s*\]', '', body)
     body = re.sub(r'([-|:;·–—])\s*[-|:;·–—](?=\s|$)', r'\1', body)
     body = re.sub(r'\s+', ' ', body).strip(' \t\r\n-|:;,·–—™®')

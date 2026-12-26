@@ -90,6 +90,8 @@ def test_existing_draft_validate_normalizes_title_and_records_audit_only_once(pu
     c,catalog,_,_,b,base,_=publishing
     doc=ready(publishing);before=catalog.export()
     with catalog.connect() as db:
+        audit_count = "SELECT count(*) FROM walmart_listing_events WHERE batch_id=? AND action='title_brand_rule'"
+        initial_count = db.execute(audit_count, (b['id'],)).fetchone()[0]
         rows=copy.deepcopy(doc['rows']);rows[0]['visible']['productName']='NewBrand NewBrand Chair W1 24.5 Inch'
         db.execute('UPDATE walmart_listing_documents SET rows_json=? WHERE batch_id=?',(encoded(rows),b['id']))
     checked=c.post(base+'/validate',json={'revision':doc['revision']}).json()
@@ -102,7 +104,7 @@ def test_existing_draft_validate_normalizes_title_and_records_audit_only_once(pu
         assert (old['platform_sku'],old['source_sku'],old['listing_id'],old['orderable'],old['identification'])==(new['platform_sku'],new['source_sku'],new['listing_id'],new['orderable'],new['identification'])
     assert catalog.export()==before
     with catalog.connect() as db:
-        assert db.execute("SELECT count(*) FROM walmart_listing_events WHERE batch_id=? AND action='title_brand_rule'",(b['id'],)).fetchone()[0]==1
+        assert db.execute(audit_count, (b['id'],)).fetchone()[0] == initial_count + 1
     a=send(publishing,again)
     locked=c.get(base).json();locked['rows'][0]['visible']['productName']='Changed published title'
     assert c.patch(base,json={k:locked[k] for k in ('revision','version','rows')}).status_code==409

@@ -17,7 +17,7 @@ def measure(unit):
         'measure': {'type': 'number', 'exclusiveMinimum': 0}, 'unit': {'enum': [unit]}}}
 
 
-@pytest.mark.parametrize('actual,expected', [(True, 4.25), (False, None)])
+@pytest.mark.parametrize('actual,expected', [(True, 4.25), (False, 22)])
 def test_only_product_measurements(actual, expected):
     schema = {'orderable': {'properties': {'ShippingWeight': {'type': 'number'}}},
               'visible': {'properties': {'assembledProductWeight': measure('lb'),
@@ -29,7 +29,10 @@ def test_only_product_measurements(actual, expected):
     audit = {'visible.assembledProductLength': {'kind': 'user_rule', 'value': row['visible']['assembledProductLength']}}
     apply_actual_measurements(row, schema, facts, audit)
     assert row['orderable'].get('ShippingWeight') == expected
-    assert row['visible'].get('assembledProductWeight') == (measure_value(expected, 'lb') if actual else None)
+    assert row['visible'].get('assembledProductWeight') == measure_value(expected, 'lb')
+    if not actual:
+        assert audit['orderable.ShippingWeight']['kind'] == 'user_rule'
+        assert not audit['visible.assembledProductWeight']['refs']
     for axis, n in [('Length', 12), ('Width', 8), ('Height', 6)]:
         assert row['visible'].get('assembledProduct' + axis) == (measure_value(n, 'in') if actual else None)
 
@@ -113,7 +116,7 @@ def test_only_identified_root_or_primary_can_supply_missing_axes_without_weight(
     assert target['visible'][length] == measure_value(12, 'in')
     assert target['visible'][width] == measure_value(9, 'in')
     assert height not in target['visible']
-    assert 'ShippingWeight' not in target['orderable']
+    assert target['orderable']['ShippingWeight'] == 22
 
 
 @pytest.mark.parametrize('manual', [False, True])
@@ -253,7 +256,8 @@ def test_draft_and_generation_use_own_weight_and_preserve_manual_edits():
     for row, amount in [(first, 3), (second, 4)]:
         assert row['orderable']['ShippingWeight'] == amount
         assert row['visible']['assembledProductWeight'] == measure_value(amount, 'lb')
-    assert 'ShippingWeight' not in third['orderable'] and 'assembledProductWeight' not in third['visible']
+    assert third['orderable']['ShippingWeight'] == 22
+    assert third['visible']['assembledProductWeight'] == measure_value(22, 'lb')
     spec = {'orderable': {'properties': {'ShippingWeight': {'type': 'number'}}},
             'visible': {'properties': {'assembledProductWeight': measure('lb'), 'productWeight': measure('lb')}}}
     source = dict(sku='C', source='Amazon', source_facts={'raw_attributes': {'Item Weight': '5 lb'}})
@@ -262,6 +266,23 @@ def test_draft_and_generation_use_own_weight_and_preserve_manual_edits():
     apply_actual_measurements(third, spec, facts, {'orderable.ShippingWeight': {'kind': 'manual'}})
     assert third['orderable']['ShippingWeight'] == 7
     assert third['visible']['assembledProductWeight'] == third['visible']['productWeight'] == measure_value(5, 'lb')
+
+
+@pytest.mark.parametrize('market', ['US', 'CA'])
+def test_default_pounds_are_replaced_when_product_weight_becomes_available(market):
+    from catalog.walmart_publishing import default_rows
+    [row] = default_rows(dict(store={'marketplace': market}, brand='Store',
+        items=[dict(listing_id='id', variants=[dict(sku='A', platform_sku='STORE-A')])]))
+    keys = ('productWeight', 'itemWeight', 'assembledProductWeight')
+    spec = {'visible': {'properties': {k: measure('lb') for k in keys}},
+            'orderable': {'properties': {'ShippingWeight': measure('lb') if market == 'CA' else {'type': 'number'}}}}
+    audit = {}
+    for facts, pounds, kind in [({}, 22, 'user_rule'), ({'content.attributes': {'Item Weight': '48 oz'}}, 3, 'source')]:
+        apply_actual_measurements(row, spec, facts, audit)
+        assert row['orderable']['ShippingWeight'] == (measure_value(pounds, 'lb') if market == 'CA' else pounds)
+        assert all(row['visible'][k] == measure_value(pounds, 'lb') for k in keys)
+        assert all(audit[path]['kind'] == kind for path in ['orderable.ShippingWeight', *('visible.'+k for k in keys)])
+        assert not apply_actual_measurements(row, spec, facts, audit)
 
 
 @pytest.mark.parametrize('axis,values,expected', [

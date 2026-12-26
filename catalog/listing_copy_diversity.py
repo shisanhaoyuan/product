@@ -8,8 +8,8 @@ from .listing_copy_generation import copy_errors, measurements, supported_measur
 from .listing_copy_registry import FIELDS, POLICY, THRESHOLD, conflicts, normalize, title_similarity
 from .listing_copy_safety import PROMOTION, copy_text, unsafe_copy
 from .listing_generation import inch_copy
-from .listing_title_generation import COLORS, CONNECTORS, tokens, unchanged_title
-from .listing_titles import MAX_TITLE_CHARACTERS, branded_title, replace_brand
+from .listing_title_generation import COLORS, CONNECTORS, STYLE, alternatives, title_noise, tokens, unchanged_title
+from .listing_titles import MAX_TITLE_CHARACTERS, branded_title, replace_brand, title_body
 from .listing_variant_rules import name, text_value
 from .walmart_listing_schema import precise_validator, sections
 
@@ -25,7 +25,7 @@ def source_lines(facts, brands, codes):
             return
         value = copy_text(text_value(value))
         if value and not PROMOTION.search(value) and not FORBIDDEN.search(value):
-            clean = inch_copy(replace_brand(value, brands, ''))
+            clean = inch_copy(title_body(value, brands))
             for code in codes:
                 # Do not strip pure numeric SKU values from legitimate measurements.
                 if code and not code.isdigit():
@@ -69,7 +69,7 @@ def phrases(visible, lines):
     return found
 
 
-def checked_text(action, lines, brands):
+def checked_text(action, lines, brands, *, title=False):
     refs = action.get('refs') if isinstance(action, dict) else None
     if not isinstance(refs, list) or not refs or any(not isinstance(r, str) or r not in lines for r in refs):
         raise ListingAIError('每条文案都必须引用本 SKU 的有效来源编号')
@@ -78,11 +78,17 @@ def checked_text(action, lines, brands):
             or PROMOTION.search(raw) or re.search(r'[<>{}$™®\r\n]|&#?\w+;|\bB0[A-Z0-9]{8}\b', raw, re.I)):
         raise ListingAIError('文案含无效文字、编码或营销内容')
     value = inch_copy(' '.join(raw.split()))
-    if replace_brand(value, brands, '') != value:
+    if title:
+        value = title_body(value, brands)
+        if not value or title_noise(value):
+            raise ListingAIError('标题只填写单行商品名称')
+    elif replace_brand(value, brands, '') != value:
         raise ListingAIError('请返回无品牌正文，品牌由系统添加')
     evidence = {r: lines[r] for r in refs}
     words = tokens(value)
     support = tokens(' '.join(evidence.values()))
+    if title:
+        support.update(alternatives(support).values())
     if (not any(w.isalpha() for w in (words & support) - CONNECTORS)
             or any(w[0].isdigit() and w not in support for w in words)
             or set(measurements(value)) - supported_measurements(evidence)
@@ -108,7 +114,7 @@ def validate(proposal, row, fields, lines, brands, props, count, past):
         actions = proposal[field] if field == 'keyFeatures' else [proposal[field]]
         if not isinstance(actions, list) or not actions or field == 'keyFeatures' and len(actions) != count:
             raise ListingAIError('卖点数量与当前 SKU 不一致')
-        checked = [checked_text(a, lines, brands) for a in actions]
+        checked = [checked_text(a, lines, brands, title=field=='productName') for a in actions]
         refs = [r for _, r in checked]
         if field == 'productName':
             body = checked[0][0]
@@ -129,7 +135,7 @@ def validate(proposal, row, fields, lines, brands, props, count, past):
                     required |= tokens(line) - CONNECTORS
             if required - words or set(measurements(original + ' ' + subtitle)) - set(measurements(body)):
                 raise ListingAIError('标题缺少本 SKU 的颜色、尺寸、件数或单位')
-            value = branded_title(body, brand)
+            value = branded_title(body, brand, brands)
             if (len(brand + ' ' + body) > MAX_TITLE_CHARACTERS or not value.startswith(brand + ' ')
                     or not precise_validator(props[field]).is_valid(value)):
                 raise ListingAIError('标题超过限制或不符合类目规格')
@@ -197,6 +203,9 @@ def differentiate(row, schema, facts, ai, brands, provenance, past, *, budget=2)
           'specific phrases absent from the title across all bullets if supported. Never invent facts.',
         output_contract={'source_sku':row['source_sku'], **{
             k: [contract] if k == 'keyFeatures' else contract for k in fields}})
+    if 'productName' in fields:
+        payload['title_instructions'] = STYLE + 'Use equivalents only for words in the cited evidence. Return plain text in productName.text.'
+        payload['equivalents'] = alternatives(tokens(' '.join(lines.values())))
     for _ in range(budget):
         audit['attempts'] += 1
         try:
