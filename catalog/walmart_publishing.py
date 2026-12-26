@@ -454,13 +454,16 @@ def default_rows(preview):
                 orderable['price'] = float(v['price'])
                 from .listing_prices import fill_msrp
                 fill_msrp(orderable)
-            from .listing_source_attributes import physical_measurement
-            measured = physical_measurement(c.get('attributes'), 'assembledProductWeight', ['lb'])
-            if measured:
-                orderable['ShippingWeight'] = measured if preview.get('store', {}).get('marketplace') == 'CA' else measured['measure']
             visible = dict(productName=source_title(copy_data,preview['brand'],item.get('source_brands',[])), brand=preview['brand'],
                            shortDescription=copy_data.get('description') or '', keyFeatures=copy_data.get('features') or [],
                            mainImageUrl=images[0] if images else '')
+            from .listing_generation import actual_measurement
+            pounds, _ = actual_measurement('ShippingWeight', {'type': 'number'}, {
+                'content.attributes': c.get('attributes'), 'content.copy': copy_data})
+            if pounds is not None:
+                visible['assembledProductWeight'] = {'measure': pounds, 'unit': 'lb'}
+                orderable['ShippingWeight'] = (dict(visible['assembledProductWeight'])
+                    if preview.get('store', {}).get('marketplace') == 'CA' else pounds)
             if len(images) > 1:
                 visible['productSecondaryImageURL'] = images[1:]
             from .listing_content import image_policy

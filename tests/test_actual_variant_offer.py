@@ -139,6 +139,11 @@ def test_actual_weight_uses_same_pounds_in_draft_and_feed(market, expected):
     spec = sections(schema, pt)
     for facts in (
         {'content.attributes': {'Item Weight': '16 kilograms', 'Package Weight': '20 kg'}},
+        {'content.attributes': {'Item Weight': {'value': 16, 'unit': 'kg'}, 'Assembled Product Weight': '18 lb'}},
+        {'content.attributes': {'商品重量': {'measure': 16000, 'unit': 'g'}}},
+        {'content.attributes': {'Product Dimensions': '12 x 13 x 14 inches; 16 kg'}},
+        {'content.copy': {'description': '<p>Package Weight: 22 kg</p><p>Item Weight: 16 kilograms</p>'}},
+        {'content.copy': {'features': ['Product Weight: 16 kg.']}, 'detail.assembledWeight': 18, 'detail.assembledWeightUnit': 'lb'},
         {'detail.assembledWeight': '16', 'detail.assembledWeightUnit': 'kg'},
     ):
         row = dict(product_type=pt, platform_sku='TEST-16KG', extra={},
@@ -157,6 +162,28 @@ def test_actual_weight_uses_same_pounds_in_draft_and_feed(market, expected):
         assert payload['Visible'][pt]['assembledProductWeight'] == weight
         assert precise_validator(spec['orderable']['properties']['ShippingWeight']).is_valid(shipping)
         assert precise_validator(spec['visible']['properties']['assembledProductWeight']).is_valid(weight)
+
+
+def test_draft_and_generation_use_own_weight_and_preserve_manual_edits():
+    from catalog.walmart_publishing import default_rows
+    from catalog.listing_generation import source_facts
+    variants = [dict(sku=sku, platform_sku=sku, content={'attributes': attrs}) for sku, attrs in (
+        ('A', {'Item Weight': '48 oz', 'Package Weight': '15 lb'}),
+        ('B', {'Item Weight': '4 lb'}), ('C', {'Package Weight': '12 lb'}))]
+    item = dict(listing_id='chair', variants=variants)
+    first, second, third = default_rows(dict(items=[item], brand='Test'))
+    for row, amount in [(first, 3), (second, 4)]:
+        assert row['orderable']['ShippingWeight'] == amount
+        assert row['visible']['assembledProductWeight'] == measure_value(amount, 'lb')
+    assert 'ShippingWeight' not in third['orderable'] and 'assembledProductWeight' not in third['visible']
+    spec = {'orderable': {'properties': {'ShippingWeight': {'type': 'number'}}},
+            'visible': {'properties': {'assembledProductWeight': measure('lb'), 'productWeight': measure('lb')}}}
+    source = dict(sku='C', source='Amazon', source_facts={'raw_attributes': {'Item Weight': '5 lb'}})
+    facts = source_facts(source, item, variants[2])
+    third['orderable']['ShippingWeight'] = 7
+    apply_actual_measurements(third, spec, facts, {'orderable.ShippingWeight': {'kind': 'manual'}})
+    assert third['orderable']['ShippingWeight'] == 7
+    assert third['visible']['assembledProductWeight'] == third['visible']['productWeight'] == measure_value(5, 'lb')
 
 
 @pytest.mark.parametrize('axis,values,expected', [

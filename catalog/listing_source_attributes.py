@@ -29,6 +29,39 @@ def length_unit(value):
 
 _UNIT_PATTERN = '|'.join(re.escape(u) for u in sorted(_UNIT, key=len, reverse=True))
 _MEASURE = re.compile(rf'(\d+(?:\.\d+)?)\s*([dlwh])?\s*({_UNIT_PATTERN})?\s*([dlwh])?', re.I)
+_PRODUCT_WEIGHT = {'itemweight', 'productweight', '商品重量', '产品重量'}
+_WEIGHT_LABELS = _PRODUCT_WEIGHT | {'netweight', '净重', 'assembledproductweight'}
+
+
+def weight_sources(facts):
+    """Prefer the SKU's explicit product weight over net and legacy assembled values."""
+    from .listing_content import description_sections
+    from .listing_variant_rules import name
+    fallback = []
+    for ref in ('content.attributes', 'detail.attributes'):
+        attrs = facts.get(ref)
+        if not isinstance(attrs, dict):
+            continue
+        yield ref, {k: v for k, v in attrs.items() if name(k) in _PRODUCT_WEIGHT}
+        fallback.append((ref, attrs))
+    source = facts.get('content.copy') or {}
+    for ref, raw in (('content.copy.description', source.get('description')),
+                     ('content.copy.features', source.get('features')),
+                     ('detail.description', facts.get('detail.description'))):
+        if isinstance(raw, list):
+            raw = '\n'.join(s for s in raw if isinstance(s, str))
+        if not isinstance(raw, str) or not raw:
+            continue
+        for lines in description_sections(raw).values():
+            for line in lines:
+                label, sep, value = line.replace('：', ':').partition(':')
+                if sep and name(label) in _WEIGHT_LABELS:
+                    record = (ref, {label: value.strip().rstrip('.。')})
+                    if name(label) in _PRODUCT_WEIGHT:
+                        yield record
+                    else:
+                        fallback.append(record)
+    yield from fallback
 
 
 def physical_measurement(attrs, key, units, *, step=None):
@@ -43,15 +76,24 @@ def physical_measurement(attrs, key, units, *, step=None):
     candidates = []
     direct = {'itemlength': 'l', 'itemdepth': 'd', 'itemwidth': 'w', 'itemheight': 'h',
               'productlength': 'l', 'productdepth': 'd', 'productwidth': 'w', 'productheight': 'h',
-              'itemweight': 'weight', 'productweight': 'weight', 'assembledproductweight': 'weight', 'netweight': 'weight',
-              '商品重量': 'weight', '产品重量': 'weight', '净重': 'weight'}
+              **dict.fromkeys(_WEIGHT_LABELS, 'weight')}
     alternate = {'l': 'd', 'd': 'l'}.get(axis)
     for label, raw in attrs.items():
         label = name(label)
+        if axis == 'weight' and label in _WEIGHT_LABELS:
+            raw = unwrap(raw)
+            if isinstance(raw, list) and len(raw) == 1:
+                raw = unwrap(raw[0])
+            if isinstance(raw, dict):
+                raw = f"{raw.get('measure', raw.get('value'))} {raw.get('unit', '')}"
         text = text_value(raw)
         if not text:
             continue
         text = unescape(text).strip()
+        if axis == 'weight' and label in PRODUCT_DIMENSIONS and ';' in text:
+            dimensions, _, weight = text.partition(';')
+            if product_dimension({label: dimensions}):
+                label, text = 'netweight', weight.strip()
         if label in direct and direct[label] in (axis, alternate):
             if axis == 'weight':
                 match = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(pounds?|lbs?|kilograms?|kg|grams?|g|ounces?|oz|磅|公斤|千克|克)', text, re.I)
@@ -60,7 +102,8 @@ def physical_measurement(attrs, key, units, *, step=None):
                     unit = ('lb' if unit.startswith(('pound', 'lb', '磅')) else
                             'kg' if unit.startswith(('kilo', 'kg', '公斤', '千克')) else
                             'oz' if unit.startswith(('ounce', 'oz')) else 'g')
-                    candidates.append((0, match[1], unit))
+                    priority = 0 if label in _PRODUCT_WEIGHT else 2 if label == 'assembledproductweight' else 1
+                    candidates.append((priority, match[1], unit))
             else:
                 match = _MEASURE.fullmatch(text)
                 if match and match[3]:
@@ -200,11 +243,10 @@ def attributes(child):
     facts = child.get('source_facts') or {}
     sources = [child.get('attributes') or {}, facts.get('raw_attributes') or {},
                (facts.get('copy') or {}).get('raw_attributes') or {}]
-    dimensions = {'itemweight', 'productweight', 'assembledproductweight', 'netweight', '商品重量', '产品重量', '净重',
-                  'itemlength', 'itemwidth', 'itemheight', 'itemdepth', 'productlength', 'productwidth', 'productheight', 'productdepth',
+    dimensions = {'itemlength', 'itemwidth', 'itemheight', 'itemdepth', 'productlength', 'productwidth', 'productheight', 'productdepth',
                   'color','size','pattern','finish','theme','shape','material','style',
                   'framecolor','bedsize','sizedescriptor','snaredrumsize','drumshellcolor',
-                  'cabinetcolor','cabinetmaterial'} | COUNT_NAMES | PRODUCT_DIMENSIONS
+                  'cabinetcolor','cabinetmaterial'} | COUNT_NAMES | PRODUCT_DIMENSIONS | _WEIGHT_LABELS
     for index, source in enumerate(sources):
         layer_keys = set()
         for label, value in source.items() if isinstance(source, dict) else []:

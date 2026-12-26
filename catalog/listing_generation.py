@@ -19,7 +19,7 @@ from .listing_titles import COPY_FIELDS, branded_title, source_title, source_bra
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v40-ordered-dimensions'
+RULES_VERSION = 'listing-generation-v41-sku-weight'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
 BLOCKED = re.compile(r'^manufacturer(?:_?name)?$|prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode|^count_?per_?pack$', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
@@ -224,15 +224,19 @@ def source_facts(source, item, variant):
                 raise ListingAIError('来源子 SKU 不唯一，已停止生成')
             if variant.get('asin') and own[0].get('asin') != variant['asin']:
                 raise ListingAIError('来源子 SKU 的 ASIN 与预上架记录不一致，已停止生成')
-            if own[0].get('source_facts'):
-                facts['verified_source'] = own[0]['source_facts']
+            matched = own[0]
+        elif source.get('sku') == variant['sku'] and (not variant.get('asin') or source.get('asin') == variant['asin']):
+            matched = source
+        else:
+            matched = None
+        if matched:
+            if matched.get('source_facts'):
+                facts['verified_source'] = matched['source_facts']
             from .listing_source_attributes import attributes
             merged = attributes({'attributes': content.get('attributes') or {},
-                                 'source_facts': {'raw_attributes': attributes(own[0])}})
+                                 'source_facts': {'raw_attributes': attributes(matched)}})
             if merged:
                 facts['content.attributes'] = merged
-        elif source.get('sku') == variant['sku'] and source.get('source_facts'):
-            facts['verified_source'] = source['source_facts']
     if source.get('source') == 'Saleyee':
         detail = ((source.get('source_facts') or {}).get('saleyee') or {}).get('detail') or {}
         if source.get('sku') != variant['sku'] or detail.get('Sku') != variant['sku']:
@@ -561,7 +565,7 @@ def mapped_value(key, schema, facts):
     return None, []
 
 
-WEIGHT_FIELDS = ('ShippingWeight', 'assembledProductWeight')
+WEIGHT_FIELDS = ('ShippingWeight', 'assembledProductWeight', 'productWeight', 'itemWeight')
 ACTUAL_MEASUREMENTS = {
     **dict.fromkeys(WEIGHT_FIELDS, 'assembledWeight'),
     'assembledProductLength': 'assembledLength', 'assembledProductDepth': 'assembledLength',
@@ -570,7 +574,7 @@ ACTUAL_MEASUREMENTS = {
 
 
 def actual_measurement(key, schema, facts):
-    from .listing_source_attributes import dimension_sources, physical_measurement
+    from .listing_source_attributes import dimension_sources, physical_measurement, weight_sources
     weight = ACTUAL_MEASUREMENTS[key] == 'assembledWeight'
     target = 'lb' if weight else 'in'
     measurement = 'assembledProductWeight' if weight else key
@@ -595,7 +599,7 @@ def actual_measurement(key, schema, facts):
     if not weight and amount is not None and (value := validated(amount)) is not None:
         return value, [field, unit]
     if weight:
-        sources = ((ref, facts.get(ref)) for ref in ('content.attributes', 'detail.attributes'))
+        sources = weight_sources(facts)
     else:
         sources = dimension_sources(facts, key)
     for ref, attrs in sources:
