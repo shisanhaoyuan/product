@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, computed, nextTick } from 'vue';
+import { useRoute } from 'vue-router';
 import { loadStoreItemImages, type StoreItemImage } from '../utils/storeItemImages';
 import { request } from '../api/client';
 import { errorMessage } from '../utils/display';
@@ -66,6 +67,7 @@ interface History {
   message: string;
 }
 const { auth } = useAuth();
+const route = useRoute();
 // 所有已登录成员都可以修改店铺商品。
 const editable = computed(() => true);
 const stores = ref<Store[]>([]),
@@ -307,9 +309,14 @@ onMounted(async () => {
   try {
     stores.value = await request<Store[]>('/api/store-items', { signal: lifetime.signal });
     if (lifetime.signal.aborted) return;
-    if (stores.value[0]) {
-      sid.value = String(stores.value[0].id);
+    const initial = route.query.store
+      ? stores.value.find(s => String(s.id) === route.query.store)
+      : stores.value[0];
+    if (initial) {
+      sid.value = String(initial.id);
       await load(true);
+    } else if (route.query.store) {
+      error.value = '该店铺已不可用，请重新选择店铺。';
     }
   } catch (e) {
     if (lifetime.signal.aborted) return;
@@ -325,7 +332,9 @@ onMounted(async () => {
       <p class="subtitle">查看绑定店铺的沃尔玛商品，人工调整售价、分仓库存及下架状态。</p>
     </div>
     <div class="actions">
-      <RouterLink to="/store-price-settings" class="btn">寻店价格设置</RouterLink>
+      <RouterLink :to="{ path: '/store-price-settings', query: { store: sid || undefined } }" class="btn">
+        寻店价格设置<span v-if="data?.items[0]?.comparison?.multiplier"> · 本店 × {{ data.items[0].comparison.multiplier }}</span>
+      </RouterLink>
       <RouterLink to="/listing-stores" class="btn">店铺管理</RouterLink>
     </div>
   </header>

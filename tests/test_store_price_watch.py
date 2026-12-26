@@ -64,6 +64,39 @@ def test_weekly_update_multiple_skus_and_cached_shop(offers, monkeypatch):
     assert len(remote.calls) == requests and not remote.writes
 
 
+def test_same_sku_has_independent_store_multipliers(offers):
+    client, remote, first, bound = offers
+    second = client.get('/api/listing-stores').json()[1]['id']
+    remote.partner = '100010'
+    partners = {first: bound['profile']['partnerId'], second: bind(client, second)['profile']['partnerId']}
+    listing = product(sku='REMOTE-ONLY', variants=[], source_facts={
+        'price_source': 'KEEPA_NEW', 'selected_price': 20.50, 'currency': 'USD'})
+    client.app.state.catalog.ingest(ImportBundle(namespace='test', label='stores', listings=[listing]))
+
+    def set_factor(sid, value):
+        result = client.post(f'/api/store-items/{sid}/price-settings',
+                             json=dict(partner=partners[sid], multiplier=value))
+        assert result.status_code == 200
+
+    def compare(sid):
+        remote.partner = partners[sid]
+        response = client.get(f'/api/store-items/{sid}')
+        assert response.status_code == 200, response.text
+        item = response.json()['items'][0]
+        info = item['comparison']
+        return info['multiplier'], info['suggested'], info['advice']
+
+    set_factor(second, '1.3')
+    assert compare(first) == ('1.1', '22.99', 'down')
+    assert compare(second) == ('1.3', '26.99', 'up')
+    set_factor(first, '1.15')
+    assert compare(first) == ('1.15', '23.99', 'down')
+    assert compare(second) == ('1.3', '26.99', 'up')
+    settings = client.get('/api/store-items/price-settings').json()
+    assert {s['id']: s['multiplier'] for s in settings} == {first: '1.15', second: '1.3'}
+    assert not remote.writes
+
+
 def test_catalog_filter_across_pages_and_web_stock(ranking_store):
     client, api, calls, _ = ranking_store
     catalog = client.app.state.catalog
@@ -89,6 +122,13 @@ def test_catalog_filter_across_pages_and_web_stock(ranking_store):
     assert page['total']==1
     assert page['items'][0]['comparison']['cost']=='22.80'
     assert page['items'][0]['comparison']['suggested']=='25.99'
+    # Re-evaluate the same cached ranking when this operator changes the store multiplier.
+    setting = client.get('/api/store-items/price-settings').json()[0]
+    assert client.post(f"/api/store-items/{setting['id']}/price-settings",
+                       json=dict(partner=setting['partner_id'], multiplier='1.05')).status_code == 200
+    assert client.get(api+'?metric=catalog&stock=restored&advice=up').json()['total'] == 0
+    down = client.get(api+'?metric=catalog&stock=restored&advice=down').json()
+    assert down['total'] == 1 and down['items'][0]['comparison']['suggested'] == '23.99'
     assert client.get(api+'?metric=catalog&advice=unmatched').json()['total']==50
     assert not calls
 
