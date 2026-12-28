@@ -214,8 +214,22 @@ let sourceCollection: AbortController | undefined;
 /** 序列化编辑状态用于比较是否有待保存变更。 */
 const costEdits = ref<Record<string, AmazonCost>>({});
 const initialSelling = new Map<string, unknown>();
-const serialized = computed(() =>
-  doc.value ? JSON.stringify({ version: doc.value.version, rows: doc.value.rows, amazon_costs: costEdits.value }) : '');
+// Cache each reactive row separately so typing in one field only traverses that SKU.
+const rowSnapshots = new WeakMap<ListingRow, ComputedRef<string>>();
+function serializeRow(row: ListingRow) {
+  let snapshot = rowSnapshots.get(row);
+  if (!snapshot) {
+    snapshot = computed(() => JSON.stringify(row));
+    rowSnapshots.set(row, snapshot);
+  }
+  return snapshot.value;
+}
+const serialized = computed(() => {
+  if (!doc.value) return '';
+  const rows = doc.value.rows.map(serializeRow).join(',');
+  return '{"version":' + JSON.stringify(doc.value.version) + ',"rows":[' + rows +
+    '],"amazon_costs":' + JSON.stringify(costEdits.value) + '}';
+});
 // 判断草稿是否有未保存编辑。
 const dirty = computed(() => !!doc.value && serialized.value !== saved.value);
 // 用平台 SKU 选取当前草稿行。
@@ -1230,7 +1244,7 @@ function queueSave() {
       save().catch(/* 把自动保存失败反馈给当前页面。 */ (e) => {
         error.value = errorMessage(e);
       });
-    }, 1000);
+    }, 600);
 }
 watch(/* 监听可持久化草稿内容发生的实际变化。 */ () => serialized.value, queueSave);
 /** 按当前行与字段路径筛出对应校验错误。 */
@@ -1713,7 +1727,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" class="walmart-listing" :class="{'review-editing': reviewTarget}" @focusout="queueSave">
+  <div ref="root" class="walmart-listing" :class="{'review-editing': reviewTarget}">
     <section v-if="!reviewTarget && stockSync" class="notice notice-space" aria-label="批次库存同步结果">
       <p role="status">{{ stockSync.done === stockSync.total ? '本轮库存同步结束' : '正在同步库存' }} · 已处理
         {{ stockSync.done }} / {{ stockSync.total }} 个 SKU · 调整已核验 {{ stockSync.verified }} · 库存已一致 {{ stockSync.unchanged }}

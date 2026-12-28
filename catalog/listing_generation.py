@@ -19,7 +19,7 @@ from .listing_titles import COPY_FIELDS, branded_title, source_title, source_bra
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v44-variant-title-brand-cleanup'
+RULES_VERSION = 'listing-generation-v46-refill-dimensions'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
 BLOCKED = re.compile(r'^manufacturer(?:_?name)?$|prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode|^count_?per_?pack$', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
@@ -239,8 +239,11 @@ def source_facts(source, item, variant):
             if matched.get('source_facts'):
                 facts['verified_source'] = matched['source_facts']
             from .listing_source_attributes import attributes
+            current = attributes(matched)
+            if matched.get('fields'):
+                current = attributes({'attributes': current, 'source_facts': {'raw_attributes': matched['fields']}})
             merged = attributes({'attributes': content.get('attributes') or {},
-                                 'source_facts': {'raw_attributes': attributes(matched)}})
+                                 'source_facts': {'raw_attributes': current}})
             if merged:
                 facts['content.attributes'] = merged
     if source.get('source') == 'Saleyee':
@@ -657,8 +660,8 @@ def parent_dimension_sources(source, item, rows):
         records.append(('root', roots[0]))
     sources = []
     for label, record in records:
-        attrs = attributes({'attributes': record.get('fields') or record.get('attributes'),
-                            'source_facts': record.get('source_facts')})
+        attrs = attributes({'attributes': record.get('fields') or {},
+                            'source_facts': {'raw_attributes': attributes(record)}})
         sources.append((label, None, {'content.attributes': attrs, 'content.copy': record.get('copy')}))
     # The Walmart primary can itself be the child missing data. Never pick an arbitrary sibling.
     family = [row for row in rows if row['listing_id'] == item['listing_id']]
@@ -667,7 +670,21 @@ def parent_dimension_sources(source, item, rows):
     primary = [row for row in family if row['visible'].get('isPrimaryVariant') == 'Yes']
     drafts = {group[0]['platform_sku']: group[0] for group in (root, primary) if len(group) == 1}
     for sku, main in drafts.items():
-        dimensions = {k: main['visible'][k] for k in PARENT_DIMENSIONS if k in main['visible']}
+        # Read the identified primary's actual data even before its draft has been filled.
+        variants = [v for v in item.get('variants', []) if v.get('platform_sku') == sku
+                    and v.get('sku') == main['source_sku']]
+        if len(variants) == 1:
+            variant = variants[0]
+            content = variant.get('content') or {}
+            sources.append(('primary.' + sku, sku, {'content.attributes': attributes(content),
+                                                   'content.copy': content.get('copy')}))
+            matches = [v for v in children if v.get('sku') == main['source_sku']]
+            if len(matches) == 1 and (not variant.get('asin') or variant['asin'] == matches[0].get('asin')):
+                sources.append(('primary_source.' + sku, sku, {'content.attributes': attributes(matches[0]),
+                                                               'content.copy': matches[0].get('copy')}))
+        dimensions = {k: main['visible'][k] for k in (*PARENT_DIMENSIONS, 'itemLength', 'itemWidth', 'itemHeight',
+                                                      'productLength', 'productWidth', 'productHeight')
+                      if k in main['visible']}
         if dimensions:
             sources.append(('draft.' + sku, sku, {'content.attributes': dimensions}))
     return sources
@@ -692,6 +709,7 @@ def parent_dimension(row, key, shape, sources):
 
 def apply_actual_measurements(row, spec, facts, provenance, *, parent_sources=()):
     """Use SKU measurements first; only missing assembled L/W/H may use the product body."""
+    from .listing_source_attributes import blank_dimension
     changes = []
     weight = None
     for section in ('orderable', 'visible'):
@@ -701,8 +719,9 @@ def apply_actual_measurements(row, spec, facts, provenance, *, parent_sources=()
             before = row[section].get(key)
             prior = provenance.get(path, {})
             blank_weight = key in WEIGHT_FIELDS and empty(before.get('measure') if isinstance(before, dict) else before)
-            if ((not blank_weight and (prior.get('manual_locked') or prior.get('kind') == 'manual'))
-                    or key in row.get('variant_reviewed_fields', [])):
+            refill = key in PARENT_DIMENSIONS and blank_dimension(before)
+            if not refill and ((not blank_weight and (prior.get('manual_locked') or prior.get('kind') == 'manual'))
+                               or key in row.get('variant_reviewed_fields', [])):
                 continue
             shape = props[key]
             inherited = False
@@ -721,6 +740,15 @@ def apply_actual_measurements(row, spec, facts, provenance, *, parent_sources=()
                     refs = []
             else:
                 after, refs = actual_measurement(key, shape, facts)
+                if after is None and refill:
+                    axis = key.removeprefix('assembledProduct')
+                    for field in ('item' + axis, 'product' + axis):
+                        if field not in row['visible'] or provenance.get('visible.' + field, {}).get('kind') == 'estimate':
+                            continue
+                        after, _ = actual_measurement(key, shape, {'content.attributes': {field: row['visible'][field]}})
+                        if after is not None:
+                            refs = ['visible.' + field]
+                            break
                 if after is None and before is not None and prior.get('kind') not in ('estimate', 'user_rule'):
                     # Missing source data must not erase a valid saved dimension.
                     current = candidate_value(shape, before)
@@ -1078,7 +1106,7 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
     fill_copy_material(row, spec['visible'], facts, provenance, index)
     for section in ('visible', 'orderable'):
         fill_discovery_attributes(row, spec[section], facts, provenance, section=section, index=index)
-    for key in reviewed_original.get('variant_reviewed_fields',[]):
+    for key in row.get('variant_reviewed_fields',[]):
         provenance['visible.'+key]=dict(kind='manual',value=row['visible'].get(key),refs=[],reason='保留人工复验的变体参数')
     # A legacy reviewed field can restore the source manufacturer during the merge.
     if reviewed_original.get('variant_manual'):

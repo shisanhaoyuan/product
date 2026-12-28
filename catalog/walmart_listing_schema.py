@@ -379,7 +379,7 @@ def precise_validator(schema, *, base=Draft7Validator, **kwargs):
     return cls(prepare(schema), **kwargs)
 
 
-def schema_errors(schema, item, version):
+def schema_errors(schema, item, version, *, validators=None):
     def refuse(uri):
         raise NoSuchResource(ref=uri)
     from .walmart_markets import header
@@ -400,8 +400,16 @@ def schema_errors(schema, item, version):
         checked_item = copy.deepcopy(item)
     payload = dict(MPItemFeedHeader=header(schema, version), MPItem=[checked_item])
     try:
-        validator = precise_validator(schema, base=validator_for(schema) if '_ca' in schema else Draft7Validator,
-                                      registry=Registry(retrieve=refuse), format_checker=FormatChecker())
+        # Reuse only the identical immutable spec in this validation pass. A modified
+        # exemption or translated Canadian schema must never use another row's rules.
+        cached = validators.get(id(schema)) if validators is not None else None
+        if cached and cached[0] is schema:
+            validator = cached[1]
+        else:
+            validator = precise_validator(schema, base=validator_for(schema) if '_ca' in schema else Draft7Validator,
+                                          registry=Registry(retrieve=refuse), format_checker=FormatChecker())
+            if validators is not None:
+                validators[id(schema)] = (schema, validator)
         errors = [chinese_schema_error(e) for e in validator.iter_errors(payload)]
     except Exception:
         return [dict(path='', message='官方规格含无法解析的约束，不能确认资料完整；请重新获取规格并联系维护人员')]

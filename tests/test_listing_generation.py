@@ -366,6 +366,27 @@ def test_source_and_binding_changes_stop_writes(publishing,change):
     assert c.get(base).json()['rows']==before
 
 
+def test_cleared_manual_height_is_retried_from_real_data_after_interruption(publishing):
+    c,catalog,_,_,batch,base,_ = publishing
+    ready(publishing)
+    ai, publisher = AI(), c.app.state.walmart_publisher
+    job = start_job(catalog,publisher,batch['id'],ai=ai,schedule=False)
+    run_job(catalog,publisher,job['id'],ai)
+    doc = c.get(base).json()
+    target = doc['rows'][0]
+    target['visible'].pop('assembledProductHeight')
+    target.update(variant_manual=True, variant_reviewed_fields=['assembledProductHeight'])
+    response = c.patch(base,json={k:doc[k] for k in ('revision','version','rows')})
+    assert response.status_code == 200, response.text
+    with catalog.connect() as db:
+        db.execute("UPDATE listing_generation_jobs SET state='interrupted' WHERE id=?", (job['id'],))
+    retry = start_job(catalog,publisher,batch['id'],ai=ai,schedule=False)
+    run_job(catalog,publisher,retry['id'],ai)
+    saved = c.get(base).json()['rows']
+    assert saved[0]['visible']['assembledProductHeight'] == {'measure':32.5,'unit':'in'}
+    assert saved[1] == doc['rows'][1]
+
+
 # 规格未变化时已完成生成可幂等复用。
 def test_complete_generation_is_idempotent_until_schema_changes(publishing):
     c,catalog,_,_,b,base,_=publishing

@@ -277,11 +277,13 @@ def revision_check(doc, revision):
 
 
 # 汇总本批各平台 SKU 最近一次提交结果。
-def latest_results(db, bid):
+def latest_results(db, bid, *, originals=None):
     result = {}
     for attempt in db.execute('SELECT id,rows_json,results_json FROM walmart_listing_attempts WHERE batch_id=? ORDER BY created_at,id', (bid,)):
         outcomes=json.loads(attempt['results_json'])
         for row in json.loads(attempt['rows_json']):
+            if originals is not None:
+                originals[row['platform_sku']] = row
             result[row['platform_sku']] = normalize_saved_result(outcomes.get(row['platform_sku'],
                 dict(status='unknown', message='提交结果未确认，请查询原批次', errors=[]))) | {'attempt_id': attempt['id']}
     return result
@@ -608,23 +610,18 @@ def approved_exemption(session, row, category_name, submission_id):
 
 # 历史平台报错需与当前行和已复检的图片对应，再决定是否仍阻止本次提交。
 # 将历史拒绝原因与当前行及图片复检证据对照，确定仍有效的问题。
-def feedback_errors(db,doc,row,spec,image_rechecks=None):
+def feedback_errors(db,row,spec,image_rechecks,original,result):
     """Keep unresolved ingestion/publication feedback tied to the submitted SKU."""
     from .walmart_listing_schema import primary_image_error
-    attempts=db.execute('SELECT * FROM walmart_listing_attempts WHERE batch_id=? ORDER BY created_at DESC,id DESC',(doc['batch_id'],)).fetchall()
     sku=row['platform_sku']
-    for a in attempts:
-        originals=[r for r in json.loads(a['rows_json']) if r['platform_sku']==sku]
-        if not originals:
-            continue
-        result=normalize_saved_result(json.loads(a['results_json']).get(sku,{}))
+    if original is not None:
         if not (result.get('status')=='unpublished' or
                 (result.get('status')=='failed' and result.get('ingestion_status')=='DATA_ERROR')):
             return []
-        original=originals[0];issues=[]
+        issues=[]
         from .listing_media_diagnostics import download_feedback_scope, recovery_context
         proof=(image_rechecks or {}).get(sku,{})
-        context,_=recovery_context(db,row,result | {'attempt_id':a['id']}) if proof else ('',[])
+        context,_=recovery_context(db,row,result) if proof else ('',[])
         proof_current=bool(proof) and proof.get('context')==context
         for error in result.get('errors',[]):
             if download_feedback_scope(error) and proof_current:
@@ -676,9 +673,17 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
     family_ids={r['listing_id'] for r in rows if skus is None or r['platform_sku'] in skus}
     group_rows=[r for r in rows if r['listing_id'] in family_ids]
     group_basis={**basis,'items':[item for item in basis['items'] if item['listing_id'] in family_ids]}
-    groups=synchronize(db,group_rows,group_basis,doc['version'],latest_results(db,doc['batch_id']))
+    from .listing_prerequisites import identifier_owners
+    from .listing_variants import context
+    owners = identifier_owners(rows)
+    originals = {}
+    latest = latest_results(db, doc['batch_id'], originals=originals)
+    families = context(db,group_rows,group_basis,doc['version'])
+    groups=synchronize(db,group_rows,group_basis,doc['version'],latest, prepared=families)
     group_errors={sku:g['errors'] for g in groups for sku in g['skus']}
-    schemas = {}
+    schemas = families['schemas']
+    brands = {}
+    validators = {}
     for index, row in enumerate(rows, 1):
         if skus is not None and row['platform_sku'] not in skus:
             continue
@@ -695,13 +700,16 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
                 issue.update(path='target_stock')
             errors.append(issue)
         errors.extend(dict(path='identification',message=e) for e in identifier_errors(row['identification']))
-        errors.extend(identifier_ownership_errors(db,doc,row,item))
+        lid = row['listing_id']
+        source = families['sources'].get(lid) or {}
+        errors.extend(identifier_ownership_errors(db,row,item,owners,source.get('brand', '')))
         if row['fulfillment_center_id'] not in {n['id'] for n in nodes}:
             errors.append(dict(path='fulfillment_center_id',message='请选择该沃尔玛店铺实际启用的发货仓'))
-        source=db.execute('SELECT data_json FROM current_listings WHERE id=?',(row['listing_id'],)).fetchone()
         if not source:
             errors.append(dict(path='',message='该商品的来源记录已不存在，请核对商品库'))
-        errors.extend(brand_errors(row['visible'],basis['brand'],listing_brands(item, json.loads(source[0]) if source else {})))
+        if lid not in brands:
+            brands[lid] = listing_brands(item, source)
+        errors.extend(brand_errors(row['visible'],basis['brand'],brands[lid]))
         for field,urls in (('mainImageUrl',[row['visible'].get('mainImageUrl')]),
                            ('productSecondaryImageURL',row['visible'].get('productSecondaryImageURL',[])),
                            ('swatchImages',[s.get('swatchImageUrl') for s in row['visible'].get('swatchImages',[]) if isinstance(s,dict)]
@@ -727,7 +735,7 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
             errors.extend(tax_errors(row, schema))
             # 显式重试保留历史回执，但不要求修改被平台退回的字段。
             if not retry_unchanged:
-                errors.extend(feedback_errors(db,doc,row,schema,image_rechecks))
+                errors.extend(feedback_errors(db,row,schema,image_rechecks,originals.get(sku),latest.get(sku)))
             if pt not in schema_digests:
                 schema_digests[pt] = fingerprint(schema)
             exempt = False
@@ -744,7 +752,8 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
                 from .listing_vision import stable_feed_row
                 entry, validation_schema = feed_item(stable_feed_row(db,row),schema,doc['version'],listing_media_origin(),exemption=exempt,db=db,
                     stock=row.get('target_stock') if row.get('target_stock') is not None else int(variant['stock']) if str(variant.get('stock')) in ('0','10') else None)
-                errors.extend(schema_errors(validation_schema,entry,doc['version']))
+                errors.extend(schema_errors(validation_schema,entry,doc['version'],
+                                            validators=validators if validation_schema is schema else None))
                 from .listing_skill_defaults import enforce_origin
                 origin_check=copy.deepcopy(row)
                 errors.extend(enforce_origin(origin_check,sections(schema,row['product_type'])))
@@ -752,8 +761,9 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
                     for key,value in origin_check[section].items():
                         if value!=row[section].get(key):
                             errors.append(dict(path=section+'.'+key,message='原产国须按用户固定规则填写 China，请重新保存资料'))
-                payloads[sku] = entry
-                headers[sku] = market_header(validation_schema, doc['version'])
+                if not preview:
+                    payloads[sku] = entry
+                    headers[sku] = market_header(validation_schema, doc['version'])
             except (ValueError,VaultError) as exc:
                 errors.append(dict(path='visible.mainImageUrl',message=str(exc)))
         results[sku] = dict(valid=not errors,errors=errors)
@@ -1270,7 +1280,10 @@ def publishing_routes(catalog):
             if result is not None:
                 return result
             entry = editor_snapshot(bid, detail_sku, active_only=False)
-        response = JSONResponse(entry | config, headers={'Vary': 'Accept-Encoding'})
+        return editor_response(entry | config, request)
+
+    def editor_response(payload, request):
+        response = JSONResponse(payload, headers={'Vary': 'Accept-Encoding'})
         accepted = request.headers.get('accept-encoding', '').lower().split(',')
         if len(response.body) >= 16384 and any(token.strip() == 'gzip' for token in accepted):
             return Response(gzip.compress(response.body, compresslevel=1), media_type='application/json',
@@ -1301,7 +1314,8 @@ def publishing_routes(catalog):
         edited_revision = None
         with catalog.connect() as db:
             write_lock(db, batch_id=bid);batch(db,bid);doc=document(db,bid);revision_check(doc,data.revision)
-            basis_store=json.loads(doc['basis_json'])['store']
+            basis=json.loads(doc['basis_json'])
+            basis_store=basis['store']
             if basis_store.get('marketplace','US')=='CA':
                 if data.version!=spec_version(db,basis_store['id']):
                     raise HTTPException(409,'加拿大资料版本须与已导入官方规格一致，请在当前批次重新导入规格')
@@ -1334,7 +1348,6 @@ def publishing_routes(catalog):
                     raise HTTPException(409,'正在处理、结果未知或已成功的商品不能修改；请先查询处理结果')
                 if any(k in r['orderable'] for k in ('sku','productIdentifiers','inventory','SkuUpdate','ProductIdUpdate')) or any(k in r['extra'] for k in ('Visible','Orderable')):
                     raise HTTPException(422,'店铺 SKU 和商品编码只能通过专用字段设置')
-            basis=json.loads(doc['basis_json'])
             if data.amazon_costs:
                 from .listing_price_review import apply_costs, ACTION
                 if db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('awaiting_sources','queued','running')",(bid,)).fetchone():
@@ -1367,7 +1380,13 @@ def publishing_routes(catalog):
                 db.execute('UPDATE walmart_listing_documents SET revision=revision+1,version=?,rows_json=?,validation_json=?,updated_at=? WHERE batch_id=?',
                     (data.version,raw,'{}',now(),bid))
                 edited_revision = doc['revision'] + 1
-                event(db,bid,request,'edit',{'revision':edited_revision,'before':old,'after':rows,'rule_changes':rule_changes,'variant_rules':{g['listing_id']:g['rule_mappings'] for g in variant_groups}})
+                # Store paired snapshots for changed SKUs only. Both manual-field readers join by SKU.
+                changed = [r for r in rows if r != old_map[r['platform_sku']]]
+                changed_ids = {r['listing_id'] for r in changed}
+                event(db,bid,request,'edit',{'revision':edited_revision,
+                    'before':[old_map[r['platform_sku']] for r in changed], 'after':changed,
+                    'rule_changes':rule_changes,'variant_rules':{g['listing_id']:g['rule_mappings']
+                        for g in variant_groups if g['listing_id'] in changed_ids}})
         if edited_revision is not None:
             refresh_edit_feedback(catalog, bid, edited_revision, basis_store['id'], doc['validation_json'])
         with catalog.connect() as db:
@@ -1377,7 +1396,7 @@ def publishing_routes(catalog):
         if not saved or saved['revision'] != saved_revision:
             # Do not let the client attach its pending edits to a version it has not edited.
             raise HTTPException(409,'本次保存已处理，但批次资料随后被更新，请刷新后继续编辑')
-        return saved
+        return editor_response(saved, request)
 
     @router.post('/fill-keepa-prices')
     def fill_keepa_prices(bid: str, data: KeepaFill, request: Request):

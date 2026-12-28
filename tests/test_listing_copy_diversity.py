@@ -110,6 +110,26 @@ def test_history_rewrite_cleans_original_brand_and_uses_only_supported_equivalen
     assert row['visible']['productName'] == 'NewBrand 24 Inch Foldable Dining Chair, Red Oak'
 
 
+def test_history_retry_cannot_replace_compact_title_with_long_supplier_list():
+    row, facts = pair()
+    facts['content.copy']['title'] = ('Red Record Player Stand with Adjustable Guitar Stand, '
+                                      'Vinyl Storage Up to 150 Albums, End Table for Music Room')
+    row['visible']['productName'] = 'NewBrand Red Record Player Stand with Adjustable Guitar Stand'
+    past = {(registry.signature(row['visible'])[0], ())}
+    class Retry(AI):
+        def query(self, purpose, payload):
+            assert payload['max_title_body'] == 66
+            self.calls.append(purpose)
+            body = 'Record Player Stand with Adjustable Guitar Stand, Red'
+            if 'rejected' not in payload:
+                body += ', Vinyl Storage Up to 150 Albums, End Table for Music Room'
+            return dict(source_sku=payload['source_sku'], productName=dict(text=body, refs=['content.copy.title']))
+    ai = Retry()
+    audit = differentiate(row, spec(), facts, ai, ['NewBrand'], {}, past)
+    assert audit['status'] == 'rewritten' and len(ai.calls) == 2
+    assert row['visible']['productName'] == 'NewBrand Record Player Stand with Adjustable Guitar Stand, Red'
+
+
 def test_near_title_does_not_interfere_with_exact_feature_rewrite():
     row, facts = pair()
     title, group = registry.signature(row['visible'])

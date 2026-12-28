@@ -41,6 +41,46 @@ def measure_value(amount, unit):
     return {'measure': amount, 'unit': unit}
 
 
+@pytest.mark.parametrize('blank', [None, '', {}, {'unit': 'in'}, {'measure': '', 'unit': 'in'}, 0])
+def test_refill_cleared_dimensions_survives_both_manual_merges(blank):
+    from catalog.listing_generation import fill_row, source_facts
+    from catalog.listing_variants import preserve_manual
+    from test_listing_generation import AI, listing
+    from test_walmart_publishing import spec
+    schema, row = spec(), listing()
+    length, width, height = keys = ['assembledProduct' + axis for axis in ('Length', 'Width', 'Height')]
+    visible = sections(schema, PT)['visible']
+    visible['properties'].update({key: measure('in') for key in keys})
+    visible['required'].extend(keys[:2])
+    row.update(variant_manual=True, variant_reviewed_fields=keys)
+    row['visible'].update({length: blank, height: measure_value(7, 'in')})
+    audit = {'visible.' + k: dict(kind='manual', manual_locked=True, value=row['visible'].get(k)) for k in keys}
+    variant = dict(sku='W1', content={'attributes': {'Item Length': {'unit': 'in'}}})
+    facts = source_facts(dict(sku='W1', fields={'Item Length': {'value': 50.8, 'unit': 'cm'},
+                         'Product Width': [measure_value(12, 'in')], 'Item Height': '99 in'}), {}, variant)
+    filled, issues = fill_row(row, schema, facts, AI(), audit)
+    preserve_manual(filled, row)
+    assert [filled['visible'][k] for k in keys] == [measure_value(n, 'in') for n in (20, 12, 7)]
+    assert filled['variant_reviewed_fields'] == [height]
+    assert [audit['visible.' + k]['kind'] for k in keys] == ['source', 'source', 'manual']
+    assert not any(p['path'].split('.')[-1] in keys for p in issues)
+
+
+def test_empty_child_uses_own_item_axis_then_unfilled_primary_source():
+    rows, basis, _ = family()
+    target, primary = rows
+    item = basis['items'][0]
+    primary['visible']['isPrimaryVariant'] = 'Yes'
+    target['orderable'] = {}
+    target['visible']['itemWidth'] = measure_value(25.4, 'cm')
+    item['variants'][1]['content']['attributes']['Item Height'] = '13 in'
+    source = dict(variants=[dict(sku='child-1', attributes={'Product Width': '90 in', 'Item Length': '14 in'})])
+    keys = ['assembledProduct' + k for k in ('Length', 'Width', 'Height')]
+    spec = {'visible': {'properties': {k: measure('in') for k in keys}}, 'orderable': {}}
+    apply_actual_measurements(target, spec, {}, {}, parent_sources=parent_dimension_sources(source, item, rows))
+    assert [target['visible'][k] for k in keys] == [measure_value(n, 'in') for n in (14, 10, 13)]
+
+
 def test_primary_variant_can_fill_and_repair_missing_dimensions_from_listing_only():
     from catalog.listing_generation import fill_row
     from catalog.listing_repair import repair_row
@@ -154,6 +194,9 @@ def test_cot_generation_and_repair_use_same_sku_dimensions(manual):
 @pytest.mark.parametrize('facts', [
     {'content.attributes': {'Size': '75"x25"x15"'}},
     {'content.attributes': {'Product Dimensions': '190.5 × 63.5 × 38.1 cm'}},
+    {'content.attributes': {'Product Dimensions': '75 x 25 x 15 inches; 16 kg'}},
+    {'content.attributes': {'Item Dimensions': 'not recorded'},
+     'verified_source': {'raw_attributes': {'Item Dimensions': '75 x 25 x 15 inches'}}},
     {'content.copy': {'features': ['Item Dimensions: 75 x 25 x 15 inches.']}},
     {'content.copy': {'description': '<p>1. Item Dimensions: 75 x 25 x 15 inches</p>'},
      'content.attributes': {'Item Depth': '15 inches'}},

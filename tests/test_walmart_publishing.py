@@ -841,6 +841,37 @@ def test_editing_updates_missing_fields_without_remote_calls_or_submission_autho
     assert any('ShippingWeight' in e['path'] for e in doc['validation']['rows'][sku]['errors'])
 
 
+def test_one_sku_edit_logs_only_changed_pair_and_checks_codes_across_batch(publishing, monkeypatch):
+    import catalog.walmart_listing_schema as schema_module
+    c,catalog,_,_,batch,base,_ = publishing
+    doc = ready(publishing)
+    first, second = doc['rows']
+    before = copy.deepcopy(first)
+    first['identification'] = second['identification'].copy()
+    first['visible']['shortDescription'] = 'Solid wood chair. ' * 1100
+    compiled = []
+    original = schema_module.precise_validator
+    def count(schema, **kwargs):
+        if 'MPItem' in schema.get('properties', {}):
+            compiled.append(schema)
+        return original(schema, **kwargs)
+    monkeypatch.setattr(schema_module, 'precise_validator', count)
+    response=c.patch(base,json={k:doc[k] for k in ('revision','version','rows')},headers={'Accept-Encoding':'gzip'})
+    assert response.status_code == 200, response.text
+    assert response.headers.get('content-encoding') == 'gzip'
+    saved = response.json()
+    assert len(compiled) == 1
+    for row in saved['rows']:
+        assert any('同一真实编码' in issue['message']
+                   for issue in saved['validation']['rows'][row['platform_sku']]['errors'])
+    with catalog.connect() as db:
+        events = db.execute("SELECT details_json FROM walmart_listing_events WHERE batch_id=? AND action='edit'",
+                            (batch['id'],)).fetchall()
+    change = next(e for e in map(lambda r: json.loads(r[0]), events) if e['revision'] == saved['revision'])
+    assert change['before'] == [before]
+    assert change['after'] == [saved['rows'][0]]
+
+
 def test_edit_feedback_preserves_prior_issues_when_source_changed(publishing):
     c,catalog,fake,settings,_,base,remote=publishing
     doc=ready(publishing)

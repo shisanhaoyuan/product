@@ -8,8 +8,9 @@ from .listing_copy_generation import copy_errors, measurements, supported_measur
 from .listing_copy_registry import FIELDS, POLICY, THRESHOLD, conflicts, normalize, title_similarity
 from .listing_copy_safety import PROMOTION, copy_text, unsafe_copy
 from .listing_generation import inch_copy
-from .listing_title_generation import COLORS, CONNECTORS, STYLE, alternatives, title_noise, tokens, unchanged_title
-from .listing_titles import MAX_TITLE_CHARACTERS, branded_title, replace_brand, title_body
+from .listing_title_generation import (COLORS, CONNECTORS, STYLE, alternatives, required_title_tokens,
+                                       title_limit, title_noise, tokens, unchanged_title)
+from .listing_titles import branded_title, replace_brand, title_body
 from .listing_variant_rules import name, text_value
 from .walmart_listing_schema import precise_validator, sections
 
@@ -128,7 +129,7 @@ def validate(proposal, row, fields, lines, brands, props, count, past):
             nouns = {w for w in core if w.rstrip('s') in category}
             if not any(w.isalpha() for w in words & (nouns or core)):
                 raise ListingAIError('标题缺少来源商品核心词')
-            required = {w for w in tokens(original + ' ' + subtitle) if w in COLORS or w[0].isdigit()}
+            required = required_title_tokens(original + ' ' + subtitle)
             for ref, line in lines.items():
                 if ref.startswith(('content.attributes.', 'detail.attributes.')) and name(ref.split('.')[2]) in (
                         'color', 'size', 'packcount', 'countperpack'):
@@ -136,7 +137,7 @@ def validate(proposal, row, fields, lines, brands, props, count, past):
             if required - words or set(measurements(original + ' ' + subtitle)) - set(measurements(body)):
                 raise ListingAIError('标题缺少本 SKU 的颜色、尺寸、件数或单位')
             value = branded_title(body, brand, brands)
-            if (len(brand + ' ' + body) > MAX_TITLE_CHARACTERS or not value.startswith(brand + ' ')
+            if (len(brand + ' ' + body) > title_limit(props[field]) or not value.startswith(brand + ' ')
                     or not precise_validator(props[field]).is_valid(value)):
                 raise ListingAIError('标题超过限制或不符合类目规格')
         else:
@@ -191,8 +192,7 @@ def differentiate(row, schema, facts, ai, brands, provenance, past, *, budget=2)
         fields={k: props[k] for k in fields}, current={k:visible.get(k) for k in FIELDS},
         brand_length=len(visible['brand']), title_similarity_target=THRESHOLD,
         avoid=[dict(title_body=t, feature_group=g) for t,g in sorted(past)[-6:]],
-        target_characters=[50,75], max_title_body=min(MAX_TITLE_CHARACTERS,
-            props.get('productName', {}).get('maxLength', MAX_TITLE_CHARACTERS))-len(visible['brand'])-1,
+        target_characters=[50,75], max_title_body=title_limit(props.get('productName', {}))-len(visible['brand'])-1,
         feature_count=count, feedback=audit['reason'],
         instructions='Rewrite only requested fields. Historical and current copy are exclusions, NOT evidence. '
           'Use only words from cited evidence plus grammar. Reorder major clauses, vary the lead, preserve '

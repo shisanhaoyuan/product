@@ -198,6 +198,93 @@ def test_retry_reorganizes_cot_title_after_source_echo(repeat_echo):
         assert not title.needs_rewrite(result['visible'])
 
 
+@pytest.mark.parametrize('color,core,original', [
+    ('Brown', 'Record Player Stand', 'Record Player Stand, Adjustable Guitar Stand for Acoustic Guitar, Electric Guitar, Bass, Turntable Stand with Vinyl Display Shelf Storage Up to 150 Albums,Brown End Table for Music Room'),
+    ('Black', 'Record Player Stand', 'Record Player Stand, Black Adjustable Guitar Stand for Acoustic Guitar, Electric Guitar, Bass, Turntable Stand with Vinyl Display Shelf Storage Up to 150 Albums, End Table for Music Room'),
+    ('White', 'Record Player Table', 'Record Player Table,Adjustable Guitar Stand for Acoustic Guitar, Electric Guitar, Bass, White Turntable Holder with Vinyl Storage Up to 150 Albums, Side Table with Magazine Periodical Rack'),
+])
+@pytest.mark.parametrize('mode', ['echo', 'long_then_short', 'timeout'])
+def test_compact_variant_title_survives_long_supplier_copy(color, core, original, mode):
+    row, _ = complete_row()
+    row['visible'].update(brand='BarefHaven', productName='BarefHaven ' + original)
+    facts = {'content.copy': {'title':'OldBrand ' + original},
+             'content.attributes': {'Brand':'OldBrand', 'Color':color}}
+    class LongTitle(CopyAI):
+        def query(self, purpose, payload):
+            result = super().query(purpose, payload)
+            assert payload['title_source']['max_characters'] == 64
+            if mode == 'timeout':
+                raise ListingAIError('timeout')
+            if mode == 'echo':
+                result['title'] = original
+            elif 'feedback' in payload:
+                result['title'] = f'OldBrand {color} {core} with Adjustable Guitar Stand'
+            else:
+                result['title'] = f'{color} {core} with Adjustable Guitar Stand for Acoustic Guitar, Electric Guitar and Bass, Up to 150 Albums'
+            return result
+    ai, audit = LongTitle(), {}
+    rewrite = TitleRewrite(row, facts, audit)
+    result, issues = fill_row(row, spec(), facts, ai, audit, title_rewrite=rewrite)
+    assert not issues and not rewrite.needs_rewrite(result['visible'])
+    lead = f'{core} in Black' if color == 'Black' and mode != 'long_then_short' else f'{color} {core}'
+    assert result['visible']['productName'] == f'BarefHaven {lead} with Adjustable Guitar Stand'
+    assert len(ai.calls) == (1 if mode == 'timeout' else 2)
+    assert audit['visible.productName']['kind'] == ('ai_composed' if mode == 'long_then_short' else 'user_rule')
+
+
+def test_completed_job_with_long_unrewritten_title_retries_on_next_fill(publishing, monkeypatch):
+    from catalog import listing_generation_jobs as jobs
+    from test_walmart_publishing import ready
+    client, catalog, _, _, batch, base, _ = publishing
+    publisher = client.app.state.walmart_publisher
+    doc = ready(publishing)
+    sku = doc['rows'][0]['platform_sku']
+    doc['rows'][0]['visible']['productName'] = ''
+    client.patch(base, json={k:doc[k] for k in ('revision','version','rows')}).raise_for_status()
+    original_facts = jobs.source_facts
+    def long_source(source, item, variant):
+        facts = original_facts(source, item, variant)
+        if variant['platform_sku'] == sku:
+            facts['content.copy'] = dict(facts['content.copy'], title=(
+                'Wood Dining Chair with Solid Wood Frame and Upholstered Seat for Kitchen and Dining Room'))
+        return facts
+    monkeypatch.setattr(jobs, 'source_facts', long_source)
+    class Retry(CopyAI):
+        allow_title = False
+        def query(self, purpose, payload):
+            result = super().query(purpose, payload)
+            if self.allow_title and payload.get('title_source', {}).get('title', '').startswith('Wood Dining'):
+                result['title'] = 'Upholstered Dining Chair with Solid Wood Frame'
+            return result
+    ai = Retry()
+    def start():
+        return jobs.start_job(catalog, publisher, batch['id'], ai=ai, schedule=False, source_mode='fill')['id']
+    first = start()
+    jobs.run_job(catalog, publisher, first, ai)
+    entry = client.get(base+'/generation').json()['job']['report']['rows'][sku]
+    assert entry['state'] == 'complete' and entry['title_warning']
+    ai.allow_title = True
+    second = start()
+    assert second != first
+    jobs.run_job(catalog, publisher, second, ai)
+    assert client.get(base).json()['rows'][0]['visible']['productName'] == 'NewBrand Upholstered Dining Chair with Solid Wood Frame'
+    assert start() == second
+
+
+def test_compaction_keeps_real_count_and_dimensions_even_if_capacity_is_optional():
+    row, _ = complete_row()
+    original = 'Record Player Stand, Adjustable Guitar Stand, Vinyl Storage Up to 150 Albums, Black 24 Inch, 2 Pack'
+    row['visible']['productName'] = 'NewBrand ' + original
+    facts = {'content.copy': {'title':original}}
+    rewrite = TitleRewrite(row, facts, {})
+    rewrite.set_limits({'maxLength':199})
+    for invalid in ('Black Record Player Stand, 24 Inch', 'Black Record Player Stand, 2 Pack'):
+        rewrite.result = dict(product=invalid)
+        assert not rewrite.accept(row['visible'], {}, {})
+    rewrite.result = dict(product='Black Record Player Stand, 24 Inch, 2 Pack')
+    assert rewrite.accept(row['visible'], {}, {})
+
+
 def test_cleared_title_saved_then_filled_from_catalog_and_manual_sibling_preserved(publishing):
     from catalog.listing_generation_jobs import start_job, run_job
     from test_listing_price_review import amazon_batch

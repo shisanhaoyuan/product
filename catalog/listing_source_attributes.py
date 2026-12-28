@@ -31,6 +31,15 @@ _UNIT_PATTERN = '|'.join(re.escape(u) for u in sorted(_UNIT, key=len, reverse=Tr
 _MEASURE = re.compile(rf'(\d+(?:\.\d+)?)\s*([dlwh])?\s*({_UNIT_PATTERN})?\s*([dlwh])?', re.I)
 _PRODUCT_WEIGHT = {'itemweight', 'productweight', '商品重量', '产品重量'}
 _WEIGHT_LABELS = _PRODUCT_WEIGHT | {'netweight', '净重', 'assembledproductweight'}
+_DIMENSION_AXES = {prefix + axis: axis[0] for prefix in ('item', 'product', 'assembledproduct')
+                   for axis in ('length', 'width', 'height', 'depth')}
+
+
+def blank_dimension(value):
+    if isinstance(value, dict):
+        value = value.get('measure', value.get('value'))
+    return value in (None, '', [], {}, 0) or (isinstance(value, str) and
+            value.strip().casefold() in ('', '0', '0.0', 'n/a', 'unknown', 'none', 'null', '未采集', '未知'))
 
 
 def weight_sources(facts):
@@ -74,26 +83,27 @@ def physical_measurement(attrs, key, units, *, step=None):
     if not axis or not isinstance(attrs, dict):
         return None
     candidates = []
-    direct = {'itemlength': 'l', 'itemdepth': 'd', 'itemwidth': 'w', 'itemheight': 'h',
-              'productlength': 'l', 'productdepth': 'd', 'productwidth': 'w', 'productheight': 'h',
-              **dict.fromkeys(_WEIGHT_LABELS, 'weight')}
+    direct = {**_DIMENSION_AXES, **dict.fromkeys(_WEIGHT_LABELS, 'weight')}
     alternate = {'l': 'd', 'd': 'l'}.get(axis)
     for label, raw in attrs.items():
         label = name(label)
-        if axis == 'weight' and label in _WEIGHT_LABELS:
+        if label in direct:
             raw = unwrap(raw)
             if isinstance(raw, list) and len(raw) == 1:
                 raw = unwrap(raw[0])
             if isinstance(raw, dict):
-                raw = f"{raw.get('measure', raw.get('value'))} {raw.get('unit', '')}"
+                raw = f"{raw.get('measure', raw.get('value'))} {raw.get('unit', '')}".strip()
         text = text_value(raw)
         if not text:
             continue
         text = unescape(text).strip()
-        if axis == 'weight' and label in PRODUCT_DIMENSIONS and ';' in text:
+        if label in PRODUCT_DIMENSIONS and ';' in text:
             dimensions, _, weight = text.partition(';')
-            if product_dimension({label: dimensions}):
+            if axis == 'weight' and product_dimension({label: dimensions}):
                 label, text = 'netweight', weight.strip()
+            elif axis != 'weight' and re.fullmatch(
+                    r'\s*\d+(?:\.\d+)?\s*(?:pounds?|lbs?|kilograms?|kg|grams?|g|ounces?|oz)\s*', weight, re.I):
+                text = dimensions.strip()
         if label in direct and direct[label] in (axis, alternate):
             if axis == 'weight':
                 match = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(pounds?|lbs?|kilograms?|kg|grams?|g|ounces?|oz|磅|公斤|千克|克)', text, re.I)
@@ -156,8 +166,10 @@ def dimension_sources(facts, key):
     sizes, aliases = [], []
     alternate = {'assembledProductLength': {'itemdepth', 'productdepth'},
                  'assembledProductDepth': {'itemlength', 'productlength'}}.get(key, set())
-    for ref in ('content.attributes', 'detail.attributes'):
-        attrs = facts.get(ref)
+    verified = facts.get('verified_source') or {}
+    for ref, attrs in (('content.attributes', facts.get('content.attributes')),
+                       ('detail.attributes', facts.get('detail.attributes')),
+                       ('verified_source.raw_attributes', verified.get('raw_attributes'))):
         if not isinstance(attrs, dict):
             continue
         primary = {}
@@ -193,9 +205,9 @@ def described_dimensions(description):
     from .listing_variant_rules import name
     for lines in description_sections(description or '').values():
         for line in lines:
-            label, sep, value = line.partition(':')
+            label, sep, value = line.replace('：', ':').partition(':')
             label = name(label)
-            if sep and (label in PRODUCT_DIMENSIONS or label == 'size') and value.strip():
+            if sep and (label in PRODUCT_DIMENSIONS or label in _DIMENSION_AXES or label == 'size') and value.strip():
                 yield label, value.strip().rstrip('.。')
 
 
@@ -243,8 +255,7 @@ def attributes(child):
     facts = child.get('source_facts') or {}
     sources = [child.get('attributes') or {}, facts.get('raw_attributes') or {},
                (facts.get('copy') or {}).get('raw_attributes') or {}]
-    dimensions = {'itemlength', 'itemwidth', 'itemheight', 'itemdepth', 'productlength', 'productwidth', 'productheight', 'productdepth',
-                  'color','size','pattern','finish','theme','shape','material','style',
+    dimensions = _DIMENSION_AXES.keys() | {'color','size','pattern','finish','theme','shape','material','style',
                   'framecolor','bedsize','sizedescriptor','snaredrumsize','drumshellcolor',
                   'cabinetcolor','cabinetmaterial'} | COUNT_NAMES | PRODUCT_DIMENSIONS | _WEIGHT_LABELS
     for index, source in enumerate(sources):
@@ -254,7 +265,7 @@ def attributes(child):
             value = unwrap(value)
             if key in seen or index and key not in dimensions:
                 continue
-            if value in (None, '', [], {}):
+            if value in (None, '', [], {}) or (key in _DIMENSION_AXES and blank_dimension(value)):
                 continue
             result[label] = copy.deepcopy(value)
             layer_keys.add(key)

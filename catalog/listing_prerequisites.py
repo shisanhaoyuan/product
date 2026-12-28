@@ -102,7 +102,16 @@ def evidence_errors(db, doc, row, item):
     return issues
 
 
-def identifier_ownership_errors(db,doc,row,item):
+def identifier_owners(rows):
+    owners = {}
+    for row in rows:
+        code = row['identification']
+        if code['mode'] == 'identifier' and code.get('value'):
+            owners.setdefault(code['value'].zfill(14), set()).add((row['listing_id'], row['source_sku']))
+    return owners
+
+
+def identifier_ownership_errors(db,row,item,owners,source_brand):
     identity=row['identification']
     if identity['mode']!='identifier' or not identity.get('value'):
         return []
@@ -111,14 +120,8 @@ def identifier_ownership_errors(db,doc,row,item):
     errors=[]
     if assigned and (assigned['brand']!=brand or assigned['source_system']!=item['source'] or assigned['source_sku']!=row['source_sku']):
         errors.append(dict(path='identification',message='真实编码池归属与当前来源 SKU 或品牌不符，不能借用其他商品编码'))
-    for other in json.loads(doc['rows_json']):
-        code=other['identification']
-        if (other['platform_sku']!=row['platform_sku'] and code['mode']=='identifier' and code.get('value')
-                and code['value'].zfill(14)==key and (other['listing_id'],other['source_sku'])!=(row['listing_id'],row['source_sku'])):
-            errors.append(dict(path='identification',message='不同子 SKU 使用了同一真实编码，请按商品归属更正'))
-            break
-    source=db.execute('SELECT data_json FROM current_listings WHERE id=?',(row['listing_id'],)).fetchone()
-    source_brand=json.loads(source[0]).get('brand','') if source else ''
+    if len(owners.get(key, ())) > 1:
+        errors.append(dict(path='identification',message='不同子 SKU 使用了同一真实编码，请按商品归属更正'))
     if source_brand and source_brand.casefold()!=str(brand).casefold() and not assigned:
         errors.append(dict(path='identification',message='来源品牌与目标品牌不同，请使用目标品牌真实编码池或已批准豁免'))
     return errors

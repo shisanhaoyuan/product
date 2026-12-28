@@ -434,10 +434,30 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
             schemas=schema_digests,partner=bound['partner_id'],binding_revision=bound['revision']))
         resume_report = prior_report if same_scope and prior and prior['state'] in ('failed','interrupted') else {}
         resume_rows = resume_checkpoints(resume_report.get('rows', resume_report.get('report_rows', {})))
-        blank_titles = {row['platform_sku'] for row in draft_rows
-                        if not (row['visible'].get('productName') or '').strip()}
+        from .listing_title_generation import PREFERRED_LENGTH
+        from .listing_generation import PARENT_DIMENSIONS, required_keys
+        from .listing_source_attributes import blank_dimension
+        from .walmart_listing_schema import sections
+        retry_skus = set()
+        for row in draft_rows:
+            sku = row['platform_sku']
+            title = (row['visible'].get('productName') or '').strip()
+            prior_entry = prior_report.get('rows', {}).get(sku, {})
+            if not title or (len(title) > PREFERRED_LENGTH and prior_entry.get('title_warning')):
+                retry_skus.add(sku)
+            schema = schemas.get(row['product_type'])
+            if schema and (prior_entry or sku in resume_rows):
+                shape = sections(schema, row['product_type'])['visible']
+                missing = {key for key in PARENT_DIMENSIONS if key in shape.get('properties', {})
+                           and blank_dimension(row['visible'].get(key))}
+                if missing:
+                    previously_filled = {key for key in missing if not blank_dimension(
+                        prior_entry.get('fields', {}).get('visible.' + key, {}).get('value'))}
+                    if (previously_filled or missing.intersection(required_keys(shape, row['visible']))
+                            or missing.intersection(row.get('variant_reviewed_fields') or [])):
+                        retry_skus.add(sku)
         resume_rows = {sku: entry for sku, entry in resume_rows.items()
-                       if sku in (scope or all_skus) and sku not in blank_titles}
+                       if sku in (scope or all_skus) and sku not in retry_skus}
         processed = {sku for sku, entry in resume_rows.items() if entry.get('state') in PROCESSED_GENERATION_STATES}
         targets, catalog_rows = plan_amazon_sources(db, basis, statuses, reviews(db,stored),
                                                    processed=processed | (all_skus - scope if scope else set()),
@@ -452,7 +472,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         if (not targets and same_scope and prior and prior['state']=='complete'
                 and prior_report.get('source_mode') == source_mode and prior['input_hash']==identity
                 and validation_current(db,stored,bound,json.loads(stored['validation_json']))
-                and not blank_titles.intersection(scope or all_skus)
+                and not retry_skus.intersection(scope or all_skus)
                 and all(r['state'] in ('complete','skipped') for r in prior_report['rows'].values())
                 and copy_registry.reusable(db, bid, basis, draft_rows, scope)):
             return public_job(prior)
@@ -479,6 +499,9 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
                     for key in ACTUAL_MEASUREMENTS:
                         after = current.get(section,{}).get(key)
                         if old[sku].get(section,{}).get(key) != after:
+                            if key in PARENT_DIMENSIONS and blank_dimension(after):
+                                evidence_map.pop(section+'.'+key, None)
+                                continue
                             evidence_map[section+'.'+key]=dict(value=after,kind='manual',manual_locked=True,
                                                               refs=[],reason='已人工核对实物规格')
         needs_browser = bool(targets and source_mode == 'shared')
@@ -1027,8 +1050,10 @@ def run_job(catalog, publisher, jid, ai):
                             for field in pending_fields:
                                 path = 'visible.' + field
                                 if provenance.get(path, {}).get('kind') == 'ai_composed':
-                                    if field == 'productName' and not original['visible'].get(field):
-                                        # Keep the recovered draft visible for review. No duplicate is registered.
+                                    if field == 'productName' and (not original['visible'].get(field)
+                                            or title.needs_rewrite(original['visible'])):
+                                        # Keep the rewritten draft for review, never restore the supplier title.
+                                        # No duplicate is registered or marked resolved.
                                         continue
                                     if field in original['visible']:
                                         updated['visible'][field] = original['visible'][field]

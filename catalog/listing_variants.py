@@ -800,8 +800,8 @@ def context(db, rows, basis, version):
                 product_types={t['name'] for t in taxonomy} if taxonomy else None)
 
 
-def synchronize(db, rows, basis, version, latest, *, apply=False):
-    return plan(rows, basis, latest=latest, apply=apply, **context(db, rows, basis, version))
+def synchronize(db, rows, basis, version, latest, *, apply=False, prepared=None):
+    return plan(rows, basis, latest=latest, apply=apply, **(prepared or context(db, rows, basis, version)))
 
 
 def submission_errors(groups, selected, latest, history):
@@ -834,11 +834,16 @@ def submission_errors(groups, selected, latest, history):
 
 def preserve_manual(updated, original):
     """Keep reviewed variation routing and values through AI generation."""
+    from .listing_generation import PARENT_DIMENSIONS
+    from .listing_source_attributes import blank_dimension
+    refilled = {key for key in PARENT_DIMENSIONS if blank_dimension(original['visible'].get(key))
+                and not blank_dimension(updated['visible'].get(key))}
+    reviewed = [key for key in original.get('variant_reviewed_fields', []) if key not in refilled]
+    if original.get('variant_reviewed_fields'):
+        updated['variant_reviewed_fields'] = reviewed
     if not original.get('variant_manual'):
         return
     updated['variant_manual'] = True
-    if original.get('variant_reviewed_fields'):
-        updated['variant_reviewed_fields'] = copy.deepcopy(original['variant_reviewed_fields'])
     if 'color' in (original.get('variant_reviewed_fields') or []):
         if 'color' in (original.get('variant_values') or {}):
             updated.setdefault('variant_values', {})['color'] = copy.deepcopy(original['variant_values']['color'])
@@ -846,7 +851,9 @@ def preserve_manual(updated, original):
             updated.setdefault('variant_values', {}).pop('color', None)
     axes = original['visible'].get('variantAttributeNames') or []
     saved_axes = [k for k in axes if original['visible'].get(k) not in (None, '', [], {})] if isinstance(axes, list) else []
-    for key in (*SYSTEM_FIELDS, *saved_axes, *original.get('variant_reviewed_fields',[])):
+    for key in (*SYSTEM_FIELDS, *saved_axes, *reviewed):
+        if key in refilled:
+            continue
         if key in original['visible']:
             updated['visible'][key] = copy.deepcopy(original['visible'][key])
         else:
