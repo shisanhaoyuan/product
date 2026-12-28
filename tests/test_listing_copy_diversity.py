@@ -264,6 +264,10 @@ def test_job_rewrites_and_reopens_and_preserves_unrelated_progress(publishing):
         registry.register(db, {'batch_id':'other','store_id':2}, rows[0], key, 'old')
         mapping, past, _ = registry.history(db,batch['id'],basis)
         entries = {r['platform_sku']: {'state':'complete'} for r in rows}
+        conflicts = registry.recheck_saved(rows,entries,mapping,past,preserve=True)
+        assert all(entry['state'] == 'complete' for entry in entries.values())
+        assert list(conflicts) == [rows[0]['platform_sku']]
+        assert any(issue['path'] == 'visible.productName' for issue in conflicts[rows[0]['platform_sku']])
         registry.recheck_saved(rows,entries,mapping,past)
         assert [entries[r['platform_sku']]['state'] for r in rows] == ['pending','complete']
 

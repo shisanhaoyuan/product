@@ -102,6 +102,119 @@ def test_canadian_total_without_prime_data_and_market_binding():
             keepa.parse(payload, market, asin)
 
 
+def buybox_data(asin, **changes):
+    stats = dict(buyBoxPrice=4000, buyBoxShipping=599, buyBoxIsPrimeExclusive=False,
+                 buyBoxIsFBA=True, buyBoxIsShippable=True, buyBoxIsPrimeEligible=True,
+                 current=[-1, 2999]) | changes
+    return response(asin, 6, stats=stats) | {'tokensConsumed': 2}
+
+
+def test_buybox_request_uses_ca_and_no_offers(monkeypatch):
+    asin = 'B000000000'
+    class Connection:
+        status = 200
+        def __init__(self, host, timeout):
+            assert host == 'api.keepa.com'
+        def request(self, method, url, headers):
+            params = parse_qs(urlsplit(url).query)
+            assert params['domain'] == ['6'] and params['buybox'] == ['1']
+            assert 'offers' not in params and params['stats'] == ['1']
+        def getresponse(self):
+            return self
+        def getheader(self, name, default):
+            return default
+        def read(self):
+            return json.dumps(buybox_data(asin, buyBoxIsFBA=False, buyBoxShipping=0)).encode()
+        def close(self):
+            pass
+    monkeypatch.setattr(keepa.http.client, 'HTTPSConnection', Connection)
+    result = keepa.parse_buybox(keepa._request('test', 'CA', asin, buybox=True), 'CA', asin)
+    assert (result['price_source'], result['selected_price'], result['currency']) == ('FBM', 40, 'CAD')
+
+
+@pytest.mark.parametrize('change', [
+    dict(buyBoxIsPrimeExclusive=True), dict(buyBoxIsPrimeExclusive=None),
+    dict(buyBoxPrice=-1), dict(buyBoxShipping=None), dict(buyBoxShipping=-1),
+    dict(buyBoxIsUnqualified=True), dict(buyBoxIsShippable=False), dict(buyBoxIsFBA=None),
+    dict(buyBoxIsBackorder=True), dict(lastBuyBoxUpdate=-1),
+])
+def test_buybox_never_substitutes_new_or_prime(change):
+    with pytest.raises(HTTPException):
+        keepa.parse_buybox(buybox_data('B000000000', **change), 'CA', 'B000000000')
+
+
+def test_patrol_reserve_and_rolling_limit_dont_charge_manual(local, monkeypatch, tmp_path):
+    from catalog import keepa_control as control, keepa_patrol as patrol
+    _, catalog = local
+    monkeypatch.setenv('KEEPA_PATROL_CONFIG', str(tmp_path/'control'))
+    monkeypatch.setenv('KEEPA_API_KEY', 'test-secret')
+    monkeypatch.setenv('KEEPA_TOKENS_PER_MINUTE', '20')
+    control.main(['CA', '900', '500', 'buybox'])
+    now = int(time.time())
+    monkeypatch.setattr(time, 'time', lambda: now)
+    with catalog.connect() as db:
+        db.execute("INSERT INTO keepa_patrol_spend VALUES('previous',?,?,698)", (now-3599,(now-3599)*1000))
+    assert patrol.status(catalog)['hourly_limit'] == 700
+    with pytest.raises(HTTPException) as blocked:
+        patrol._reserve(catalog, 3, False, 'CA', 'buybox')
+    assert blocked.value.status_code == 429
+    assert not patrol._reserve(catalog, 1, True, 'US', 'basic')
+    assert patrol.status(catalog)['hourly_used'] == 698
+    now += 1
+    assert patrol._reserve(catalog, 3, False, 'CA', 'buybox')
+    assert patrol.status(catalog)['hourly_used'] == 3
+    control.main(['US', '15', 'basic'])
+    now += 800
+    monkeypatch.setattr(keepa, '_request', lambda *args, **kw: dict(tokensConsumed=6))
+    patrol._paid(catalog, 'test', 'US', 'B000000000', False, review=True)
+    assert patrol.status(catalog)['hourly_used'] == 9
+    with pytest.raises(SystemExit):
+        control.main(['BAD', '600'])
+    assert control.policy().markets == ('US',)
+
+
+def test_live_canada_buybox_and_mode_change(local, monkeypatch, tmp_path):
+    from catalog import keepa_patrol as patrol, keepa_control as control
+    from catalog.models import ImportBundle
+    from test_prelisting import product
+    _, catalog = local
+    monkeypatch.setenv('KEEPA_PATROL_CONFIG', str(tmp_path/'patrol.conf'))
+    monkeypatch.setenv('KEEPA_API_KEY', 'test-secret')
+    monkeypatch.setenv('KEEPA_TOKENS_PER_MINUTE', '20')
+    monkeypatch.setenv('KEEPA_AUTO_PATROL', '0')
+    catalog.ingest(ImportBundle(namespace='canada', label='test', listings=[
+        product(external_id='ca', source='Amazon_CA')]))
+    control.main(['CA','700','500','buybox'])
+    calls = []
+    def lookup(key, market, asin, **options):
+        calls.append((market, asin, options))
+        return buybox_data(asin) if options else response(asin, 6, stats=dict(current=[-1, 4799]))
+    monkeypatch.setattr(keepa, '_request', lookup)
+    with catalog.connect() as db:
+        db.execute("UPDATE keepa_checks SET review='pending' WHERE market='US'")
+    result = patrol.run_one(catalog)
+    assert calls == [('CA', 'B000000000', {'buybox': True})]
+    assert result['price_source'] == 'FBA' and result['selected_price'] == 45.99
+    assert result['shipping'] == '5.99' and result['basis_price'] == '45.99'
+    status = patrol.status(catalog)
+    assert status['enabled'] and status['mode'] == 'buybox' and status['markets'] == ['CA']
+    assert status['hourly_used'] == 2 and status['hourly_limit'] == 700 and status['hourly_reserved'] == 500
+    assert status['totals']['covered'] == 1 and not status['issues']
+    with catalog.connect() as db:
+        db.execute("UPDATE keepa_checks SET due=0 WHERE market='CA'")
+        db.execute("UPDATE keepa_budget SET tick=0")
+    control.main(['CA','600','500','basic'])
+    assert patrol.run_one(catalog) is None  # pace uses the prior request's actual cost
+    now = time.time()
+    monkeypatch.setattr(time, 'time', lambda: now+20)
+    assert patrol.run_one(catalog)['selected_price'] == 47.99
+    assert calls[-1] == ('CA', 'B000000000', {})
+    control.main(['pause'])
+    assert not patrol.enabled()
+    assert control.policy().markets == ('CA',)
+    assert patrol.status(catalog)['hourly_used'] == 3
+
+
 def test_basic_quote_clears_previous_split_offer(local, monkeypatch):
     from catalog.source_capture import save_capture
     client, catalog = local
@@ -313,6 +426,84 @@ def test_postgres_queue_at_catalog_scale(local):
     assert patrol._claim(catalog)['asin'] == 'A000090000'
     print(f'PostgreSQL 100k queue claim: {(time.monotonic()-started)*1000:.1f} ms')
     assert patrol.status(catalog)['totals']['total'] == 100000
+
+
+def test_live_quota_shared_refresh_and_stale_fallback(team, monkeypatch, tmp_path):
+    from catalog import keepa_quota
+    from fastapi.testclient import TestClient
+    from test_auth import ORIGIN
+    from threading import Event
+    from concurrent.futures import ThreadPoolExecutor
+    monkeypatch.setenv('KEEPA_API_KEY','private-test-value')
+    monkeypatch.setenv('KEEPA_PATROL_CONFIG', str(tmp_path/'control'))
+    url = '/api/keepa/quota'
+    assert TestClient(team,base_url=ORIGIN).get(url).status_code == 401
+    a, _ = login(team, 'editor')
+    b, _ = login(team, 'viewer')
+    entered, release = Event(), Event()
+    calls = []
+    def tokens(key):
+        calls.append(1)
+        entered.set()
+        assert release.wait(5)
+        return dict(tokensLeft=380,refillRate=20,refillIn=25000,key=key)
+    monkeypatch.setattr(keepa,'token_status',tokens)
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(a.get,url)
+        try:
+            assert entered.wait(5)
+            assert b.get(url).json()['refreshing']
+        finally:
+            release.set()
+        result = job.result()
+    assert 'private-test-value' not in result.text and 'issues' not in result.json()
+    reading = b.get(url).json()
+    assert reading['remaining'] == 380 and reading['rate'] == 20 and calls == [1]
+    assert reading['refill_at'] - reading['observed'] == 25000
+    with team.state.catalog.connect() as db:
+        keepa_quota.observe(db, dict(tokensLeft=379), reading['observed']+1)
+        keepa_quota.observe(db, dict(tokensLeft=450), reading['observed']-1)
+        db.execute('UPDATE keepa_live SET attempted=0, observed=observed-31000, started=started-31000')
+    monkeypatch.setattr(keepa,'token_status',lambda key: {'error': key})
+    stale = a.get(url).json()
+    assert stale['remaining'] == 379 and stale['stale']
+    monkeypatch.delenv('KEEPA_API_KEY')
+    assert a.get(url).json()['remaining'] is None
+
+
+def test_quota_receipt_and_patrol_share_effective_limit(local, monkeypatch, tmp_path):
+    from catalog import keepa_patrol as patrol
+    _, catalog = local
+    path = tmp_path / 'patrol'
+    path.write_text('CA 700 500 basic')
+    monkeypatch.setenv('KEEPA_PATROL_CONFIG', str(path))
+    monkeypatch.setenv('KEEPA_API_KEY', 'test')
+    monkeypatch.setenv('KEEPA_TOKENS_PER_MINUTE', '20')
+    def mock_get(path, timeout):
+        assert path == '/token?key=test' and timeout == 5
+        return dict(tokensLeft=0, refillRate=10, refillIn=20000)
+    monkeypatch.setattr(keepa, '_get', mock_get)
+    q = patrol.quota(catalog)
+    assert q['remaining'] == 0 and not q['stale']
+    assert q['hourly_limit'] == patrol.status(catalog)['hourly_limit'] == 100
+    with catalog.connect() as db:
+        assert db.execute('SELECT refill FROM keepa_budget').fetchone()[0] == 10
+
+
+def test_quota_history_counts_only_paid_calls_and_successful_patrol(local, monkeypatch):
+    from catalog import keepa_patrol as patrol
+    client, catalog = local
+    monkeypatch.setenv('KEEPA_API_KEY', 'test')
+    monkeypatch.setattr(keepa, '_request', lambda key, market, asin: response(asin, stats={'current': [-1, 4799]}))
+    target = ('US','B000000000',detail(client)['id'],'child-0')
+    patrol.run_one(catalog, manual=target)
+    patrol.run_one(catalog, manual=target)
+    patrol.run_one(catalog)
+    result = patrol.status(catalog)
+    assert result['manual_today'] == result['patrol_today'] == result['patrol_speed'] == 1
+    assert len(result['trend']) == 24
+    assert sum(b['manual']+b['patrol'] for b in result['trend']) == 2
+    assert patrol.quota(catalog)['remaining'] == 99
 
 
 def test_dashboard_only_catalog_admin(team, monkeypatch):

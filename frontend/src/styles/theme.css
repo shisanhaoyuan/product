@@ -2484,6 +2484,33 @@ input[type='checkbox'] {
   }
 }
 
+/* Keep navigation scrollable while the account controls remain visible. */
+@media (min-width: 801px) {
+  .site-header .header-inner { gap: 14px 22px; }
+  .site-header .top-nav {
+    min-width: 0;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    justify-content: safe center;
+    scrollbar-width: thin;
+  }
+  .site-header .top-nav :is(a, .nav-trigger) { padding-inline: 9px; }
+  .site-header .top-nav :is(a, .nav-trigger).active::after { bottom: 0; }
+  .site-header .header-status { gap: 12px; }
+}
+@media (min-width: 801px) and (max-width: 1450px) {
+  .site-header:not(.listing-header) .header-inner { padding-top:12px; gap: 8px; }
+}
+@media (max-width: 520px) {
+  .header-inner { grid-template-columns: auto minmax(0,1fr); padding-inline: 12px; }
+  .header-status { gap: 7px; min-width:0; justify-content:flex-end; margin:0; }
+  .header-status .detail-link { min-width:0; white-space:nowrap; }
+  .header-status .detail-link:first-of-type { flex-shrink:0; }
+  .header-status .btn { flex-shrink:0; }
+  .header-status .local-pill { display:none; }
+  .logo-symbol { display:none; }
+}
+
 /* Dedicated composer spacing keeps the modal independent of page sections. */
 .prelisting-dialog.has-preview {
   width: min(1040px, calc(100vw - 40px));

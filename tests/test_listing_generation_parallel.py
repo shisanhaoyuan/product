@@ -273,6 +273,35 @@ def test_busy_sku_does_not_cancel_siblings_and_continue_only_revisits_it(publish
     assert resumed['state'] == 'complete' and doc['validation']['valid_count'] == 2
 
 
+def test_pool_queue_full_after_ai_retries_checkout_without_regenerating(publishing, monkeypatch):
+    from contextlib import contextmanager
+    from psycopg_pool import TooManyRequests
+    from catalog.generation_dispatch import sku_database_stop
+    _, catalog, _, _, _, _, remote = publishing
+    if not catalog.postgres:
+        pytest.skip('PostgreSQL worker checkout')
+    monkeypatch.setenv('CATALOG_GENERATION_SKU_PARALLEL', '1')
+    extra_attribute(remote)
+    pool = catalog.pool()
+    checkout = pool.connection
+    failures = []
+    ai = VariantAI()
+
+    @contextmanager
+    def crowded(*args, **kwargs):
+        if sku_database_stop.get() is not None and ai.visited and len(failures) < 2:
+            failures.append(ai.visited[0])
+            raise TooManyRequests()
+        with checkout(*args, **kwargs) as db:
+            yield db
+
+    monkeypatch.setattr(pool, 'connection', crowded)
+    doc, result = generate(publishing, ai)
+    assert result['state'] == 'complete', result['message']
+    assert len(failures) == 2 and sorted(ai.visited) == ['W1','W2']
+    assert all(row['visible']['operatorLabel'] == 'Label '+row['source_sku'] for row in doc['rows'])
+
+
 def test_selected_fill_limits_worker_writes_and_validation(publishing):
     c,catalog,_,_,batch,base,remote=publishing
     extra_attribute(remote)

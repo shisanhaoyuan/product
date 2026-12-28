@@ -165,18 +165,26 @@ def reusable(db, bid, basis, rows, scope):
                for r in rows if scope is None or r['platform_sku'] in scope)
 
 
-def recheck_saved(rows, entries, mapping, past, incomplete=()):
-    # Keep completed SKU checkpoints after an upgrade. Only duplicate copy
-    # needs reprocessing, not every image, attribute and completed sibling.
+def recheck_saved(rows, entries, mapping, past, incomplete=(), *, preserve=False):
+    # A continuation keeps the checkpoint and reports conflicts at final validation.
+    issues = {}
+    eligible = ('complete', 'review') if preserve else ('complete',)
     for row in rows:
         entry = entries.get(row['platform_sku'])
-        if not entry or entry.get('state') != 'complete':
+        if not entry or entry.get('state') not in eligible:
             continue
         key = matched(row, mapping)
         update_warning(entry, row['visible'], past[key])
-        if key in incomplete or conflicts(row['visible'], past[key]):
+        problems = conflicts(row['visible'], past[key])
+        if preserve:
+            if key in incomplete:
+                problems.setdefault('productName', '历史商品身份不完整，需复核文案')
+            if problems:
+                issues[row['platform_sku']] = [dict(path='visible.' + k, message=v) for k,v in problems.items()]
+        elif key in incomplete or problems:
             entry.update(state='pending', preparation_state='pending')
             entry.pop('estimated', None)
+    return issues
 
 
 def manual_fields(db, bid):

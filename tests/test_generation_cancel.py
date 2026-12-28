@@ -36,6 +36,129 @@ def test_cancel_marks_queued_job_interrupted_and_resume_carries_saved_rows(publi
     assert resumed['report_rows'] == checkpoint
 
 
+def test_retry_preserves_completed_and_review_even_with_title_and_dimension_gaps(publishing, monkeypatch):
+    client, catalog, _, _, batch, base, _ = publishing
+    publisher = client.app.state.walmart_publisher
+    first = jobs.start_job(catalog, publisher, batch['id'], ai=AI(), schedule=False, source_mode='fill')
+    jobs.run_job(catalog, publisher, first['id'], AI())
+    with catalog.connect() as db:
+        old = jobs.latest(db, batch['id'])
+        report = json.loads(old['report_json'])
+        rows = json.loads(jobs.document(db, batch['id'])['rows_json'])
+        a, b = [r['platform_sku'] for r in rows]
+        rows[0]['visible']['productName'] = 'NewBrand ' + 'Wooden chair with padded seat ' * 3
+        report['rows'][a].update(state='complete', preparation_state='awaiting_validation', title_warning='过长')
+        rows[1]['visible'].pop('assembledProductHeight', None)
+        rows[1]['variant_reviewed_fields'] = ['assembledProductHeight']
+        report['rows'][b].update(state='review', preparation_state='needs_review')
+        db.execute('UPDATE walmart_listing_documents SET rows_json=? WHERE batch_id=?',
+                   (json.dumps(rows), batch['id']))
+        db.execute("UPDATE listing_generation_jobs SET state='failed',report_json=? WHERE id=?",
+                   (json.dumps(report), first['id']))
+    def forbidden(*args, **kwargs):
+        pytest.fail('continuation must not call AI or prepare already processed rows')
+    monkeypatch.setattr(jobs, 'fill_row', forbidden)
+    monkeypatch.setattr('catalog.source_images.collect_images', forbidden)
+    for _ in range(2):
+        resumed = jobs.start_job(catalog, publisher, batch['id'], ai=AI(), schedule=False, source_mode='fill')
+        assert {s:r['state'] for s,r in resumed['report']['rows'].items()} == {a:'complete', b:'review'}
+        assert resumed['report']['retained'] == 2
+        client.post(base + f"/generation/{resumed['id']}/cancel").raise_for_status()
+    resumed = jobs.start_job(catalog, publisher, batch['id'], ai=AI(), schedule=False, source_mode='fill')
+    jobs.run_job(catalog, publisher, resumed['id'], AI())
+    assert client.get(base + '/generation').json()['job']['state'] == 'complete'
+
+
+def test_legacy_155_recover_only_matching_checkpoints_and_resume_twice(publishing, monkeypatch):
+    from catalog.models import ImportBundle
+    from test_prelisting import product, inputs, create
+    client, catalog, *_ = publishing
+    catalog.ingest(ImportBundle(namespace='test-amazon', label='test',
+                                listings=[product(i) for i in range(155)]))
+    batch, _ = create(client, inputs(client, filters={'source':'Amazon'}))
+    base = f"/api/prelisting/batches/{batch['id']}/walmart"
+    client.post(base+'/prepare').raise_for_status()
+    publisher = client.app.state.walmart_publisher
+    monkeypatch.setattr(jobs, 'ListingAIClient', AI)
+    monkeypatch.setattr(jobs, 'public_channels', lambda: [])
+    monkeypatch.setattr(jobs, 'schedule_job', lambda *args: None)
+    original = jobs.start_job(catalog, publisher, batch['id'], ai=AI(), schedule=False, source_mode='fill')
+    skus = [r['platform_sku'] for r in client.get(base).json()['rows']]
+    assert len(skus) == 155
+    with catalog.connect() as db:
+        old = json.loads(jobs.latest(db, batch['id'])['report_json'])
+        old.pop('retained', None)
+        old.pop('recovered', None)
+        old['rows'] = {s:dict(old['rows'][s], state='complete' if n < 35 else 'review' if n < 136 else 'pending',
+                              fields={}, issues=[], rounds=[]) for n,s in enumerate(skus)}
+        db.execute("UPDATE listing_generation_jobs SET report_json=?,state='failed' WHERE id=?",
+                   (json.dumps(old), original['id']))
+    broken = jobs.start_job(catalog, publisher, batch['id'], ai=AI(), schedule=False, source_mode='fill')
+    reset = {}
+    for n, sku in enumerate(skus):
+        if 127 <= n < 136:
+            reset[sku] = old['rows'][sku]
+        elif 103 <= n < 127 or 136 <= n < 148:
+            reset[sku] = dict(state='running', preparation_state='collecting', fields={}, rounds=[])
+        else:
+            reset[sku] = dict(state='pending', fields={}, rounds=[])
+    with catalog.connect() as db:
+        db.execute("UPDATE listing_generation_jobs SET report_json=?,state='interrupted' WHERE id=?",
+                   (json.dumps(old | dict(rows=reset)), broken['id']))
+    job_id = broken['id']
+    for recovered in (127, 0):
+        result = client.post(base+'/generation', json=dict(mode='fill', resume_job_id=job_id))
+        assert result.status_code == 200, result.text
+        job = result.json()
+        report = job['report']
+        assert report['retained'] == 136 and report['recovered'] == recovered
+        assert {s for s,r in report['rows'].items() if r['state']=='pending'} == set(skus[136:])
+        assert sum(r['state']=='complete' for r in report['rows'].values()) == 35
+        assert sum(r['state']=='review' for r in report['rows'].values()) == 101
+        light = client.get(base+'/generation', params={'detail_sku':''}).json()['job']['report']
+        assert light['retained'] == 136 and light['recovered'] == recovered
+        assert client.post(base+'/generation',json=dict(mode='fill',resume_job_id=job_id)).status_code == 409
+        job_id = job['id']
+        client.post(base+f'/generation/{job_id}/cancel').raise_for_status()
+    assert client.post(base+'/generation',json=dict(mode='fill',skus=skus[:1],resume_job_id=job_id)).status_code == 409
+    job = client.post(base+'/generation', json=dict(mode='fill', resume_job_id=job_id)).json()
+    visited = []
+    check = jobs.check_rows
+    def track_sku(*args, **kwargs):
+        visited.extend(kwargs['skus'])
+        return check(*args, **kwargs)
+    monkeypatch.setattr(jobs, 'check_rows', track_sku)
+    jobs.run_job(catalog, publisher, job['id'], AI())
+    done = client.get(base+'/generation').json()['job']
+    assert done['state'] == 'complete', done['message']
+    assert set(visited) == set(skus[136:])
+    assert len(done['report']['rows']) == 155
+    fresh = client.post(base+'/generation',json=dict(mode='fill',skus=skus[:1],restart=True)).json()
+    assert fresh['report']['retained'] == 0 and fresh['report']['total'] == 1
+
+
+def test_legacy_recovery_rejects_changed_draft_and_different_selection(publishing):
+    client, catalog, _, _, batch, base, _ = publishing
+    publisher = client.app.state.walmart_publisher
+    sku = client.get(base).json()['rows'][0]['platform_sku']
+    original = jobs.start_job(catalog, publisher, batch['id'], ai=AI(), schedule=False)
+    with catalog.connect() as db:
+        previous = jobs.latest(db, batch['id'])
+        old = json.loads(previous['report_json'])
+        old.pop('retained', None)
+        old['rows'] = {sku:dict(state='complete')}
+        db.execute("UPDATE listing_generation_jobs SET state='failed',report_json=? WHERE id=?",
+                   (json.dumps(old), original['id']))
+        doc = jobs.document(db,batch['id'])
+        _,bound = jobs.binding(db,previous['store_id'])
+        prior = dict(previous) | dict(started_at=previous['started_at']+1)
+        report = old | dict(rows={sku:dict(state='pending')})
+        for document, current in [(doc | dict(revision=doc['revision']+1), report),
+                                  (doc, report | dict(selected_skus=[sku]))]:
+            assert not jobs.recover_legacy_rows(db, prior, current, {}, document, bound,
+                                                old['source_digests'], old['resources_digest'])
+
+
 def test_stop_endpoint_interrupts_running_task_and_signals_worker(publishing):
     client, catalog, _, _, batch, _, _ = publishing
     job = jobs.start_job(catalog, client.app.state.walmart_publisher, batch['id'], ai=AI(), schedule=False)

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { refreshQuota } from '../composables/useKeepaQuota';
 import CollectorPluginLinks from './CollectorPluginLinks.vue';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import type { SourceCapture } from '../api/types';
@@ -179,6 +180,7 @@ async function capture(action: 'collect' | 'sync' | 'browser' | 'keepa') {
       error.value = errorMessage(e);
     }
   } finally {
+    if (action === 'keepa') void refreshQuota();
     if (controller === request) {
       localBrowser.value = prefersLocalSourceBrowser();
       busy.value = false;

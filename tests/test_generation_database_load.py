@@ -90,6 +90,33 @@ def test_database_diagnostics_distinguish_waits_without_logging_driver_details(k
     assert 'private-dsn-and-sql' not in caplog.text
 
 
+def test_sku_helpers_retry_queue_full_without_replaying_work():
+    import threading
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from psycopg_pool import TooManyRequests
+    from catalog.db import Catalog
+    from catalog.generation_dispatch import sku_database_work
+    events = []
+    @contextmanager
+    def connect(timeout):
+        events.append('checkout')
+        if len(events) < 3:
+            raise TooManyRequests()
+        yield 'ok'
+    db = Catalog.__new__(Catalog)
+    db._sku_slots = threading.BoundedSemaphore(1)
+    db.pool = lambda: SimpleNamespace(connection=connect, timeout=30)
+    signal = SimpleNamespace(is_set=lambda: False, wait=lambda delay: False)
+    with sku_database_work(signal):
+        with pytest.raises(TooManyRequests), db._checkout() as connection:
+            assert connection == 'ok'
+            events.append('body')
+            raise TooManyRequests()
+    assert events == ['checkout']*3 + ['body']
+    assert db._sku_slots.acquire(blocking=False)
+
+
 def test_generation_retries_pool_admission_without_repeating_transaction():
     from contextlib import contextmanager
     from types import SimpleNamespace

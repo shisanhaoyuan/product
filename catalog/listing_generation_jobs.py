@@ -15,7 +15,7 @@ from concurrent.futures import FIRST_COMPLETED, wait
 
 from fastapi import APIRouter, HTTPException, Request
 
-from .generation_dispatch import GenerationExecutor, sku_pool, row_capacity
+from .generation_dispatch import GenerationExecutor, sku_pool, row_capacity, sku_database_work, sku_database_stop
 from . import listing_copy_registry as copy_registry
 from .listing_copy_diversity import differentiate
 from .database import write_lock, DatabaseBusy, is_postgres
@@ -60,6 +60,9 @@ def generation_connection(catalog, stopped, *, locked=False, batch_id=None):
             return
         except DatabaseBusy as exc:
             if entered or attempt == 3:
+                raise
+            if sku_database_stop.get() is not None and exc.reason in ('pool_timeout', 'pool_queue_full'):
+                # The SKU checkout already retried within the pool's timeout.
                 raise
             if exc.sqlstate == '55P03':
                 delay = 0.2 * (2 ** attempt) + random.uniform(0, 0.3)
@@ -237,7 +240,8 @@ def public_job(row, db=None, *, detail_sku=None):
         # Preserve collection handoff data only while the task awaits receipts.
         state = row['state']
         allowed = {'rows', 'model', 'ai_channel', 'total', 'sku_parallel',
-                   'source_busy', 'source_replacements', 'usage', 'readiness_current', 'source_mode', 'selected_skus'}
+                   'source_busy', 'source_replacements', 'usage', 'readiness_current', 'source_mode', 'selected_skus',
+                   'retained', 'recovered'}
         if state == 'awaiting_sources':
             allowed |= {'source_targets', 'collected_sources', 'source_capture_ids', 'deferred_sources'}
         report = {key: value for key, value in report.items() if key in allowed}
@@ -317,6 +321,40 @@ def resume_checkpoints(rows):
     return checkpoints
 
 
+def recover_legacy_rows(db, prior, report, checkpoints, stored, bound, source_digests, resources):
+    """Repair the legacy restart that discarded finished rows before dispatch.
+
+    Never copy draft values or combine different document versions. A fresh
+    run, a different selection or an intervening edit ends the recovery chain.
+    """
+    if ('retained' in report or prior['revision'] != stored['revision'] or prior['store_id'] != bound['store_id']
+            or prior['binding_revision'] != bound['revision'] or prior['partner_id'] != bound['partner_id']
+            or report.get('source_digests') != source_digests or report.get('resources_digest') != resources):
+        return 0
+    previous = db.execute("""SELECT * FROM listing_generation_jobs
+        WHERE batch_id=? AND started_at<? ORDER BY started_at DESC,id DESC LIMIT 1""",
+        (prior['batch_id'], prior['started_at'])).fetchone()
+    if (not previous or previous['state'] not in ('failed', 'interrupted')
+            or any(previous[k] != prior[k] for k in ('store_id', 'partner_id', 'binding_revision', 'revision'))):
+        return 0
+    old = json.loads(previous['report_json'])
+    if any(old.get(k) != report.get(k) for k in (
+            'selected_skus', 'source_mode', 'rules_version', 'source_digests', 'resources_digest', 'total')):
+        return 0
+    recovered = 0
+    for sku, entry in old.get('rows', {}).items():
+        current = report.get('rows', {}).get(sku, {})
+        if (entry.get('state') not in PROCESSED_GENERATION_STATES
+                or current.get('state') not in ('pending', 'running')
+                or current.get('preparation_state') not in (None, 'collecting')
+                or checkpoints.get(sku, {}).get('state') in PROCESSED_GENERATION_STATES
+                or 'generation_issues' in current or current.get('rounds')):
+            continue
+        checkpoints[sku] = entry
+        recovered += 1
+    return recovered
+
+
 def check_queue_limits(db, actor_id):
     active = db.execute("SELECT COUNT(*) FROM listing_generation_jobs WHERE state IN ('queued','running','awaiting_sources')").fetchone()[0]
     if active >= setting('CATALOG_GENERATION_QUEUE_LIMIT', 100, maximum=1000):
@@ -352,7 +390,8 @@ def start_transaction(catalog,bid):
 
 
 # 冻结本次批次版本、来源与操作者，建立待采集或可排队的持久化任务。
-def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, source_mode='shared', *, skus=None):
+def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, source_mode='shared', *,
+              skus=None, resume_job_id=None, restart=False):
     collecting = source_mode == 'collect'
     if not collecting:
         ai = ai or ListingAIClient()
@@ -365,6 +404,11 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         if current_bound['marketplace']=='CA' and not current_bound.get('_ca_bundle'):
             raise HTTPException(409,'加拿大官方规格未就绪，请重新部署或导入完整 MP_ITEM_INTL 规格')
         prior = latest(db,bid,recover=True)
+        if resume_job_id is not None and (
+                collecting or restart or not prior or prior['id'] != resume_job_id
+                or prior['state'] not in ('failed', 'interrupted')
+                or json.loads(prior['report_json']).get('source_mode') == 'collect'):
+            raise HTTPException(409, '生成任务已变化，请刷新进度后再继续')
         if prior and prior['state'] in ('queued','running','awaiting_sources'):
             previous=json.loads(prior['report_json'])
             if previous.get('source_mode', 'shared') != source_mode or previous.get('selected_skus') != (sorted(scope) if scope else None):
@@ -424,6 +468,8 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
                                (prior_report.get('previous_job'),bid)).fetchone()
             prior_report = json.loads(prior['report_json']) if prior else {}
         same_scope = prior_report.get('selected_skus') == (sorted(scope) if scope else None)
+        if resume_job_id is not None and not same_scope:
+            raise HTTPException(409, '继续生成的 SKU 范围与原任务不一致，请刷新后重试')
         draft_rows = json.loads(stored['rows_json'])
         schemas = {pt: cache_value(db,bound,'spec',stored['version'],pt)
                    for pt in {r['product_type'] for r in draft_rows if r['product_type']}}
@@ -432,15 +478,34 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
             version=stored['version'],rules=RULES_VERSION,model=vision_identity(ai),channel=getattr(ai.settings,'channel',''),feedback=statuses,
             features=[getattr(ai.settings,'vision',False),getattr(ai.settings,'supplement',False)],resources=resources,
             schemas=schema_digests,partner=bound['partner_id'],binding_revision=bound['revision']))
-        resume_report = prior_report if same_scope and prior and prior['state'] in ('failed','interrupted') else {}
+        resume_report = prior_report if not restart and same_scope and prior and prior['state'] in ('failed','interrupted') else {}
         resume_rows = resume_checkpoints(resume_report.get('rows', resume_report.get('report_rows', {})))
+        recovered = recover_legacy_rows(db, prior, resume_report, resume_rows, stored, bound,
+                                        source_digests, resources) if resume_report else 0
         from .listing_title_generation import PREFERRED_LENGTH
         from .listing_generation import PARENT_DIMENSIONS, required_keys
         from .listing_source_attributes import blank_dimension
         from .walmart_listing_schema import sections
+        # Missing data is a reason to refill on a fresh run, never to drop a
+        # continuation checkpoint. Older clients may request a refill by
+        # clearing a field manually after a job stopped.
         retry_skus = set()
+        edited = set()
+        if resume_report and resume_job_id is None and stored['revision'] != prior['revision']:
+            since = datetime.fromtimestamp(prior['updated_at'], timezone.utc).isoformat()
+            for event in db.execute("""SELECT details_json FROM walmart_listing_events
+                    WHERE batch_id=? AND action='edit' AND at>=?""", (bid, since)):
+                change = json.loads(event[0])
+                before = {r['platform_sku']: r['visible'] for r in change.get('before', [])}
+                for row in change.get('after', []):
+                    sku = row['platform_sku']
+                    if sku in before and any(not blank_dimension(before[sku].get(k))
+                            and blank_dimension(row['visible'].get(k)) for k in ('productName', *PARENT_DIMENSIONS)):
+                        edited.add(sku)
         for row in draft_rows:
             sku = row['platform_sku']
+            if resume_report and sku not in edited:
+                continue
             title = (row['visible'].get('productName') or '').strip()
             prior_entry = prior_report.get('rows', {}).get(sku, {})
             if not title or (len(title) > PREFERRED_LENGTH and prior_entry.get('title_warning')):
@@ -469,7 +534,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         target_skus = {target['platform_sku'] for target in targets}
         receipts = {sku: receipt for sku, receipt in resume_report.get('collected_sources', {}).items()
                     if sku in target_skus}
-        if (not targets and same_scope and prior and prior['state']=='complete'
+        if (not restart and not targets and same_scope and prior and prior['state']=='complete'
                 and prior_report.get('source_mode') == source_mode and prior['input_hash']==identity
                 and validation_current(db,stored,bound,json.loads(stored['validation_json']))
                 and not retry_skus.intersection(scope or all_skus)
@@ -477,7 +542,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
                 and copy_registry.reusable(db, bid, basis, draft_rows, scope)):
             return public_job(prior)
         from .listing_generation import ACTUAL_MEASUREMENTS
-        previous_fields = {sku: r.get('fields', {}) for sku, r in (prior_report.get('rows', {}) if prior else {}).items()
+        previous_fields = {sku: r.get('fields', {}) for sku, r in {**prior_report.get('rows', {}), **resume_rows}.items()
                            if scope is None or sku in scope}
         since = datetime.fromtimestamp(prior['started_at']/1000, timezone.utc).isoformat() if prior else ''
         # Retain explicit measurement edits, even before the first AI run.
@@ -514,9 +579,13 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
                    if targets else '已加入生成队列，使用商品库资料计算售价、AI 填充与校验')
         if processed:
             message = f'已保留 {len(processed)} 个已处理 SKU，' + (f'待补采 {len(targets)} 个 SKU' if targets else '继续未完成项及最终校验')
+        if resume_report:
+            logger.info('Generation resume: batch=%s prior=%s job=%s retained=%s recovered=%s remaining=%s',
+                        bid, prior['id'], jid, len(processed), recovered, len(scope or all_skus)-len(processed))
         if ready_first:
             message = f'先生成 {len(catalog_rows)} 个资料齐全的 SKU，再补采 {len(targets)} 个 SKU 的图文'
         report = dict(rules_version=RULES_VERSION, model=ai.settings.model,
+                      retained=len(processed), recovered=recovered,
                       ai_channel=getattr(ai.settings,'channel',''), rows={**catalog_rows, **resume_rows},
                       previous_fields=previous_fields, report_rows=resume_rows, resources_digest=resources,
                       source_mode=source_mode, source_policy=SOURCE_POLICY, source_targets=targets,
@@ -779,7 +848,8 @@ def run_job(catalog, publisher, jid, ai):
             sources, family_history = families['sources'], families['history']
             copy_ids, copy_history, incomplete = copy_registry.history(db, job['batch_id'], basis, scope)
             manual_copy = copy_registry.manual_fields(db, job['batch_id'])
-        copy_registry.recheck_saved(rows, report['rows'], copy_ids, copy_history, incomplete)
+        saved_conflicts = copy_registry.recheck_saved(rows, report['rows'], copy_ids, copy_history,
+                                                     incomplete, preserve=True)
         with market_session(publisher,bound) as upstream:
             remote=SerializedRemote(upstream)
             refresh_types, refresh_nodes = types is None, nodes is None
@@ -819,7 +889,8 @@ def run_job(catalog, publisher, jid, ai):
 
             def process_row(original):
                 try:
-                    generate_row(original)
+                    with sku_database_work(stopped):
+                        generate_row(original)
                 except DatabaseBusy as exc:
                     # Do not unwind the coordinator and cancel every other in-flight SKU.
                     sku = original['platform_sku']
@@ -1210,6 +1281,7 @@ def run_job(catalog, publisher, jid, ai):
                 if entry['state']=='skipped' or entry.get('source_collection', {}).get('state') == 'deferred':
                     continue
                 errors=list(validation['rows'][sku]['errors'])
+                errors.extend(saved_conflicts.get(sku, ()))
                 audit = entry.get('copy_audit')
                 if audit:
                     copy_registry.readback(persisted.get(sku), copy_ids, entry, errors)
@@ -1286,6 +1358,8 @@ def generation_routes(catalog, publisher):
         model_config = ConfigDict(extra='forbid')
         channel: Literal['gpt', 'gemini'] | None = None
         mode: Literal['shared', 'collect', 'fill'] = 'shared'
+        resume_job_id: str | None = Field(default=None, min_length=1, max_length=64)
+        restart: bool = False
         skus: list[str] | None = Field(default=None, min_length=1, max_length=1000)
 
     @generation.post('')
@@ -1293,7 +1367,7 @@ def generation_routes(catalog, publisher):
         try:
             ai=None
             if data and data.mode == 'collect':
-                if data.skus is not None or data.channel:
+                if data.skus is not None or data.channel or data.resume_job_id or data.restart:
                     raise HTTPException(422, '单独采集无需选择模型或填充范围')
             elif data and data.channel:
                 settings=ListingAISettings(data.channel)
@@ -1304,7 +1378,8 @@ def generation_routes(catalog, publisher):
                 raise ListingAIError('请先选择 AI 模型再开始填充')
             return start_job(catalog,request.app.state.walmart_publisher,bid,
                              getattr(request.state,'user',{}).get('id'),
-                             ai=ai,source_mode=data.mode if data else 'shared',skus=data.skus if data else None)
+                             ai=ai,source_mode=data.mode if data else 'shared',skus=data.skus if data else None,
+                             resume_job_id=data.resume_job_id if data else None, restart=bool(data and data.restart))
         except ListingAIError as exc:
             raise HTTPException(409,str(exc)) from None
 

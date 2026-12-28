@@ -10,7 +10,8 @@ from datetime import datetime, timezone, timedelta
 
 from fastapi import HTTPException
 
-from . import keepa
+from . import keepa, keepa_quota
+from .keepa_control import policy
 from .amazon_markets import market_config, source_market, product_url
 from .amazon_pricing import latest_capture
 from .database import write_lock
@@ -21,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 def enabled():
-    return os.getenv('KEEPA_AUTO_PATROL') == '1' and bool(os.getenv('KEEPA_API_KEY', '').strip())
+    return policy().active and bool(os.getenv('KEEPA_API_KEY', '').strip())
 
 
 def rate():
@@ -32,6 +33,7 @@ def rate():
 
 
 def initialize(db):
+    keepa_quota.initialize(db)
     db.execute("""CREATE TABLE IF NOT EXISTS keepa_checks(
         market TEXT NOT NULL, asin TEXT NOT NULL, checked BIGINT NOT NULL DEFAULT 0,
         due BIGINT NOT NULL DEFAULT 0, priority INTEGER NOT NULL DEFAULT 1,
@@ -40,6 +42,10 @@ def initialize(db):
         review TEXT NOT NULL DEFAULT '', basic_cost INTEGER NOT NULL DEFAULT 0,
         receipt TEXT NOT NULL DEFAULT '', PRIMARY KEY(market,asin))""")
     db.execute('CREATE INDEX IF NOT EXISTS keepa_due ON keepa_checks(priority,due,market,asin)')
+    db.execute('CREATE INDEX IF NOT EXISTS keepa_market_due ON keepa_checks(market,priority,due,asin)')
+    db.execute("""CREATE TABLE IF NOT EXISTS keepa_patrol_spend(
+        id TEXT PRIMARY KEY, stamp BIGINT NOT NULL, slot_ms BIGINT NOT NULL, tokens INTEGER NOT NULL)""")
+    db.execute('CREATE INDEX IF NOT EXISTS keepa_spend_time ON keepa_patrol_spend(stamp)')
     db.execute("CREATE INDEX IF NOT EXISTS keepa_review ON keepa_checks(due) WHERE review<>''")
     db.execute("""CREATE TABLE IF NOT EXISTS keepa_budget(
         id INTEGER PRIMARY KEY, cursor_id TEXT NOT NULL DEFAULT '', tick BIGINT NOT NULL DEFAULT 0,
@@ -94,24 +100,51 @@ def _available(state, now, manual):
     return balance, balance - reserve
 
 
-def _reserve(catalog, cost, manual):
-    now = int(time.time())
+def _patrol_window(db, settings, speed, now):
+    used = db.execute('SELECT COALESCE(SUM(tokens),0) FROM keepa_patrol_spend WHERE stamp>?',
+                      (now-3600,)).fetchone()[0]
+    limit = settings.limit(speed)
+    slot = now * 1000
+    if limit and settings.hourly is not None:
+        last = db.execute("""SELECT slot_ms,tokens FROM keepa_patrol_spend WHERE stamp>?
+                             ORDER BY stamp DESC,slot_ms DESC LIMIT 1""", (now-3600,)).fetchone()
+        if last:
+            # Keep fractional intervals across one-second worker ticks, without banking idle time.
+            slot = max(slot-999, last[0] + round(last[1]*3600000/limit))
+    return limit, used, slot
+
+
+def _reserve(catalog, cost, manual, market, mode):
+    ticket = None
     with catalog.connect() as db:
         write_lock(db, 'keepa')
+        now = int(time.time())
         state = db.execute('SELECT * FROM keepa_budget WHERE id=1').fetchone()
         balance, available = _available(state, now, manual)
         if state['blocked'] > now or available < cost:
             raise HTTPException(429, 'Keepa 额度暂不足，稍后再试')
+        if not manual:
+            settings = policy()
+            speed = min(rate(), state['refill'] or rate())
+            limit, used, slot = _patrol_window(db, settings, speed, now)
+            if (market not in settings.markets or mode != settings.mode or used+cost > limit
+                    or slot > now*1000):
+                raise HTTPException(429, 'Keepa 巡查额度暂不足，稍后再试')
+            ticket = uuid.uuid4().hex
+            db.execute('DELETE FROM keepa_patrol_spend WHERE stamp<=?', (now-3600,))
+            db.execute('INSERT INTO keepa_patrol_spend VALUES(?,?,?,?)', (ticket, now, slot, cost))
         db.execute('UPDATE keepa_budget SET balance=?,stamp=? WHERE id=1', (balance-cost, now))
+    return ticket
 
 
-def _paid(catalog, key, market, asin, manual, review=False):
-    cost = keepa.OFFER_BUDGET if review else 1
-    _reserve(catalog, cost, manual)
+def _paid(catalog, key, market, asin, manual, review=False, buybox=False):
+    cost = keepa.BUYBOX_BUDGET if buybox else keepa.OFFER_BUDGET if review else 1
+    ticket = _reserve(catalog, cost, manual, market, 'buybox' if buybox else 'basic')
+    started = int(time.time()*1000)
     now = int(time.time())
     try:
-        data = (keepa._request(key, market, asin, offers=True) if review
-                else keepa._request(key, market, asin))
+        options = {'buybox': True} if buybox else {'offers': True} if review else {}
+        data = keepa._request(key, market, asin, **options)
     except HTTPException as exc:
         if exc.status_code in (429, 502):
             with catalog.connect() as db:
@@ -119,18 +152,20 @@ def _paid(catalog, key, market, asin, manual, review=False):
                 db.execute('UPDATE keepa_budget SET blocked=? WHERE id=1', (now+60,))
         raise
     info = data if isinstance(data, dict) else {}
-    spent, left, refill = (info.get(k) for k in ('tokensConsumed', 'tokensLeft', 'refillRate'))
-    spent = spent if type(spent) is int and spent >= 0 else cost
+    spent, left = info.get('tokensConsumed'), info.get('tokensLeft')
+    spent = spent if keepa_quota.valid_count(spent) and spent >= 0 else cost
+    now = int(time.time())
     with catalog.connect() as db:
         write_lock(db, 'keepa')
         state = db.execute('SELECT * FROM keepa_budget WHERE id=1').fetchone()
         balance = state['balance'] + cost - spent
-        if type(left) is int:
+        if ticket:
+            db.execute('UPDATE keepa_patrol_spend SET tokens=? WHERE id=?', (spent, ticket))
+        if keepa_quota.valid_count(left):
             balance = min(left, balance)
-            db.execute('UPDATE keepa_budget SET remaining=?,reported=? WHERE id=1', (left, now))
-        if type(refill) is int and refill > 0:
-            db.execute('UPDATE keepa_budget SET refill=? WHERE id=1', (refill,))
         db.execute('UPDATE keepa_budget SET balance=? WHERE id=1', (balance,))
+        keepa_quota.observe(db, info, started)
+        keepa_quota.record(db, now, manual, market, tokens=spent)
         _usage(db, now, tokens=spent, basics=int(not review), reviews=int(review))
     return data, spent
 
@@ -155,17 +190,30 @@ def _claim(catalog, target=None):
             _, available = _available(state, now, False)
             if state['blocked'] > now or available < 1:
                 return
-            # Let the budget rebuild for a pending Offers check before issuing more basics.
-            row = db.execute("""SELECT * FROM keepa_checks WHERE review<>'' AND lease_until<=?
-                                ORDER BY due LIMIT 1""", (now,)).fetchone()
-            if row and (row['due'] > now or available < keepa.OFFER_BUDGET):
+            settings = policy()
+            markets = settings.markets
+            allowed = ','.join('?' for _ in markets)
+            limit, used, slot = _patrol_window(db, settings, min(rate(), state['refill'] or rate()), now)
+            initial = keepa.BUYBOX_BUDGET if settings.mode == 'buybox' else 1
+            if used+initial > limit or slot > now*1000 or available < initial:
                 return
+            # Let the budget rebuild for a pending Offers check before issuing more basics.
+            row = None
+            if settings.mode == 'basic' and limit >= keepa.OFFER_BUDGET:
+                row = db.execute(f"""SELECT * FROM keepa_checks WHERE market IN ({allowed})
+                                    AND review<>'' AND lease_until<=? ORDER BY due LIMIT 1""",
+                                 (*markets, now)).fetchone()
+                if row and (row['due'] > now or available < keepa.OFFER_BUDGET
+                            or limit-used < keepa.OFFER_BUDGET):
+                    return
             # Leave room for weekly checks and retries even during continuous imports.
             turn = state['turn']
             order = (2, 0, 1) if turn == 9 else (0, 1, 2) if turn % 3 == 0 else (1, 0, 2)
+            review_filter = "AND review=''" if settings.mode == 'basic' else ''
             for priority in (() if row else order):
-                row = db.execute("""SELECT * FROM keepa_checks WHERE priority=? AND due<=?
-                    AND lease_until<=? ORDER BY due,market,asin LIMIT 1""", (priority, now, now)).fetchone()
+                row = db.execute(f"""SELECT * FROM keepa_checks WHERE market IN ({allowed})
+                    AND priority=? AND due<=? AND lease_until<=? {review_filter}
+                    ORDER BY due,market,asin LIMIT 1""", (*markets, priority, now, now)).fetchone()
                 if row:
                     break
             if not row:
@@ -174,7 +222,7 @@ def _claim(catalog, target=None):
         token = uuid.uuid4().hex
         db.execute('UPDATE keepa_checks SET lease=?,lease_until=? WHERE market=? AND asin=?',
                    (token, now+180, row['market'], row['asin']))
-        return dict(row) | {'lease': token}
+        return dict(row) | {'lease': token, 'manual': bool(target), 'mode': 'basic' if target else settings.mode}
 
 
 def _targets(db, market, asin):
@@ -267,6 +315,8 @@ def _complete(catalog, job, *, quote=None, cached=False, error=None, review='', 
             (checked, 0 if distribute else checked+WEEK, json.dumps(quote, ensure_ascii=False), *identity))
         if not cached and updated.rowcount:
             _usage(db, now, successes=1)
+            if not job.get('manual'):
+                keepa_quota.record(db, now, False, job['market'], successes=1)
 
 
 def run_one(catalog, *, manual=None, actor=None):
@@ -278,20 +328,29 @@ def run_one(catalog, *, manual=None, actor=None):
         return
     market, asin = job['market'], job['asin']
     review, basic_cost = job['review'], job['basic_cost']
+    buybox = job['mode'] == 'buybox'
+    if buybox:
+        review, basic_cost = '', 0
     spent = 0
     try:
         with catalog.connect() as db:
             targets = [manual[2:]] if manual else _targets(db, market, asin)
             # Operator actions only read/write the authorized catalog row. Let the
             # background worker distribute the cached result to other stores.
-            distribute = bool(manual and enabled() and len(_targets(db, market, asin)) > 1)
+            settings = policy() if manual else None
+            distribute = bool(settings and settings.active and settings.mode == 'basic'
+                              and market in settings.markets and len(_targets(db, market, asin)) > 1)
             previous = [_previous(db, *target, market, asin) for target in targets]
         if not targets:
             return _complete(catalog, job, removed=True)
         last = json.loads(job['receipt']) if job['receipt'] else {}
-        cached = bool(last and job['checked'] + WEEK > int(time.time()))
+        same_mode = (last.get('offer_scope') == 'keepa_buy_box') == buybox
+        cached = bool(last and same_mode and job['checked'] + WEEK > int(time.time()))
         if cached:
             quote = last
+        elif buybox:
+            data, spent = _paid(catalog, key, market, asin, False, buybox=True)
+            quote = keepa.parse_buybox(data, market, asin)
         else:
             if not review:
                 data, basic_cost = _paid(catalog, key, market, asin, bool(manual))
@@ -330,7 +389,8 @@ def run_one(catalog, *, manual=None, actor=None):
 async def serve(catalog):
     while True:
         try:
-            await asyncio.to_thread(run_one, catalog)
+            if enabled():
+                await asyncio.to_thread(run_one, catalog)
         except HTTPException as exc:
             if exc.status_code != 429:
                 logger.warning('Keepa patrol: %s', exc.detail)
@@ -339,21 +399,51 @@ async def serve(catalog):
         await asyncio.sleep(1)
 
 
+def quota(catalog, refresh=False):
+    key = os.getenv('KEEPA_API_KEY', '').strip()
+    if key:
+        keepa_quota.refresh(catalog, key, refresh)
+    settings = policy()
+    now = int(time.time())
+    with catalog.connect() as db:
+        live = dict(db.execute('SELECT * FROM keepa_live WHERE id=1').fetchone())
+        budget = db.execute('SELECT * FROM keepa_budget WHERE id=1').fetchone()
+        speed = min(rate(), budget['refill'] or rate())
+        limit, used, _ = _patrol_window(db, settings, speed, now)
+    active = bool(key) and settings.active
+    effective = limit if active else 0
+    return dict(configured=bool(key), enabled=active, mode=settings.mode, markets=settings.markets,
+                hourly_limit=effective, hourly_reserved=speed*60-effective, hourly_used=used,
+                hourly_total=speed*60, policy_error=settings.error, blocked_until=budget['blocked'],
+                **keepa_quota.public(live, bool(key)))
+
+
 def status(catalog):
     now = int(time.time())
+    settings = policy()
+    configured = bool(os.getenv('KEEPA_API_KEY', '').strip())
+    allowed = ','.join('?' for _ in settings.markets)
     day = datetime.fromtimestamp(now, timezone(timedelta(hours=8))).date().isoformat()
     with catalog.connect() as db:
         budget = db.execute('SELECT * FROM keepa_budget WHERE id=1').fetchone()
         today = db.execute('SELECT * FROM keepa_usage WHERE day=?', (day,)).fetchone()
-        totals = db.execute("""SELECT COUNT(*) AS total,
+        speed = min(rate(), budget['refill'] or rate())
+        limit, used, _ = _patrol_window(db, settings, speed, now)
+        active = configured and settings.active
+        effective = limit if active else 0
+        totals = db.execute(f"""SELECT COUNT(*) AS total,
             COUNT(CASE WHEN checked>? THEN 1 END) AS covered,
             COUNT(CASE WHEN review<>'' THEN 1 END) AS pending_review,
             COUNT(CASE WHEN error<>'' THEN 1 END) AS failed,
             COUNT(CASE WHEN priority=0 AND checked=0 THEN 1 END) AS imports
-            FROM keepa_checks""", (now-WEEK,)).fetchone()
-        issues = db.execute("""SELECT market,asin,checked,due,error,review FROM keepa_checks
-            WHERE error<>'' OR review<>'' ORDER BY due LIMIT 30""").fetchall()
-        return dict(enabled=enabled(), configured=bool(os.getenv('KEEPA_API_KEY', '').strip()),
+            FROM keepa_checks WHERE market IN ({allowed})""", (now-WEEK,*settings.markets)).fetchone()
+        issues = db.execute(f"""SELECT market,asin,checked,due,error,review FROM keepa_checks
+            WHERE market IN ({allowed}) AND (error<>'' OR review<>'') ORDER BY due LIMIT 30""",
+                            settings.markets).fetchall()
+        return dict(**keepa_quota.history(db, now, settings.markets),
+                    enabled=active, configured=configured, markets=list(settings.markets), mode=settings.mode,
+                    policy_error=settings.error, hourly_cap=settings.hourly, hourly_limit=effective,
+                    hourly_used=used, hourly_reserved=speed*60-effective, hourly_total=speed*60,
                     seeded=budget['cursor_id']=='~', reported=budget['reported'], remaining=budget['remaining'],
-                    rate=min(rate(), budget['refill'] or rate()), deviation=keepa.deviation_percent(),
+                    rate=speed, deviation=keepa.deviation_percent(),
                     today=dict(today) if today else {}, totals=dict(totals), issues=[dict(r) for r in issues])

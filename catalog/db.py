@@ -4,6 +4,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 import weakref
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ from .blacklist import initialize, seller_key, BLOCKED_SQL, active_entries, matc
 from .editing import initialize as initialize_editing, register as register_editing
 from .database import DatabaseBusy, PostgresConnection, row_factory, write_lock, read_snapshot
 from .concurrency import setting
+from .generation_dispatch import sku_database_stop
 from .product_search import identifier_sql, keyword_sql
 from .amazon_pricing import purchase_price
 
@@ -171,11 +173,14 @@ class Catalog:
         from psycopg_pool import ConnectionPool
         with self._pool_lock:
             if self._pool is None:
+                size = setting('CATALOG_DB_POOL_SIZE', 32, maximum=64)
+                # Share one limit across all providers and batches in this process.
+                self._sku_slots = threading.BoundedSemaphore(max(1, size * 3 // 4))
                 self._pool = ConnectionPool(
                     self.path, min_size=0,
-                    max_size=setting('CATALOG_DB_POOL_SIZE', 16, maximum=64),
-                    max_waiting=setting('CATALOG_DB_POOL_WAITING', 32, maximum=256),
-                    timeout=setting('CATALOG_DB_POOL_TIMEOUT', 15, maximum=30),
+                    max_size=size,
+                    max_waiting=setting('CATALOG_DB_POOL_WAITING', 128, maximum=256),
+                    timeout=setting('CATALOG_DB_POOL_TIMEOUT', 30, maximum=30),
                     max_idle=60, reconnect_timeout=10, num_workers=2,
                     kwargs=dict(row_factory=row_factory, connect_timeout=5,
                                 application_name='jiwu'),
@@ -192,13 +197,50 @@ class Catalog:
                 self._pool_finalizer = None
 
     @contextmanager
+    def _checkout(self):
+        pool = self.pool()
+        stopped = sku_database_stop.get()
+        if stopped is None:
+            with pool.connection() as connection:
+                yield connection
+            return
+        from psycopg_pool import PoolTimeout, TooManyRequests
+        slots = self._sku_slots
+        deadline = time.monotonic() + pool.timeout
+        while not slots.acquire(timeout=0.2):
+            if stopped.is_set() or time.monotonic() >= deadline:
+                raise PoolTimeout()
+        try:
+            # Only checkout may be retried. Never replay AI, a transaction
+            # body or an uncertain commit.
+            for attempt in range(4):
+                remaining = deadline - time.monotonic()
+                if stopped.is_set() or remaining <= 0:
+                    raise PoolTimeout()
+                entered = False
+                try:
+                    with pool.connection(timeout=min(remaining, 3 * (attempt+1))) as connection:
+                        entered = True
+                        if stopped.is_set():
+                            raise PoolTimeout()
+                        yield connection
+                    return
+                except (TooManyRequests, PoolTimeout):
+                    delay = min(0.25 * 2**attempt, deadline - time.monotonic())
+                    if entered or attempt == 3 or delay <= 0 or stopped.wait(delay):
+                        raise
+                    logging.getLogger(__name__).warning('Generation database checkout retry=%s', attempt+1)
+        finally:
+            slots.release()
+
+    @contextmanager
     def connect(self):
         if self.postgres:
             import psycopg
             from psycopg_pool import PoolTimeout, TooManyRequests
             db = None
             try:
-                with self.pool().connection() as connection:
+                with self._checkout() as connection:
                     connection.execute("SET LOCAL lock_timeout='20s'")
                     connection.execute("SET LOCAL statement_timeout='120s'")
                     db = PostgresConnection(connection)

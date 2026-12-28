@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 编辑器以批次草稿为单位加载资料，以平台 SKU 追踪每一行的生成、校验和提交结果。
 import ListingGenerationProgress from './ListingGenerationProgress.vue';
+import { balance, quota, quotaOld, refreshQuota, severity } from '../composables/useKeepaQuota';
 import ListingModelPicker from './ListingModelPicker.vue';
 import PrelistingChangeNotice from './PrelistingChangeNotice.vue';
 import CollectorPluginLinks from './CollectorPluginLinks.vue';
@@ -441,13 +442,17 @@ async function collectSources(foreground = false) {
     await pollGeneration();
   });
 }
-async function fillAI(skus?: string[]) {
+async function fillAI(skus?: string[], resume = false) {
   if (!canStartAI.value || generating.value || (skus && !skus.length)) return;
   const targets = skus ? [...skus] : undefined;
+  const previous = generation.value;
+  if (resume && (!previous || !resumingGeneration.value)) return;
+  const action = resume && previous ? { resume_job_id: previous.id } :
+    targets ? { restart: true as const } : undefined;
   await run(async () => {
     await save();
     if (!live || generating.value) return;
-    generation.value = await publishingApi.generate(props.bid, selectedAIChannel.value, 'fill', targets);
+    generation.value = await publishingApi.generate(props.bid, selectedAIChannel.value, 'fill', targets, action);
     await pollGeneration();
   });
 }
@@ -1451,7 +1456,8 @@ async function fillKeepaPrices() {
     try {
       while (pending.size && live && !report.stop && bid === props.bid) {
         const skus = Array.from(pending).slice(0, 5);
-        const result = await publishingApi.fillKeepaPrices(bid, revision, skus);
+        const result = await publishingApi.fillKeepaPrices(bid, revision, skus)
+          .finally(() => { void refreshQuota(); });
         revision = result.revision;
         const done = [...Object.keys(result.prices), ...Object.keys(result.issues)];
         done.forEach(sku => pending.delete(sku));
@@ -1830,10 +1836,10 @@ onBeforeUnmount(() => {
             :disabled="busy || (generating && !awaitingSources) || otherSourceSession" @click="collectSources()">
             {{ collectingSources ? '正在采集…' : awaitingSources ? '继续补采' : '采集缺失资料' }}
           </button>
-          <button type="button" class="btn primary" :disabled="busy || generating || !canStartAI || !eligibleSkus.size" @click="fillAI()">
+          <button type="button" class="btn primary" :disabled="busy || generating || !canStartAI || !eligibleSkus.size" @click="fillAI(undefined, resumingGeneration && !resumeSelection)">
             {{ resumingGeneration && !resumeSelection ? '继续整批生成' : '整批 AI 填充' }}
           </button>
-          <button v-if="resumeSelection" type="button" class="btn" :disabled="busy || generating || !canStartAI" @click="fillAI(resumeSelection)">
+          <button v-if="resumeSelection" type="button" class="btn" :disabled="busy || generating || !canStartAI" @click="fillAI(resumeSelection, true)">
             继续上次选中（{{ resumeSelection.length }}）
           </button>
           <button v-if="generating && !awaitingSources" class="btn danger" type="button"
@@ -1862,7 +1868,7 @@ onBeforeUnmount(() => {
           <span v-if="optionsLoading && !generating">正在加载类目、发货仓和规格…</span>
           <span v-if="!aiReady && !generating">AI 未配置，可手动编辑。</span>
         </div>
-        <p v-if="resumingGeneration" class="muted">继续生成会保留已完成数量和资料，只处理未完成项；已生成的商品直接进入最终校验。</p>
+        <p v-if="resumingGeneration" class="muted">继续生成只处理未完成的 SKU。已完成和待复核的商品保留现有资料，统一参加最终校验。</p>
         <p v-for="change in generation?.report.source_replacements" :key="change.old_sku">
           {{ change.old_asin }} → {{ change.asin }} · {{ change.merged ? '已合并到批次已有行' : '已按新变体替换' }} · {{ change.platform_sku }}
         </p>
@@ -2225,7 +2231,9 @@ onBeforeUnmount(() => {
                 <button v-else type="button" class="keepa-fill"
                   :disabled="busy || saving || generating || allocatingCodes || !!draftConflict"
                   title="本批全部空价 SKU，含筛选外商品。Keepa 含运费价按倍率计算，同时回写商品库，保留已有售价和库存。"
-                  @click.stop="fillKeepaPrices">Keepa 批量补价（{{ keepaTargets.length }}）</button>
+                  @click.stop="fillKeepaPrices">Keepa 补价 · {{ keepaTargets.length }} SKU</button>
+                <small class="keepa-balance" :data-level="severity"
+                  title="全站共享余额。复用缓存不扣费，异常报价可能额外复核。">{{ quotaOld && quota?.observed ? '上次' : '余额' }} {{ balance }}{{ quota?.remaining != null ? ' tokens' : '' }}</small>
               </template>
               <template #scope v-if="filterActive">
                 <button type="button" class="btn small" @click="showFamily = !showFamily">
@@ -2957,6 +2965,10 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .keepa-fill:enabled:hover { background: #d4e7ff; }
+.keepa-balance { display:block; margin-top:4px; color:#64748b; font-size:11px; font-weight:500; font-variant-numeric:tabular-nums; }
+.keepa-balance[data-level="ok"] { color:#0b7669; }
+.keepa-balance[data-level="low"] { color:#a8620a; }
+.keepa-balance[data-level="empty"] { color:#b8333f; }
 .keepa-fill:disabled { opacity: .6; cursor: default; }
 .keepa-feedback { margin: 8px 0; font-size: 13px; color: #23466f; }
 .keepa-feedback details { max-height: 180px; overflow: auto; color: #9c3d14; }

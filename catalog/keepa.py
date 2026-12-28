@@ -1,4 +1,4 @@
-"""Keepa NEW lookup, escalating only anomalous prices to live offers."""
+"""Keepa NEW with anomaly checks, or explicit non-exclusive Buy Box lookup."""
 import gzip
 import http.client
 import json
@@ -18,16 +18,27 @@ KEEPA_EPOCH = 1293840000  # 2011-01-01 UTC
 LANDED_FROM = (datetime(2026, 2, 23, tzinfo=timezone.utc).timestamp() - KEEPA_EPOCH) // 60
 NEW, COUNT_NEW, PRIME_EXCL = 1, 11, 33
 OFFER_BUDGET = 12
+BUYBOX_BUDGET = 3
 
 
-def _request(key, market, asin, *, offers=False):
+def _request(key, market, asin, *, offers=False, buybox=False):
     # The key is part of Keepa's URL. Do not follow redirects or log any request URL.
     params = urlencode(dict(key=key, domain=DOMAINS[market], asin=asin, stats=1, history=0))
     if offers:
         params += '&offers=20&only-live-offers=1'
-    conn = http.client.HTTPSConnection('api.keepa.com', timeout=12)
+    elif buybox:
+        params += '&buybox=1'
+    return _get('/product?' + params, 12)
+
+
+def token_status(key):
+    return _get('/token?' + urlencode({'key': key}), 5)
+
+
+def _get(path, timeout):
+    conn = http.client.HTTPSConnection('api.keepa.com', timeout=timeout)
     try:
-        conn.request('GET', '/product?' + params, headers={'Accept-Encoding': 'gzip'})
+        conn.request('GET', path, headers={'Accept-Encoding': 'gzip'})
         response = conn.getresponse()
         if response.status == 429:
             raise HTTPException(429, 'Keepa 额度不足，请稍后再试')
@@ -83,6 +94,38 @@ def parse(data, market, asin):
                 basis_price=f'{total:.2f}', selected_price=float(total), price_source='KEEPA_NEW',
                 price_reason='新品最低总价已含运费；基础查询未核验会员资格及指定邮编', issues=[],
                 keepa=dict(domain=DOMAINS[market], new_cents=cents, updated_at=quote_at,
+                           tokens_consumed=data.get('tokensConsumed'), tokens_left=data.get('tokensLeft')))
+
+
+def parse_buybox(data, market, asin):
+    from .source_prices import select_fulfillment_offer
+    product = _product(data, market, asin)
+    stats = product.get('stats')
+    if not isinstance(stats, dict) or stats.get('buyBoxIsPrimeExclusive') is not False:
+        raise HTTPException(422, 'Buy Box 为会员专享或会员资格不明，保留原价')
+    if (stats.get('buyBoxIsShippable') is not True or type(stats.get('buyBoxIsFBA')) is not bool
+            or any(stats.get('buyBoxIs' + flag) for flag in
+                   ('Unqualified', 'Preorder', 'Backorder', 'MAP'))):
+        raise HTTPException(422, 'Buy Box 未确认可售或发货方式，保留原价')
+    cents, shipping = stats.get('buyBoxPrice'), stats.get('buyBoxShipping')
+    if (type(cents) is not int or cents <= 0 or type(shipping) is not int or shipping < 0
+            or not valid_price(Decimal(cents + shipping) / 100)):
+        raise HTTPException(422, 'Buy Box 价格或运费无效，保留原价')
+    updated = stats.get('lastBuyBoxUpdate')
+    if updated is None:
+        updated = product.get('lastUpdate')
+    if type(updated) is not int or not LANDED_FROM <= updated <= (time.time()-KEEPA_EPOCH)/60 + 1:
+        raise HTTPException(422, 'Buy Box 更新时间无效，保留原价')
+    price, fee = f'{Decimal(cents)/100:.2f}', f'{Decimal(shipping)/100:.2f}'
+    selection, _, _ = select_fulfillment_offer([dict(
+        fulfillment='FBA' if stats['buyBoxIsFBA'] else 'FBM', price=price, shipping=fee,
+        sellable=True, offer_scope='keepa_buy_box')])
+    selection['price_reason'] = 'Keepa 普通 Buy Box 商品价加运费，未核验指定邮编'
+    return dict(status='captured', asin=asin, currency=market_config(market)['currency'],
+                price=price, shipping=fee, original_price=None, offer_scope='keepa_buy_box',
+                basis_price=f'{Decimal(cents+shipping)/100:.2f}', issues=[], **selection,
+                keepa=dict(domain=DOMAINS[market], prime_exclusive=False,
+                           updated_at=datetime.fromtimestamp(KEEPA_EPOCH + updated*60, timezone.utc).isoformat(),
                            tokens_consumed=data.get('tokensConsumed'), tokens_left=data.get('tokensLeft')))
 
 

@@ -3,6 +3,7 @@ import { computed, onErrorCaptured, ref } from 'vue';
 import { useRoute } from 'vue-router';
 import AppIcon from './components/AppIcon.vue';
 import NavigationDropdown from './components/NavigationDropdown.vue';
+import KeepaQuota from './components/KeepaQuota.vue';
 import { productSources, sourceFromPath } from './utils/productSources';
 import { useCatalog } from './composables/useCatalog';
 import { useAuth } from './composables/useAuth';
@@ -18,6 +19,7 @@ async function logout() {
   }
 }
 const route = useRoute();
+const loginPage = computed(() => route.path === '/login');
 const { stats } = useCatalog();
 const fatalError = ref('');
 // Add future product sources here to keep their navigation under one entry.
@@ -51,12 +53,12 @@ const current = computed(() =>
               ? '云仓 Canada 价格与库存巡查'
               : route.path === '/giga-patrol'
                 ? '云仓 US 价格与库存巡查'
-                : [...catalogSources, ...navigation, { path: '/order-sync', name: '数据接入 · 订单采购链接同步' }].find((item) => item.path === route.path)
+                : [...catalogSources, ...navigation, { path: '/keepa-patrol', name: 'Keepa 价格巡查' }, { path: '/order-sync', name: '数据接入 · 订单采购链接同步' }].find((item) => item.path === route.path)
                     ?.name || '商品库',
 );
 const activeCatalogPath = computed(() => catalogSources.find((item) => active(item.path))?.path);
 function active(path: string) {
-  if (path === '/integrations') return ['/integrations', '/order-sync'].includes(route.path);
+  if (path === '/integrations') return ['/integrations', '/order-sync', '/keepa-patrol'].includes(route.path);
   if (path === '/prelisting') return route.path.startsWith('/prelisting');
   if (path === '/listing-stores')
     return ['/listing-stores', '/walmart-accounts'].includes(route.path);
@@ -73,7 +75,7 @@ onErrorCaptured((error) => {
 });
 </script>
 <template>
-  <header class="site-header" :class="{ 'listing-header': route.path.startsWith('/prelisting/') }">
+  <header v-if="!loginPage && route.matched.length" class="site-header" :class="{ 'listing-header': route.path.startsWith('/prelisting/') }">
     <div class="header-inner">
       <RouterLink class="logo" to="/products" title="集物 · 商品库"
         ><span class="logo-symbol"><AppIcon name="Layers" /></span
@@ -105,6 +107,7 @@ onErrorCaptured((error) => {
         </RouterLink>
       </nav>
       <div class="header-status">
+        <KeepaQuota v-if="auth.ready && (!auth.enabled || (auth.user && !auth.user.must_change_password))" />
         <template v-if="auth.enabled && auth.user">
           <RouterLink
             v-if="!auth.user.must_change_password"
@@ -123,7 +126,7 @@ onErrorCaptured((error) => {
     </div>
   </header>
   <main :class="{ 'giga-page': route.path.startsWith('/giga-') }">
-    <div class="topbar">
+    <div v-if="!loginPage && route.matched.length" class="topbar">
       <div class="breadcrumb">
         <span>工作空间</span><AppIcon name="ChevronRight" /><span id="breadcrumb-current">{{
           current
@@ -131,7 +134,7 @@ onErrorCaptured((error) => {
       </div>
       <span class="workspace-caption">JIWU / PRODUCT WORKSPACE</span>
     </div>
-    <div id="app" aria-live="polite">
+    <div :id="loginPage ? 'login-root' : 'app'" aria-live="polite">
       <div v-if="fatalError" class="error-box">
         页面加载失败：{{ fatalError }}<button class="btn" @click="fatalError = ''">重试</button>
       </div>

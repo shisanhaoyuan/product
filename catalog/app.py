@@ -67,7 +67,7 @@ def create_app(database=None):
         from .listing_submit_queue import serve as serve_submit_queue
         tasks=[asyncio.create_task(serve_submit_queue(app))]
         from . import keepa_patrol
-        if keepa_patrol.enabled():
+        if os.getenv('KEEPA_API_KEY', '').strip():
             tasks.append(asyncio.create_task(keepa_patrol.serve(catalog)))
         if auth_enabled and order_integration.automatic():
             tasks.append(asyncio.create_task(order_integration.serve(app)))
@@ -209,6 +209,11 @@ def create_app(database=None):
     # Added last so admission happens before session lookup, request body reads
     # and synchronous route dispatch. Long requests cannot fill every lane.
     app.add_middleware(AdmissionMiddleware,gate=gate)
+
+    @app.get('/api/keepa/quota')
+    def keepa_quota(refresh: bool = False):
+        from .keepa_patrol import quota
+        return quota(catalog, refresh)
 
     @app.get('/api/admin/keepa')
     def keepa_status(request: Request):

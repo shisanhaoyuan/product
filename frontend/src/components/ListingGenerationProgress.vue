@@ -26,6 +26,16 @@ const activeStages = computed(() => {
 const awaitingValidation = computed(() => Object.values(props.job?.report.rows || {}).filter(row =>
   row.state === 'complete' && ['awaiting_validation', 'validating'].includes(row.preparation_state || ''),
 ).length);
+const continuation = computed(() => {
+  const job = props.job;
+  if (!job || job.state === 'complete' || job.report.source_mode === 'collect') return '';
+  const retained = job.report.retained ?? 0;
+  const recovered = job.report.recovered ?? 0;
+  if (!retained) return '';
+  const remaining = Math.max(0, (job.report.total ?? props.rowCount) - retained);
+  return '续传时保留 ' + retained + ' 个 SKU' + (recovered ? '（含历史恢复 ' + recovered + ' 个）' : '') +
+    (remaining ? '，本轮仅处理 ' + remaining + ' 个' : '，仅执行最终校验');
+});
 // 按任务回报分别计算采集和填充进度，并兼容缺少计数的历史任务。
 const bars = computed(() => {
   const report = props.job?.report;
@@ -60,6 +70,7 @@ const bars = computed(() => {
 
 <template>
   <div class="generation-progress">
+    <p v-if="continuation" class="retained">{{ continuation }}</p>
     <div v-if="activeStages.length" class="counts" aria-label="当前处理阶段">
       <span v-for="stage in activeStages" :key="stage.label">{{ stage.label }}中 {{ stage.count }} 个</span>
     </div>
@@ -86,6 +97,7 @@ const bars = computed(() => {
   gap: 12px;
   margin: 14px 0;
 }
+.retained { margin: 0; color: #127057; font-weight: 500; }
 .counts {
   display: flex;
   align-items: baseline;

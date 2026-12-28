@@ -1,8 +1,24 @@
 """Independent, bounded generation workers for each selected AI provider."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from threading import Lock
 
 from .concurrency import BoundedExecutor, setting
 from .operator_dispatch import OperatorExecutor
+
+
+# This tag follows only the worker, not requests from other operators or the
+# coordinator. SQL helpers inside source/image preparation use the same gate.
+sku_database_stop = ContextVar('sku_database_stop', default=None)
+
+
+@contextmanager
+def sku_database_work(stopped):
+    token = sku_database_stop.set(stopped)
+    try:
+        yield
+    finally:
+        sku_database_stop.reset(token)
 
 
 def channel_of(ai):

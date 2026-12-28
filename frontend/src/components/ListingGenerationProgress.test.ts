@@ -78,6 +78,14 @@ it('keeps finished validation rows in completed progress and out of active worke
 });
 
 
+it('counts recovered SKU checkpoints once and separates the remaining workload', async () => {
+  const rows = Object.fromEntries(Array.from({ length: 155 }, (_, i) =>
+    [String(i), { state: i < 35 ? 'complete' : i < 136 ? 'review' : 'pending' }]));
+  const html = await render({ total: 155, retained: 136, recovered: 127, rows }, 'queued');
+  expect(html).toContain('续传时保留 136 个 SKU（含历史恢复 127 个），本轮仅处理 19 个');
+  expect(html).toContain('已处理 136 / 155 个 SKU · 87%');
+});
+
 it('shows only the source bar after collecting without AI', async () => {
   const html = await render({ source_mode: 'collect', total: 1, rows: { sku: { state: 'pending', source_collection: {} } } }, 'complete');
   expect(html).toContain('已处理 1 / 1 个 SKU');

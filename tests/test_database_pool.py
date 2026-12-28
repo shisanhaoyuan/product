@@ -53,6 +53,48 @@ def test_pool_bounds_connection_count_and_wait_queue_then_recovers(pg, monkeypat
     assert pg.pool().get_stats()['connections_num'] == 1
 
 
+def test_sku_workers_leave_connections_for_operators_and_release_after_stop(pg, monkeypatch):
+    from catalog.generation_dispatch import sku_database_work
+    for key in ('SIZE', 'WAITING', 'TIMEOUT'):
+        monkeypatch.delenv('CATALOG_DB_POOL_' + key, raising=False)
+    pg.close()
+    pool = pg.pool()
+    assert (pool.max_size, pool.max_waiting, pool.timeout) == (32, 128, 30)
+    full, release, stopped = threading.Event(), threading.Event(), threading.Event()
+    lock = threading.Lock()
+    active = peak = 0
+    def worker(_):
+        nonlocal active, peak
+        with sku_database_work(stopped), pg.connect() as db:
+            with lock:
+                active += 1
+                peak = max(active, peak)
+                if active == 24:
+                    full.set()
+            try:
+                assert release.wait(12)
+                return db.execute('SELECT 1').fetchone()[0]
+            finally:
+                with lock:
+                    active -= 1
+    with ThreadPoolExecutor(81) as executor:
+        workers = [executor.submit(worker, n) for n in range(80)]
+        try:
+            assert full.wait(10)
+            with pg.connect() as db:
+                assert db.execute('SELECT 2').fetchone()[0] == 2
+            def cancel_waiter():
+                signal = threading.Event()
+                signal.set()
+                with sku_database_work(signal), pytest.raises(DatabaseBusy), pg.connect():
+                    pytest.fail('cancelled worker should not enter a transaction')
+            executor.submit(cancel_waiter).result(2)
+        finally:
+            release.set()
+        assert sum(f.result() for f in workers) == 80
+    assert peak == 24
+
+
 def test_parallel_database_work_stays_within_pool_size(pg, monkeypatch):
     pg.close()
     monkeypatch.setenv('CATALOG_DB_POOL_SIZE', '2')
