@@ -226,6 +226,48 @@ def test_persistent_job_preserves_identity_prices_and_never_publishes(publishing
     assert c.get(base).json()['rows']==doc['rows']
 
 
+def test_publication_during_ai_only_skips_that_row(publishing, monkeypatch):
+    from catalog import listing_generation_jobs as jobs
+    from test_walmart_publishing import send
+    c,catalog,_,_,batch,base,remote=publishing
+    doc=ready(publishing)
+    first, other = [row['platform_sku'] for row in doc['rows']]
+    receipt = send(publishing, doc, skus=[first])
+    original = jobs.fill_row
+    def finish_publication(row, *args, **kwargs):
+        if row['platform_sku'] == first:
+            response = c.post(base+f"/attempts/{receipt['id']}/refresh")
+            assert response.json()['results'][first]['status'] == 'published'
+        return original(row, *args, **kwargs)
+    monkeypatch.setattr(jobs, 'fill_row', finish_publication)
+    publisher=c.app.state.walmart_publisher
+    ai=AI()
+    job=start_job(catalog,publisher,batch['id'],ai=ai,schedule=False,source_mode='fill',skus=[first,other])
+    run_job(catalog,publisher,job['id'],ai)
+    done=c.get(base+'/generation').json()['job']
+    assert done['state']=='complete',done
+    assert done['report']['rows'][first]['state']=='skipped'
+    assert done['report']['rows'][other]['state'] in ('complete','review')
+    assert len(remote.posts)==1
+
+
+def test_explicit_ai_selection_can_edit_processing_draft_without_resending(publishing):
+    from test_walmart_publishing import send
+    c,catalog,_,_,b,base,remote=publishing
+    doc=ready(publishing)
+    sku=doc['rows'][0]['platform_sku']
+    receipt=send(publishing,doc,skus=[sku])
+    publisher=c.app.state.walmart_publisher
+    ai=AI()
+    job=start_job(catalog,publisher,b['id'],ai=ai,schedule=False,source_mode='fill',skus=[sku])
+    run_job(catalog,publisher,job['id'],ai)
+    done=c.get(base+'/generation').json()['job']
+    assert done['state']=='complete',done
+    assert done['report']['rows'][sku]['state'] in ('complete','review')
+    assert c.get(base).json()['results'][sku]['attempt_id']==receipt['id']
+    assert len(remote.posts)==1
+
+
 # 类目恢复后继续走官方规格并保存文档。
 def test_category_recovery_continues_to_official_spec_and_saves_document(publishing):
     c,catalog,_,_,b,base,remote=publishing

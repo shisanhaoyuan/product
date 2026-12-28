@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { ListingDocument, ListingResult } from '../api/publishing';
+import { canEditDraft } from '../utils/listingPreparation';
 import { money } from '../utils/display';
 import AppIcon from './AppIcon.vue';
 
@@ -76,7 +77,7 @@ const verifiedAt = computed(() => {
         <strong>{{ result.stock_verified ? '库存已核验：' : '库存提醒：' }}</strong
         >{{ result.stock_message }}
       </p>
-      <p class="status-card-note">当前状态下，暂不支持修改资料或重复提交。</p>
+      <p v-if="canEditDraft(result.status)" class="status-card-note">可继续编辑和校验草稿。修改不会影响已提交的资料，也不会重复发送。</p>
     </section>
   </div>
 </template>

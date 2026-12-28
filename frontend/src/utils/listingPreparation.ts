@@ -41,6 +41,24 @@ export function missingRequired(doc: ListingDocument, row: ListingRow, spec: Lis
   return [...result].map(([path, label]) => ({ path, label }));
 }
 
+// Working on a draft never resends an existing Walmart feed.
+export function canSubmitStatus(status = 'unsubmitted') {
+  return ['unsubmitted', 'failed', 'rejected', 'unpublished'].includes(status);
+}
+
+export function canEditDraft(status?: string) {
+  return canSubmitStatus(status) ||
+    ['queued', 'sending', 'processing', 'unknown', 'ingested', 'stock_pending'].includes(status || '');
+}
+
+export function validatedSubmissionSkus(doc: ListingDocument) {
+  if (!doc.validation.current || doc.validation.revision !== doc.revision || doc.validation.refresh_error) return [];
+  return doc.rows.filter(({ platform_sku: sku }) => {
+    const check = doc.validation.rows?.[sku];
+    return canSubmitStatus(doc.results[sku]?.status) && check?.valid && !check.diagnostic_only && !check.errors.length;
+  }).map(row => row.platform_sku);
+}
+
 // Called once on entry/prepare, never from the status polling loop.
 export function shouldPrepareOnEntry(doc: ListingDocument | null, job: GenerationJob | null) {
   if (!doc || (job && ['awaiting_sources', 'queued', 'running'].includes(job.state))) return false;
@@ -84,7 +102,7 @@ export function listingRowFlags(doc: ListingDocument, job: GenerationJob | null,
   const sku = row.platform_sku;
   const result = doc.results[sku];
   const status = result?.status || 'unsubmitted';
-  const editable = ['unsubmitted', 'failed', 'rejected', 'unpublished'].includes(status);
+  const editable = canEditDraft(status);
   const check = doc.validation.revision === doc.revision ? doc.validation.rows?.[sku] : undefined;
   const live = job && ['running', 'queued', 'awaiting_sources'].includes(job.state);
   const generated = live || job?.revision === doc.revision ? job?.report.rows[sku] : undefined;
@@ -120,5 +138,5 @@ export function listingRowFlags(doc: ListingDocument, job: GenerationJob | null,
     (!!live && ['running', 'queued', 'pending'].includes(generated?.state || ''));
   return { pending_validation: pending, issues, failed, review, platformFailed, generationFailed,
     missingImage, missingPrice, missingStock, missingCode, missingCopy,
-    unchecked: editable && !passed && !pending && !issues && !processing, passed, processing, published: status === 'published' };
+    unchecked: canSubmitStatus(status) && !passed && !pending && !issues && !processing, passed, processing, published: status === 'published' };
 }

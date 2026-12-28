@@ -9,6 +9,7 @@ const props = withDefaults(
     fallbacks?: string[];
     alt?: string;
     imageClass?: string;
+    thumbnail?: boolean;
     lazy?: boolean;
     placeholder?: string;
     listingId?: string;
@@ -20,7 +21,7 @@ const candidates = computed(() => [
     [props.src, ...(props.fallbacks ?? [])]
       .map(safeUrl)
       .filter(Boolean)
-      .flatMap((url) => imageDisplayCandidates(url, props.listingId)),
+      .flatMap((url) => imageDisplayCandidates(url, props.listingId, props.thumbnail)),
   ),
 ]);
 const index = ref(0);
@@ -45,6 +46,7 @@ function tryNext(event: Event) {
     :class="imageClass"
     :alt="alt"
     :loading="lazy ? 'lazy' : 'eager'"
+    decoding="async"
     referrerpolicy="no-referrer"
     @error="tryNext"
   />

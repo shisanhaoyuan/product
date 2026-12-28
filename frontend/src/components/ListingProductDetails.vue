@@ -184,7 +184,7 @@ onBeforeUnmount(() => {
             <ProductStoreHistory :entries="product.store_history" />
             <h3>商品图片</h3>
             <div v-if="images.length" class="product-info-images">
-              <ProductImage v-for="url in images" :key="url" :src="url" />
+              <ProductImage thumbnail v-for="url in images" :key="url" :src="url" />
             </div>
             <p v-else class="muted">未记录图片</p>
             <h3>商品卖点</h3>

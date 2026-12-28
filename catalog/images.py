@@ -271,6 +271,17 @@ class BrowserCaptureInput(CaptureInput):
     html: str = Field(min_length=1, max_length=6 * 1024 * 1024)
 
 
+def display_thumbnail(content):
+    """Small read-only rendition. Never replace the archived or published image."""
+    with Image.open(io.BytesIO(content)) as image:
+        if image.width * image.height > 25000000:
+            raise ValueError('图片尺寸过大')
+        image.thumbnail((256, 256), Image.Resampling.LANCZOS, reducing_gap=2)
+        out = io.BytesIO()
+        ImageOps.exif_transpose(image).save(out, format='WEBP', quality=81, method=2)
+        return out.getvalue()
+
+
 def image_routes(catalog, storage):
     router = APIRouter(prefix='/api/products')
 
@@ -311,7 +322,7 @@ def image_routes(catalog, storage):
         return p, v
 
     @router.get('/images/assets/{digest}')
-    def asset(digest: str, request: Request):
+    def asset(digest: str, request: Request, thumb: bool = False):
         if not re.fullmatch('[a-f0-9]{64}', digest):
             raise HTTPException(404)
         with catalog.connect() as db:
@@ -321,8 +332,9 @@ def image_routes(catalog, storage):
             raise HTTPException(404, '图片不存在')
         if stored and storage is None:
             raise HTTPException(503, '请配置此图片使用的存储后端')
+        tag = digest + '-thumb-v1' if thumb else digest
         headers = {'Cache-Control': 'private, max-age=31536000, immutable',
-                   'ETag': f'"{digest}"', 'Vary': 'Cookie'}
+                   'ETag': f'"{tag}"', 'Vary': 'Cookie'}
         # Authentication still runs before conditional requests. Content hashes
         # change when the image changes; JSON and failed image responses stay uncached.
         tags = request.headers.get('if-none-match', '').split(',')
@@ -337,8 +349,16 @@ def image_routes(catalog, storage):
         else:
             with catalog.connect() as db:
                 content = db.execute('SELECT content FROM image_assets WHERE digest=?', (digest,)).fetchone()[0]
+        mime = (stored or row)['mime']
+        if thumb:
+            try:
+                content = display_thumbnail(content)
+                mime = 'image/webp'
+            except (OSError, ValueError, KeyError, Image.DecompressionBombError):
+                # The client can still display the original under its own URL.
+                raise HTTPException(422, '无法生成缩略图') from None
         request.state.cacheable_product_image = True
-        return Response(content, media_type=(stored or row)['mime'], headers=headers)
+        return Response(content, media_type=mime, headers=headers)
 
     @router.get('/{lid}/images/cached')
     def cached_product_image(lid: str, url: str, request: Request):

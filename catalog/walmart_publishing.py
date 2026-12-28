@@ -45,6 +45,8 @@ from .walmart_listing_schema import (LABELS, feed_item, identifier_errors,
 ACTIVE = {'sending', 'unknown', 'processing'}
 RETRYABLE = {'failed'}
 EDITABLE = {'unsubmitted', 'failed', 'rejected', 'unpublished'}
+# The feed uses its own frozen rows. Draft edits never authorize a second submission.
+DRAFT_EDITABLE = EDITABLE | ACTIVE | {'queued', 'ingested', 'stock_pending'}
 
 
 # 初始化刊登草稿、提交尝试、结果及公网图片关联的持久化结构。
@@ -324,26 +326,28 @@ def missing_stock_rows(rows, report, latest):
 
 
 # 将持久化草稿、校验、来源及平台结果整理为完整编辑器响应。
-def public_document(db, bid, *, retry_validation_id=None):
+def public_document(db, bid, *, retry_validation_id=None, preview=None):
     row = db.execute('SELECT * FROM walmart_listing_documents WHERE batch_id=?', (bid,)).fetchone()
     if not row:
         return None
-    p = json.loads(db.execute('SELECT preview_json FROM prelisting_batches WHERE id=?', (bid,)).fetchone()[0])
+    p = preview if preview is not None else json.loads(db.execute('SELECT preview_json FROM prelisting_batches WHERE id=?', (bid,)).fetchone()[0])
     from .listing_legacy_status import current_report_hints
     report=json.loads(row['validation_json'])
     validation=current_report_hints(report)
     cached_specs={}
     requirements={}
-    account=db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(p['store']['id'],)).fetchone()
+    account=spec_account(db,p['store']['id'])
     from .listing_prerequisites import validation_problem
     retry_skus = report.get('checked_skus') if retry_validation_id and retry_validation_id == report.get('id') else None
-    validation['current']=not validation_problem(db,dict(row),account,report,retry_skus=retry_skus)
-    validation={k:v for k,v in validation.items() if k not in ('payloads','schema_digests','feed_headers','source_versions')}
+    validation={k:v for k,v in validation.items() if k not in ('payloads','schema_digests','feed_headers','source_versions','feedback_by_sku')}
     rows=json.loads(row['rows_json'])
+    basis = json.loads(row['basis_json'])
+    from .listing_variants import context, synchronize
+    families = context(db,rows,basis,row['version'],account=account)
     if account:
         from .listing_generation import required_keys
         for pt in {r['product_type'] for r in rows if r['product_type']}:
-            schema=cache_value(db,account,'spec',row['version'],pt)
+            schema=families['schemas'].get(pt)
             if schema:
                 cached_specs[pt]=dict(sections=sections(schema,pt),digest=fingerprint(schema),labels=LABELS)
         for entry in rows:
@@ -351,7 +355,6 @@ def public_document(db, bid, *, retry_validation_id=None):
             if cached:
                 requirements[entry['platform_sku']]={section:sorted(required_keys(shape,entry.get(section,{})))
                     for section,shape in cached['sections'].items() if section in ('visible','orderable')}
-    basis = json.loads(row['basis_json'])
     from .amazon_pricing import display_shipping, display_legacy_offers
     display_shipping(db, basis)
     # Older documents lack this hint. Resolve only their own source listing;
@@ -361,8 +364,7 @@ def public_document(db, bid, *, retry_validation_id=None):
         display_legacy_offers(item)
         item['store_history']=store_history[item['listing_id']]
         if 'category' not in item or 'category_hints' not in item:
-            source = db.execute('SELECT data_json FROM current_listings WHERE id=?', (item['listing_id'],)).fetchone()
-            data = json.loads(source[0]) if source else {}
+            data = families['sources'].get(item['listing_id']) or {}
             item.setdefault('category', category(data))
             item['category_hints'] = source_category_hints(data)
     attempts=[]
@@ -380,10 +382,13 @@ def public_document(db, bid, *, retry_validation_id=None):
             if sku not in latest:
                 outcome=public['results'].get(sku,dict(status='unknown',message='提交结果未确认，请查询原批次',errors=[]))
                 latest[sku]=outcome | {'attempt_id':a['id']}
+    from .listing_prerequisites import changed_feedback, mark_changed_feedback
+    changed = changed_feedback(report, latest) if report.get('id') else set()
+    validation['current']=not validation_problem(db,dict(row),account,report,retry_skus=retry_skus,changed=changed)
+    mark_changed_feedback(validation, changed)
     pool=dict(db.execute("SELECT count(*) AS total,COALESCE(sum(CASE WHEN source_sku='' AND (brand='' OR brand=?) THEN 1 ELSE 0 END),0) AS available FROM listing_real_identifiers",(p['brand'],)).fetchone())
     from .listing_price_review import reviews
-    from .listing_variants import synchronize
-    groups=synchronize(db,rows,basis,row['version'],latest)
+    groups=synchronize(db,rows,basis,row['version'],latest,prepared=families)
     # 旧报告可能把未选中的来源规格也算进变体组。仅清理已失效的分组提示，不能据此放行。
     grouped = {sku for group in groups for sku in group['skus']}
     for sku, result in validation.get('rows', {}).items():
@@ -500,8 +505,18 @@ def ensure_document(catalog, db, record):
     return True
 
 
+def spec_account(db, store_id):
+    """只在本次读取内复用同一店铺的加拿大整包规格，避免每个类目重复解码。"""
+    account = db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(store_id,)).fetchone()
+    if market_of(account) == 'CA':
+        return dict(account, _snapshot_specs=cache_value(db, account, 'ca_bundle'))
+    return account
+
+
 # 按店铺绑定、规格版本、类型和有效期读取缓存，兼容加拿大本地规格。
 def cache_value(db, binding_row, kind, version='', pt='', age=None):
+    if kind == 'ca_bundle' and isinstance(binding_row, dict) and '_snapshot_specs' in binding_row:
+        return binding_row['_snapshot_specs']
     if kind == 'nodes' and market_of(binding_row) == 'CA':
         from .walmart_canada import default_nodes
         return normalize_nodes(default_nodes())
@@ -764,8 +779,9 @@ def check_rows(db, doc, session, binding_row, skus=None, *, preview=False, image
         return dict(advisory=True,revision=doc['revision'],rows=results,image_rechecks=image_rechecks,
                     valid_count=sum(r['valid'] for r in results.values()))
     from .listing_prerequisites import resource_digest
-    from .listing_prerequisites import validation_feedback_digest
-    return dict(variant_policy=POLICY,media_origin=listing_media_origin(),feedback_policy='publication_feedback_v4',image_rechecks=image_rechecks,content_policy='default8_manual_images_copy_origin_v3',title_policy=BRAND_POLICY,feedback_digest=validation_feedback_digest(latest_results(db,doc['batch_id'])),resources_digest=resource_digest(db,binding_row),id=uuid.uuid4().hex,revision=doc['revision'],at=int(time.time()),binding_revision=binding_row['revision'],
+    from .listing_prerequisites import validation_feedback_digest, feedback_by_sku
+    return dict(variant_policy=POLICY,media_origin=listing_media_origin(),feedback_policy='publication_feedback_v4',image_rechecks=image_rechecks,content_policy='default8_manual_images_copy_origin_v3',title_policy=BRAND_POLICY,feedback_digest=validation_feedback_digest(latest),
+                feedback_by_sku=feedback_by_sku(latest),resources_digest=resource_digest(db,binding_row),id=uuid.uuid4().hex,revision=doc['revision'],at=int(time.time()),binding_revision=binding_row['revision'],
                 partner_id=binding_row['partner_id'],rows=results,schema_digests=schema_digests,payloads=payloads,
                 feed_headers=headers, marketplace=market_of(binding_row), valid_count=sum(r['valid'] for r in results.values()))
 
@@ -780,7 +796,7 @@ def normalize_titles(db, rows, basis, latest, version=None, *, schemas=None, sou
     schemas = {} if schemas is None else schemas
     bound = db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(basis['store']['id'],)).fetchone() if version and rows else None
     for row in rows:
-        if latest.get(row['platform_sku'],{}).get('status','unsubmitted') not in EDITABLE:
+        if latest.get(row['platform_sku'],{}).get('status','unsubmitted') not in DRAFT_EDITABLE:
             continue
         if canada:
             row['fulfillment_center_id'] = DEFAULT_NODE
@@ -848,7 +864,7 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None, variant_
         for row in rows:
             if skus is not None and row['platform_sku'] not in skus:
                 continue
-            if latest.get(row['platform_sku'],{}).get('status','unsubmitted') not in EDITABLE:
+            if latest.get(row['platform_sku'],{}).get('status','unsubmitted') not in DRAFT_EDITABLE:
                 continue
             pt = row['product_type']
             if pt not in schemas:
@@ -873,7 +889,25 @@ def normalize_document_titles(db, doc, *, clean_schema=True, skus=None, variant_
     return document(db,doc['batch_id'])
 
 
-def refresh_edit_feedback(catalog, bid, revision, store_id, previous_validation):
+def retain_unchanged_checks(previous, revision, changed, hints):
+    """Carry only unmodified rows across a draft edit; never reuse a changed payload."""
+    if (not previous.get('id') or previous.get('retry_unchanged') or previous.get('advisory')
+            or previous.get('revision') != revision - 1):
+        return hints
+    rows = {sku: row for sku, row in previous['rows'].items() if sku not in changed}
+    if not any(row.get('valid') and not row.get('diagnostic_only') for row in rows.values()):
+        return hints
+    for sku, row in hints.get('rows', {}).items():
+        if sku not in rows:
+            rows[sku] = dict(row, valid=False, diagnostic_only=True)
+    for key in ('payloads', 'feed_headers', 'image_rechecks'):
+        for sku in changed:
+            previous.get(key, {}).pop(sku, None)
+    previous.update(revision=revision, rows=rows, valid_count=sum(r['valid'] for r in rows.values()))
+    return previous
+
+
+def refresh_edit_feedback(catalog, bid, revision, store_id, previous_validation, *, pending_edits=None):
     """Calculate advisory feedback after committing, without holding any write lock."""
     previous = json.loads(previous_validation)
     with catalog.connect() as db:
@@ -885,6 +919,8 @@ def refresh_edit_feedback(catalog, bid, revision, store_id, previous_validation)
             _, bound = binding(db, store_id)
             feedback = check_rows(db, edited, None, bound, preview=True,
                                   image_rechecks=previous.get('image_rechecks', {}))
+            if pending_edits:
+                feedback = retain_unchanged_checks(previous, revision, pending_edits, feedback)
         except (HTTPException, WalmartError, VaultError) as exc:
             feedback = dict(advisory=True, revision=revision, rows=previous.get('rows', {}),
                             refresh_error=str(exc.detail) if isinstance(exc, HTTPException) else str(exc))
@@ -916,8 +952,12 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
             latest=latest_results(db,bid)
             if retry_unchanged and any(s not in latest for s in skus):
                 raise HTTPException(409,'所选商品没有可重试的提交记录')
-            if any(latest.get(s,{}).get('status','unsubmitted') not in EDITABLE for s in skus):
-                raise HTTPException(409,'所选商品正在处理或已发布，请取消选择后重试')
+            allowed = EDITABLE if retry_unchanged else DRAFT_EDITABLE
+            # A selected row can finish publishing during AI work. It remains
+            # read-only, but must not stop final checks on the other drafts.
+            if (not allow_generation or retry_unchanged) and any(
+                    latest.get(s,{}).get('status','unsubmitted') not in allowed for s in skus):
+                raise HTTPException(409,'所选商品已发布或不支持本次重试')
         if not allow_generation:
             from .listing_retry_takeover import release_waiting_repair
             release_waiting_repair(db, bid, skus, enabled=take_over_waiting_repair)
@@ -931,11 +971,13 @@ def validate_document(catalog, bid, revision, remote, bound, *, allow_generation
         report=check_rows(db,doc,remote,bound,skus=skus,image_rechecks=image_rechecks,
                           retry_unchanged=retry_unchanged,progress=progress)
         if skus is not None:
-            from .listing_prerequisites import validation_current
+            from .listing_prerequisites import validation_problem, changed_feedback, mark_changed_feedback
             from .listing_legacy_status import current_report_hints
             previous=json.loads(doc['validation_json'])
-            previous_current=not retry_unchanged and validation_current(db,doc,bound,previous)
+            changed = changed_feedback(previous, latest_results(db,bid)) if previous.get('id') else set()
+            previous_current=not retry_unchanged and not validation_problem(db,doc,bound,previous,changed=changed)
             previous=current_report_hints(previous)
+            mark_changed_feedback(previous, changed)
             if previous_current:
                 for key in ('rows','payloads','schema_digests','feed_headers'):
                     report[key]={**previous.get(key,{}),**report[key]}
@@ -1057,7 +1099,7 @@ def prepare_submission(db,bid,data,bound):
     report=current_report_hints(json.loads(doc['validation_json']))
     retries = {data.skus[0]:data.retry_attempt_id} if data.retry_attempt_id else data.retry_attempts
     from .listing_prerequisites import validation_problem
-    problem = validation_problem(db, doc, current_binding, report, retry_skus=retries)
+    problem = validation_problem(db, doc, current_binding, report, retry_skus=retries, selected_skus=data.skus)
     if (current_binding['revision'], current_binding['partner_id']) != (bound['revision'], bound['partner_id']):
         raise HTTPException(409, '店铺绑定在提交期间发生变化，请重新校验')
     if problem:
@@ -1269,13 +1311,17 @@ def publishing_routes(catalog):
             if active_only and not db.execute("""SELECT 1 FROM listing_generation_jobs
                     WHERE batch_id=? AND state IN ('awaiting_sources','queued','running') LIMIT 1""", (bid,)).fetchone():
                 return None
-            batch(db, bid)
-            draft = public_document(db, bid)
+            preview = json.loads(batch(db, bid)['preview_json'])
+            draft = public_document(db, bid, preview=preview)
             if draft is None:
                 raise HTTPException(409, '批次草稿已变化，请刷新后重试')
             if draft['rows'] and not any(r['platform_sku'] == detail_sku for r in draft['rows']):
                 detail_sku = draft['rows'][0]['platform_sku']
-            job = public_job(latest(db,bid),db,detail_sku=detail_sku)
+            job_row = latest(db,bid)
+            # Only the editor snapshot already has the current validation for this store.
+            readiness = (draft['validation']['current'] if job_row and
+                         job_row['store_id'] == draft['store']['id'] else None)
+            job = public_job(job_row,db,detail_sku=detail_sku,readiness=readiness)
         return dict(document=draft, job=job)
 
     # 依据冻结预览及店铺绑定建立可编辑的刊登资料。
@@ -1285,22 +1331,32 @@ def publishing_routes(catalog):
         if not editor:
             return prepare_draft(bid, request, None)
         from .listing_ai_client import public_configuration
+        started = time.monotonic()
         config = public_configuration()
         # Opening a running job is read-only. Otherwise prepare under the batch
         # lock, then read draft and job in the same snapshot after releasing it.
         entry = editor_snapshot(bid, detail_sku, active_only=True)
+        checked = time.monotonic()
+        prepared = checked
         if entry is None:
             result = prepare_draft(bid, request, config)
             if result is not None:
                 return result
+            prepared = time.monotonic()
             entry = editor_snapshot(bid, detail_sku, active_only=False)
-        return editor_response(entry | config, request)
+        loaded = time.monotonic()
+        response = editor_response(entry | config, request)
+        response.headers['Server-Timing'] = (
+            f"prepare;dur={(prepared-checked)*1000:.1f}, "
+            f"snapshot;dur={(checked-started+loaded-prepared)*1000:.1f}, "
+            f"encode;dur={(time.monotonic()-loaded)*1000:.1f}")
+        return response
 
     def editor_response(payload, request):
         response = JSONResponse(payload, headers={'Vary': 'Accept-Encoding'})
         accepted = request.headers.get('accept-encoding', '').lower().split(',')
         if len(response.body) >= 16384 and any(token.strip() == 'gzip' for token in accepted):
-            return Response(gzip.compress(response.body, compresslevel=1), media_type='application/json',
+            return Response(gzip.compress(response.body, compresslevel=4), media_type='application/json',
                             headers={'Vary': 'Accept-Encoding', 'Content-Encoding': 'gzip'})
         return response
 
@@ -1358,8 +1414,8 @@ def publishing_routes(catalog):
                         r.setdefault('ca_lag_days', previous['ca_lag_days'])
                 else:
                     r.pop('ca_lag_days',None)
-                if latest.get(r['platform_sku'],{}).get('status','unsubmitted') not in EDITABLE and r!=old_map[r['platform_sku']]:
-                    raise HTTPException(409,'正在处理、结果未知或已成功的商品不能修改；请先查询处理结果')
+                if latest.get(r['platform_sku'],{}).get('status','unsubmitted') not in DRAFT_EDITABLE and r!=old_map[r['platform_sku']]:
+                    raise HTTPException(409,'已发布的商品不能通过预上架草稿修改')
                 if any(k in r['orderable'] for k in ('sku','productIdentifiers','inventory','SkuUpdate','ProductIdUpdate')) or any(k in r['extra'] for k in ('Visible','Orderable')):
                     raise HTTPException(422,'店铺 SKU 和商品编码只能通过专用字段设置')
             if data.amazon_costs:
@@ -1401,7 +1457,10 @@ def publishing_routes(catalog):
                     'rule_changes':rule_changes,'variant_rules':{g['listing_id']:g['rule_mappings']
                         for g in variant_groups if g['listing_id'] in changed_ids}})
         if edited_revision is not None:
-            refresh_edit_feedback(catalog, bid, edited_revision, basis_store['id'], doc['validation_json'])
+            changed_skus = {r['platform_sku'] for r in changed} | data.amazon_costs.keys()
+            pending = any(latest.get(s, {}).get('status') in DRAFT_EDITABLE - EDITABLE for s in changed_skus)
+            refresh_edit_feedback(catalog, bid, edited_revision, basis_store['id'], doc['validation_json'],
+                                  pending_edits=changed_skus if pending else None)
         with catalog.connect() as db:
             read_snapshot(db)
             saved = public_document(db,bid)
@@ -1456,7 +1515,7 @@ def publishing_routes(catalog):
     # 在缺少可核实来源报价时保存本 SKU 的人工确认及价格依据。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/verify-source-price。
     # 请求体按 PriceReview 校验，字段包括 revision、platform_sku、original_price。
-    # 显式错误：409 资料正在生成，请结束后再确认；409 该商品已提交或正在处理，不能修改验证记录；404 商品不属于当前批次。
+    # 显式错误：409 资料正在生成，请结束后再确认；409 已发布商品不能修改验证记录；404 商品不属于当前批次。
     @router.post('/verify-source-price')
     def verify_source_price(bid: str, data: PriceReview, request: Request):
         from .listing_price_review import ACTION, eligible, review_key, reviews
@@ -1464,8 +1523,8 @@ def publishing_routes(catalog):
             write_lock(db);batch(db,bid);doc=document(db,bid);revision_check(doc,data.revision)
             if db.execute("SELECT 1 FROM listing_generation_jobs WHERE batch_id=? AND state IN ('queued','running')",(bid,)).fetchone():
                 raise HTTPException(409,'资料正在生成，请结束后再确认')
-            if latest_results(db,bid).get(data.platform_sku,{}).get('status','unsubmitted') not in EDITABLE:
-                raise HTTPException(409,'该商品已提交或正在处理，不能修改验证记录')
+            if latest_results(db,bid).get(data.platform_sku,{}).get('status','unsubmitted') not in DRAFT_EDITABLE:
+                raise HTTPException(409,'已发布商品不能修改验证记录')
             basis=json.loads(doc['basis_json'])
             rows=json.loads(doc['rows_json'])
             row=next((r for r in rows if r['platform_sku']==data.platform_sku),None)
@@ -1750,13 +1809,20 @@ def publishing_routes(catalog):
                         aid=enqueue(db,bid,bound,data,request_hash,chosen,groups,report,request)
                         promoted = {g['listing_id']: g['promoted'] for g in groups if g.get('promoted')}
                         if promoted:
-                            rows = json.loads(document(db,bid)['rows_json'])
+                            draft = document(db,bid)
+                            rows = json.loads(draft['rows_json'])
+                            changed = set()
                             for row in rows:
                                 if row['listing_id'] in promoted:
                                     primary = row['platform_sku'] == promoted[row['listing_id']]
-                                    row['visible']['isPrimaryVariant'] = 'Yes' if primary else 'No'
+                                    value = 'Yes' if primary else 'No'
+                                    if row['visible'].get('isPrimaryVariant') != value:
+                                        changed.add(row['platform_sku'])
+                                        row['visible']['isPrimaryVariant'] = value
+                            checks = retain_unchanged_checks(json.loads(draft['validation_json']),
+                                                            draft['revision']+1, changed, {})
                             db.execute("""UPDATE walmart_listing_documents SET rows_json=?,revision=revision+1,
-                                          validation_json='{}',updated_at=? WHERE batch_id=?""", (encoded(rows),now(),bid))
+                                          validation_json=?,updated_at=? WHERE batch_id=?""", (encoded(rows),encoded(checks),now(),bid))
                             event(db,bid,request,'promote_selected_primary',promoted)
                         timer=submit_timing('enqueue',timer,bid,len(data.skus))
                         entry=claim_next(db,expected=aid,store_locked=True)

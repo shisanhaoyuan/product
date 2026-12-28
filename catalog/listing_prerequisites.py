@@ -144,10 +144,35 @@ def validation_feedback_digest(latest):
     return fingerprint(relevant)
 
 
+def feedback_by_sku(latest):
+    return {sku: validation_feedback_digest({sku: result}) for sku, result in latest.items()}
+
+
+def changed_feedback(report, latest):
+    """A feed update affects only the corresponding SKU's validation."""
+    rows = report.get('rows', {})
+    previous = report.get('feedback_by_sku')
+    if previous is None:
+        # Legacy reports only have one digest. Unsubmitted rows have no
+        # platform feedback; a previously submitted row needs fresh proof.
+        if report.get('feedback_digest') == validation_feedback_digest(latest):
+            return set()
+        return rows.keys() & latest.keys()
+    current = feedback_by_sku(latest)
+    return {sku for sku in rows if previous.get(sku) != current.get(sku)}
+
+
+def mark_changed_feedback(report, changed):
+    for sku in changed:
+        report['rows'][sku].update(valid=False, diagnostic_only=True)
+    if changed:
+        report['valid_count'] = sum(bool(r.get('valid')) for r in report['rows'].values())
+
+
 # 对照当前文档及前置资源判断已有校验能否继续用于提交。
 # 除草稿版本外，还比较店铺绑定、资源摘要、平台最新反馈和各项规则版本。
 # 运营在旧页面看到的通过结果只有在这些依赖仍一致时才能用于提交。
-def validation_problem(db, doc, bound, report, *, retry_skus=None):
+def validation_problem(db, doc, bound, report, *, retry_skus=None, selected_skus=None, changed=None):
     from .listing_legacy_status import current_report_hints
     cleaned = current_report_hints(report)
     if cleaned is not report and cleaned.get('advisory'):
@@ -169,8 +194,13 @@ def validation_problem(db, doc, bound, report, *, retry_skus=None):
         schema=cache_value(db,bound,'spec',doc['version'],pt)
         if not schema or fingerprint(schema)!=digest:
             return '商品类型规格已更新，请重新校验'
-    if report.get('feedback_digest')!=validation_feedback_digest(latest_results(db,doc['batch_id'])):
-        return '审核反馈已更新，未提交，请重新校验'
+    if changed is None:
+        changed = changed_feedback(report, latest_results(db,doc['batch_id']))
+    if changed:
+        checked = {sku for sku, row in report.get('rows', {}).items() if not row.get('diagnostic_only')}
+        affected = not changed.isdisjoint(selected_skus) if selected_skus is not None else checked <= changed
+        if affected:
+            return '审核反馈已更新，未提交，请重新校验'
     return ''
 
 

@@ -89,6 +89,7 @@ let preparationController: AbortController | undefined;
 let preparationTimer: ReturnType<typeof setTimeout> | undefined;
 let pollingPreparation = false;
 let live = true;
+const viewReads = new AbortController();
 /** 将单批次的异步准备结果合入当前列表。 */
 function updatePreparation(result: BatchPreparationResult) {
   if (!live) return;
@@ -112,7 +113,8 @@ async function pollPreparation() {
       // 按并发额度逐批获取服务端最新生成记录。
       async (row) => {
         try {
-          const value = await publishingApi.generation(row.id, undefined, '');
+          if (!live) return;
+          const value = await publishingApi.generation(row.id, viewReads.signal, '');
           if (
             !live ||
             !preparationResults.value.some(
@@ -330,6 +332,7 @@ function resumePageProgress() {
 }
 /** 按当前筛选、时间范围及页码读取预上架列表。 */
 async function load() {
+  if (!live) return;
   controller?.abort();
   clearTimeout(progressTimer);
   pageProgress.value = undefined;
@@ -427,15 +430,16 @@ watch(query, /* 合并连续输入的搜索请求。 */ () => {
 onMounted(async () => {
   document.addEventListener('visibilitychange', resumePageProgress);
   try {
-    stores.value = await prelistingApi.stores();
+    stores.value = await prelistingApi.stores(viewReads.signal);
   } catch (e) {
-    error.value = errorMessage(e);
+    if (live) error.value = errorMessage(e);
   }
 });
 // 离开时取消批量准备、轮询及列表请求。
 onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', resumePageProgress);
   live = false;
+  viewReads.abort();
   preparationController?.abort();
   clearTimeout(preparationTimer);
   controller?.abort();

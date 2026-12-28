@@ -16,6 +16,7 @@ const canEdit = computed(() => true);
 const { auth } = useAuth();
 const submitterId = ref(auth.user ? String(auth.user.id) : '');
 const members = ref<User[]>([]);
+const memberReads = new AbortController();
 const membersError = ref('');
 const submitterOptions = computed(() => {
   const choices = members.value.slice();
@@ -30,7 +31,7 @@ const submitterOptions = computed(() => {
 async function loadMembers() {
   if (!auth.enabled) return;
   try {
-    const result = await request<User[]>('/api/admin/users');
+    const result = await request<User[]>('/api/admin/users', { signal: memberReads.signal });
     if (live) { members.value = result; membersError.value = ''; }
   } catch (cause) {
     if (live) membersError.value = '账号列表加载失败：' + errorMessage(cause);
@@ -367,6 +368,7 @@ onMounted(() => {
 // 关闭时取消在途请求并清理刷新和搜索定时器。
 onBeforeUnmount(() => {
   live = false;
+  memberReads.abort();
   window.removeEventListener('focus', loadMembers);
   controller?.abort();
   clearInterval(timer);

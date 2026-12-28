@@ -560,15 +560,18 @@ def test_current_source_stock_is_used_for_exact_sku_after_ingestion(publishing):
     assert remote.stock.get(first,0)==0 and remote.stock[second]==10
 
 
-def test_store_cannot_be_rebound_or_modified_during_inflight_post(publishing):
+def test_store_binding_and_feed_stay_frozen_while_draft_can_change(publishing):
     c,_,_,_,_,base,remote=publishing;doc=ready(publishing)
     def hook():
         response=c.post(f"/api/walmart/accounts/{doc['store']['id']}/unbind",json={'revision':1})
         assert response.status_code==409
-        changed=copy.deepcopy(doc);changed['rows'][0]['visible']['shortDescription']='Do not change while sending'
-        assert c.patch(base,json={k:changed[k] for k in ('revision','version','rows')}).status_code==409
+        changed=copy.deepcopy(doc);changed['rows'][0]['visible']['shortDescription']='New draft description while sending'
+        assert c.patch(base,json={k:changed[k] for k in ('revision','version','rows')}).status_code==200
     remote.hook=hook
-    assert send(publishing,doc)['state']=='processing'
+    receipt=send(publishing,doc)
+    assert receipt['state']=='processing'
+    assert 'New draft description' not in json.dumps(remote.feeds[receipt['feed_id']])
+    assert 'New draft description' in c.get(base).json()['rows'][0]['visible']['shortDescription']
 
 
 def test_editor_can_prepare_but_only_admin_can_publish_and_query(team,vault):
@@ -1020,12 +1023,39 @@ def test_selected_validation_rejects_empty_foreign_or_duplicate_skus(publishing,
     assert not remote.posts
 
 
-def test_selected_validation_rejects_processing_sku(publishing):
+def test_processing_sku_allows_local_validation_but_not_duplicate_feed(publishing):
     doc=ready(publishing)
     send(publishing,doc)
     c,_,_,_,_,base,_=publishing
     response=c.post(base+'/validate',json={'revision':doc['revision'],'skus':[doc['rows'][0]['platform_sku']]})
-    assert response.status_code==409
+    assert response.status_code==200, response.text
+    checked=response.json()
+    sku=doc['rows'][0]['platform_sku']
+    assert checked['validation']['current'] and checked['validation']['rows'][sku]['valid']
+    assert c.post(base+'/submit',json=submission(checked,skus=[sku])).status_code==409
+    assert len(publishing[-1].posts)==1
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_first_feed_does_not_cancel_remaining_validated_sku(publishing, legacy):
+    c,catalog,_,_,batch,base,remote=publishing
+    doc=ready(publishing)
+    first,second=[r['platform_sku'] for r in doc['rows']]
+    if legacy:
+        with catalog.connect() as db:
+            report=json.loads(db.execute('SELECT validation_json FROM walmart_listing_documents WHERE batch_id=?',
+                                         (batch['id'],)).fetchone()[0])
+            report.pop('feedback_by_sku')
+            db.execute('UPDATE walmart_listing_documents SET validation_json=? WHERE batch_id=?',
+                       (json.dumps(report),batch['id']))
+    send(publishing,doc,skus=[first])
+    current=c.get(base).json()
+    assert current['validation']['current'] and current['validation']['valid_count']==1
+    assert current['validation']['rows'][second]['valid']
+    assert not current['validation']['rows'][first]['valid']
+    assert c.post(base+'/submit',json=submission(doc,skus=[first])).status_code==409
+    receipt=send(publishing,doc,skus=[second])
+    assert receipt['skus']==[second] and receipt['state'] in ('queued','processing')
 
 
 def test_batch_list_reads_saved_json_with_nul_in_product_copy(publishing):

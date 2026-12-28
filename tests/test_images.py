@@ -194,6 +194,22 @@ def test_content_addressed_image_browser_cache_and_replacement(local):
     assert client.get('/api/products').headers['cache-control'] == 'no-store'
 
 
+def test_batch_thumbnail_keeps_original_and_separate_cache_identity(local):
+    client, _ = local
+    photo = io.BytesIO()
+    Image.new('RGB', (1600, 1000), 'teal').save(photo, format='JPEG')
+    url = client.post(f"/api/products/{detail(client)['id']}/images/upload", content=photo.getvalue()).json()['url']
+    original = client.get(url)
+    thumb = client.get(url+'?thumb=true', headers={'If-None-Match':original.headers['etag']})
+    assert thumb.status_code == 200 and thumb.headers['content-type'] == 'image/webp'
+    assert Image.open(io.BytesIO(thumb.content)).size == (256, 160)
+    assert len(thumb.content) < len(original.content)
+    assert thumb.headers['etag'] != original.headers['etag']
+    assert thumb.headers['vary'] == 'Cookie' and 'private' in thumb.headers['cache-control']
+    assert client.get(url+'?thumb=true', headers={'If-None-Match':thumb.headers['etag']}).status_code == 304
+    assert client.get(url, headers={'If-None-Match':thumb.headers['etag']}).content == original.content
+
+
 def test_parent_image_import_capture_and_edit_isolation(local, monkeypatch):
     client, catalog = local
     before = detail(client)

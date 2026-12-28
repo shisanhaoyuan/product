@@ -30,7 +30,7 @@ import { errorMessage, plain, money as formatMoney } from '../utils/display';
 import { listingSourceImages } from '../utils/listingSourceImages';
 import { listingAsins, listingIdentityLabel } from '../utils/listingIdentity';
 import { listingProductGroups } from '../utils/listingProductGroups';
-import { listingFilters, listingRowFlags, missingRequired, type ListingFilter } from '../utils/listingPreparation';
+import { canEditDraft, canSubmitStatus, validatedSubmissionSkus, listingFilters, listingRowFlags, missingRequired, type ListingFilter } from '../utils/listingPreparation';
 import { filterProductTypes } from '../utils/productTypes';
 import { axisTargets, displayedAxes, toggleVariantSelection, reviewVariantValue, reviewedVariantAttributes } from '../utils/listingVariants';
 import { collectMissingPrices, preferLocalSourceBrowser } from '../utils/sourceCollection';
@@ -349,8 +349,11 @@ const preparationLabels: Record<string, string> = {
 /** 将生成准备阶段转成员工可读的进度文字。 */
 function preparationLabel(sku: string) {
   const entry = generation.value?.report.rows[sku];
-  if (entry?.preparation_state === 'ready' && (!validationCurrent.value || generationStale.value))
-    return '需重新校验';
+  if (entry?.preparation_state === 'ready') {
+    const status = doc.value?.results[sku]?.status;
+    if (status && !canSubmitStatus(status)) return statusLabels[status] || '已有提交记录';
+    if (!validSkus.value.includes(sku)) return '需重新校验';
+  }
   return preparationLabels[entry?.preparation_state || ''] || '等待处理';
 }
 const issueCount = computed(() => counts.value.issues);
@@ -445,7 +448,9 @@ async function collectSources(foreground = false) {
 }
 async function fillAI(skus?: string[], resume = false) {
   if (!canStartAI.value || generating.value || (skus && !skus.length)) return;
-  const targets = skus ? [...skus] : undefined;
+  const targets = skus ? [...skus] :
+    !resume && eligible.value.some(row => !canSubmitStatus(doc.value?.results[row.platform_sku]?.status))
+      ? [...eligibleSkus.value] : undefined;
   const previous = generation.value;
   if (resume && (!previous || !resumingGeneration.value)) return;
   const action = resume && previous ? { resume_job_id: previous.id } :
@@ -724,9 +729,9 @@ const syncingImages = ref(false);
 let sourceImageSequence = 0;
 watch(
   // 来源图片按父商品、来源 SKU 及 ASIN 跟踪。
-  () => [current.value?.listing_id, current.value?.source_sku, sourceVariant.value?.asin],
+  [() => current.value?.listing_id, () => current.value?.source_sku, () => sourceVariant.value?.asin],
   // 切换来源时清除旧图，阻止较慢旧请求覆盖新图。
-  async () => {
+  async (_next, _previous, onCleanup) => {
     const seq = ++sourceImageSequence;
     latestSourceImages.value = [];
     const row = current.value;
@@ -734,9 +739,11 @@ watch(
       sourceImagesLoading.value = false;
       return;
     }
+    const request = new AbortController();
+    onCleanup(() => request.abort());
     sourceImagesLoading.value = true;
     try {
-      const product = await api.product(row.listing_id);
+      const product = await api.product(row.listing_id, request.signal);
       if (!live || seq !== sourceImageSequence) return;
       latestSourceImages.value = listingSourceImages(
         product,
@@ -781,7 +788,7 @@ const locked = computed(
     generating.value ||
     allocatingCodes.value ||
     !canEdit.value ||
-    (!!result.value && !['failed', 'rejected', 'unpublished'].includes(result.value.status)),
+    !canEditDraft(result.value?.status),
 );
 // 取得当前 SKU 的本地校验错误。
 const validationIssues = computed(() => (doc.value?.validation.rows?.[activeSku.value]?.errors || []).map(/* 在本轮结果有效时补充税码错误的详细原因。 */ issue => {
@@ -884,10 +891,7 @@ const visibleTypeOptions = computed(() => typeOptions.value.slice(0, 50));
 // 按各行处理及校验状态筛出可复核商品。
 const eligible = computed(
   () =>
-    doc.value?.rows.filter(/* 仅允许未提交或平台已明确失败的行重新核验。 */ (r) => {
-      const s = doc.value?.results[r.platform_sku]?.status;
-      return !s || ['failed', 'rejected', 'unpublished'].includes(s);
-    }) || [],
+    doc.value?.rows.filter(r => canEditDraft(doc.value?.results[r.platform_sku]?.status)) || [],
 );
 const eligibleSkus = computed(() => new Set(eligible.value.map(row => row.platform_sku)));
 // 从勾选中保留仍有资格复核的 SKU。
@@ -905,15 +909,13 @@ function selectReview(skus: string[], event: Event) {
     : reviewSkus.value.filter(/* 取消勾选时仅移除本次操作涉及的行。 */ sku => !allowed.includes(sku));
 }
 // 首发、补发和重试都只提交手动选中的合格行。
-const validSkus = computed(() => (validationCurrent.value ? eligible.value : [])
-  .filter(r => doc.value?.validation.rows?.[r.platform_sku]?.valid)
-  .map(r => r.platform_sku));
+const validSkus = computed(() => doc.value && validationCurrent.value ? validatedSubmissionSkus(doc.value) : []);
 function toggleSubmission(sku: string, event: Event) {
   selected.value = toggleVariantSelection(selected.value, sku, (event.target as HTMLInputElement).checked, validSkus.value);
 }
 
 async function removeSku(row: ListingRow) {
-  if (!doc.value || !canEdit.value || generating.value || busy.value || !eligibleSkus.value.has(row.platform_sku)) return;
+  if (!doc.value || !canEdit.value || generating.value || busy.value || !canSubmitStatus(doc.value.results[row.platform_sku]?.status)) return;
   const sku = row.platform_sku;
   if (!window.confirm(`从当前预上架批次删除 ${identityLabel(row)}（${sku}）？\n删除后不再参与校验和提交，商品库保留原商品。`)) return;
   await run(async () => {
@@ -1443,9 +1445,8 @@ async function validate() {
       message.value += ` ${first}：${issue?.message || '请查看该商品的校验明细'}。`;
       if (first !== activeSku.value) message.value += ' 当前仍显示原商品，可点击“查看未通过商品”定位。';
     }
-    if (passed && !validationCurrent.value) {
-      message.value += ' 草稿或店铺配置已变化，请重新校验选中商品。';
-    }
+    const waiting = targets.filter(sku => checked.validation.rows?.[sku]?.valid && !canSubmitStatus(checked.results[sku]?.status));
+    if (waiting.length) message.value += ` 其中 ${waiting.length} 个已有提交记录，本次只校验草稿。`;
     if (selected.value.length) message.value += ` 已选中 ${selected.value.length} 个 SKU 可提交。`;
     const recovered = targets.filter(/* 统计本轮图片复查已通过的子项。 */ sku => doc.value?.validation.image_rechecks?.[sku]?.ok).length;
     if (recovered) message.value += `；${recovered} 个商品的图片下载复查通过，旧下载错误不再阻断重试，历史退回记录保留`;
@@ -1870,7 +1871,8 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="generation || collectionMessage || optionsLoading || !aiReady || awaitingSources" class="generation-status" role="status">
           <span v-if="collectionMessage || awaitingSources || generation">{{ collectionMessage ||
-            (awaitingSources && !otherSourceSession && !collectingSources ? '等待继续补采，已处理的资料会保留。' : generation?.message) }}</span>
+            (awaitingSources && !otherSourceSession && !collectingSources ? '等待继续补采，已处理的资料会保留。' :
+              generation?.state === 'complete' && !collectionOnly ? '生成已完成 · 当前可提交 ' + validSkus.length + ' 个 SKU' : generation?.message) }}</span>
           <span v-if="generation && !collectionOnly">
             {{ generation.report.model }} · {{ generation.report.selected_skus ? '选中 ' + generation.report.total + ' 个 SKU' : '整批' }}
             <template v-if="generation.state === 'running' && generation.report.sku_parallel">
@@ -1898,9 +1900,6 @@ onBeforeUnmount(() => {
           <CollectorPluginLinks />
         </div>
         <button v-if="issueCount" class="btn small" @click="tab = 'basic'; statusFilters = ['issues']">查看待补齐商品（{{ issueCount }}）</button>
-        <p v-if="doc.validation.id && !validationCurrent" class="seller-risk-label">
-          草稿、规格或店铺配置已变化，请重新校验后提交。
-        </p>
       </section>
       <section v-if="reviewField && current" class="focused-field" aria-label="修改审核字段">
         <CanadaTaxCodeField v-if="doc.marketplace === 'CA' && reviewField.key === 'productTaxCode'"
@@ -1967,7 +1966,7 @@ onBeforeUnmount(() => {
             <button type="button" class="listing-sku-select" :disabled="busy"
               :aria-current="group.listingId === current?.listing_id ? 'true' : undefined"
               @click="openProduct(group.destination)">
-              <ProductImage :src="group.image" image-class="listing-sku-image" />
+              <ProductImage thumbnail :src="group.image" image-class="listing-sku-image" />
               <span>
                 <strong v-if="group.identity">{{ group.identity }}</strong>
                 <span class="listing-sku-title" :title="group.title">{{ group.title || '商品 ' + group.index }}</span>
@@ -2144,7 +2143,7 @@ onBeforeUnmount(() => {
             </details>
           </div>
           <p v-else-if="doc.validation.advisory && !doc.validation.refresh_error && !dirty && !saving" class="notice" role="status">当前 SKU 的缺项已补齐，请在提交前进行最终校验。</p>
-          <ListingStatusNotices :currency="doc.currency" :source-currency="sourceCards[activeSku]?.sourceCurrency" :review="priceReview" :result="locked ? result : undefined" />
+          <ListingStatusNotices :currency="doc.currency" :source-currency="sourceCards[activeSku]?.sourceCurrency" :review="priceReview" :result="result && !canSubmitStatus(result.status) ? result : undefined" />
           <div v-if="unsupported.length" class="notice notice-space">
             <p>有 {{ unsupported.length }} 项旧类目属性不在当前规格中，请核对后移除。</p>
             <details>
@@ -2259,7 +2258,7 @@ onBeforeUnmount(() => {
                   @change="selectReview([row.platform_sku], $event)" />
               </template>
               <template #status="{ row }">
-                <button v-if="canEdit && doc.rows.length > 1 && eligibleSkus.has(row.platform_sku)"
+                <button v-if="canEdit && doc.rows.length > 1 && canSubmitStatus(doc.results[row.platform_sku]?.status)"
                   type="button" class="remove-variant" :aria-label="'删除子变体 ' + identityLabel(row)"
                   :disabled="busy || saving || generating || !!draftConflict" @click.stop="removeSku(row)">删除</button>
                 <button v-if="requiredGaps.get(row.platform_sku)?.length" type="button" class="required-tag"
@@ -2512,7 +2511,7 @@ onBeforeUnmount(() => {
                   :aria-label="'放大图片 ' + (i + 1)"
                   @click="enlarge(url)"
                 >
-                  <ProductImage :src="url" image-class="listing-product-image" />
+                  <ProductImage thumbnail :src="url" image-class="listing-product-image" />
                 </button>
                 <figcaption>
                   <span>{{ i === 0 ? '主图' : '附图 ' + i }}</span>

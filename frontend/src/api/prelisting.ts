@@ -45,7 +45,7 @@ export const prelistingApi = {
     request<Record<string, BatchSkuProgress>>('/api/prelisting/generation-progress?include_checks=true&' +
       new URLSearchParams(ids.map(id => ['ids', id])).toString(), { signal }),
   /** 读取运营可选择的本地刊登店铺列表。GET 请求，返回 ListingStore[]。 */
-  stores: () => request<ListingStore[]>('/api/listing-stores'),
+  stores: (signal?: AbortSignal) => request<ListingStore[]>('/api/listing-stores', { signal }),
   /** 登记店铺及平台名称，并可指定店铺编码。 */
   addStore: (name: string, marketplace_name: string, sku_code?: string) =>
     request<ListingStore>(

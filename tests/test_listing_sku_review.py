@@ -99,6 +99,43 @@ def test_changed_sibling_identity_does_not_block_verified_child(variant_publishi
     assert item['Orderable']['sku']==first['platform_sku']
 
 
+def test_promoting_selected_child_only_resets_changed_primary_flags(tmp_path, vault):
+    env = variant_publishing_fixture(tmp_path, vault, count=3)
+    c, _, _, _, _, base, _ = env
+    doc = ready(env)
+    group = doc['variant_groups'][0]
+    first, other = [sku for sku in group['skus'] if sku != group['primary_sku']]
+    send(env, doc, skus=[first])
+    current = c.get(base).json()
+    assert current['variant_groups'][0]['primary_sku'] == first
+    assert current['validation']['current'] and current['validation']['rows'][other]['valid']
+    assert c.post(base+'/submit', json=submission(current, skus=[group['primary_sku']])).status_code == 409
+    assert send(env, current, skus=[other])['skus'] == [other]
+
+
+def test_primary_receipt_preserves_sibling_validation(variant_publishing):
+    c, _, _, _, _, base, remote = variant_publishing
+    doc = ready(variant_publishing)
+    group = doc['variant_groups'][0]
+    primary = group['primary_sku']
+    sibling, = [sku for sku in group['skus'] if sku != primary]
+    receipt = send(variant_publishing, doc, skus=[primary])
+    checked = c.post(base+'/validate', json={'revision': doc['revision'], 'skus': [primary]})
+    assert checked.status_code == 200, checked.text
+    assert checked.json()['validation']['rows'][sibling]['valid']
+    refresh = c.post(base+f"/attempts/{receipt['id']}/refresh")
+    assert refresh.json()['results'][primary]['status'] == 'published'
+    current = c.get(base).json()
+    assert current['validation']['current'] and current['validation']['rows'][sibling]['valid']
+    assert not current['validation']['rows'][primary]['valid']
+    second = send(variant_publishing, current, skus=[sibling])
+    assert second['skus'] == [sibling] and second['state'] in ('queued', 'processing')
+    if second['feed_id']:
+        item, = remote.feeds[second['feed_id']]['MPItem']
+        assert item['Visible'][PT]['isPrimaryVariant'] == 'No'
+        assert item['Visible'][PT]['variantGroupId'] == group['group_id']
+
+
 def test_delete_persists_after_reopen_and_refresh(variant_publishing):
     c, catalog, _, _, batch, base, remote = variant_publishing
     doc = ready(variant_publishing)

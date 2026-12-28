@@ -6,6 +6,7 @@ The original capture remains intact; only copywriting inputs and rendered copy a
 import math
 import re
 import unicodedata
+from functools import lru_cache
 
 PROMOTION = re.compile(
     r'(?<!\w)#\s*1\s*(?:rated|seller|best)\b|\b(?:best[- ]?seller|top[- ]rated|hot sale|'
@@ -89,11 +90,18 @@ SPEC_GROUPS = [
 ]
 
 
+@lru_cache(maxsize=1)
+def _spec_aliases():
+    """Only the fixed label dictionary is shared, never product text or decisions."""
+    from .listing_content import key
+    return {key(label):(index,group,rank) for index,(group,labels) in enumerate(SPEC_GROUPS)
+            for rank,label in enumerate(labels)}
+
+
 def compact_specifications(points, limit=10):
     """Select at most ten useful facts, merge aliases, and omit redundant dimension axes."""
     from .listing_content import FORBIDDEN, key
-    aliases = {key(label):(index,group,rank) for index,(group,labels) in enumerate(SPEC_GROUPS)
-               for rank,label in enumerate(labels)}
+    aliases = _spec_aliases()
     chosen = {}
     for point in points:
         if not isinstance(point,str) or unsafe_copy(point) or FORBIDDEN.search(point) or ':' not in point:

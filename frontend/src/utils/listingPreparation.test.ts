@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { GenerationJob, ListingDocument } from '../api/publishing';
-import { listingRowFlags, missingRequired, pendingFilledReview, shouldPrepareOnEntry } from './listingPreparation';
+import { canEditDraft, validatedSubmissionSkus, listingRowFlags, missingRequired, pendingFilledReview, shouldPrepareOnEntry } from './listingPreparation';
 
 function document(): ListingDocument {
   return {
@@ -21,6 +21,24 @@ function document(): ListingDocument {
   } as unknown as ListingDocument;
 }
 const completed = { state: 'complete' } as GenerationJob;
+
+it('allows working on pending drafts without adding them to a new submission', () => {
+  const doc = document();
+  doc.rows.push({...doc.rows[0]!, platform_sku: 'second'});
+  doc.validation = {current: true, revision: 4, rows: {
+    sku: {valid: true, errors: []}, second: {valid: true, errors: []},
+  }};
+  for (const status of ['queued', 'sending', 'processing', 'ingested', 'unknown', 'stock_pending']) {
+    doc.results.sku = {status} as ListingDocument['results'][string];
+    expect(canEditDraft(status)).toBe(true);
+    expect(validatedSubmissionSkus(doc)).toEqual(['second']);
+  }
+  expect(canEditDraft('published')).toBe(false);
+  doc.results.sku!.status = 'failed';
+  expect(validatedSubmissionSkus(doc)).toEqual(['sku', 'second']);
+  doc.validation.rows!.sku!.diagnostic_only = true;
+  expect(validatedSubmissionSkus(doc)).toEqual(['second']);
+});
 
 it('locates required and conditional gaps without warning on blank optional fields, false or zero', () => {
   const doc = document(), row = doc.rows[0]!;

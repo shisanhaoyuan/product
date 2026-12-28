@@ -1,99 +1,170 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue';
+import { onMounted, onBeforeUnmount, ref, watch } from 'vue';
+import oceanUrl from '../assets/login-ocean.webp';
 import whaleUrl from '../assets/login-whale.webp';
+import wavesUrl from '../assets/login-waves.png';
+import fragment from './loginOcean.frag?raw';
 
 const props = defineProps<{ paused: boolean }>();
 const canvas = ref<HTMLCanvasElement>();
-const sprite = new Image();
+const ready = ref(false);
+let render: ReturnType<typeof createScene> | undefined;
+let resize: ResizeObserver | undefined;
 let frame = 0;
 let last = 0;
 let elapsed = 0;
 
-// The sprite faces right. A travelling wave moves from the shoulders to the flukes.
-function draw() {
-  const ctx = canvas.value?.getContext('2d');
-  if (!ctx) return;
-  const { width, height } = sprite;
-  const phase = (elapsed * Math.PI) / 2150;
-  ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
-  for (let x = 0; x < width; x += 2) {
-    const tail = Math.max(0, 1 - x / (width * 0.73));
-    const wave = Math.sin(phase - 4 * tail);
-    const scale = 1 + tail * tail * 0.13 * Math.cos(phase - 4 * tail);
-    const y = 76 + 170 * (1 - scale) + 54 * tail * tail * wave;
-    ctx.drawImage(sprite, x, 0, 2, height, x, y, 2, height * scale);
+function createScene(gl: WebGLRenderingContext, images: HTMLImageElement[]) {
+  const program = gl.createProgram();
+  if (!program) throw new Error('Cannot create ocean scene');
+  function attach(type: number, source: string) {
+    const shader = gl.createShader(type);
+    if (!shader || !program) throw new Error('Cannot create ocean shader');
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
+    gl.deleteShader(shader);
   }
+  attach(
+    gl.VERTEX_SHADER,
+    `
+    attribute vec2 position;
+    varying vec2 uv;
+    void main() {
+      uv = position * vec2(0.5, -0.5) + 0.5;
+      gl_Position = vec4(position, 0.0, 1.0);
+    }`,
+  );
+  attach(gl.FRAGMENT_SHADER, fragment);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(program) || 'Cannot link ocean shader');
+  }
+  gl.useProgram(program);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const pos = gl.getAttribLocation(program, 'position');
+  gl.enableVertexAttribArray(pos);
+  gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0);
+  images.forEach((image, index) => {
+    const name = ['ocean', 'whale', 'waves'][index];
+    gl.activeTexture(gl.TEXTURE0 + index);
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    const wrap = name === 'waves' ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    gl.uniform1i(gl.getUniformLocation(program, name), index);
+  });
+  const screen = gl.getUniformLocation(program, 'screen');
+  const time = gl.getUniformLocation(program, 'time');
+  function fit() {
+    if (!canvas.value) return;
+    const el = canvas.value;
+    const w = el.clientWidth,
+      h = el.clientHeight;
+    if (!w || !h) return;
+    const ratio = Math.min(devicePixelRatio, 1.25, Math.sqrt(1700000 / (w * h)));
+    const width = Math.round(w * ratio),
+      height = Math.round(h * ratio);
+    if (el.width !== width || el.height !== height) {
+      el.width = width;
+      el.height = height;
+    }
+    gl.viewport(0, 0, width, height);
+    gl.uniform2f(screen, w, h);
+  }
+  return (seconds: number, resized = false) => {
+    if (resized) fit();
+    gl.uniform1f(time, seconds);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  };
 }
+
 function animate(now: number) {
-  if (now - last >= 1000 / 30) {
-    if (last) elapsed += now - last;
+  if (!last || now - last >= 1000 / 30 - 1) {
+    if (last) elapsed += (now - last) / 1000;
     last = now;
-    draw();
+    render?.(elapsed);
   }
   frame = requestAnimationFrame(animate);
 }
 function sync() {
   cancelAnimationFrame(frame);
   last = 0;
-  if (!sprite.naturalWidth || document.hidden) return;
-  draw();
+  if (!render || document.hidden) return;
+  render(elapsed, true);
   if (!props.paused) frame = requestAnimationFrame(animate);
 }
-watch(() => props.paused, sync);
-onMounted(() => {
-  sprite.onload = sync;
-  sprite.src = whaleUrl;
-  document.addEventListener('visibilitychange', sync);
-});
-onUnmounted(() => {
-  sprite.onload = null;
+function stop() {
+  ready.value = false;
+  render = undefined;
   cancelAnimationFrame(frame);
+  resize?.disconnect();
   document.removeEventListener('visibilitychange', sync);
+}
+let gl: WebGLRenderingContext | null = null;
+watch(() => props.paused, sync);
+onMounted(async () => {
+  try {
+    const images = await Promise.all(
+      [oceanUrl, whaleUrl, wavesUrl].map(async (src) => {
+        const image = new Image();
+        image.src = src;
+        await image.decode();
+        return image;
+      }),
+    );
+    if (!canvas.value) return;
+    gl = canvas.value.getContext('webgl', { alpha: false, antialias: false, depth: false });
+    if (!gl) return;
+    render = createScene(gl, images);
+    resize = new ResizeObserver(sync);
+    resize.observe(canvas.value);
+    document.addEventListener('visibilitychange', sync);
+    sync();
+    ready.value = true;
+  } catch (error) {
+    stop();
+    console.warn('登录页使用静态海面', error);
+  }
+});
+onBeforeUnmount(() => {
+  stop();
+  gl?.getExtension('WEBGL_lose_context')?.loseContext();
 });
 </script>
 
 <template>
-  <div class="swimmer" aria-hidden="true" :class="{ still: paused }">
-    <canvas ref="canvas" width="762" height="548"></canvas>
-  </div>
+  <canvas ref="canvas" aria-hidden="true" :class="{ ready }" @webglcontextlost="stop" />
+  <img v-if="!ready" :src="whaleUrl" alt="" />
 </template>
 
 <style scoped>
-.swimmer {
-  position: absolute;
-  top: 52%;
-  left: 48%;
-  width: min(65%, 52vh);
-  max-width: 78%;
-  filter: drop-shadow(-2.8vw 9vh 8px rgb(0 55 74 / 58%));
-  animation: swim 24s ease-in-out infinite;
-}
 canvas {
-  display: block;
+  position: absolute;
+  inset: 0;
   width: 100%;
-  transform: rotate(-36deg);
+  height: 100%;
+  opacity: 0;
 }
-.still {
-  animation-play-state: paused;
+.ready {
+  opacity: 1;
 }
-@keyframes swim {
-  0%,
-  100% {
-    transform: translate(-55%, -44%) rotate(-1deg);
-  }
-  45% {
-    transform: translate(-37%, -62%) rotate(4deg) scale(1.035);
-  }
-  72% {
-    transform: translate(-45%, -54%) rotate(-3deg) scale(0.98);
-  }
+img {
+  position: absolute;
+  top: 45%;
+  left: clamp(25%, 43% - 151px, 31%);
+  width: min(47vw, 72vh, 100vw - 464px);
+  transform: translate(-50%, -50%) rotate(-30deg);
 }
 @media (max-width: 760px) {
-  .swimmer {
-    width: min(48vw, 23svh);
-    left: 65%;
-    top: 45%;
-    filter: drop-shadow(-12px 22px 4px rgb(0 55 74 / 50%));
+  img {
+    top: 15%;
+    left: 50%;
+    width: min(60vw, 30svh);
+    transform: translate(-50%, -50%) rotate(-18deg);
   }
 }
 </style>

@@ -442,6 +442,25 @@ def test_ca_generation_uses_shared_engine_and_persists_isolated_cad_data(ca_publ
     assert not remote.posts and not remote.stock
 
 
+def test_ca_pending_draft_edit_keeps_other_sku_ready(ca_publishing):
+    c, _, _, base, remote = ca_publishing
+    doc = ready_ca(ca_publishing)
+    first, other = [row['platform_sku'] for row in doc['rows']]
+    sent = c.post(base+'/submit', json=submission(doc, skus=[first])).json()
+    doc['rows'][0]['visible']['color'] = ['White']
+    response = c.patch(base, json={k: doc[k] for k in ('revision', 'version', 'rows')})
+    assert response.status_code == 200, response.text
+    saved = response.json()
+    assert saved['validation']['current'] and saved['validation']['rows'][other]['valid']
+    assert not saved['validation']['rows'][first]['valid']
+    assert saved['rows'][0]['visible']['color'] == ['White']
+    assert remote.feeds[sent['feed_id']]['MPItem'][0]['Visible'][PT]['color'] == [{'en':'Brown'}]
+    checked = c.post(base+'/validate', json={'revision': saved['revision'], 'skus': [first, other]}).json()
+    assert checked['validation']['valid_count'] == 2
+    assert c.post(base+'/submit', json=submission(checked, skus=[first])).status_code == 409
+    assert c.post(base+'/submit', json=submission(checked, skus=[other])).status_code == 200
+
+
 def test_ca_unknown_submit_blocks_repost_and_recovers_original_feed(ca_publishing):
     c,_,_,base,remote=ca_publishing
     doc=ready_ca(ca_publishing);remote.fail='timeout'

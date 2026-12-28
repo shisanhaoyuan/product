@@ -514,6 +514,7 @@ function editCalculation(event: MouseEvent) {
               >
                 <ProductImage
                   :src="url"
+                  thumbnail
                   image-class="variant-thumb"
                   :alt="i === 0 && member.hasMain ? '主图' : '附图'"
                 />

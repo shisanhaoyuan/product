@@ -801,9 +801,9 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
     return groups
 
 
-def context(db, rows, basis, version):
-    from .walmart_publishing import cache_value
-    bound = db.execute('SELECT * FROM walmart_accounts WHERE store_id=?', (basis['store']['id'],)).fetchone()
+def context(db, rows, basis, version, *, account=None):
+    from .walmart_publishing import cache_value, spec_account
+    bound = account or spec_account(db, basis['store']['id'])
     schemas = {pt: cache_value(db, bound, 'spec', version, pt) if bound else None
                for pt in {r['product_type'] for r in rows}}
     ids = list(dict.fromkeys(item['listing_id'] for item in basis['items']))

@@ -138,7 +138,7 @@ async function upload() {
       <p v-if="libraryError" role="alert">{{ libraryError }}，可本地上传或添加外部图片。</p>
       <div v-if="available.length" class="tiles library">
         <label v-for="(url, i) of available" :key="url" :class="{ chosen: selected.includes(url) }">
-          <ProductImage :src="url" image-class="picker-image" />
+          <ProductImage thumbnail :src="url" image-class="picker-image" />
           <input
             v-model="selected"
             type="checkbox"
@@ -235,7 +235,7 @@ async function upload() {
         :aria-label="'放大图片 ' + (i + 1)"
         @click="emit('zoom', url)"
       >
-        <ProductImage :src="url" image-class="picker-image" />
+        <ProductImage thumbnail :src="url" image-class="picker-image" />
         <span>{{ i === 0 ? '主图' : i + 1 }}</span>
       </button>
       <div v-if="!disabled" class="tools">

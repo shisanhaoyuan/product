@@ -51,6 +51,7 @@ const storeFilterError = ref('');
 const statsError = ref('');
 const { auth } = useAuth();
 const importMembers = ref<User[]>([]);
+const filterReads = new AbortController();
 const importerError = ref('');
 let loadingImportMembers = false;
 let importMemberTimer: ReturnType<typeof setInterval> | undefined;
@@ -70,10 +71,10 @@ async function loadImportMembers() {
   if (!auth.enabled || document.hidden || loadingImportMembers) return;
   loadingImportMembers = true;
   try {
-    importMembers.value = await request<User[]>('/api/admin/users');
+    importMembers.value = await request<User[]>('/api/admin/users', { signal: filterReads.signal });
     importerError.value = '';
   } catch (reason) {
-    importerError.value = errorMessage(reason);
+    if (!filterReads.signal.aborted) importerError.value = errorMessage(reason);
   } finally {
     loadingImportMembers = false;
   }
@@ -84,15 +85,16 @@ onMounted(() => {
   document.addEventListener('visibilitychange', loadImportMembers);
 });
 onBeforeUnmount(() => {
+  filterReads.abort();
   clearInterval(importMemberTimer);
   document.removeEventListener('visibilitychange', loadImportMembers);
 });
 // 加载已绑定的刊登店铺供列表筛选。
 onMounted(async () => {
   try {
-    listingStores.value = await prelistingApi.stores();
+    listingStores.value = await prelistingApi.stores(filterReads.signal);
   } catch (e) {
-    storeFilterError.value = errorMessage(e);
+    if (!filterReads.signal.aborted) storeFilterError.value = errorMessage(e);
   }
 });
 const loading = ref(true),

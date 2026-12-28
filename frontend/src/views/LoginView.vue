@@ -104,7 +104,7 @@ async function login() {
 
 <template>
   <div class="login-page" :lang="language">
-    <section class="ocean" :class="{ paused }">
+    <section class="ocean">
       <LoginWhale :paused="paused" />
       <div class="brand">
         <span class="brand-mark">
@@ -264,15 +264,18 @@ async function login() {
 
 <style scoped>
 .login-page {
-  --muted-login: #697386;
-  --navy: #11192a;
-  --spacing: clamp(15px, 3vh, 26px);
+  --muted-login: #354e60;
+  --navy: #0a2539;
+  --spacing: clamp(15px, 2.5vh, 23px);
+  position: relative;
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  justify-items: end;
+  align-items: center;
   min-height: 100vh;
   min-height: 100svh;
+  padding: 84px clamp(4vw, 50vw - 480px, 10vw) 72px 4vw;
   color: var(--navy);
-  background: #fff;
+  background: #125766;
   font-size: 15px;
   line-height: 1.5;
 }
@@ -288,40 +291,23 @@ h2 {
   margin: 0;
 }
 .ocean {
-  position: relative;
-  isolation: isolate;
+  position: absolute;
+  inset: 0;
   overflow: hidden;
-  background: #22788b;
+  background:
+    linear-gradient(#00505e59, #00596985),
+    url('../assets/login-ocean.webp') center / cover;
   color: white;
 }
-.ocean::before,
 .ocean::after {
   content: '';
   position: absolute;
   inset: 0;
   pointer-events: none;
-}
-.ocean::before {
-  background: url('../assets/login-ocean.webp') center / cover;
-  inset: -3%;
-  animation: currents 24s ease-in-out infinite;
-}
-@keyframes currents {
-  0%,
-  100% {
-    transform: translate(1.8%, -1.8%);
-  }
-  45% {
-    transform: translate(-2%, 2%) scale(1.02);
-  }
-}
-.paused::before {
-  animation-play-state: paused;
-}
-.ocean::after {
   background:
-    linear-gradient(135deg, #0736533b, transparent 35%),
-    linear-gradient(0deg, #053e54ad, transparent 30%);
+    linear-gradient(180deg, #00283e70, transparent 23%),
+    linear-gradient(0deg, #002339a6, transparent 32%),
+    linear-gradient(100deg, #00375738, transparent 48%);
 }
 .brand,
 .motion,
@@ -332,7 +318,7 @@ h2 {
 .brand {
   display: flex;
   align-items: center;
-  top: 4.6%;
+  top: clamp(20px, 4vh, 44px);
   left: 5%;
   gap: 14px;
   font-size: 21px;
@@ -358,9 +344,9 @@ h2 {
   color: #ffffffdb;
 }
 .slogan {
-  left: 6.3%;
+  left: 5%;
   bottom: 5%;
-  right: 12%;
+  right: 48%;
   text-shadow: 0 2px 10px #06425e36;
 }
 .slogan strong {
@@ -377,8 +363,8 @@ h2 {
 .motion {
   display: grid;
   place-items: center;
-  right: 5%;
-  bottom: 5%;
+  right: 3%;
+  bottom: 4%;
   width: 39px;
   height: 39px;
   border-radius: 50%;
@@ -389,12 +375,7 @@ h2 {
   background: #ffffff50;
 }
 .access {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: space-between;
-  padding: clamp(18px, 5.6vh, 50px) 6% clamp(16px, 4.2vh, 40px);
-  gap: 24px;
+  width: min(440px, 47vw);
 }
 .tools,
 .language,
@@ -406,14 +387,21 @@ h2 {
   align-items: center;
 }
 .tools {
-  color: var(--muted-login);
+  position: absolute;
+  top: clamp(28px, 5vh, 55px);
+  right: 5%;
+  color: white;
+  text-shadow: 0 1px 5px #003944;
   gap: 26px;
-  align-self: flex-end;
+}
+.language option {
+  color: var(--navy);
 }
 .language {
   position: relative;
 }
 select {
+  text-shadow: inherit;
   appearance: none;
   padding: 2px 19px 2px 0;
   background: none;
@@ -427,15 +415,24 @@ select {
   pointer-events: none;
 }
 .panel {
-  width: min(100%, 398px);
+  position: relative;
+  padding: clamp(24px, 4.5vh, 42px) clamp(26px, 3vw, 42px);
+  border: 1px solid #ffffffa8;
+  border-radius: 24px;
+  background: linear-gradient(145deg, #f7ffffc4, #ecfaff91);
+  box-shadow:
+    0 20px 58px #00253836,
+    inset 0 1px 0 #ffffff80;
+  -webkit-backdrop-filter: blur(13px);
+  backdrop-filter: blur(13px);
 }
 .intro,
 footer {
   text-align: center;
 }
 .intro span {
-  color: #4f5c6a;
-  background: #f6f7f8;
+  color: #265363;
+  background: transparent;
   border-radius: 5px;
   display: inline-block;
   padding: 4px 13px;
@@ -468,9 +465,9 @@ form > label {
 .submit {
   width: 100%;
   height: 43px;
-  border: 1px solid #dce0e6;
+  border: 1px solid #ffffffc9;
   border-radius: 8px;
-  background: #fff;
+  background: #ffffffbf;
   box-shadow: 0 1px 3px rgb(17 25 42 / 5%);
 }
 .entry {
@@ -478,7 +475,7 @@ form > label {
   color: var(--navy);
 }
 .entry::placeholder {
-  color: #99a2b1;
+  color: #69788a;
 }
 .entry:focus {
   outline: none;
@@ -522,13 +519,12 @@ form > label {
 }
 .options input:not(:checked) {
   appearance: none;
-  border: 1px solid #bbc3d0;
+  border: 1px solid #678393;
   border-radius: 4px;
   box-shadow: 0 1px 2px #11192a0d;
 }
-.options button,
-footer button {
-  color: #385b99;
+.options button {
+  color: #104970;
 }
 .options button:hover,
 .tools button:hover,
@@ -547,7 +543,7 @@ footer button:hover {
 .divider {
   margin: var(--spacing) 0 calc(var(--spacing) - 4px);
   gap: 13px;
-  color: #818b9c;
+  color: #40596a;
   font-size: 13px;
 }
 .divider::before,
@@ -555,7 +551,7 @@ footer button:hover {
   content: '';
   flex: 1;
   height: 1px;
-  background: #e6e8ec;
+  background: #38617245;
 }
 .wecom {
   justify-content: center;
@@ -568,12 +564,19 @@ footer button:hover {
   border-color: #aabacf;
 }
 footer {
-  color: #778297;
+  position: relative;
+  color: #fff;
   font-size: 13px;
+  text-shadow: 0 1px 5px #002d40;
+  margin-top: 22px;
+}
+footer button {
+  color: inherit;
+  text-shadow: inherit;
 }
 footer p {
-  color: #909aab;
-  margin-top: 8px;
+  color: #ffffffdf;
+  margin-top: 6px;
 }
 .login-error {
   color: #b02626;
@@ -610,27 +613,43 @@ dialog p {
   width: 38px;
   height: 38px;
 }
-@media (max-height: 710px) {
-  .access {
-    padding-block: 18px;
-    gap: 16px;
-  }
+@media (max-height: 800px), (max-width: 760px) {
   .login-page {
     --spacing: 15px;
+    padding-block: 74px 24px;
+  }
+  .panel {
+    padding-block: 24px;
+  }
+  .intro h1 {
+    font-size: 26px;
+    margin-top: 6px;
   }
   form {
     margin-top: 18px;
   }
+  footer {
+    margin-top: 15px;
+  }
+}
+@media (min-width: 761px) and (max-width: 1080px) {
+  .motion {
+    right: 52%;
+  }
+  .slogan {
+    right: 54%;
+  }
 }
 @media (max-width: 760px) {
   .login-page {
-    grid-template-columns: 1fr;
-    grid-template-rows: clamp(145px, 24svh, 230px) auto;
-    --spacing: 17px;
+    justify-items: center;
+    padding: clamp(185px, 26svh, 300px) 5% 24px;
+  }
+  .access {
+    width: min(100%, 420px);
   }
   .brand {
     top: 16px;
-    left: 6%;
     font-size: 17px;
     gap: 9px;
   }
@@ -638,45 +657,27 @@ dialog p {
     width: 33px;
     height: 33px;
   }
-  .brand-en {
-    display: none;
-  }
+  .brand-en,
   .slogan {
-    left: 6%;
-    bottom: 12px;
-  }
-  .slogan strong {
-    font-size: 20px;
-  }
-  .slogan p {
     display: none;
   }
   .motion {
-    bottom: 10px;
+    top: 65px;
+    right: 5%;
     width: 34px;
     height: 34px;
   }
-  .ocean::after {
-    background:
-      linear-gradient(90deg, #06324972, transparent 60%),
-      linear-gradient(0deg, #06324977, transparent 35%);
-  }
-  .access {
-    padding-block: 15px 22px;
-    gap: 20px;
-  }
   .tools {
+    top: 19px;
     font-size: 14px;
+    gap: 16px;
   }
-  .intro h1 {
-    font-size: 25px;
-    margin-top: 9px;
+  .panel {
+    padding-inline: clamp(16px, 6vw, 30px);
   }
-  .intro p {
+  .intro p,
+  .options {
     font-size: 14px;
-  }
-  form {
-    margin-top: 18px;
   }
   .entry {
     font-size: 16px;

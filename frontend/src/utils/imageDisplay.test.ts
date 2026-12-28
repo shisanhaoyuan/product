@@ -1,6 +1,14 @@
 import { expect, it } from 'vitest';
 import { imageDisplayCandidates } from './imageDisplay';
 
+it('requests a small batch preview only for local assets, with the original as fallback', () => {
+  const url = '/api/products/images/assets/' + 'b'.repeat(64);
+  expect(imageDisplayCandidates(url, undefined, true)).toEqual([url + '?thumb=true', url]);
+  expect(imageDisplayCandidates(url)).toEqual([url]);
+  const remote = 'https://example.com/photo.jpg';
+  expect(imageDisplayCandidates(remote, undefined, true)).toEqual([remote]);
+});
+
 it('displays imported images through the bound server cache before the original CDN', () => {
   const url = 'https://pg-cdn-a2.datacaciques.com/photo.jpg';
   expect(imageDisplayCandidates(url, 'listing')).toEqual([

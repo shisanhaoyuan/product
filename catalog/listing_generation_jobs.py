@@ -34,7 +34,7 @@ from .listing_source_evidence import supplement_facts
 from .listing_vision import image_evidence, vision_identity
 from .walmart_listing_schema import normalize_spec, taxonomy_options
 from .walmart_publishing import (batch, binding, document, ensure_document,
-    normalize_titles, normalize_document_titles, latest_results, EDITABLE, cache_value, cache_put, check_rows, validate_document)
+    normalize_titles, normalize_document_titles, latest_results, EDITABLE, DRAFT_EDITABLE, cache_value, cache_put, check_rows, validate_document)
 
 POOL = GenerationExecutor()
 _DISPATCH_LOCK = threading.Lock()
@@ -209,7 +209,7 @@ def initialize(db):
 
 
 # 从任务记录生成可展示的状态、行级报告及进度信息。
-def public_job(row, db=None, *, detail_sku=None):
+def public_job(row, db=None, *, detail_sku=None, readiness=None):
     if not row:
         return None
     report = json.loads(row['report_json'])
@@ -218,12 +218,13 @@ def public_job(row, db=None, *, detail_sku=None):
     report.pop('previous_fields', None)
     lease = report.pop('source_lease', {})
     report['source_busy'] = row['state'] == 'awaiting_sources' and lease.get('until', 0) > time.time()
-    if db is not None:
+    if db is not None and readiness is None:
         stored=document(db,row['batch_id'])
         bound=db.execute('SELECT * FROM walmart_accounts WHERE store_id=?',(row['store_id'],)).fetchone()
-        current=validation_current(db,stored,bound,json.loads(stored['validation_json']))
-        report['readiness_current']=current
-        if not current:
+        readiness=validation_current(db,stored,bound,json.loads(stored['validation_json']))
+    if readiness is not None:
+        report['readiness_current']=readiness
+        if not readiness:
             for entry in report.get('rows',{}).values():
                 if entry.get('preparation_state')=='ready':
                     entry['preparation_state']='needs_validation'
@@ -431,8 +432,8 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         if scope is not None:
             if not scope <= all_skus:
                 raise HTTPException(422,'选择中包含本批次以外的 SKU')
-            if any(statuses.get(k, {}).get('status', 'unsubmitted') not in EDITABLE for k in scope):
-                raise HTTPException(409,'所选商品正在处理或已发布，请取消选择后重试')
+            if any(statuses.get(k, {}).get('status', 'unsubmitted') not in DRAFT_EDITABLE for k in scope):
+                raise HTTPException(409,'所选商品已发布，请取消选择后重试')
         stored = refresh_amazon(catalog,db,stored,actor_id,skus=scope)
         if not collecting:
             stored = normalize_document_titles(db,stored,clean_schema=False,skus=scope)
@@ -698,6 +699,8 @@ def run_job(catalog, publisher, jid, ai):
             basis=json.loads(stored['basis_json']);rows=json.loads(stored['rows_json'])
             workers=sku_pool(ai)
             scope = set(report['selected_skus']) if report.get('selected_skus') else None
+            # Only an explicit operator selection may regenerate an in-flight draft.
+            writable = DRAFT_EDITABLE if scope is not None else EDITABLE
             total = len(scope) if scope else len(rows)
             sku_parallel=min(total or 1, row_capacity(ai.settings),
                              setting('CATALOG_GENERATION_SKU_PARALLEL', row_capacity(ai.settings), maximum=320))
@@ -754,8 +757,10 @@ def run_job(catalog, publisher, jid, ai):
                 progress_message = message
                 persist_progress()
 
-        # 先准备本批草稿和进度，写锁内只复核版本、依赖和提交状态，并原子写入。
-        # 对照原行保护人工库存、售价、真实编码和豁免。落库前再次读取平台状态，已开始提交的行必须停止写入。
+        class DraftNoLongerEditable(Exception):
+            """A platform receipt arrived while this SKU was generating."""
+
+        # 落库前逐项复核平台状态，跳过刚刚发布的行。
         def save_row(updated, expected_identity, entry, blockers=None, *, reservation=None):
             with job_lock:
                 sku=updated['platform_sku']
@@ -799,11 +804,17 @@ def run_job(catalog, publisher, jid, ai):
                     if current['rows_json'] != draft['rows_json']:
                         raise ListingAIError('草稿已变化，停止覆盖生成资料')
                     statuses = latest_results(db,job['batch_id'])
-                    def editable(results, key):
-                        return results.get(key,{}).get('status','unsubmitted') in EDITABLE
-                    if not editable(statuses,sku) or any(
-                            editable(latest,r['platform_sku']) != editable(statuses,r['platform_sku']) for r in siblings):
-                        raise ListingAIError('商品提交状态已变化，停止写入生成资料')
+                    if statuses.get(sku,{}).get('status','unsubmitted') not in writable:
+                        raise DraftNoLongerEditable
+                    # Do not propagate category/tax changes to a newly submitted sibling.
+                    protected = [r['platform_sku'] for r in siblings if r['platform_sku'] != sku
+                                 and latest.get(r['platform_sku'],{}).get('status','unsubmitted') in EDITABLE
+                                 and statuses.get(r['platform_sku'],{}).get('status','unsubmitted') not in EDITABLE]
+                    if protected:
+                        saved_rows = json.loads(current['rows_json'])
+                        for key in protected:
+                            live_rows[positions[key]] = saved_rows[positions[key]]
+                        prepared = encoded(live_rows)
                     if reservation:
                         registered_history = copy_registry.register(db, job, updated, *reservation)
                     if blockers is not None:
@@ -890,6 +901,9 @@ def run_job(catalog, publisher, jid, ai):
                 try:
                     with sku_database_work(stopped):
                         generate_row(original)
+                except DraftNoLongerEditable:
+                    progress(original['platform_sku'], 'skipped', '已有提交结果，保留并跳过',
+                             dict(state='skipped', issues=[], fields={}, rounds=[]))
                 except DatabaseBusy as exc:
                     # Do not unwind the coordinator and cancel every other in-flight SKU.
                     sku = original['platform_sku']
@@ -916,7 +930,7 @@ def run_job(catalog, publisher, jid, ai):
                     # Read only; save_row checks this SKU again under the batch write lock.
                     guarded_context(db,job)
                     status=latest_results(db,job['batch_id']).get(sku,{}).get('status','unsubmitted')
-                if status not in EDITABLE:
+                if status not in writable:
                     entry.update(state='skipped',issues=[dict(path='',message='已有提交结果，保留并跳过')])
                     row_progress('skipped','已有提交结果，保留并跳过')
                     return
@@ -1309,7 +1323,7 @@ def run_job(catalog, publisher, jid, ai):
                 report['validation_id']=validation['id'];report['validated_at']=validation['at']
                 count=sum(e.get('preparation_state')=='ready' for e in report['rows'].values())
                 db.execute("UPDATE listing_generation_jobs SET state='complete',input_hash=?,report_json=?,message=?,updated_at=? WHERE id=?",
-                    (identity,encoded(report),f'生成及校验结束：{count} 个 SKU 可提交，其余已进入异常队列',int(time.time()),jid))
+                    (identity,encoded(report),f'生成及校验结束：{count} 个 SKU 资料校验通过',int(time.time()),jid))
                 db.execute('INSERT INTO walmart_listing_events VALUES(?,?,?,?,?,?)',
                     (uuid.uuid4().hex,job['batch_id'],job['actor_id'],'generate',now(),encoded({'job_id':jid,'rules':RULES_VERSION})))
     except Exception as exc:

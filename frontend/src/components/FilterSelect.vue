@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
 import AppIcon from './AppIcon.vue';
 import { selectedValues, toggleValue } from '../utils/filterSelection';
 
@@ -14,6 +14,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>();
 const root = ref<HTMLDetailsElement>();
+const expanded = ref(false);
 const searchInput = ref<HTMLInputElement>();
 const query = ref('');
 const filteredOptions = computed(() => {
@@ -23,8 +24,11 @@ const filteredOptions = computed(() => {
     : props.options;
 });
 async function toggled() {
+  expanded.value = !!root.value?.open;
+  if (expanded.value) document.addEventListener('pointerdown', outside);
+  else document.removeEventListener('pointerdown', outside);
   query.value = '';
-  if (root.value?.open && props.searchable) {
+  if (expanded.value && props.searchable) {
     await nextTick();
     searchInput.value?.focus();
   }
@@ -66,7 +70,6 @@ function outside(event: PointerEvent) {
 function leave(event: FocusEvent) {
   if (!root.value?.contains(event.relatedTarget as Node | null)) close();
 }
-onMounted(() => document.addEventListener('pointerdown', outside));
 onBeforeUnmount(() => document.removeEventListener('pointerdown', outside));
 </script>
 
@@ -95,7 +98,7 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', outside));
       >
       <AppIcon name="ChevronRight" />
     </summary>
-    <div class="filter-select-options" role="group" :aria-label="label">
+    <div v-if="expanded" class="filter-select-options" role="group" :aria-label="label">
       <p v-if="multiple" class="filter-select-hint">可多选，再次点击取消</p>
       <div v-if="searchable" class="filter-select-search">
         <input

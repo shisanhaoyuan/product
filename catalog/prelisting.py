@@ -593,7 +593,8 @@ def upgrade_draft_skus(db, current):
 
 def batch_sku_checks(db, ids, postgres):
     """统计当前草稿的父商品、SKU 和正式校验结果；未建草稿时仅显示计划数量。"""
-    from .listing_prerequisites import validation_current
+    from .listing_prerequisites import validation_problem, changed_feedback
+    from .walmart_publishing import latest_results
     marks = ','.join('?' for _ in ids)
     if postgres:
         preview = stored_jsonb('b.preview_json')
@@ -606,25 +607,30 @@ def batch_sku_checks(db, ids, postgres):
                         FROM json_each(d.rows_json)"""
         validation = 'd.validation_json'
     summaries = {}
-    records = db.execute(f"""SELECT b.id, {preview}->>'total' AS products, {preview}->>'variant_count' AS skus,
-        {preview}->'store'->>'id' AS store_id, d.revision, ({identities}) AS identities,
-        {validation}->>'id' AS validation_id
+    # 已建草稿的商品数和 SKU 数都由草稿行决定。只在未建草稿或有校验报告时读预览。
+    records = db.execute(f"""SELECT b.id,
+        CASE WHEN d.batch_id IS NULL THEN {preview}->>'total' END AS products,
+        CASE WHEN d.batch_id IS NULL THEN {preview}->>'variant_count' END AS skus,
+        CASE WHEN {validation}->>'id' IS NOT NULL THEN {preview}->'store'->>'id' END AS checked_store,
+        d.revision, ({identities}) AS identities
         FROM prelisting_batches b LEFT JOIN walmart_listing_documents d ON d.batch_id=b.id
         WHERE b.id IN ({marks})""", tuple(ids)).fetchall()
     for row in records:
         bid = row['id']
-        products, skus = int(row['products']), int(row['skus'])
         state, checked, passed = 'pending', 0, 0
-        if row['revision'] is not None:
+        if row['revision'] is None:
+            products, skus = int(row['products']), int(row['skus'])
+        else:
             identities_by_sku = json.loads(row['identities'] or '{}')
             products, skus = len(set(identities_by_sku.values())), len(identities_by_sku)
-            if row['validation_id']:
-                doc = db.execute('SELECT batch_id,revision,version,basis_json,validation_json FROM walmart_listing_documents WHERE batch_id=?', (bid,)).fetchone()
-                account = db.execute('SELECT * FROM walmart_accounts WHERE store_id=?', (int(row['store_id']),)).fetchone()
+            if row['checked_store'] is not None:
+                doc = db.execute('SELECT batch_id,revision,version,validation_json FROM walmart_listing_documents WHERE batch_id=?', (bid,)).fetchone()
+                account = db.execute('SELECT * FROM walmart_accounts WHERE store_id=?', (int(row['checked_store']),)).fetchone()
                 report = json.loads(doc['validation_json'])
-                if validation_current(db, doc, account, report):
+                changed = changed_feedback(report, latest_results(db, bid))
+                if not validation_problem(db, doc, account, report, changed=changed):
                     results = [r for sku, r in report.get('rows', {}).items()
-                               if sku in identities_by_sku and not r.get('diagnostic_only')]
+                               if sku in identities_by_sku and sku not in changed and not r.get('diagnostic_only')]
                     state, checked, passed = 'current', len(results), sum(r.get('valid') is True for r in results)
                 else:
                     state = 'stale'
@@ -849,7 +855,16 @@ def prelisting_routes(catalog):
                 literal = q.strip().lower().replace('!', '!!').replace('%', '!%').replace('_', '!_')
                 args.extend(['%' + literal + '%'] * (3 + product_params))
             from .prelisting_queries import batch_status_sql
-            candidates='SELECT b.id FROM prelisting_batches b LEFT JOIN prelisting_batch_trash t ON b.id=t.batch_id WHERE '+' AND '.join(where)
+            matching=' FROM prelisting_batches b LEFT JOIN prelisting_batch_trash t ON b.id=t.batch_id WHERE '+' AND '.join(where)
+            order=' ORDER BY b.created_at DESC,b.id LIMIT ? OFFSET ?'
+            # 普通列表先确定本页 ID，避免展开全部历史批次的草稿和提交记录。
+            # 按提交结果筛选则必须先统计再分页，否则总数和跨页结果会不正确。
+            if outcome_conditions:
+                candidates='SELECT b.id'+matching
+                total_expr='COUNT(*) OVER ()'
+            else:
+                candidates='SELECT b.id,COUNT(*) OVER () AS match_total'+matching+order
+                total_expr='c.match_total'
             prefix=batch_status_sql(catalog.postgres,candidates)
             relation=(' FROM candidates c JOIN prelisting_batches b ON b.id=c.id'
                 ' LEFT JOIN prelisting_batch_trash t ON b.id=t.batch_id'
@@ -857,17 +872,20 @@ def prelisting_routes(catalog):
                 ' LEFT JOIN walmart_listing_documents d ON d.batch_id=b.id'
                 ' LEFT JOIN pending_counts p ON p.batch_id=b.id WHERE '+(' AND '.join(outcome_conditions) or '1=1'))
             counts_sql=','.join(f'COALESCE(o.{key},0) AS {key}' for key in counters)
-            # Count and paginate the lightweight batch rows together; fetch full previews only for this page.
-            page_sql=f'SELECT b.id,t.deleted_at,{counts_sql},{pending} AS unsubmitted_count,COUNT(*) OVER () AS match_total'+relation+' ORDER BY b.created_at DESC,b.id LIMIT ? OFFSET ?'
-            rows=db.execute(prefix+'SELECT b.*,page_rows.* FROM ('+page_sql+') page_rows JOIN prelisting_batches b ON b.id=page_rows.id ORDER BY b.created_at DESC,b.id',(*args,page_size,(page-1)*page_size)).fetchall()
+            page_sql=f'SELECT b.id,t.deleted_at,{counts_sql},CASE WHEN d.batch_id IS NOT NULL THEN COALESCE(p.unsubmitted_count,0) END AS unsubmitted_count,{total_expr} AS match_total'+relation
+            if outcome_conditions:
+                page_sql+=order
+            rows=db.execute(prefix+'SELECT b.id,b.status,b.created_at,b.preview_json,page_rows.* FROM ('+page_sql+') page_rows JOIN prelisting_batches b ON b.id=page_rows.id ORDER BY b.created_at DESC,b.id',(*args,page_size,(page-1)*page_size)).fetchall()
             total=rows[0]['match_total'] if rows else 0
             if not rows and page>1:
-                total=db.execute(prefix+'SELECT count(*)'+relation,args).fetchone()[0]
+                count_sql=prefix+'SELECT count(*)'+relation if outcome_conditions else 'SELECT count(*)'+matching
+                total=db.execute(count_sql,args).fetchone()[0]
             items=[]
             for r in rows:
                 p=json.loads(r['preview_json'])
                 items.append(dict(id=r['id'],status=r['status'],created_at=r['created_at'],deleted_at=r['deleted_at'],store=p['store']['name'],
-                                  brand=p['brand'],multiplier=p['multiplier'],total=p['total'],ready_count=p['ready_count'],variant_count=p['variant_count'],**{key:r[key] for key in counters},unsubmitted_count=r['unsubmitted_count']))
+                                  brand=p['brand'],multiplier=p['multiplier'],total=p['total'],ready_count=p['ready_count'],variant_count=p['variant_count'],**{key:r[key] for key in counters},
+                                  unsubmitted_count=r['unsubmitted_count'] if r['unsubmitted_count'] is not None else int(p['variant_count'] or 0)))
             return dict(items=items,total=total,page=page,page_size=page_size)
 
     # 批次列表一次读取本页每批最新任务，只返回进度计数，避免轮询下载 SKU 资料和模型报告。

@@ -77,7 +77,7 @@ onBeforeUnmount(closePreview);
       @toggle="opened = ($event.target as HTMLElement).matches(':popover-open')">
       <template v-if="opened">
         <header><strong>已采集的来源资料</strong><button type="button" class="btn small" aria-label="关闭来源预览" @click="closePreview">关闭</button></header>
-        <ProductImage :src="details.image" :listing-id="listingId" :alt="details.title" image-class="source-preview-image" />
+        <ProductImage thumbnail :src="details.image" :listing-id="listingId" :alt="details.title" image-class="source-preview-image" />
         <h3>{{ details.title }}</h3>
         <p v-if="details.asin" class="muted">ASIN {{ details.asin }}</p>
         <dl class="prices">

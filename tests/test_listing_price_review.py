@@ -61,7 +61,7 @@ def test_confirmation_clears_only_missing_price_and_allows_actual_submit(amazon)
     response=c.post(base+'/submit',json=submission(checked,skus=[sku]))
     assert response.status_code==200,response.text
     assert len(remote.posts)==1
-    assert confirm(c,base,c.get(base).json(),sku).status_code==409
+    assert confirm(c,base,c.get(base).json(),sku).status_code==200
     with catalog.connect() as db:
         records=db.execute("SELECT details_json FROM walmart_listing_events WHERE batch_id=? AND action='verify_source_price'",(b['id'],)).fetchall()
         assert len(records)==1 and json.loads(records[0][0])['source_sku']==doc['rows'][0]['source_sku']

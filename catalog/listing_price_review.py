@@ -51,7 +51,7 @@ def apply_costs(basis, rows, previous, latest, costs):
     from .amazon_pricing import selling_price
     from .prelisting import money
     from .listing_prices import fill_msrp, suggested_msrp
-    from .walmart_publishing import EDITABLE
+    from .walmart_publishing import DRAFT_EDITABLE
 
     variants = {v['platform_sku']: (item, v) for item in basis['items']
                 if item.get('source') in ('Amazon', 'Amazon_CA') for v in item['variants']}
@@ -62,8 +62,8 @@ def apply_costs(basis, rows, previous, latest, costs):
         sku = row['platform_sku']
         if sku not in costs:
             continue
-        if latest.get(sku, {}).get('status', 'unsubmitted') not in EDITABLE:
-            raise HTTPException(409, '已提交或正在处理的商品不能改价')
+        if latest.get(sku, {}).get('status', 'unsubmitted') not in DRAFT_EDITABLE:
+            raise HTTPException(409, '已发布商品不能通过预上架草稿改价')
         item, variant = variants[sku]
         cost = costs[sku]
         try:

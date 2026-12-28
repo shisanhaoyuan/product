@@ -106,8 +106,16 @@ def test_existing_draft_validate_normalizes_title_and_records_audit_only_once(pu
     with catalog.connect() as db:
         assert db.execute(audit_count, (b['id'],)).fetchone()[0] == initial_count + 1
     a=send(publishing,again)
-    locked=c.get(base).json();locked['rows'][0]['visible']['productName']='Changed published title'
-    assert c.patch(base,json={k:locked[k] for k in ('revision','version','rows')}).status_code==409
+    draft=c.get(base).json()
+    sku=draft['rows'][0]['platform_sku']
+    assert draft['results'][sku]['status']=='processing'
+    draft['rows'][0]['visible']['productName']='NewBrand Paper Lamp'
+    saved=c.patch(base,json={k:draft[k] for k in ('revision','version','rows')})
+    assert saved.status_code==200, saved.text
+    assert c.get(base).json()['rows'][0]['visible']['productName']=='NewBrand Paper Lamp'
+    with catalog.connect() as db:
+        frozen=db.execute('SELECT rows_json,payload_json FROM walmart_listing_attempts WHERE id=?',(a['id'],)).fetchone()
+        assert 'Paper Lamp' not in frozen[0] and 'Paper Lamp' not in frozen[1]
 
 
 def test_edit_save_is_idempotent_and_does_not_reprice(publishing):
