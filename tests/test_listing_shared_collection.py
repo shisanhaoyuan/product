@@ -71,8 +71,8 @@ def test_catalog_browser_quotes_are_used_without_a_second_collection(amazon,monk
         assert db.execute('SELECT COUNT(*) FROM source_captures').fetchone()[0]==2
 
 
-# 无关商品、无效地区或已被更新的报价不能串用。
-@pytest.mark.parametrize('invalid', ['wrong_sku','wrong_postcode','missing','missing_record','other_actor','superseded'])
+# 无关商品、无效地区或缺失的回执不能串用。
+@pytest.mark.parametrize('invalid', ['wrong_sku','wrong_postcode','missing','missing_record','other_actor'])
 def test_unrelated_or_stale_sources_cannot_resume_filling(amazon,invalid):
     c,catalog,_,_,b,base,_=amazon
     job=begin(amazon)
@@ -81,7 +81,6 @@ def test_unrelated_or_stale_sources_cannot_resume_filling(amazon,invalid):
     if invalid=='missing':captures.pop(keys[0])
     if invalid=='wrong_sku':captures[keys[0]]=captures[keys[1]]
     if invalid=='missing_record':captures[keys[0]]='missing-capture'
-    if invalid=='superseded':capture_all(amazon,job)
     with pytest.raises(HTTPException) as error:
         resume_sources(catalog,c.app.state.walmart_publisher,b['id'],job['id'],captures,
                        actor_id=999 if invalid=='other_actor' else None,ai=AI(),schedule=False)
@@ -160,18 +159,22 @@ def test_http_generation_uses_shared_capture_and_can_cancel_wait(amazon,monkeypa
     assert retry['id']!=job['id'] and retry['state']=='awaiting_sources'
 
 
-# 两次采集之间的商品库变更应被识别。
-def test_changed_catalog_between_captures_is_not_silently_accepted(amazon):
+def test_catalog_changes_and_newer_receipts_do_not_stop_generation(amazon):
     c,catalog,_,_,b,base,_=amazon
     job=begin(amazon)
     receipts=capture_all(amazon,job)
-    # A manual source mutation breaks the capture-only digest chain.
-    with catalog.connect() as db:
-        row=db.execute('SELECT id,data_json FROM source_captures LIMIT 1').fetchone()
-        record=json.loads(row['data_json']);record['source_digest_before']='different-source'
-        db.execute('UPDATE source_captures SET data_json=? WHERE id=?',(json.dumps(record),row['id']))
-    with pytest.raises(HTTPException,match='其他操作修改'):
-        resume_sources(catalog,c.app.state.walmart_publisher,b['id'],job['id'],receipts,ai=AI(),schedule=False)
+    target=job['report']['source_targets'][0]
+    response=c.post(f"/api/products/{target['listing_id']}/source-capture/browser",json={
+        'variant_sku':target['sku'],'source_url':f"https://www.amazon.com/dp/{target['asin']}",
+        'html':page(target['asin'],offer(price='95.49',original='99.99'))})
+    assert response.status_code==200, response.text
+    ai=AI()
+    resumed=resume_sources(catalog,c.app.state.walmart_publisher,b['id'],job['id'],receipts,ai=ai,schedule=False)
+    assert resumed['state']=='queued'
+    run_job(catalog,c.app.state.walmart_publisher,job['id'],ai)
+    assert c.get(base+'/generation').json()['job']['state']=='complete'
+    rows = {r['platform_sku']:r for r in c.get(base).json()['rows']}
+    assert rows[target['platform_sku']]['orderable']['price']==122.99
 
 
 # 邮编已核验但无价格时必须报告缺价。

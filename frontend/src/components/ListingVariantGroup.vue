@@ -361,7 +361,7 @@ function editCalculation(event: MouseEvent) {
           <p>
             组编号：{{ group.group_id }}。优先匹配同名属性，再匹配类目允许的自定义字段。仅用单个 * 追加本 SKU 的尺寸或带单位的数量；仍重复时提示复核，不追加重量或编号。
           </p>
-          <p>修改后保存并重新校验，系统保留人工修改。首次提交须选中整组，失败后可重试失败项。</p>
+          <p>可单独勾选子变体校验和提交。未勾选的留在草稿，删除仅影响当前批次。</p>
           <p v-for="(rule, index) in group.rule_mappings" :key="index">
             {{ rule.source }} → {{ axisLabel(rule.target) }}：{{ rule.reason }}
             <span v-if="rule.source_values[activeSku]">

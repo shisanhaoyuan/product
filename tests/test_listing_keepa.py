@@ -86,6 +86,11 @@ def test_failed_web_capture_recovered_without_touching_stock_or_other_sku(market
     payload['amazon_costs'] = {sibling: {'original_price': '60', 'shipping_fee': '1'}}
     doc = client.patch(base, json=payload).json()
     assert doc['rows'][1]['orderable']['price'] == 73.99
+    # 编辑商品库文案不影响这个批次的补价，也不把新文案带进草稿。
+    edit = client.patch(f'/api/products/{lid}/edits', json={
+        'expected_revision':catalog.get(lid)['local_edit']['revision'],
+        'field':'copy.title','value':'Updated catalog title'})
+    assert edit.status_code==200, edit.text
     result = fill(client, base, doc, [sku, sibling, sku])
     assert result.status_code == 200, result.text
     outcome = result.json()

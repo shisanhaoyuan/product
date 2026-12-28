@@ -386,7 +386,12 @@ def variant_images(product, variant):
 # 按选中范围汇总来源、价格和库存。
 # 先生成可审查的预览，再由创建流程写入批次和占用关系。
 # 为所有勾选商品组装目标店铺、价格、库存、子变体和问题清单。
-def build_preview(catalog, db, data, exclude_batch=None, *, actor_id=None):
+def preview_identities(preview):
+    return {(i['listing_id'], i['source'], v['sku'], v.get('asin') or '', v.get('platform_sku'))
+            for i in preview['items'] for v in i['variants']}
+
+
+def build_preview(catalog, db, data, exclude_batch=None, *, actor_id=None, frozen=None):
     from .listing_prerequisites import pool_lookup
     from .amazon_pricing import PRICE_RULE as AMAZON_PRICE_RULE, price_plan as amazon_price
     has_pool = bool(db.execute('SELECT 1 FROM listing_real_identifiers LIMIT 1').fetchone())
@@ -400,6 +405,9 @@ def build_preview(catalog, db, data, exclude_batch=None, *, actor_id=None):
         raise HTTPException(409, '请先在店铺管理中设置该店铺唯一的四位 SKU 前缀')
     rows = selected_rows(catalog, db, data, actor_id=actor_id)
     entries = active_entries(db)
+    # 当初整件选入的商品，后续新增子变体不自动进入旧批次。
+    selected_skus = {i['listing_id']: {v['sku'] for v in i['variants']}
+                     for i in frozen['items']} if frozen else {}
     items, seen, seen_variants, conflict = [], set(), set(), False
     for row in rows:
         d = json.loads(row['data_json'])
@@ -422,6 +430,8 @@ def build_preview(catalog, db, data, exclude_batch=None, *, actor_id=None):
             errors.append('商品填写尚未核验完整')
         from .product_ranges import matching_variants
         children = matching_variants(d, **(data.filters.model_dump() if data.filters else {}))
+        if selected_skus and children:
+            children = [v for v in children if v['sku'] in selected_skus.get(row['id'], ())]
         if d['variants'] and not children:
             continue
         if data.variant_skus is not None:
@@ -798,7 +808,8 @@ def prelisting_routes(catalog):
     # HTTP 接口 GET /api/prelisting/batches。
     # 显式错误：422 开始时间不能晚于结束时间。
     @router.get('/api/prelisting/batches')
-    def batches(page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
+    @catalog.cache.page('batches')
+    def batches(request: Request, page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100),
                 status:Literal['','draft','confirmed','cancelled','review_failed','unsubmitted','processing','awaiting_publication','unknown','published']='',store_id:int=Query(0,ge=0),
                 q:str=Query('',max_length=200),trash:bool=False,
                 created_from:AwareDatetime | None=None,created_to:AwareDatetime | None=None):
@@ -861,7 +872,11 @@ def prelisting_routes(catalog):
 
     # 批次列表一次读取本页每批最新任务，只返回进度计数，避免轮询下载 SKU 资料和模型报告。
     @router.get('/api/prelisting/generation-progress')
-    def generation_progress(ids: list[str] = Query(min_length=1, max_length=100), include_checks: bool = False):
+    def generation_progress(request: Request, ids: list[str] = Query(min_length=1, max_length=100), include_checks: bool = False):
+        return catalog.cache.progress(request, ids, include_checks,
+                                      lambda missing: load_progress(missing, include_checks))
+
+    def load_progress(ids, include_checks):
         marks = ','.join('?' for _ in ids)
         with catalog.connect() as db:
             read_snapshot(db)
@@ -969,17 +984,16 @@ def prelisting_routes(catalog):
                 if current['preview'].get('sku_rule') != platform_sku.RULE:
                     raise HTTPException(409, '旧批次尚未使用新规则 SKU，请先升级 SKU，或取消后重新创建')
                 row=db.execute('SELECT settings_json FROM prelisting_batches WHERE id=?',(bid,)).fetchone()
-                refreshed,_=build_preview(catalog,db,stored_plan(row[0]),exclude_batch=bid)
-                # 已有批次的 SKU 已逐件预留，修改新号前缀不改变这批商品；下方仍逐件比对预留号。
-                refreshed['store']['sku_code'] = current['preview']['store'].get('sku_code')
-                if preview_fingerprint(refreshed) != current['preview']['preview_hash']:
-                    raise HTTPException(409,'商品或规则状态已变化，请取消此批次并重新预览创建')
-                expected = [(i['listing_id'], v['sku'], v['platform_sku']) for i in refreshed['items'] for v in i['variants']]
-                frozen = [(i['listing_id'], v['sku'], v.get('platform_sku')) for i in current['preview']['items'] for v in i['variants']]
-                if expected != frozen or any(not sku for _, _, sku in expected):
+                # 确认已保存的批次，只核对店铺、商品归属和黑名单，不比较商品库内容或顺序。
+                frozen = current['preview']
+                refreshed,_=build_preview(catalog,db,stored_plan(row[0]),exclude_batch=bid,frozen=frozen)
+                if (not refreshed['can_create'] or preview_identities(refreshed) != preview_identities(frozen)
+                        or any(not v.get('platform_sku') for i in frozen['items'] for v in i['variants'])):
                     raise HTTPException(409, '批次平台 SKU 与店铺分配记录不一致，请核查')
-                if refreshed['ready_count'] != refreshed['total']:
-                    raise HTTPException(409,'批次存在待复核项，请补齐来源数据后重新创建')
+                if any(e.startswith('卖家已拉黑') for i in refreshed['items'] for e in i['errors']):
+                    raise HTTPException(409, '商品卖家已被拉黑，已阻止确认')
+                if frozen['ready_count'] != frozen['total']:
+                    raise HTTPException(409,'批次存在待复核项，请核对缺失资料')
             now=datetime.now(timezone.utc).isoformat()
             db.execute('UPDATE prelisting_batches SET status=?,updated_at=? WHERE id=?',(target,now,bid))
             if target == 'cancelled':

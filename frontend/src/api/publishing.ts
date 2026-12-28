@@ -386,6 +386,8 @@ export const publishingApi = {
       body('PATCH', { revision: doc.revision, version: doc.version, rows: doc.rows, amazon_costs: doc.amazon_costs }),
     ),
   /** 刷新本批的来源资料及按规则计算的价格。POST 请求，返回 ListingDocument。 */
+  removeSku: (bid: string, revision: number, platform_sku: string) =>
+    request<ListingDocument>(path(bid) + '/remove-sku', body('POST', { revision, platform_sku })),
   refreshSource: (bid: string, revision: number) =>
     request<ListingDocument>(path(bid) + '/refresh-source', body('POST', { revision })),
   /** 读取与目标店铺市场相符的类目目录。POST 请求。 */

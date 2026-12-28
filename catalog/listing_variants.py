@@ -14,7 +14,7 @@ from referencing.exceptions import NoSuchResource
 from .walmart_listing_schema import LABELS, sections, precise_validator
 from .walmart_publication import RETRYABLE_STATUSES, normalize_saved_result
 
-POLICY = 'source_parent_variants_amazon_theme_v14'
+POLICY = 'source_parent_variants_sku_review_v15'
 SYSTEM_FIELDS = ('variantGroupId', 'variantAttributeNames', 'isPrimaryVariant')
 EDITABLE = {'unsubmitted', 'failed', 'rejected', 'unpublished'}
 ALIASES = {
@@ -243,9 +243,9 @@ def amazon_theme(members, content, props, allowed):
             observed = evidence.get('values') or {}
             label = next((v for k, v in observed.items() if name(k) == dimension and usable_axis_value(v)), None)
             value = (color_value(label, props[key]) if key == 'color' else adapt(label, props[key])) if label else source_value(own, key, props[key])
-            if value is None:
-                return theme, {}, f'ERP 类目无法匹配亚马逊 {dimension} 的实际规格'
             values[sku][key] = value
+        if not any(own[key] is not None for own in values.values()):
+            return theme, {}, f'ERP 类目无法匹配亚马逊 {dimension} 的实际规格'
     if not valid_attribute(props.get('variantAttributeNames', {}), axes):
         return theme, {}, 'ERP 类目无法容纳完整的亚马逊 Variation Theme'
     return theme, values, ''
@@ -295,8 +295,32 @@ def duplicate_axis_suffixes(members, axes, props, content, can_edit, *, related=
                     changes.append((row, key, proposed))
     return changes
 
+def plan_selection(rows, basis, skus, **options):
+    """Only selected drafts participate. Store history still fixes existing group routing."""
+    if skus is None:
+        return plan(rows, basis, **options)
+    selected = set(skus)
+    targets = [r for r in rows if r['platform_sku'] in selected]
+    items, primaries = [], {}
+    for item in basis['items']:
+        variants = [v for v in item['variants'] if v['platform_sku'] in selected]
+        if not variants:
+            continue
+        items.append({**item, 'variants': variants})
+        if len(variants) < len(item['variants']):
+            primaries[item['listing_id']] = min(v['platform_sku'] for v in item['variants'])
+    for row in rows:
+        if row['listing_id'] in primaries and row['visible'].get('isPrimaryVariant') == 'Yes':
+            primaries[row['listing_id']] = row['platform_sku']
+    groups = plan(targets, {**basis, 'items': items}, draft_primaries=primaries, **options)
+    if options.get('apply'):
+        updated = {r['platform_sku']: r for r in targets}
+        rows[:] = [updated.get(r['platform_sku'], r) for r in rows]
+    return groups
+
+
 def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, product_types=None, apply=False,
-         previous=None, variant_preferences=None):
+         previous=None, variant_preferences=None, draft_primaries=None):
     """Pure planner. Apply only to editable rows; validate locked/history members too.
 
     History is latest attempted row per store SKU, scoped to these source parents.
@@ -380,7 +404,8 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             len(ev.get('family_asins', [])) > 1 for ev in family_evidence)
 
         # 未选入批次的来源规格不参与组建。沿用当前 SKU 的历史分组及同店已接收的组。
-        if len(current_skus) == 1 and not proven_family and not any(parent_usage[parent] > 1 for parent in parent_map) and not any(
+        draft_primary = (draft_primaries or {}).get(lid)
+        if len(current_skus) == 1 and not draft_primary and not proven_family and not any(parent_usage[parent] > 1 for parent in parent_map) and not any(
                 (h['row']['visible'].get('variantGroupId') and sku in current_skus)
                 or (sku not in current_skus and h['status'] not in {'failed', 'rejected'})
                 for sku, h in old.items()):
@@ -395,8 +420,11 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         members = current + others
         manual = any(r.get('variant_manual',False) for r in current)
         errors, warnings = [], []
-        def issue(message, path='visible.variantAttributeNames'):
-            errors.append(dict(path=path, message=message, code='variant_group'))
+        def issue(message, path='visible.variantAttributeNames', *, sku=None):
+            problem = dict(path=path, message=message, code='variant_group')
+            if sku:
+                problem['platform_sku'] = sku
+            errors.append(problem)
         pt = current[0]['product_type']
         menu_axes, props = allowed_axes(schemas.get(pt), pt)
         allowed = menu_axes
@@ -524,7 +552,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                     if automatic or (apply and infer_empty):
                         for row in current:
                             for key, value in exact_values[row['platform_sku']].items():
-                                if key not in row.get('variant_reviewed_fields', []) and (automatic or not valid_value(row, key)):
+                                if value is not None and key not in row.get('variant_reviewed_fields', []) and (automatic or not valid_value(row, key)):
                                     set_variant_value(row, key, value)
             elif automatic and theme:
                 candidates = list(dict.fromkeys(m['target'] for m in mappings))
@@ -687,7 +715,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         elif any(k not in allowed for k in axes) or len(set(axes)) != len(axes):
             issue('所选差异属性不在该类目允许范围内，或重复选择')
         else:
-            combos = []
+            combos = {}
             for row in members:
                 # Older read-only submissions may have no data for a newly
                 # chosen axis. Still check collisions whenever values exist.
@@ -695,22 +723,29 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                         and row['visible'].get('variantAttributeNames') != axes
                         and not all(valid_value(row, key) for key in axes)):
                     continue
-                for key in axes:
-                    if not valid_value(row, key):
-                        issue(f"{row['source_sku']}：请填写有效的{LABELS.get(key, key)}以区分变体", 'visible.' + key)
-                combos.append(tuple(value_key(variant_value(row, key)) for key in axes))
-            if len(set(combos)) != len(combos):
-                issue('同组子 SKU 的差异属性组合重复，请直接在规格表中修改；人工编辑值会保留，不再自动替换' if manual else
-                      '同组子 SKU 的差异属性组合重复，请核对真实规格；系统将按 Skill 匹配来源规格；请核对是否保留了原始颜色、尺寸等差异')
+                missing = [key for key in axes if not valid_value(row, key)]
+                for key in missing:
+                    issue(f"{row['source_sku']}：请填写有效的{LABELS.get(key, key)}以区分变体", 'visible.' + key,
+                          sku=row['platform_sku'])
+                if not missing:
+                    combo = tuple(value_key(variant_value(row, key)) for key in axes)
+                    combos.setdefault(combo, []).append(row['platform_sku'])
+            for duplicates in combos.values():
+                if len(duplicates) > 1:
+                    for sku in duplicates:
+                        issue('同组子 SKU 的差异属性组合重复，请核对真实规格或只勾选其中一项' +
+                              ('；人工编辑值会保留' if manual else ''), sku=sku)
         previous_primary = {r['platform_sku'] for r in fixed_rows if r['visible'].get('isPrimaryVariant') == 'Yes'}
         chosen_primary = [r['platform_sku'] for r in members if r['visible'].get('isPrimaryVariant') == 'Yes']
-        primary = next(iter(previous_primary)) if len(previous_primary) == 1 else (chosen_primary[0] if len(chosen_primary) == 1 else min(current_skus))
+        primary = next(iter(previous_primary)) if len(previous_primary) == 1 else (chosen_primary[0] if len(chosen_primary) == 1 else draft_primary or min(current_skus))
         if len(previous_primary) > 1 or len(chosen_primary) > 1:
             issue('同组只能有一个主变体，请重新选择', 'visible.isPrimaryVariant')
         if previous_primary and any(s != primary for s in chosen_primary):
             issue('已提交变体组的主变体不能更换', 'visible.isPrimaryVariant')
-        if not any(r['platform_sku'] == primary for r in members):
+        if primary != draft_primary and not any(r['platform_sku'] == primary for r in members):
             issue('原主变体尚未成功，须将原主变体加入本批次重试', 'visible.isPrimaryVariant')
+        common_error = any('platform_sku' not in e for e in errors)
+        invalid_skus = {e.get('platform_sku') for e in errors}
         for row in current:
             expected = dict(variantGroupId=gid, variantAttributeNames=axes, isPrimaryVariant='Yes' if row['platform_sku'] == primary else 'No')
             editable = row['platform_sku'] in writable_skus
@@ -719,15 +754,18 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             if apply and editable and infer_empty and axes and errors:
                 # Keep the inferred selection visible while individual values are corrected.
                 row['visible']['variantAttributeNames'] = list(axes)
-            if apply and editable and not errors:
+            if row['platform_sku'] in invalid_skus:
+                continue
+            if apply and editable and not common_error:
                 row['visible'].update(expected)
                 # A real image of this SKU is a valid visual swatch; never copy a sibling's image.
                 if 'color' in axes and 'swatchImages' in props and not row['visible'].get('swatchImages'):
                     url = content.get(row['platform_sku'], {}).get('swatch_image') or row['visible'].get('mainImageUrl')
                     if url:
                         row['visible']['swatchImages'] = [dict(swatchVariantAttribute='color', swatchImageUrl=url)]
-            elif not errors and any(row['visible'].get(k) != v for k, v in expected.items()):
-                issue(f"{row['source_sku']}：变体组字段不完整或不一致，请保存后重新校验", 'visible.variantGroupId')
+            elif not common_error and any(row['visible'].get(k) != v for k, v in expected.items()):
+                issue(f"{row['source_sku']}：变体组字段不完整或不一致，请保存后重新校验", 'visible.variantGroupId',
+                      sku=row['platform_sku'])
         # Only a published member of this same Walmart group establishes its routing.
         published = any(h['status'] == 'published' and h['row']['visible'].get('variantGroupId') == gid
                         for h in old.values())
@@ -795,7 +833,7 @@ def context(db, rows, basis, version):
         for pt in {h['row']['product_type'] for h in history.values()} - set(schemas):
             if pt:
                 schemas[pt]=cache_value(db,bound,'spec',version,pt)
-    taxonomy = cache_value(db, bound, 'taxonomy', age=3600) if bound else None
+    taxonomy = cache_value(db, bound, 'taxonomy') if bound else None
     return dict(schemas=schemas, sources=sources, history=history,
                 product_types={t['name'] for t in taxonomy} if taxonomy else None)
 
@@ -805,31 +843,12 @@ def synchronize(db, rows, basis, version, latest, *, apply=False, prepared=None)
 
 
 def submission_errors(groups, selected, latest, history):
-    """Keep new groups together and allow individual retries in published groups."""
-    errors = []
-    for group in groups:
-        if not set(group['skus']) & set(selected):
-            continue
-        errors.extend(e['message'] for e in group['errors'])
-        if (set(group['skus']) & set(selected)) <= set(group['retry_skus']):
-            continue
-        if group['submission_mode'] == 'pending':
-            pending = []
-            for member in group['members']:
-                sku = member['platform_sku']
-                status = latest.get(sku, history.get(sku, {})).get('status')
-                if status in {'queued', 'processing', 'unknown'}:
-                    label = {'queued': '排队中', 'processing': '处理中', 'unknown': '结果未知'}[status]
-                    pending.append(f"{sku}（{label}）")
-            errors.append('请查询原批次中以下 SKU 的平台进度后再重试：' + '、'.join(pending))
-        if group['submission_mode'] != 'together':
-            continue
-        for member in group['members']:
-            sku = member['platform_sku']
-            status = latest.get(sku, history.get(sku, {})).get('status', 'unsubmitted')
-            if member['in_batch'] and status in EDITABLE and sku not in selected:
-                errors.append('同一变体组尚未提交或失败的子 SKU 必须一起提交，请选中整组')
-    return list(dict.fromkeys(errors))
+    """Only shared routing conflicts and errors of selected SKUs block this feed."""
+    chosen = set(selected)
+    return list(dict.fromkeys(
+        issue['message'] for group in groups if chosen.intersection(group['skus'])
+        for issue in group['errors']
+        if 'platform_sku' not in issue or issue['platform_sku'] in chosen))
 
 
 def preserve_manual(updated, original):

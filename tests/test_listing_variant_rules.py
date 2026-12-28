@@ -416,9 +416,9 @@ def test_api_saves_multirow_manual_values_and_revalidates_without_overwriting(va
     assert [row['visible']['color'] for row in c.get(base).json()['rows']] == ['Same manual value','Different manual value']
     with catalog.connect() as db:
         db.execute("UPDATE walmart_listing_metadata SET fetched_at=0 WHERE kind='spec'")
-    missing = c.get(base).json()['variant_groups'][0]
-    assert not missing['spec_ready'] and not missing['allowed_axes']
-    assert any('缓存已过期' in e['message'] for e in missing['errors'])
+    saved = c.get(base).json()
+    assert saved['variant_groups'][0]['spec_ready'] and saved['validation']['current']
+    assert 'color' in saved['variant_groups'][0]['allowed_axes']
 
 
 def test_shared_child_attributes_survive_save_reopen_and_validation(variant_publishing):

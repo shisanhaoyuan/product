@@ -18,7 +18,8 @@ from fastapi import APIRouter, HTTPException, Request
 from .generation_dispatch import GenerationExecutor, sku_pool, row_capacity, sku_database_work, sku_database_stop
 from . import listing_copy_registry as copy_registry
 from .listing_copy_diversity import differentiate
-from .database import write_lock, DatabaseBusy, is_postgres
+from .database import write_lock, DatabaseBusy, is_postgres, cache_batch
+from .redis_cache import audience
 from .concurrency import WorkQueueFull, background_call, setting
 from .walmart_markets import session as market_session
 from .listing_ai_client import ListingAIClient, ListingAISettings, ListingAIError, public_channels, public_configuration, client_for_report
@@ -33,7 +34,7 @@ from .listing_source_evidence import supplement_facts
 from .listing_vision import image_evidence, vision_identity
 from .walmart_listing_schema import normalize_spec, taxonomy_options
 from .walmart_publishing import (batch, binding, document, ensure_document,
-    normalize_titles, normalize_document_titles, latest_results, EDITABLE, cache_value, cache_put, unchanged_sources, source_issues, check_rows, validate_document)
+    normalize_titles, normalize_document_titles, latest_results, EDITABLE, cache_value, cache_put, check_rows, validate_document)
 
 POOL = GenerationExecutor()
 _DISPATCH_LOCK = threading.Lock()
@@ -439,7 +440,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
             allocate_document_identifiers(db,stored,actor_id,skus=scope)
             from .listing_stock import initialize_missing_stock
             stored = initialize_missing_stock(db, document(db,bid), actor_id, skus=scope)
-        basis = unchanged_sources(db,stored)
+        basis = json.loads(stored['basis_json'])
         _,bound = binding(db,basis['store']['id'])
         resources = resource_digest(db,bound)
         jid, timestamp = uuid.uuid4().hex, int(time.time())
@@ -617,9 +618,8 @@ def auto_start(catalog, publisher, bid, actor_id=None):
         return
 
 
-# 保存前再次核对任务所依赖的草稿与来源，生成期间的人工修改会使旧结果失效。
-# 核对草稿版本、店铺绑定和来源快照，使旧生成结果不能覆盖人工变更。
-def checked_context(db, job, check_sources=True):
+# 生成结果只写入启动时的草稿版本，商品库后台更新不影响本轮任务。
+def checked_context(db, job):
     active = db.execute('SELECT state FROM listing_generation_jobs WHERE id=?', (job['id'],)).fetchone()
     if (not active or active['state'] not in ('queued','running','awaiting_sources')
             or db.execute('SELECT 1 FROM listing_result_tasks WHERE repair_job_id=? LIMIT 1', (job['id'],)).fetchone()):
@@ -635,8 +635,6 @@ def checked_context(db, job, check_sources=True):
     stored = document(db,job['batch_id'])
     if stored['revision'] != job['revision']:
         raise ListingAIError('资料已被其他操作修改，已停止覆盖；请重新生成缺项')
-    if check_sources:
-        unchanged_sources(db,stored)
     if job.get('resources_digest') and resource_digest(db,bound)!=job['resources_digest']:
         raise ListingAIError('生成前提配置或真实编码池已改变，已停止覆盖，请重新生成')
     return stored, bound
@@ -724,6 +722,7 @@ def run_job(catalog, publisher, jid, ai):
             progress_saved_at = time.monotonic()
             try:
                 with catalog.connect() as db:
+                    cache_batch(db, job['batch_id'])
                     result = db.execute('''UPDATE listing_generation_jobs
                         SET report_json=?,message=?,updated_at=?
                         WHERE id=? AND state='running' AND revision=?
@@ -1260,6 +1259,7 @@ def run_job(catalog, publisher, jid, ai):
                 last_check = time.monotonic()
                 try:
                     with catalog.connect() as db:
+                        cache_batch(db, job['batch_id'])
                         result = db.execute("""UPDATE listing_generation_jobs SET message=?,updated_at=?
                             WHERE id=? AND state='running'""", (message, int(time.time()), jid))
                         if result.rowcount != 1:
@@ -1344,10 +1344,18 @@ def generation_routes(catalog, publisher):
     # 返回此批次最近生成任务与 AI 配置摘要，供界面判断应继续采集还是轮询。
     # HTTP 接口 GET /api/prelisting/batches/{bid}/walmart/generation。
     @generation.get('')
-    def read(bid: str, detail_sku: str | None = None):
-        with catalog.connect() as db:
-            batch(db,bid)
-            return dict(job=public_job(latest(db,bid),db,detail_sku=detail_sku), **public_configuration())
+    def read(bid: str, request: Request, detail_sku: str | None = None):
+        def load_job():
+            with catalog.connect() as db:
+                batch(db,bid)
+                return public_job(latest(db,bid),db,detail_sku=detail_sku)
+
+        # Never cache full reports, browser handoffs, or the decision to resume a job.
+        job = load_job() if detail_sku is None else catalog.cache.read(
+            'job', [audience(request), bid, detail_sku], load_job,
+            scopes=['progress', 'progress:' + bid, 'checks'],
+            accept=lambda j: j['state'] in ('queued', 'running'))
+        return dict(job=job, **public_configuration())
 
     # 为指定批次和操作人创建或恢复生成，返回可轮询的任务状态。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/generation。

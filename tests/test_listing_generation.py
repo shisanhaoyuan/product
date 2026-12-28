@@ -344,9 +344,10 @@ def test_interrupted_worker_cannot_resume_or_overwrite_new_job(publishing):
         assert db.execute('SELECT state FROM listing_generation_jobs WHERE id=?',(old['id'],)).fetchone()[0]=='interrupted'
 
 
-# 来源或绑定变化须停止旧任务写回。
 @pytest.mark.parametrize('change',['source','binding'])
-def test_source_and_binding_changes_stop_writes(publishing,change):
+def test_catalog_sync_allows_generation_but_binding_change_stops_writes(publishing,change,monkeypatch):
+    # 只触发一次供应商同步，避免两个测试回调争用同一账号的同步租约。
+    monkeypatch.setenv('CATALOG_GENERATION_SKU_PARALLEL','1')
     c,catalog,fake,settings,b,base,_=publishing
     ai=AI();publisher=c.app.state.walmart_publisher
     job=start_job(catalog,publisher,b['id'],ai=ai,schedule=False)
@@ -362,8 +363,13 @@ def test_source_and_binding_changes_stop_writes(publishing,change):
             db.execute('UPDATE walmart_accounts SET revision=revision+1 WHERE store_id=?',(b['preview']['store']['id'],))
     ai.hook=change_binding
     run_job(catalog,publisher,job['id'],ai)
-    assert c.get(base+'/generation').json()['job']['state']=='failed'
-    assert c.get(base).json()['rows']==before
+    state = c.get(base+'/generation').json()['job']['state']
+    if change=='source':
+        assert state=='complete'
+        assert c.get(base).json()['rows']!=before
+    else:
+        assert state=='failed'
+        assert c.get(base).json()['rows']==before
 
 
 def test_cleared_manual_height_is_retried_from_real_data_after_interruption(publishing):

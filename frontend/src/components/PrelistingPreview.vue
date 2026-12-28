@@ -44,7 +44,7 @@ function money(value: string | number | null | undefined) {
   <p class="notice notice-space">
     预检查通过 {{ preview.ready_count }} 件 · 待复核
     {{ preview.total - preview.ready_count }}
-    件。价格基于已保存的来源快照，正式提交前需更新价格、库存并核对沃尔玛必填项及目标文案。
+    件。审核和提交以已保存的草稿为准。需要最新价格或库存时，可手动刷新来源。
   </p>
   <p v-if="!preview.can_create" class="error-box">
     存在重复商品编号（ASIN / 供应商 SKU），或该店铺已有未取消批次，请调整选择。

@@ -77,7 +77,8 @@ def test_retry_uses_saved_draft_when_catalog_changes(publishing, selected_source
     fake.prices[0]['price'] = '70'
     sync_page(catalog, settings, 1, client=fake)
     params = {'revision': saved['revision'], 'skus': selected}
-    assert c.post(base + '/validate', json=params).status_code == 409
+    standard = c.post(base + '/validate', json=params)
+    assert standard.status_code == 200 and standard.json()['basis'] == saved['basis']
     checked = c.post(base + '/validate', json=params | {'retry_unchanged': True, 'take_over_waiting_repair': True})
     assert checked.status_code == 200, checked.text
     doc = checked.json()

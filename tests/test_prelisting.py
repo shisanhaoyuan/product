@@ -157,13 +157,28 @@ def test_stale_preview_warns_but_existing_confirmation_checks_remain(local,chang
     else:
         client.patch('/api/listing-stores/'+str(settings['store_id']),json={'active':False})
     response=client.post(f"/api/prelisting/batches/{new_batch['id']}/action",json={'action':'confirm'})
-    assert response.status_code == 409
-    assert client.get(f"/api/prelisting/batches/{new_batch['id']}").json()['status'] == 'draft'
+    assert response.status_code == (200 if change=='source' else 409), response.text
+    status = client.get(f"/api/prelisting/batches/{new_batch['id']}").json()['status']
+    assert status == ('confirmed' if change=='source' else 'draft')
     created=client.post('/api/prelisting/batches',json=settings | {
         'preview_hash':preview['preview_hash'], 'preview_baseline':preview['preview_baseline'], 'request_key':str(uuid.uuid4())})
     assert created.status_code == (409 if change == 'store' else 201), created.text
     if change != 'store':
         assert created.json()['preview']['creation_changes']['changed_listing_ids']
+
+
+def test_new_catalog_sibling_does_not_expand_or_invalidate_existing_batch(local):
+    client, catalog = local
+    batch, _ = create(client, inputs(client, filters={'q':'parent-0'}))
+    changed = product(0, observed_at='2026-11-06T00:00:00+00:00')
+    changed.variants.append(product(4).variants[0])
+    catalog.ingest(ImportBundle(namespace='test', label='extra-child', listings=[changed]))
+    path = f"/api/prelisting/batches/{batch['id']}"
+    confirmed = client.post(path+'/action', json={'action':'confirm'})
+    assert confirmed.status_code == 200, confirmed.text
+    doc = client.post(path+'/walmart/prepare')
+    assert doc.status_code == 200, doc.text
+    assert [row['source_sku'] for row in doc.json()['rows']] == ['child-0']
 
 
 def test_review_items_stored_but_not_confirmed(local):

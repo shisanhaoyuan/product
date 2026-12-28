@@ -20,6 +20,18 @@ from .concurrency import setting
 from .generation_dispatch import sku_database_stop
 from .product_search import identifier_sql, keyword_sql
 from .amazon_pricing import purchase_price
+from .redis_cache import Changes, RedisCache
+
+
+class _TrackedSQLite(sqlite3.Connection):
+    """Use SQLite's table notifications without expanding SQL or its arguments."""
+    def track(self, changes):
+        self.cache_changes = changes
+        def observe(action, table, column, database, trigger):
+            if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE):
+                changes.table(table)
+            return sqlite3.SQLITE_OK
+        self.set_authorizer(observe)
 
 
 def encoded(data):
@@ -50,6 +62,8 @@ def _lock_import(db, bundle):
 
 
 class Catalog:
+    cache = None  # Schema initialization precedes the first cached read.
+
     def __init__(self, path):
         self._pool = None
         self._pool_finalizer = None
@@ -95,6 +109,7 @@ class Catalog:
                 initialize_amazon_import(db)
                 from .import_sources import initialize as initialize_import_sources
                 initialize_import_sources(db, True)
+            self.cache = RedisCache(self.path)
             return
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -168,6 +183,7 @@ class Catalog:
             initialize_amazon_import(db)
             from .import_sources import initialize as initialize_import_sources
             initialize_import_sources(db)
+        self.cache = RedisCache(self.path.resolve())
 
     def pool(self):
         from psycopg_pool import ConnectionPool
@@ -189,6 +205,8 @@ class Catalog:
             return self._pool
 
     def close(self):
+        if self.cache:
+            self.cache.close()
         with self._pool_lock:
             if self._pool is not None:
                 self._pool.close()
@@ -235,6 +253,7 @@ class Catalog:
 
     @contextmanager
     def connect(self):
+        changes = Changes() if self.cache and self.cache.configured else None
         if self.postgres:
             import psycopg
             from psycopg_pool import PoolTimeout, TooManyRequests
@@ -243,7 +262,7 @@ class Catalog:
                 with self._checkout() as connection:
                     connection.execute("SET LOCAL lock_timeout='20s'")
                     connection.execute("SET LOCAL statement_timeout='120s'")
-                    db = PostgresConnection(connection)
+                    db = PostgresConnection(connection, changes)
                     yield db
             except (PoolTimeout, TooManyRequests, psycopg.errors.LockNotAvailable,
                     psycopg.errors.QueryCanceled) as exc:
@@ -258,8 +277,12 @@ class Catalog:
             finally:
                 if db is not None:
                     db.log_lock_duration()
+            if changes:
+                self.cache.invalidate(changes)
             return
-        db = sqlite3.connect(self.path, timeout=20)
+        db = sqlite3.connect(self.path, timeout=20, factory=_TrackedSQLite if changes else sqlite3.Connection)
+        if changes:
+            db.track(changes)
         db.row_factory = sqlite3.Row
         db.create_function("seller_key", 1, seller_key, deterministic=True)
         register_editing(db)
@@ -271,6 +294,8 @@ class Catalog:
                 yield db
         finally:
             db.close()
+        if changes:
+            self.cache.invalidate(changes)
 
     def ingest(self, bundle: ImportBundle, actor_id=None, *, connection=None):
         result = dict(created=0, updated=0, unchanged=0, older_skipped=0, snapshots_added=0)

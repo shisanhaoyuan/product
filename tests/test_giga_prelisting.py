@@ -97,7 +97,7 @@ def test_incomplete_or_uncertain_source_creates_review_draft_but_cannot_confirm(
     assert client.post(f"/api/prelisting/batches/{batch['id']}/action", json={'action': 'confirm'}).status_code == 409
 
 
-def test_local_edits_do_not_reprice_already_multiplied_values_and_resync_invalidates_draft(warehouse):
+def test_local_edits_and_resync_preserve_saved_batch_prices(warehouse):
     client, catalog, fake, settings = warehouse
     item = catalog.get(catalog.find(q='W1')['items'][0]['id'])
     response = client.patch('/api/products/' + item['id'] + '/edits', json={
@@ -113,7 +113,9 @@ def test_local_edits_do_not_reprice_already_multiplied_values_and_resync_invalid
     assert v['content']['copy']['title'] == 'Edited chair'
     fake.prices[0]['price'] = '70'
     sync_page(catalog, settings, 1, client=fake)
-    assert client.post(f"/api/prelisting/batches/{batch['id']}/action", json={'action': 'confirm'}).status_code == 409
+    response = client.post(f"/api/prelisting/batches/{batch['id']}/action", json={'action': 'confirm'})
+    assert response.status_code == 200, response.text
+    assert response.json()['preview'] == batch['preview']
 
 
 @pytest.mark.parametrize('unit,shipping,base,expected', [

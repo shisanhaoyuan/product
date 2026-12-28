@@ -22,37 +22,9 @@ export function displayedAxes(group: ListingVariantGroup, rows: ListingRow[], _a
   );
 }
 
-export function completeGroupCandidates(
-  valid: string[],
-  editable: string[],
-  groups: Pick<ListingVariantGroup, 'skus' | 'submission_mode' | 'retry_skus'>[],
-) {
-  return valid.filter((sku) => {
-    const group = groups.find((g) => g.skus.includes(sku));
-    if (!group || group.submission_mode === 'individual' || group.retry_skus?.includes(sku)) return true;
-    if (group.submission_mode === 'pending') return false;
-    return group.skus.filter((s) => editable.includes(s)).every((s) => valid.includes(s));
-  });
-}
-
-export function toggleVariantSelection(
-  selected: string[],
-  sku: string,
-  checked: boolean,
-  valid: string[],
-  groups: Pick<ListingVariantGroup, 'skus' | 'submission_mode' | 'retry_skus'>[],
-) {
-  const group = groups.find((g) => g.skus.includes(sku));
+export function toggleVariantSelection(selected: string[], sku: string, checked: boolean, valid: string[]) {
   if (!valid.includes(sku)) return selected;
-  const retry = group?.retry_skus?.includes(sku);
-  if (group?.submission_mode === 'pending' && !retry) return selected;
-  const hasNewSelection = group && selected.some(s => group.skus.includes(s) && !group.retry_skus?.includes(s));
-  const together = group && (group.submission_mode || 'together') === 'together';
-  const selectGroup = together && (!retry || (!checked && hasNewSelection));
-  const members = selectGroup ? group.skus.filter(s => valid.includes(s)) : [sku];
-  return checked
-    ? [...new Set([...selected, ...members])]
-    : selected.filter((s) => !members.includes(s));
+  return checked ? [...new Set([...selected, sku])] : selected.filter(s => s !== sku);
 }
 
 export const reviewedVariantAttributes = [

@@ -90,9 +90,10 @@ def evidence_errors(db, doc, row, item):
     if not record:
         return []
     from .listing_legacy_status import is_legacy_issue
+    from .amazon_pricing import unknown_shipper
     blockers=json.loads(record[0]);issues=[]
     for blocker in blockers:
-        if is_legacy_issue(blocker):
+        if is_legacy_issue(blocker) or unknown_shipper(blocker.get('message')):
             continue
         if blocker.get('source_digest')!=item['source_digest']:
             continue
@@ -147,9 +148,10 @@ def validation_feedback_digest(latest):
 # 除草稿版本外，还比较店铺绑定、资源摘要、平台最新反馈和各项规则版本。
 # 运营在旧页面看到的通过结果只有在这些依赖仍一致时才能用于提交。
 def validation_problem(db, doc, bound, report, *, retry_skus=None):
-    from .listing_legacy_status import has_legacy_issues
-    if has_legacy_issues(report):
-        return '历史来源状态已更新，请按当前草稿重新校验'
+    from .listing_legacy_status import current_report_hints
+    cleaned = current_report_hints(report)
+    if cleaned is not report and cleaned.get('advisory'):
+        return '尚无通过校验的商品，请校验所选草稿'
     from .listing_variants import POLICY
     from .listing_titles import BRAND_POLICY
     from .walmart_listing_schema import listing_media_origin
@@ -158,16 +160,11 @@ def validation_problem(db, doc, bound, report, *, retry_skus=None):
             or report.get('binding_revision')!=bound['revision'] or report.get('partner_id')!=bound['partner_id']
             or report.get('resources_digest')!=resource_digest(db,bound)):
         return '商品资料、店铺设置或校验规则已变化，请重新校验'
-    from .walmart_publishing import unchanged_sources, cache_value, latest_results
+    from .walmart_publishing import cache_value, latest_results
     if report.get('retry_unchanged'):
         # 重试使用已保存的草稿。该凭据不授权普通提交，也不能扩大重试范围。
         if not retry_skus or not set(retry_skus) <= set(report['checked_skus']):
             return '本次校验仅适用于选中的重试商品，请重新校验'
-    else:
-        try:
-            unchanged_sources(db,doc)
-        except HTTPException:
-            return '来源商品资料已更新，请重新校验'
     for pt,digest in report.get('schema_digests',{}).items():
         schema=cache_value(db,bound,'spec',doc['version'],pt)
         if not schema or fingerprint(schema)!=digest:
@@ -231,8 +228,8 @@ def needs_identifier(row):
 
 def allocate_document_identifiers(db, doc, actor_id=None, *, skus=None):
     """Caller holds write lock. Fill empty editable rows without AI/store API calls."""
-    from .walmart_publishing import unchanged_sources, latest_results, EDITABLE
-    basis=unchanged_sources(db,doc)
+    from .walmart_publishing import latest_results, EDITABLE
+    basis=json.loads(doc['basis_json'])
     sources={(item['listing_id'],variant['sku']):item['source']
              for item in basis['items'] for variant in item['variants']}
     rows=json.loads(doc['rows_json']);latest=latest_results(db,doc['batch_id'])

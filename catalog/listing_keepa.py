@@ -36,24 +36,7 @@ def _product(db, item, actor):
     current = db.execute('SELECT data_json,digest FROM current_listings WHERE id=?', (lid,)).fetchone()
     if not current:
         raise HTTPException(409, '商品库记录已不存在')
-    # Only a contiguous chain of Keepa price writes may advance the frozen source.
-    # This also recovers a catalog write if the previous request lost its response.
-    digest = current['digest']
-    offset = 0
-    while digest != item['source_digest']:
-        # Avoid fetching a product's full history, including large image receipts.
-        captures = db.execute("""SELECT data_json FROM source_captures WHERE listing_id=?
-                ORDER BY captured_at DESC,id DESC LIMIT 5 OFFSET ?""", (lid, offset)).fetchall()
-        if not captures:
-            raise HTTPException(409, '商品库其他资料已变化，请核对来源后再补价')
-        for capture in captures:
-            receipt = json.loads(capture[0])
-            if receipt.get('method') != 'keepa' or receipt.get('source_digest_after') != digest:
-                raise HTTPException(409, '商品库其他资料已变化，请核对来源后再补价')
-            digest = receipt.get('source_digest_before')
-            if digest == item['source_digest']:
-                break
-        offset += len(captures)
+    # 补价只读取当前子 SKU，商品库其他字段的更新不影响草稿补空价。
     return json.loads(current['data_json']), current['digest']
 
 
@@ -90,10 +73,12 @@ def _apply(db, bid, revision, receipts, actor, request, issues):
             product, digest = products[lid]
             _target(row, item, variant, product, basis['store'].get('marketplace', 'US'))
             last = latest_capture(db, lid, product, variant)
-            if not last or json.loads(last[0]).get('capture_id') != receipt['capture_id']:
-                raise HTTPException(409, '采集记录已更新，请重新核对')
+            latest_receipt = json.loads(last[0]) if last else {}
+            if latest_receipt.get('capture_id') != receipt['capture_id']:
+                # 同 SKU 在查询后又获得报价时，以实际计价使用的回执为准。
+                receipt = latest_receipt
             plan = price_plan(db, lid, product, variant, money(basis['multiplier']))
-            if not plan.get('price') or not plan.get('keepa'):
+            if not plan.get('price') or not plan.get('keepa') or not receipt.get('capture_id'):
                 raise HTTPException(422, plan.get('error') or '未取得有效的 Keepa 报价')
         except HTTPException as exc:
             issues[sku] = exc.detail
@@ -107,7 +92,7 @@ def _apply(db, bid, revision, receipts, actor, request, issues):
         variant.pop('legacy_offer', None)
         variant.update(plan)
         if product.get('evidence_kind') == 'source_only':
-            variant['current_price'] = receipt['price']
+            variant['current_price'] = plan['base']
         item.setdefault('price_review_digest', item['source_digest'])
         item['source_digest'] = digest
         item['status'] = 'review' if item['errors'] else 'ready'

@@ -2,7 +2,6 @@
 import json
 import time
 import uuid
-from datetime import datetime, timezone
 
 from fastapi import HTTPException
 
@@ -16,16 +15,14 @@ from .walmart_publishing import EDITABLE, batch, default_rows, document, fresh_b
 def replace_variant(catalog, db, job, report, old_sku, page):
     """按本次页面重建选中范围、草稿、目标和回执；所有记录一起提交或一起回滚。"""
     from .listing_generation_jobs import checked_context
-    from .listing_shared_collection import check_source_changes
     from .source_capture import save_capture
 
     bid, actor = job['batch_id'], job['actor_id']
     from .listing_ai_client import ListingAIError
     try:
-        stored, bound = checked_context(db, dict(job) | {'resources_digest': report.get('resources_digest')}, check_sources=False)
+        stored, bound = checked_context(db, dict(job) | {'resources_digest': report.get('resources_digest')})
     except ListingAIError as exc:
         raise HTTPException(409, str(exc)) from None
-    check_source_changes(db, job, report)
     basis = json.loads(stored['basis_json'])
     record = batch(db, bid)
     settings = json.loads(record['settings_json'])
@@ -37,11 +34,18 @@ def replace_variant(catalog, db, job, report, old_sku, page):
     if asin == old['asin']:
         raise HTTPException(422, '替换 ASIN 与原行相同')
     items = {i['listing_id']: i for i in basis['items']}
+    lid = old['listing_id']
     selection = {}
     for key, item in items.items():
-        product = json.loads(db.execute('SELECT data_json FROM current_listings WHERE id=?', (key,)).fetchone()[0])
+        record_source = db.execute('SELECT data_json FROM current_listings WHERE id=?', (key,)).fetchone()
+        if not record_source:
+            raise HTTPException(409, '该商品的来源记录已不存在，请核对商品库')
+        product = json.loads(record_source[0])
+        if key == lid and (product['source'] != item['source'] or not any(
+                v.get('asin') == old['asin'] and (v.get('sku') if product['variants'] else '') == old['sku']
+                for v in product['variants'] or [product])):
+            raise HTTPException(409, '待替换子 SKU 与来源 ASIN 不匹配')
         selection[key] = [v['sku'] for v in item['variants']] if product['variants'] else ['__parent__']
-    lid = old['listing_id']
     selection[lid].remove(old['sku'] or '__parent__')
     source = items[lid]['source']
     duplicate = next(((key, v) for key, i in items.items() if i['source'] == source
@@ -120,7 +124,6 @@ def replace_variant(catalog, db, job, report, old_sku, page):
     report['source_targets'] = targets
     report['total'] = len(rows)
     report['source_digests'] = {i['listing_id']: i['source_digest'] for i in basis['items']}
-    report['source_checked_at'] = datetime.now(timezone.utc).isoformat()
     change = dict(old_asin=old['asin'], asin=asin, old_sku=old_sku, platform_sku=new_sku, merged=bool(duplicate))
     report.setdefault('source_replacements', []).append(change)
     db.execute('UPDATE listing_generation_jobs SET revision=?,report_json=?,updated_at=? WHERE id=?',

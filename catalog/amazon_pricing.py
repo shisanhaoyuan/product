@@ -14,6 +14,10 @@ LEGACY_OFFER_ERROR = '旧记录未区分 FBA/FBM，需重新采集；不采用�
 LEGACY_OFFER_WARNING = '旧记录未区分 FBA/FBM，请核对当前上架价；如需自动计价可重新采集'
 
 
+def unknown_shipper(message):
+    return bool(re.fullmatch(r'(?:已取得商品价格，)?无法识别发货方(?:（FBA/FBM）)?(?:，请重新采集)?', message or ''))
+
+
 def legacy_offer(variant):
     # Frozen drafts predate the explicit flag. Match only the old classification error.
     return variant.get('legacy_offer') is True or variant.get('error') == LEGACY_OFFER_ERROR
@@ -25,7 +29,11 @@ def display_legacy_offers(item):
         return
     old = set()
     for variant in item['variants']:
-        if variant.get('error') == LEGACY_OFFER_ERROR:
+        if unknown_shipper(variant.get('error')):
+            old.add(f"{variant['sku']}：{variant['error']}")
+            variant.update(error='', capture_required=False, price_reason='发货方未知，请核对上架价')
+            item.setdefault('warnings', []).append(f"{variant['sku']}：{variant['price_reason']}")
+        elif variant.get('error') == LEGACY_OFFER_ERROR:
             old.add(f"{variant['sku']}：{LEGACY_OFFER_ERROR}")
             variant.update(legacy_offer=True, error='', price_reason=LEGACY_OFFER_WARNING, capture_required=False)
             item.setdefault('warnings', []).append(f"{variant['sku']}：{LEGACY_OFFER_WARNING}")

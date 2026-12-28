@@ -5,7 +5,6 @@ from .amazon_markets import source_market, location_matches
 import json
 import re
 import time
-from datetime import datetime, timezone
 
 from fastapi import HTTPException
 from typing import Annotated
@@ -166,8 +165,8 @@ def record_source_progress(db,jid,platform_sku,actor_id,lid,sku,asin,capture):
 
 
 # 同商品采集记录由团队共享，不限定采集人或必须晚于任务创建时间。
-# 仍核对商品身份、最新报价、配送地区与来源变更，避免串用其他商品资料。
-def checked_receipts(db, job, report, receipts):
+# 使用指定回执中的图文，价格由 fresh_basis 单独读取，避免旧回执覆盖新价。
+def checked_receipts(db, report, receipts):
     targets=report.get('source_targets',[])
     deferred = set(report.get('deferred_sources', {}))
     if deferred & (set(receipts) | set(report.get('collected_sources', {}))) or (set(receipts) | deferred) != {t['platform_sku'] for t in targets}:
@@ -178,10 +177,8 @@ def checked_receipts(db, job, report, receipts):
     for start in range(0,len(ids),400):
         chunk=ids[start:start+400]
         marks=','.join('?' for _ in chunk)
-        records.update((r['id'],r) for r in db.execute(f"""SELECT c.*,
-            (SELECT recent.id FROM source_captures recent WHERE recent.listing_id=c.listing_id
-             AND recent.asin=c.asin ORDER BY captured_at DESC,id DESC LIMIT 1) AS newest
-            FROM source_captures c WHERE c.id IN ({marks})""",chunk))
+        records.update((r['id'],r) for r in db.execute(
+            f"SELECT id,listing_id,variant_sku,asin,data_json FROM source_captures WHERE id IN ({marks})",chunk))
     for target in targets:
         if target['platform_sku'] in deferred:
             continue
@@ -191,57 +188,19 @@ def checked_receipts(db, job, report, receipts):
         if (row['listing_id']!=target['listing_id'] or row['variant_sku']!=target['sku']
                 or row['asin']!=target['asin']):
             raise HTTPException(409,'采集记录与当前商品或变体不匹配，请核对来源记录')
-        # A concurrently captured quote must not silently replace the acknowledged one in pricing.
-        # 生成必须使用操作员刚确认的那份报价；并发采集产生更新回执后，旧回执已经过期。
-        if row['newest']!=row['id']:
-            raise HTTPException(409,'采集记录已被更新，请重新采集后继续')
         quote=json.loads(row['data_json'])
         if quote.get('status') not in ('captured','partial') or not location_matches(quote.get('delivery_location'), target.get('marketplace','US')):
             raise HTTPException(409,'请在商品库使用的浏览器中设置当前站点的配送邮编，再继续采集')
         result[target['platform_sku']]=quote
-    check_source_changes(db, job, report)
     return result
-
-
-def check_source_changes(db, job, report):
-    """允许团队成员采集同商品，仍检查摘要链以识别不相关的资料修改。"""
-    targets = report.get('source_targets', [])
-    # Captures of the expected products may come from any team member.
-    start=report.get('source_checked_at') or datetime.fromtimestamp(job['started_at']/1000,timezone.utc).isoformat()
-    expected = dict(report.get('source_digests', {}))
-    allowed = {}
-    for target in targets:
-        allowed.setdefault(target['listing_id'],set()).add((target['sku'],target['asin']))
-    ids = list(expected)
-    tracked = [lid for lid in ids if lid in allowed]
-    for offset in range(0,len(tracked),400):
-        chunk = tracked[offset:offset+400]
-        marks = ','.join('?' for _ in chunk)
-        for capture in db.execute(f"""SELECT listing_id,variant_sku,asin,data_json FROM source_captures
-                WHERE listing_id IN ({marks}) AND captured_at>=? ORDER BY listing_id,captured_at,id""",
-                (*chunk,start)):
-            lid = capture['listing_id']
-            data=json.loads(capture['data_json'])
-            if ((capture['variant_sku'],capture['asin']) not in allowed[lid]
-                    or data.get('source_digest_before')!=expected[lid]):
-                raise HTTPException(409,'采集期间商品库资料被其他操作修改，请刷新来源后重试')
-            expected[lid]=data.get('source_digest_after')
-    for offset in range(0,len(ids),400):
-        chunk = ids[offset:offset+400]
-        marks = ','.join('?' for _ in chunk)
-        current = {r[0]:r[1] for r in db.execute(
-            f'SELECT id,digest FROM current_listings WHERE id IN ({marks})',chunk)}
-        if any(lid not in current or current[lid]!=expected[lid] for lid in chunk):
-            raise HTTPException(409,'采集期间商品库资料被修改，请刷新来源后重试')
 
 
 # 校验全部目标回执后刷新草稿版本并进入排队状态，重传相同回执可复用结果。
 def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=None, schedule=True, token=None, deferred=None, collect_only=False):
     from .listing_generation_jobs import checked_context, public_job, schedule_job
     from .listing_ai_client import ListingAIClient, client_for_report, ListingAIError, public_channels
-    from .walmart_publishing import batch, fresh_basis, unchanged_sources
-    # Build the preview in a read snapshot. Recheck receipts and source digests
-    # after taking the batch lock, including captures by another operator.
+    from .walmart_publishing import batch, fresh_basis
+    # 在读快照构建预览，取得批次锁后再核对草稿版本和回执归属。
     with catalog.connect() as db:
         read_snapshot(db)
         request = db.execute('SELECT * FROM listing_generation_jobs WHERE id=? AND batch_id=?',
@@ -250,9 +209,8 @@ def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=Non
         if request and request['actor_id']==actor_id and request['state']=='awaiting_sources':
             snapshot = json.loads(request['report_json'])
             snapshot['deferred_sources'] = deferred or {}
-            checked_receipts(db,request,snapshot,receipts)
+            checked_receipts(db,snapshot,receipts)
             prepared = fresh_basis(catalog,db,batch(db,bid))
-            prepared_basis = {'basis_json':encoded(prepared)}
     with catalog.connect() as db:
         write_lock(db, batch_id=bid)
         row=db.execute('SELECT * FROM listing_generation_jobs WHERE id=? AND batch_id=?',(jid,bid)).fetchone()
@@ -270,16 +228,15 @@ def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=Non
         try:
             if report.get('source_mode') != 'collect':
                 ai=ai or (client_for_report(report) if report.get('ai_channel') or public_channels() else ListingAIClient())
-            checked_context(db,dict(row),check_sources=False)
+            checked_context(db,dict(row))
         except ListingAIError as exc:
             raise HTTPException(409,str(exc)) from None
         report['deferred_sources'] = deferred or {}
-        checked_receipts(db,row,report,receipts)
+        checked_receipts(db,report,receipts)
         from .listing_preparation_source import refresh_amazon
         from .walmart_publishing import document
         if prepared is None or request['revision'] != row['revision']:
             raise HTTPException(409,'采集任务已变化，请刷新页面')
-        unchanged_sources(db, prepared_basis)
         stored=refresh_amazon(catalog,db,document(db,bid),actor_id,jid,set(receipts),prepared=prepared)
         report['source_prices_refreshed'] = True
         db.execute('UPDATE listing_generation_jobs SET revision=? WHERE id=?',(stored['revision'],jid))
@@ -335,7 +292,7 @@ def apply_sources(catalog, job, report, progress, checked_context):
     with catalog.connect() as db:
         read_snapshot(db)
         stored,_=checked_context(db,job)
-        captures=checked_receipts(db,job,report,report.get('source_capture_ids',{}))
+        captures=checked_receipts(db,report,report.get('source_capture_ids',{}))
         if not report.get('source_targets'):
             return stored
         pending = {}
@@ -376,7 +333,7 @@ def apply_sources(catalog, job, report, progress, checked_context):
     with catalog.connect() as db:
         write_lock(db, batch_id=job['batch_id'])
         stored,_=checked_context(db,job)
-        checked_receipts(db,job,report,report.get('source_capture_ids',{}))
+        checked_receipts(db,report,report.get('source_capture_ids',{}))
         upsert_blockers(db, job['batch_id'], pending)
         if captures and not report.get('source_prices_refreshed'):
             # Compatibility with queued jobs created before price preparation moved to resume.

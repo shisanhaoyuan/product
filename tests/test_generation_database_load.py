@@ -2,9 +2,7 @@
 import json
 
 import pytest
-from fastapi import HTTPException
 
-from catalog.walmart_publishing import unchanged_sources
 from catalog.listing_prerequisites import pool_assignment
 from catalog.database import write_lock
 from test_walmart_publishing import publishing
@@ -13,29 +11,21 @@ from test_giga import settings
 from test_walmart_accounts import vault
 
 
-class SourceDB:
-    def __init__(self, items):
-        self.values = {i['listing_id']: i['source_digest'] for i in items}
-        self.calls = []
-
-    def execute(self, query, args):
-        self.calls.append((query, args))
-        return [{'id': lid, 'digest': self.values[lid]} for lid in args if lid in self.values]
-
-
-def test_large_batch_source_check_still_detects_changes_with_two_queries():
-    basis = {'items': [{'listing_id': str(i), 'source_digest': 'digest-' + str(i)} for i in range(544)]}
-    stored = {'basis_json': json.dumps(basis)}
-    db = SourceDB(basis['items'])
-    assert unchanged_sources(db, stored) == basis
-    assert len(db.calls) == 2
-    assert all(len(args) <= 400 for _, args in db.calls)
-    db.values['543'] = 'changed'
-    with pytest.raises(HTTPException, match='来源'):
-        unchanged_sources(db, stored)
-    del db.values['543']
-    with pytest.raises(HTTPException, match='来源'):
-        unchanged_sources(db, stored)
+def test_job_checkpoint_does_not_scan_catalog_after_start(publishing):
+    from catalog.listing_generation_jobs import checked_context, start_job
+    from test_listing_generation import AI
+    client, catalog, _, _, batch, _, _ = publishing
+    job = start_job(catalog, client.app.state.walmart_publisher, batch['id'], ai=AI(), schedule=False)
+    with catalog.connect() as db:
+        class Tracked:
+            def execute(self, query, args=()):
+                assert 'current_listings' not in query
+                return db.execute(query, args)
+            def __getattr__(self, key):
+                return getattr(db, key)
+        current = dict(db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(job['id'],)).fetchone())
+        stored, _ = checked_context(Tracked(), current)
+        assert stored['revision'] == current['revision']
 
 
 def test_empty_and_unrelated_identifier_pools_skip_history_reads(publishing):
@@ -219,9 +209,7 @@ def test_progress_writes_do_not_lock_catalog_or_reload_source_payloads(publishin
     assert progress
     assert all(len(queries) == 1 for queries in progress)
     assert all('BEGIN IMMEDIATE' not in queries for queries in progress)
-    # Actual draft writes continue to perform identity/source protection.
-    assert any(any('UPDATE walmart_listing_documents SET revision=' in q for q in queries)
-               and any('current_listings' in q for q in queries) for queries in transactions)
+    assert not any('SELECT id,digest FROM current_listings' in q for queries in transactions for q in queries)
 
 
 def test_backfill_preserves_attempt_codes_when_draft_changes(tmp_path):

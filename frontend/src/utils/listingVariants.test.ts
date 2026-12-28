@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  completeGroupCandidates,
   displayedAxes,
   sortVariantRows,
   toggleVariantSelection,
@@ -44,37 +43,11 @@ describe('variant table sorting', () => {
 });
 
 describe('variant group submission selection', () => {
-  const groups = [{ skus: ['red', 'blue'] }];
-  it('selects and deselects editable siblings together without including another product', () => {
+  it('selects only the requested SKU and never pulls a failed sibling into submission', () => {
     const valid = ['red', 'blue', 'single'];
-    expect(toggleVariantSelection(['single'], 'red', true, valid, groups)).toEqual([
-      'single',
-      'red',
-      'blue',
-    ]);
-    expect(toggleVariantSelection(valid, 'blue', false, valid, groups)).toEqual(['single']);
-  });
-  it('selects only the requested retry when a third sibling is already published', () => {
-    const skus = ['published', 'red', 'blue'];
-    const group = { skus, submission_mode: 'individual' as const };
-    const editable = ['red', 'blue'];
-    expect(completeGroupCandidates(['red'], editable, [group])).toEqual(['red']);
-    expect(toggleVariantSelection([], 'red', true, editable, [group])).toEqual(['red']);
-    expect(toggleVariantSelection(editable, 'blue', false, editable, [group])).toEqual(['red']);
-    expect(completeGroupCandidates(editable, editable, [{ skus, submission_mode: 'pending' }])).toEqual([]);
-  });
-  it('allows only the confirmed failed SKUs to retry alongside a pending sibling', () => {
-    const failed = ['a', 'b'];
-    const groups = [{ skus: [...failed, 'pending', 'new'], submission_mode: 'pending' as const, retry_skus: failed }];
-    expect(completeGroupCandidates([...failed, 'new'], [...failed, 'new'], groups)).toEqual(failed);
-    expect(toggleVariantSelection([], 'a', true, failed, groups)).toEqual(['a']);
-  });
-  it('excludes an incomplete group, but permits retry beside a successful sibling', () => {
-    expect(completeGroupCandidates(['red', 'single'], ['red', 'blue', 'single'], groups)).toEqual([
-      'single',
-    ]);
-    expect(completeGroupCandidates(['blue'], ['blue'], groups)).toEqual(['blue']);
-    expect(toggleVariantSelection([], 'blue', true, ['blue'], groups)).toEqual(['blue']);
+    expect(toggleVariantSelection(['single'], 'red', true, valid)).toEqual(['single', 'red']);
+    expect(toggleVariantSelection(valid, 'blue', false, valid)).toEqual(['red', 'single']);
+    expect(toggleVariantSelection(['red'], 'failed', true, valid)).toEqual(['red']);
   });
 });
 

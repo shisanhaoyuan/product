@@ -79,11 +79,11 @@ def test_old_source_age_does_not_block_validation_and_non_double_msrp_is_preserv
     assert catalog.export()==before
 
 
-def test_age_removed_but_missing_price_stock_and_invalid_timestamp_still_fail():
+def test_source_time_is_informational_but_missing_price_stock_still_fail():
     item=dict(errors=[],observed_at=(datetime.now(timezone.utc)-timedelta(days=365)).isoformat())
     assert source_issues(item,dict(price='10',stock='10'))==[]
     assert source_issues(item,dict(price=None,stock='0'))
-    assert source_issues(item|{'observed_at':'invalid'},dict(price='10',stock='10'))
+    assert source_issues(item|{'observed_at':'invalid'},dict(price='10',stock='10')) == []
 
 
 def test_existing_draft_validate_normalizes_title_and_records_audit_only_once(publishing):

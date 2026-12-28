@@ -26,6 +26,26 @@ def test_old_hints_preserve_real_errors_and_never_create_a_pass():
     assert cleaned['rows']['sku']['diagnostic_only']
 
 
+def test_old_source_error_does_not_void_other_skus(publishing):
+    from test_walmart_publishing import send
+    client, catalog, _, _, batch, base, remote = publishing
+    doc = ready(publishing)
+    good, old = [row['platform_sku'] for row in doc['rows']]
+    with catalog.connect() as db:
+        report=json.loads(document(db,batch['id'])['validation_json'])
+        report['refresh_error']='商品库来源价格、库存或内容已变化，请刷新来源并重新校验'
+        report['rows'][old].update(valid=False, errors=[{'path':'','message':report['refresh_error']}])
+        db.execute('UPDATE walmart_listing_documents SET validation_json=? WHERE batch_id=?',
+                   (json.dumps(report), batch['id']))
+    current=client.get(base).json()
+    validation=current['validation']
+    assert 'refresh_error' not in validation and validation['current']
+    assert not validation['rows'][old]['valid'] and not validation['rows'][old]['errors']
+    assert validation['valid_count']==1
+    result=send(publishing,current,skus=[good])
+    assert len(remote.feeds[result['feed_id']]['MPItem'])==1
+
+
 def test_open_old_batch_clears_hints_without_fetch_or_generation(publishing):
     client, catalog, _, _, batch, base, remote = publishing
     doc = ready(publishing)

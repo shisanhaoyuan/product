@@ -54,8 +54,9 @@ def stored_jsonb(column):
 class PostgresConnection:
     dialect = 'postgresql'
 
-    def __init__(self, connection):
+    def __init__(self, connection, changes=None):
         self.raw = connection
+        self.cache_changes = changes
         self.catalog_lock = None
 
     def log_lock_duration(self):
@@ -66,16 +67,27 @@ class PostgresConnection:
                 logger.warning('Catalog lock held: pid=%s caller=%s scope=%s seconds=%.2f', pid, caller, scope, elapsed)
 
     def execute(self, query, params=()):
-        return self.raw.execute(bound_sql(query), tuple(params))
+        cursor = self.raw.execute(bound_sql(query), tuple(params))
+        if self.cache_changes is not None and cursor.rowcount != 0:
+            self.cache_changes.sql(query)
+        return cursor
 
     def executemany(self, query, rows):
         cursor = self.raw.cursor()
         cursor.executemany(bound_sql(query), rows)
+        if self.cache_changes is not None and cursor.rowcount != 0:
+            self.cache_changes.sql(query)
         return cursor
 
 
 def is_postgres(db):
     return getattr(db, 'dialect', '') == 'postgresql'
+
+
+def cache_batch(db, bid):
+    changes = getattr(db, 'cache_changes', None)
+    if changes is not None:
+        changes.batch_id = bid
 
 
 def _lock_listings(db, listing_ids, source_keys):
@@ -107,6 +119,8 @@ Authentication has an independent lock.
         raise ValueError('Invalid listing lock scope')
     if source_keys and listing_ids is None:
         raise ValueError('Source locks require listings')
+    if batch_id:
+        cache_batch(db, batch_id)
     if is_postgres(db):
         started = time.monotonic()
         acquired = False

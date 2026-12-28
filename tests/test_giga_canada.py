@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 
 import pytest
 from fastapi import HTTPException
@@ -105,9 +106,10 @@ def test_canada_cannot_create_us_prelisting(tmp_path, canada):
     assert response.status_code == 409 and '加拿大' in response.json()['detail']
 
 
-def test_publishing_rejects_canada_before_us_api_access(monkeypatch):
-    monkeypatch.setattr('catalog.walmart_publishing.unchanged_sources',
-                        lambda *a: {'items': [{'source': 'GigaB2B_CA'}]})
+def test_publishing_rejects_canada_before_us_api_access():
+    item = {'listing_id':'ca','source':'GigaB2B_CA','variants':[{'platform_sku':'ca-1'}]}
+    doc = dict(basis_json=json.dumps({'items':[item]}), validation_json='{}',
+               rows_json=json.dumps([{'listing_id':'ca','platform_sku':'ca-1'}]))
     with pytest.raises(HTTPException) as caught:
-        check_rows(None, None, None, None)
+        check_rows(None, doc, None, None)
     assert caught.value.status_code == 409

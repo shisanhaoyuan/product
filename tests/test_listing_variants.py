@@ -250,7 +250,7 @@ def test_combinations_require_more_than_one_axis_and_missing_values_block():
 def test_partial_selection_retry_primary_and_history_are_guarded():
     rows, basis, schemas = family()
     groups = plan(rows, basis, schemas, apply=True)
-    assert submission_errors(groups, ['SKU-0'], {}, {})
+    assert not submission_errors(groups, ['SKU-0'], {}, {})
     assert not submission_errors(groups, ['SKU-0', 'SKU-1'], {}, {})
     history = {r['platform_sku']: {'row': copy.deepcopy(r), 'status': 'success' if n == 0 else 'failed'} for n, r in enumerate(rows)}
     latest = {k: {'status': v['status']} for k, v in history.items()}
@@ -387,8 +387,6 @@ def test_api_submit_groups_actual_payload_and_retries_failed_child(tmp_path, vau
     assert doc['validation']['valid_count'] == 3, doc['validation']
     assert len(doc['variant_groups']) == 1 and not doc['variant_groups'][0]['errors']
     skus = [r['platform_sku'] for r in doc['rows']]
-    response = c.post(base+'/submit', json=submission(doc, skus=skus[:1]))
-    assert response.status_code == 409 and not remote.posts
     submitted = send(variant_publishing, doc)
     wire = remote.feeds[submitted['feed_id']]['MPItem']
     assert len({r['Visible'][PT]['variantGroupId'] for r in wire}) == 1

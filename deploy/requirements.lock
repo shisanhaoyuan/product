@@ -20,6 +20,8 @@ uvicorn==0.32.1
 psycopg==3.3.7
 psycopg-binary==3.3.7
 psycopg_pool==3.3.3
+redis==7.4.1
+async-timeout==5.0.1; python_full_version < '3.11.3'
 cryptography==49.0.0
 cffi==2.1.0
 pycparser==3.0

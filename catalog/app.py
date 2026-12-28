@@ -212,8 +212,14 @@ def create_app(database=None):
 
     @app.get('/api/keepa/quota')
     def keepa_quota(refresh: bool = False):
-        from .keepa_patrol import quota
-        return quota(catalog, refresh)
+        from .keepa_patrol import policy, quota, rate
+        if refresh or not catalog.cache.configured:
+            return quota(catalog, refresh)
+        import time
+        settings = (policy(), rate(), bool(os.getenv('KEEPA_API_KEY', '').strip()))
+        result = catalog.cache.read('quota', settings, lambda: quota(catalog),
+                                    accept=lambda r: not r.get('refreshing') and not r.get('stale'))
+        return result | {'server_time': int(time.time() * 1000)}
 
     @app.get('/api/admin/keepa')
     def keepa_status(request: Request):
@@ -223,7 +229,7 @@ def create_app(database=None):
         return status(catalog)
 
     @app.get('/api/admin/runtime')
-    def runtime():
+    def runtime(request: Request):
         from .listing_generation_jobs import POOL
         from .source_images import IMAGE_POOL
         from .listing_ai_client import ListingAISettings, public_channels
@@ -240,9 +246,12 @@ def create_app(database=None):
             jobs={row['state']:row['count'] for row in db.execute('''SELECT state,COUNT(*) AS count FROM listing_generation_jobs
                 WHERE state IN ('queued','running','awaiting_sources') GROUP BY state''').fetchall()}
         generation={**POOL.stats(),'per_user_limit':setting('CATALOG_GENERATION_PER_USER',5,maximum=5),'jobs':jobs}
+        database = ({'backend':'postgresql', **catalog.pool().get_stats()} if catalog.postgres
+                    else {'backend':'sqlite'})
+        if request.state.user.get('catalog_admin'):
+            database['redis'] = catalog.cache.stats()
         return dict(requests=gate.stats(),generation=generation,images=IMAGE_POOL.stats(),ai=channels,
-                    database=({'backend':'postgresql',**catalog.pool().get_stats()} if catalog.postgres
-                              else {'backend':'sqlite'}))
+                    database=database)
 
     @app.get('/api/health')
     def health():
@@ -253,6 +262,7 @@ def create_app(database=None):
                 'images':storage.backend if storage else 'sqlite'}
 
     @app.get('/api/stats')
+    @catalog.cache.page('stats')
     def stats(request: Request, source:Literal["", "Amazon", "Amazon_CA", "GigaB2B", "GigaB2B_CA", "Saleyee"]=""):return catalog.stats(source=source, actor_id=catalog_actor(request))
 
     def listing_counts(listing_count_min: int | None = Query(None, ge=1, le=2147483647),
@@ -290,6 +300,7 @@ def create_app(database=None):
         return dict(import_method=import_method, import_batch=import_batch, keepa_status=keepa_status)
 
     @app.get('/api/products')
+    @catalog.cache.page('products')
     def products(request: Request, q:str='',store:str='',brand:str='',status:str='',date:str='',page:int=Query(1,ge=1),page_size:int=Query(50,ge=1,le=500),category:str='',seller_status:str=Query('',pattern='^(blocked|unblocked)?$'),deduplicate:bool=False,counts:dict=Depends(listing_counts),ranges:dict=Depends(product_ranges),source:Literal['', 'Amazon', 'Amazon_CA', 'GigaB2B', 'GigaB2B_CA', 'Saleyee']='',inventory_status:Literal['', 'out_of_stock', 'in_stock']='',identifiers:str=Depends(batch_identifiers),listed_store:str=Query('',pattern='^([0-9]+|published|unlisted|no_history)?$'),price_change:Literal['', 'up', 'down', 'unchanged', 'unknown']='',multi:str=Depends(multi_filters),shipping_address:str=Query('',pattern='^([a-f0-9]{64})?$'),return_address:str=Query('',pattern='^([a-f0-9]{64})?$'),imports:dict=Depends(import_filters),sort:Literal['','import_desc','import_asc','template_stores_desc','published_stores_desc']='',importer:str=Query('',max_length=100),import_hour:str=Query('',pattern='^(\\d{4}-\\d{2}-\\d{2}T\\d{2})?$')):
         return catalog.find(q,store,brand,status,date,page,page_size,category=category,seller_status=seller_status,deduplicate=deduplicate,source=source,inventory_status=inventory_status,identifiers=identifiers,listed_store=listed_store,price_change=price_change,multi=multi,shipping_address=shipping_address,return_address=return_address,sort=sort,importer=importer,import_hour=import_hour,actor_id=catalog_actor(request),**counts,**ranges,**imports)
 

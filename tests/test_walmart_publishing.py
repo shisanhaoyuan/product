@@ -344,6 +344,32 @@ def test_unknown_submission_requires_exact_owner_and_sku_reconciliation(publishi
     assert response.json()['feed_id']=='feed-1' and len(remote.posts)==1
 
 
+@pytest.mark.parametrize('revalidate', [False, True])
+def test_catalog_updates_do_not_invalidate_or_reprice_saved_draft(publishing, revalidate):
+    c,catalog,fake,settings,_,base,remote=publishing
+    doc = ready(publishing)
+    row = next(r for r in doc['rows'] if r['source_sku']=='W1')
+    sku = row['platform_sku']
+    fake.prices[0]['price']='70'
+    fake.stock[0]['sellerInventoryInfo']['sellerAvailableInventory']=0
+    fake.detail[0]['description']='New supplier description'
+    sync_page(catalog,settings,1,client=fake)
+    saved = c.post(base+'/prepare').json()
+    assert saved['revision']==doc['revision'] and saved['validation']['current']
+    assert saved['rows']==doc['rows']
+    if revalidate:
+        response = c.post(base+'/validate',json={'revision':doc['revision'],'skus':[sku]})
+        assert response.status_code==200, response.text
+        doc=response.json()
+        assert doc['validation']['rows'][sku]['valid'], doc['validation']
+    result=send(publishing,doc,skus=[sku])
+    item, = remote.feeds[result['feed_id']]['MPItem']
+    assert item['Orderable']['price']==79.73
+    assert item['Orderable']['inventory'][0]['quantity']==10
+    assert item['Visible'][PT]['shortDescription']==row['visible']['shortDescription']
+    assert catalog.get(row['listing_id'])['price']=='70'
+
+
 def test_source_refresh_no_double_markup_binding_and_stale_validation_guards(publishing):
     c,catalog,fake,settings,_,base,remote=publishing;doc=ready(publishing)
     assert c.post(base+'/submit',json=submission(doc,confirm_store_id=999)).status_code==409
@@ -351,7 +377,7 @@ def test_source_refresh_no_double_markup_binding_and_stale_validation_guards(pub
     assert c.post(base+'/submit',json=submission(doc)).status_code==400
     remote.partner='100009'
     fake.prices[0]['price']='70';sync_page(catalog,settings,1,client=fake)
-    assert c.post(base+'/submit',json=submission(doc)).status_code==409
+    assert c.get(base).json()['validation']['current']
     for _ in range(2):
         response=c.post(base+'/refresh-source',json={'revision':doc['revision']});assert response.status_code==200,response.text
         doc=response.json()
@@ -423,6 +449,8 @@ def test_pg_slow_submission_planning_allows_writes_then_rechecks(publishing, mon
         response=first.result(timeout=10)
     if change=='same_request':
         assert response.json()['id']==other.json()['id'] and len(remote.posts)==1
+    elif change=='source':
+        assert response.status_code==200 and len(remote.posts)==1, response.text
     else:
         assert response.status_code==409 and not remote.posts
         with catalog.connect() as db:
@@ -872,7 +900,7 @@ def test_one_sku_edit_logs_only_changed_pair_and_checks_codes_across_batch(publi
     assert change['after'] == [saved['rows'][0]]
 
 
-def test_edit_feedback_preserves_prior_issues_when_source_changed(publishing):
+def test_saved_draft_can_be_reviewed_after_catalog_refresh(publishing):
     c,catalog,fake,settings,_,base,remote=publishing
     doc=ready(publishing)
     fake.prices[0]['price']='71'
@@ -882,7 +910,10 @@ def test_edit_feedback_preserves_prior_issues_when_source_changed(publishing):
     assert response.status_code==200,response.text
     value=response.json()['validation']
     assert value['rows']==doc['validation']['rows']
-    assert '来源' in value['refresh_error'] and not value['current']
+    assert 'refresh_error' not in value and not value['current']
+    checked=c.post(base+'/validate',json={'revision':response.json()['revision']}).json()
+    assert checked['validation']['current'] and checked['validation']['valid_count']==2
+    assert checked['rows'][0]['orderable']['price']==doc['rows'][0]['orderable']['price']
 
 
 def test_source_stock_errors_belong_to_own_variant():
