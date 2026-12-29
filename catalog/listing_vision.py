@@ -255,17 +255,18 @@ def select_listing_images(row, urls, digests, observations):
     return dict(state='classified',selected=ranked,roles=roles,reason='白底主图优先，保留参数图，再补其他商品图；默认优选8张，可手动编辑')
 
 
-def stable_feed_row(db,row):
+def stable_feed_row(db,row,evidence=None):
     """Use identical cached image assets in payloads, without editing the gallery."""
     import copy
     result=copy.deepcopy(row)
     def stable(url):
         if not isinstance(url,str) or not url.startswith('https://'):
             return url
-        records=db.execute('SELECT DISTINCT digest FROM listing_image_evidence WHERE listing_id=? AND source_sku=? AND url_hash=?',
-            (row['listing_id'],row['source_sku'],hashlib.sha256(url.encode()).hexdigest())).fetchall()
-        if len(records)==1:
-            return '/api/products/images/assets/'+records[0][0]
+        key = row['listing_id'], row['source_sku'], hashlib.sha256(url.encode()).hexdigest()
+        digests = (evidence.get(key, set()) if evidence is not None else
+                   {r[0] for r in db.execute('SELECT DISTINCT digest FROM listing_image_evidence WHERE listing_id=? AND source_sku=? AND url_hash=?',key)})
+        if len(digests)==1:
+            return '/api/products/images/assets/'+next(iter(digests))
         return url
     result['visible']['mainImageUrl']=stable(row['visible'].get('mainImageUrl'))
     if isinstance(row['visible'].get('productSecondaryImageURL'),list):

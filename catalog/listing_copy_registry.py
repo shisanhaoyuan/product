@@ -141,7 +141,7 @@ def history(db, bid, basis, scope=None):
         chunk = ids[start:start+400]
         marks = ','.join('?' for _ in chunk)
         for record in db.execute(f'''SELECT batch_id,basis_json,rows_json
-                FROM walmart_listing_documents WHERE batch_id<>? AND batch_id IN (
+                FROM live_listing_documents WHERE batch_id<>? AND batch_id IN (
                     SELECT batch_id FROM prelisting_items WHERE listing_id IN ({marks}))''', (bid, *chunk)):
             other, old_basis, raw = record[0], record[1], record[2]
             if other in previous:

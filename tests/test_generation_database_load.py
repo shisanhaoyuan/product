@@ -147,7 +147,8 @@ def test_initial_lock_timeout_rolls_back_before_retry_and_does_not_replay_work(m
             events.append('rollback')
             raise
 
-    def lock(db):
+    def lock(db, scope):
+        assert scope == 'generation-admission'
         if events.count('open') == 1:
             raise DatabaseBusy(reason='lock_timeout', sqlstate='55P03')
 
@@ -205,9 +206,14 @@ def test_progress_writes_do_not_lock_catalog_or_reload_source_payloads(publishin
     jobs.run_job(catalog, client.app.state.walmart_publisher, job['id'], ai)
     assert client.get(base + '/generation').json()['job']['state'] == 'complete'
     progress = [queries for queries in transactions if any(
-        q.startswith('UPDATE listing_generation_jobs SET report_json=') and 'AND EXISTS' in q for q in queries)]
+        q.startswith('UPDATE listing_generation_jobs SET ') and 'AND EXISTS' in q for q in queries)]
     assert progress
-    assert all(len(queries) == 1 for queries in progress)
+    for queries in progress:
+        if catalog.postgres:
+            assert 'report_json' not in queries[0]
+            assert len(queries) <= 2 and all(q.startswith('INSERT INTO listing_generation_sku_state') for q in queries[1:])
+        else:
+            assert len(queries) == 1
     assert all('BEGIN IMMEDIATE' not in queries for queries in progress)
     assert not any('SELECT id,digest FROM current_listings' in q for queries in transactions for q in queries)
 

@@ -108,7 +108,7 @@ def assert_lease(db, name, token):
 
 def renew_lease(catalog, name, token, seconds=180):
     with catalog.connect() as db:
-        write_lock(db)
+        write_lock(db, 'lease:' + name)
         assert_lease(db, name, token)
         db.execute('UPDATE integration_leases SET expires_at=? WHERE name=? AND token=?',
                    (time.time()+seconds, name, token))
@@ -117,9 +117,11 @@ def renew_lease(catalog, name, token, seconds=180):
 def apply_batch(catalog, run_id, namespace, targets, price_rows, price_error,
                 stock_rows, stock_error, account_token, run_token, source='GigaB2B'):
     from .giga_walmart_sync import amounts, evidence
+    if not targets:
+        return
     checked_at = now()
     with catalog.connect() as db:
-        write_lock(db)
+        write_lock(db, listing_ids=[t['id'] for t in targets])
         assert_lease(db, namespace, account_token)
         assert_lease(db, namespace + '.patrol', run_token)
         for target in targets:
@@ -225,7 +227,7 @@ def run_patrol(catalog, settings=None, client=None, *, publisher=None):
     with sync_lease(catalog, name) as run_token:
         run_id = uuid.uuid4().hex
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, 'lease:' + name)
             # Once this process owns the lease, unfinished older runs have no live owner.
             db.execute("UPDATE giga_patrol_runs SET status='interrupted',finished_at=?,message=? WHERE namespace=? AND status='running'",
                        (now(), '上次巡查中断；已保存记录保留，未检查项不算成功', settings.namespace))
@@ -254,7 +256,8 @@ def run_patrol(catalog, settings=None, client=None, *, publisher=None):
                     if source != 'GigaB2B_CA':
                         sync_batch(catalog, run_id, settings.namespace, batch, account_token, run_token, publisher)
             with catalog.connect() as db:
-                write_lock(db)
+                write_lock(db, 'lease:' + name)
+                assert_lease(db, name, run_token)
                 row = db.execute('SELECT * FROM giga_patrol_runs WHERE id=?', (run_id,)).fetchone()
                 from .giga_walmart_sync import counts
                 action_counts = counts(db, run_id)
@@ -268,8 +271,8 @@ def run_patrol(catalog, settings=None, client=None, *, publisher=None):
                        '有其他同步正在运行，请稍后重试' if isinstance(exc, HTTPException) else
                        '巡查执行异常；已提交批次保留，未完成项请重新巡查')
             with catalog.connect() as db:
-                write_lock(db)
-                db.execute("UPDATE giga_patrol_runs SET status='failed',finished_at=?,message=? WHERE id=?",
+                write_lock(db, 'lease:' + name)
+                db.execute("UPDATE giga_patrol_runs SET status='failed',finished_at=?,message=? WHERE id=? AND status='running'",
                            (now(), message, run_id))
         with catalog.connect() as db:
             return dict(db.execute('SELECT * FROM giga_patrol_runs WHERE id=?', (run_id,)).fetchone())

@@ -1,7 +1,7 @@
 // 约定草稿行、任务进度和平台尝试的返回结构。
 // 后续操作同时携带批次和相应版本或 SKU 选择。
 import { request } from './client';
-import type { PrelistingPreview, PrelistingChanges, ListingStore } from './types';
+import type { PricePlan, PrelistingPreview, PrelistingChanges, ListingStore } from './types';
 
 /** 表示编辑器需要的 JSON 规格片段，包括嵌套属性、枚举及条件约束。 */
 export interface JsonSchema {
@@ -154,6 +154,7 @@ export interface ListingVariantGroup {
 }
 /** 单个批次的完整草稿与版本，汇集来源、逐行校验及提交历史。 */
 export interface ListingDocument {
+  source_details_deferred?: boolean;
   creation_changes?: PrelistingChanges | null;
   creation_changed_ids?: string[];
   stock_binding?: { partner: string; revision: number } | null;
@@ -219,7 +220,7 @@ export interface ShipNode {
 export interface ListingSpec {
   sections: Record<string, JsonSchema>;
   digest: string;
-  labels: Record<string, string>;
+  labels?: Record<string, string>;
 }
 /** 持久化生成任务的状态与逐 SKU 的采集、填充及诊断报告。 */
 export type AIChannel = 'gpt' | 'gemini';
@@ -370,9 +371,13 @@ export const publishingApi = {
     request<GenerationJob>(`${path(bid)}/generation/${encodeURIComponent(jid)}/cancel`, { method: 'POST' }),
   /** 取得当前批次已有草稿，无可用文档时依接口契约处理。GET 请求，返回 ListingDocument | null。 */
   read: (bid: string, signal?: AbortSignal) => request<ListingDocument | null>(path(bid), { signal }),
+  readEditor: (bid: string, signal?: AbortSignal) =>
+    request<ListingDocument | null>(path(bid) + '?compact=true', { signal }),
+  sourceDetail: (bid: string, revision: number, sku: string, signal: AbortSignal) =>
+    request<PricePlan>(path(bid) + '/source-detail?revision=' + revision + '&sku=' + encodeURIComponent(sku), { signal }),
   openEditor: (bid: string, signal: AbortSignal, sku: string) =>
     request<AIConfiguration & { document: ListingDocument | null; job: GenerationJob | null }>(
-      path(bid) + '/prepare?editor=true&detail_sku=' + encodeURIComponent(sku), { ...body('POST'), signal },
+      path(bid) + '/prepare?editor=true&compact=true&detail_sku=' + encodeURIComponent(sku), { ...body('POST'), signal },
     ),
   /** 依据预上架计划准备刊登草稿。POST 请求，返回 ListingDocument。 */
   prepare: (bid: string, signal?: AbortSignal) => request<ListingDocument>(path(bid) + '/prepare', { ...body('POST'), signal }),
@@ -380,12 +385,15 @@ export const publishingApi = {
   importCanadaSpecs: (bid: string, specifications: unknown) =>
     request<ListingDocument>(path(bid) + '/canada/specifications', body('POST', specifications)),
   /** 携带草稿版本保存人工修改后的行。PATCH 请求，返回 ListingDocument。 */
-  save: (bid: string, doc: Pick<ListingDocument, 'revision' | 'version' | 'rows'> & { amazon_costs?: Record<string, AmazonCost> }) =>
+  save: (bid: string, doc: Pick<ListingDocument, 'revision' | 'version' | 'rows'> & { partial?: boolean; amazon_costs?: Record<string, AmazonCost> }) =>
     request<ListingDocument>(
-      path(bid),
-      body('PATCH', { revision: doc.revision, version: doc.version, rows: doc.rows, amazon_costs: doc.amazon_costs }),
+      path(bid) + '?compact=true',
+      body('PATCH', { revision: doc.revision, version: doc.version, rows: doc.rows, partial: doc.partial, amazon_costs: doc.amazon_costs }),
     ),
-  /** 刷新本批的来源资料及按规则计算的价格。POST 请求，返回 ListingDocument。 */
+  saveDraftStock: (bid: string, revision: number, skus: string[], quantity: number) =>
+    request<{ revision: number; updated_at: string; changed: string[] }>(
+      path(bid) + '/draft-stock', body('PATCH', { revision, skus, quantity }),
+    ),
   removeSku: (bid: string, revision: number, platform_sku: string) =>
     request<ListingDocument>(path(bid) + '/remove-sku', body('POST', { revision, platform_sku })),
   refreshSource: (bid: string, revision: number) =>

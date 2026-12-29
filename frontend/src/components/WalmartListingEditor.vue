@@ -214,7 +214,7 @@ const readLifetime = new AbortController();
 let sourceCollection: AbortController | undefined;
 /** 序列化编辑状态用于比较是否有待保存变更。 */
 const costEdits = ref<Record<string, AmazonCost>>({});
-const initialSelling = new Map<string, unknown>();
+const initialSelling = new Map<string, { price: unknown; msrp: unknown }>();
 // Cache each reactive row separately so typing in one field only traverses that SKU.
 const rowSnapshots = new WeakMap<ListingRow, ComputedRef<string>>();
 function serializeRow(row: ListingRow) {
@@ -564,17 +564,24 @@ function changeCost(sku: string, key: keyof AmazonCost, value: string) {
   const row = doc.value?.rows.find(r => r.platform_sku === sku);
   const price = variantPrices.value[sku];
   if (!row || !doc.value || !eligibleSkus.value.has(sku) || !price?.amazon) return;
-  if (!initialSelling.has(sku)) initialSelling.set(sku, row.orderable.price);
-  const cost = { original_price: price.amount, shipping_fee: price.shipping, [key]: value.trim() };
+  if (!initialSelling.has(sku)) initialSelling.set(sku, { price: row.orderable.price, msrp: row.orderable.msrp });
+  // Keepa 已含运费。普通报价缺运费时按运营输入的含运费总价计算，可再单填运费。
+  const fee = price.shippingIncluded ? '0' : price.shipping || (costEdits.value[sku] ? '' : '0');
+  const cost = { original_price: price.amount, shipping_fee: fee, [key]: value.trim() };
   costEdits.value[sku] = cost;
   const calculated = amazonSellingPrice(cost, doc.value.basis.multiplier);
-  if (calculated != null) row.orderable.price = calculated;
-  else restoreSelling(row);
+  if (calculated != null) {
+    row.orderable.price = calculated;
+    row.orderable.msrp = Math.round(calculated * 100) * 2 / 100;
+  } else restoreSelling(row);
 }
 function restoreSelling(row: ListingRow) {
   const original = initialSelling.get(row.platform_sku);
-  if (original == null) delete row.orderable.price;
-  else row.orderable.price = original;
+  if (!original) return;
+  for (const key of ['price', 'msrp'] as const) {
+    if (original[key] == null) delete row.orderable[key];
+    else row.orderable[key] = original[key];
+  }
 }
 function resetCost(sku: string) {
   const row = doc.value?.rows.find(r => r.platform_sku === sku);
@@ -691,7 +698,7 @@ const batchStockQuantity = ref<number | string>(10);
 const selectedStockRows = computed(() => eligible.value.filter(row => reviewSkuSet.value.has(row.platform_sku)));
 const missingSelectedStock = computed(() => selectedStockRows.value.filter(row => row.target_stock == null));
 const stockEditDisabled = computed(() => busy.value || saving.value || generating.value || allocatingCodes.value ||
-  !canEdit.value || !selectedStockRows.value.length);
+  !!draftConflict.value || !canEdit.value || !selectedStockRows.value.length);
 /** 只修改已勾选的可编辑草稿。补空值时，手填的 0 也要保留。 */
 async function fillSelectedStock(scope: 'all' | 'missing') {
   if (stockEditDisabled.value) return;
@@ -713,9 +720,46 @@ async function applyStockQuantity(rows: ListingRow[], value: number | string) {
     return;
   }
   await run(async () => {
-    for (const row of rows) row.target_stock = quantity;
-    if (props.reviewTarget) return;
-    await save();
+    if (props.reviewTarget) {
+      for (const row of rows) row.target_stock = quantity;
+      return;
+    }
+    const skus = rows.map(row => row.platform_sku);
+    // A pending autosave may replace every row. Resolve the targets by SKU after it finishes.
+    if (saveFlight || dirty.value) await save();
+    const draft = doc.value;
+    if (!live || !draft || draftConflict.value) return;
+    const selected = new Set(skus);
+    saving.value = true;
+    saveFlight = (async () => {
+      try {
+        const result = await publishingApi.saveDraftStock(props.bid, draft.revision, skus, quantity);
+        if (!live || draft !== doc.value) return;
+        const baseline = JSON.parse(saved.value) as Pick<ListingDocument, 'rows'>;
+        for (const row of baseline.rows) if (selected.has(row.platform_sku)) row.target_stock = quantity;
+        for (const row of draft.rows) if (selected.has(row.platform_sku)) row.target_stock = quantity;
+        draft.revision = result.revision;
+        draft.updated_at = result.updated_at;
+        if (result.changed.length) {
+          const hints = draft.validation.rows || {};
+          for (const sku of result.changed) {
+            const hint = hints[sku];
+            if (hint) hints[sku] = { valid: false, diagnostic_only: true,
+              errors: hint.errors.filter(issue => issue.path !== 'target_stock') };
+          }
+          draft.validation = { current: false, advisory: true, revision: result.revision,
+            rows: hints, image_rechecks: draft.validation.image_rechecks };
+        }
+        saved.value = JSON.stringify(baseline);
+      } catch (cause) {
+        pauseOnConflict(cause);
+        throw cause;
+      } finally {
+        saving.value = false;
+        saveFlight = undefined;
+      }
+    })();
+    await saveFlight;
     message.value = `已保存 ${rows.length} 个 SKU 的草稿库存，每个 ${quantity} 件。请再点击“校验选中”。`;
   });
 }
@@ -723,6 +767,25 @@ async function applyStockQuantity(rows: ListingRow[], value: number | string) {
 const sourceVariant = computed(() =>
   source.value?.variants.find(/* 按平台 SKU 匹配当前子商品。 */ (v) => v.platform_sku === activeSku.value),
 );
+// Source evidence is only needed when this disclosure is open.
+const evidencePanel = ref<HTMLDetailsElement>();
+const evidenceOpen = ref(false);
+const sourceDetail = ref<Awaited<ReturnType<typeof publishingApi.sourceDetail>>>();
+const detailError = ref('');
+watch([evidencePanel, evidenceOpen, activeSku, () => doc.value?.revision, () => doc.value?.source_details_deferred],
+  async ([panel, open, sku, revision, deferred], _, onCleanup) => {
+    sourceDetail.value = undefined;
+    detailError.value = '';
+    if (!panel?.open || !open || !sku || !revision || !deferred) return;
+    const request = new AbortController();
+    onCleanup(() => request.abort());
+    try {
+      const detail = await publishingApi.sourceDetail(props.bid, revision, sku, request.signal);
+      if (!request.signal.aborted) sourceDetail.value = detail;
+    } catch (cause) {
+      if (!request.signal.aborted) detailError.value = errorMessage(cause);
+    }
+  });
 const latestSourceImages = ref<string[]>([]);
 const sourceImagesLoading = ref(false);
 const syncingImages = ref(false);
@@ -1129,9 +1192,10 @@ async function run(work: /* 由 run 托管的异步操作签名。 */ () => Prom
 async function load(background = false) {
   if (!live) return;
   const original = doc.value;
+  const revision = original?.revision;
   try {
-    const value = await publishingApi.read(props.bid, readLifetime.signal);
-    if (background && (draftConflict.value || dirty.value || saving.value || original !== doc.value)) return;
+    const value = await publishingApi.readEditor(props.bid, readLifetime.signal);
+    if (background && (draftConflict.value || dirty.value || busy.value || saving.value || original !== doc.value || revision !== doc.value?.revision)) return;
     if (live && value) install(value);
   } catch (cause) {
     pauseOnConflict(cause);
@@ -1143,7 +1207,7 @@ async function recoverDraft() {
   if (busy.value || saving.value || !draftConflict.value) return;
   if (dirty.value && !window.confirm('读取服务器版本会放弃本页未保存的修改。确认继续？')) return;
   await run(async () => {
-    const fresh = await publishingApi.read(props.bid);
+    const fresh = await publishingApi.readEditor(props.bid);
     if (!live) return;
     if (!fresh) throw new Error('服务器上没有可读取的刊登草稿');
     if (props.reviewTarget && !fresh.rows.some(r => r.platform_sku === props.reviewTarget!.sku)) {
@@ -1230,7 +1294,13 @@ async function save() {
   const input = { revision: doc.value.revision, ...JSON.parse(before) as Pick<ListingDocument, 'version' | 'rows'> & { amazon_costs: Record<string, AmazonCost> } };
   saveFlight = (/* 按发送时的版本保存，忽略已离开页面的旧响应。 */ async () => {
     try {
-      const value = await publishingApi.save(props.bid, input);
+      const baseline = JSON.parse(saved.value) as Pick<ListingDocument, 'version' | 'rows'>;
+      const previous = new Map(baseline.rows.map(row => [row.platform_sku, JSON.stringify(row)]));
+      const changed = input.rows.filter(row => input.amazon_costs[row.platform_sku] ||
+        previous.get(row.platform_sku) !== JSON.stringify(row));
+      const partial = baseline.version === input.version && changed.length > 0 &&
+        changed.length < input.rows.length && input.rows.length === previous.size;
+      const value = await publishingApi.save(props.bid, partial ? { ...input, partial, rows: changed } : input);
       if (!live || !doc.value) return;
       assertTargetStockPreserved(input.rows, value.rows);
       if (serialized.value === before) install(value);
@@ -1243,7 +1313,7 @@ async function save() {
           const sku = row.platform_sku;
           if (!pending[sku]) continue;
           if (JSON.stringify(input.amazon_costs[sku]) === JSON.stringify(pending[sku])) delete pending[sku];
-          else initialSelling.set(sku, row.orderable.price);
+          else initialSelling.set(sku, { price: row.orderable.price, msrp: row.orderable.msrp });
         }
         doc.value.rows = localRows;
         doc.value.version = localVersion;
@@ -1364,7 +1434,7 @@ watch(pendingSpec, async key => {
       attemptedSpec = '';
       return;
     }
-    const fresh = await publishingApi.read(bid, readLifetime.signal);
+    const fresh = await publishingApi.readEditor(bid, readLifetime.signal);
     if (stale()) {
       attemptedSpec = '';
       return;
@@ -1491,7 +1561,7 @@ async function fillKeepaPrices() {
       report.running = false;
       if (live && bid === props.bid) {
         // A fresh read does not recalculate the other rows as refresh-source would.
-        const updated = await publishingApi.read(bid);
+        const updated = await publishingApi.readEditor(bid);
         if (live && bid === props.bid && updated) {
           if (dirty.value || snapshot !== doc.value) {
             draftConflict.value = '补价期间资料已变化，请核对本地编辑并读取服务器版本。';
@@ -1673,7 +1743,7 @@ onMounted(async () => {
   const target = props.reviewTarget;
   if (target) {
     await run(async () => {
-      const fresh = await publishingApi.read(props.bid, readLifetime.signal);
+      const fresh = await publishingApi.readEditor(props.bid, readLifetime.signal);
       if (!live) return;
       if (!fresh?.rows.some(row => row.platform_sku === target.sku)) throw new Error('该 SKU 已移出批次，请重新审核。');
       activeSku.value = target.sku;
@@ -2451,11 +2521,15 @@ onBeforeUnmount(() => {
               </template>
             </template>
             <p v-else class="notice">先选择商品类型，加载该类目的价格、运输重量和原产国等要求。</p>
-            <details class="listing-raw">
+            <details ref="evidencePanel" class="listing-raw" @toggle="evidenceOpen = ($event.target as HTMLDetailsElement).open">
               <summary>来源价格及库存依据 · 倍率 ×{{ doc.basis.multiplier }}</summary>
               <p>商品价 {{ variantPrices[activeSku]?.sourcePrice }} ＋ {{ variantPrices[activeSku]?.feeLabel }} {{ variantPrices[activeSku]?.shippingPrice }}
                 · 计算售价 {{ variantPrices[activeSku]?.calculatedPrice }}</p>
-              <pre>{{ sourceVariant }}</pre>
+              <template v-if="evidenceOpen">
+                <p v-if="detailError" role="alert">{{ detailError }}</p>
+                <p v-else-if="doc.source_details_deferred && !sourceDetail" role="status">正在读取当前 SKU 的来源明细…</p>
+                <pre v-else>{{ sourceDetail || sourceVariant }}</pre>
+              </template>
             </details>
           </section>
           <section v-if="tab === 'basic'" id="listing-content" class="listing-form-section">

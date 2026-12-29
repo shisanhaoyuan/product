@@ -27,13 +27,38 @@ wait_for_health() {
   return 1
 }
 
+backup_database_only() (
+  local dest=$1
+  umask 077
+  exec 8>/run/lock/jiwu-backup.lock
+  flock -n 8 || { echo '已有备份任务运行。' >&2; exit 1; }
+  echo '快速更新：正在备份 PostgreSQL，跳过图片打包。'
+  runuser -u jiwu -- .venv/bin/python -m catalog --env-file /etc/jiwu.env backup "$dest/catalog.dump"
+  cd "$dest"
+  test -s catalog.dump
+  pg_restore --list catalog.dump >/dev/null
+  sha256sum catalog.dump > SHA256SUMS
+  echo '数据库备份完成，已检查归档目录。' | tee data-backup.txt
+)
+
 main() {
   if [[ ${1:-} == --help ]]; then
-    printf '%s\n' 'Usage: sudo bash /www/wwwroot/jiwu/deploy/update-git.sh' \
-      'Updates an existing main-branch installation; backs up data before pulling.'
+    printf '%s\n' 'Usage: sudo bash /www/wwwroot/jiwu/deploy/update-git.sh [--quick [expected-commit]]' \
+      '默认备份数据库及图片。--quick 仅跳过图片打包，可指定预期的 main 提交。'
     return
   fi
-  [[ $# == 0 && $EUID == 0 ]] || { printf '%s\n' '请以 root 运行，不带参数。' >&2; return 1; }
+  local quick=0 expected=''
+  if [[ ${1:-} == --quick ]]; then
+    quick=1
+    shift
+    if (( $# )); then
+      expected=$1
+      [[ $expected =~ ^[a-f0-9]{7,40}$ ]] || { echo '提交号格式错误。' >&2; return 1; }
+      shift
+    fi
+    command -v pg_restore >/dev/null || { echo '缺少 pg_restore。' >&2; return 1; }
+  fi
+  [[ $# == 0 && $EUID == 0 ]] || { printf '%s\n' '请以 root 运行，参数见 --help。' >&2; return 1; }
   umask 027
   local app_dir=/www/wwwroot/jiwu data_dir=/www/server/jiwu-data
   local backup_root=/www/server/jiwu-backups before_sha target_sha backup_dir origin
@@ -73,6 +98,7 @@ PY
   git fetch origin main
   before_sha=$(git rev-parse HEAD)
   target_sha=$(git rev-parse origin/main)
+  [[ $target_sha == "$expected"* ]] || { echo 'main 与预期提交不一致，未停服。' >&2; return 1; }
   git merge-base --is-ancestor "$before_sha" "$target_sha" || {
     printf '%s\n' '本地与远端历史已分叉或本地领先，停止更新。' >&2; return 1;
   }
@@ -105,8 +131,12 @@ PY
     systemctl stop jiwu-giga-patrol.service
   fi
   systemctl stop jiwu
-  bash deploy/backup.sh > "$backup_dir/data-backup.txt"
-  cat "$backup_dir/data-backup.txt"
+  if (( quick )); then
+    backup_database_only "$backup_dir"
+  else
+    bash deploy/backup.sh > "$backup_dir/data-backup.txt"
+    cat "$backup_dir/data-backup.txt"
+  fi
   git merge --ff-only "$target_sha"
   .venv/bin/python -m pip install -r deploy/requirements.lock
   if [[ -n $oss_wheels ]]; then

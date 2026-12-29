@@ -1,6 +1,7 @@
 """Compare actual Walmart offers with market-matched Amazon costs, without writing either."""
 import json
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
+from threading import Lock
 from decimal import Decimal
 
 from .amazon_markets import market_config, product_url
@@ -19,11 +20,18 @@ def operator_id(request):
 DEFAULT_MULTIPLIER = '1.1'
 
 
-def multiplier(db, request, sid, partner, market):
-    row = db.execute("""SELECT multiplier FROM store_price_settings
-        WHERE user_id=? AND store_id=? AND partner=? AND marketplace=?""",
-        (operator_id(request), sid, partner, market)).fetchone()
-    return Decimal(row[0] if row else DEFAULT_MULTIPLIER)
+def store_setting(db, sid, partner, market):
+    key = (sid, partner, market)
+    row = db.execute("""SELECT multiplier,version FROM store_shared_prices
+        WHERE store_id=? AND partner=? AND marketplace=?""", key).fetchone()
+    if row:
+        return dict(row)
+    # The legacy per-user table has no timestamps. Never pick an arbitrary winner.
+    legacy = sorted({Decimal(r[0]) for r in db.execute("""SELECT multiplier FROM store_price_settings
+        WHERE store_id=? AND partner=? AND marketplace=?""", key)})
+    if len(legacy) > 1:
+        return dict(multiplier='', version=0, conflicts=list(map(str, legacy)))
+    return dict(multiplier=str(legacy[0]) if legacy else DEFAULT_MULTIPLIER, version=0)
 
 
 def platform_field(db, column):
@@ -67,13 +75,38 @@ def sku_asins(db, skus, config, actor):
     return found
 
 
-def observations(db, asins, config, actor):
-    """Read the same effective purchase facts as the product cards, not the original ERP price."""
+# Cache only derived facts by immutable effective content, never user-specific SKU mappings.
+# Permissions and current digests are checked in the request snapshot on every read.
+_quotes = OrderedDict()
+_quote_lock = Lock()
+
+
+def product_quotes(raw, market):
+    product = json.loads(raw)
+    stamps = {}
+    for change in product.get('local_edit', {}).get('changes', []):
+        if (change['field'] == 'source_facts' and change.get('capture_asin')
+                and change['key'] in ('selected_price', 'price_source', 'shipping') and change.get('captured_at')):
+            key = (change['variant_sku'], change['capture_asin'])
+            if key not in stamps or later_than(change['captured_at'], stamps[key]):
+                stamps[key] = change['captured_at']
+    for item in product['variants'] or [product]:
+        asin = item['asin']
+        facts = item.get('source_facts') or {}
+        if not facts.get('price_source'):
+            continue
+        stamp = facts.get('collected_at') or product['observed_at']
+        captured = stamps.get((item['sku'] if product['variants'] else '', asin))
+        if captured and (not stamp or later_than(captured, stamp)):
+            stamp = captured
+        yield asin, stamp, purchase_cost(facts, market, asin)
+
+
+def observations(db, asins, config, actor, *, include_stock=True):
     scope, args = visibility(actor, 'l')
     wanted = json.dumps(sorted(asins))
-    prices, stocks = {}, defaultdict(dict)
+    prices = {}
     source, market = config['source'], config['marketplace']
-    # Load each matching parent once, even when many child SKUs appear on the same page.
     rows = db.execute(f"""WITH wanted(asin) AS ({values_sql(db)}),
         targets AS (
             SELECT listing_id FROM variants WHERE asin IN (SELECT asin FROM wanted)
@@ -81,29 +114,38 @@ def observations(db, asins, config, actor):
                 WHERE p.source=? AND p.asin IN (SELECT asin FROM wanted)
                 AND NOT EXISTS (SELECT 1 FROM variants v WHERE v.listing_id=l.id)
         )
-        SELECT l.data_json FROM targets t JOIN current_listings l ON l.id=t.listing_id
+        SELECT l.id,l.digest FROM targets t JOIN current_listings l ON l.id=t.listing_id
         JOIN products p ON p.id=l.product_id WHERE p.source=? AND {scope}""", (wanted, source, source, *args))
-    for row in rows:
-        product = json.loads(row[0])
-        stamps = {}
-        for change in product.get('local_edit', {}).get('changes', []):
-            if (change['field'] == 'source_facts' and change.get('capture_asin')
-                    and change['key'] in ('selected_price', 'price_source', 'shipping') and change.get('captured_at')):
-                key = (change['variant_sku'], change['capture_asin'])
-                if key not in stamps or later_than(change['captured_at'], stamps[key]):
-                    stamps[key] = change['captured_at']
-        for item in product['variants'] or [product]:
-            asin = item['asin']
-            facts = item.get('source_facts') or {}
-            if asin not in asins or not facts.get('price_source'):
-                continue
-            stamp = facts.get('collected_at') or product['observed_at']
-            captured = stamps.get((item['sku'] if product['variants'] else '', asin))
-            if captured and (not stamp or later_than(captured, stamp)):
-                stamp = captured
-            if asin not in prices or later_than(stamp, prices[asin][0]):
-                prices[asin] = (stamp, purchase_cost(facts, market, asin))
+    keys = {row['id']: (market, row['digest']) for row in rows}
+    with _quote_lock:
+        hits = {lid: _quotes[key] for lid, key in keys.items() if key in _quotes}
+        for lid in hits:
+            _quotes.move_to_end(keys[lid])
+    missing = sorted(keys.keys() - hits.keys())
+    for start in range(0, len(missing), 250):
+        rows = db.execute(f"""SELECT id,data_json FROM current_listings
+            WHERE id IN ({values_sql(db)})""", (json.dumps(missing[start:start+250]),))
+        for row in rows:
+            lid = row['id']
+            hits[lid] = tuple(product_quotes(row['data_json'], market))
+            with _quote_lock:
+                _quotes[keys[lid]] = hits[lid]
+                if len(_quotes) > 12000:
+                    _quotes.popitem(last=False)
+    for lid in sorted(keys):
+        for asin, stamp, cost in hits[lid]:
+            if asin in asins and (asin not in prices or later_than(stamp, prices[asin][0])):
+                prices[asin] = stamp, cost
+    return prices, stock_events(db, asins, config, actor) if include_stock else {}
 
+
+def stock_events(db, asins, config, actor):
+    stocks = defaultdict(dict)
+    if not asins:
+        return stocks
+    source = config['source']
+    scope, args = visibility(actor, 'l')
+    wanted = json.dumps(sorted(asins))
     # Price-only patrol receipts never count as evidence of stock or a stock transition.
     method = (stored_jsonb('c.data_json') + "->>'method'" if is_postgres(db)
               else "json_extract(c.data_json,'$.method')")
@@ -127,25 +169,33 @@ def observations(db, asins, config, actor):
             state = 'out' if facts.get('unavailable') is True else 'in' if facts.get('in_stock') is True else 'unknown'
         if stocks[asin].setdefault(at, state) != state:
             stocks[asin][at] = 'unknown'
-    return prices, stocks
+    return stocks
 
 
-def compare(db, request, sid, partner, market, items):
-    if not items:
-        return
+def add_stock(items, stocks):
+    for item in items:
+        info = item['comparison']
+        asin = info.get('asin')
+        events = list(stocks.get(asin, {}).items())
+        if events:
+            info.update(stock_at=events[0][0], current_stock=events[0][1])
+        if len(events) == 2 and all(state != 'unknown' for _, state in events):
+            info['stock'] = ('same' if events[0][1] == events[1][1] else
+                             'lost' if events[0][1] == 'out' else 'restored')
+
+
+def compare(db, request, sid, partner, market, items, *, include_stock=True):
     config = market_config(market)
-    factor = multiplier(db, request, sid, partner, market)
+    value = store_setting(db, sid, partner, market)['multiplier']
+    factor = Decimal(value) if value else None
+    if not items:
+        return value
     actor = catalog_actor(request)
     mapped = sku_asins(db, [item['sku'] for item in items], config, actor)
     needed = sorted({next(iter(ids)) for ids in mapped.values() if len(ids) == 1})
-    prices, stocks = {}, {}
-    # Bound the amount of full catalog JSON held by the PostgreSQL driver per query.
-    for offset in range(0, len(needed), 250):
-        amounts, events = observations(db, set(needed[offset:offset+250]), config, actor)
-        prices.update(amounts)
-        stocks.update(events)
+    prices, stocks = observations(db, set(needed), config, actor, include_stock=include_stock) if needed else ({}, {})
     for item in items:
-        info = item['comparison'] = dict(multiplier=str(factor), advice='unknown', stock='unknown')
+        info = item['comparison'] = dict(multiplier=value, advice='unknown', stock='unknown')
         ids = mapped[item['sku']]
         if len(ids) != 1:
             if ids:
@@ -156,12 +206,9 @@ def compare(db, request, sid, partner, market, items):
         asin = next(iter(ids))
         info['asin'] = asin
         item['amazon_url'] = product_url(asin, market)
-        events = list(stocks.get(asin, {}).items())
-        if events:
-            info.update(stock_at=events[0][0], current_stock=events[0][1])
-        if len(events) == 2 and all(state != 'unknown' for _, state in events):
-            info['stock'] = ('same' if events[0][1] == events[1][1] else
-                             'lost' if events[0][1] == 'out' else 'restored')
+        if factor is None:
+            info['reason'] = '请先在寻店价格设置确认本店倍率'
+            continue
         stamp, cost = prices.get(asin, (None, None))
         if not cost:
             info['reason'] = '暂无有效含运费报价'
@@ -174,3 +221,6 @@ def compare(db, request, sid, partner, market, items):
             continue
         delta = suggested - Decimal(str(item['price']))
         info.update(advice='up' if delta > 0 else 'down' if delta < 0 else 'same', difference=money(abs(delta)))
+    if include_stock:
+        add_stock(items, stocks)
+    return value

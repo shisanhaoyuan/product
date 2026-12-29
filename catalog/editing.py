@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .models import Variant, safe_url
 from .variant_fields import with_variant_fields
-from .database import write_lock
+from .database import write_lock, retry_transaction
 
 
 LOCKED_FIELDS = {
@@ -243,9 +243,10 @@ def validate_change(data, change):
 def editing_routes(catalog):
     router = APIRouter(prefix='/api/products')
 
+    @retry_transaction
     def mutate(listing_id, data, request, reset=False, review=False):
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, listing_ids=[listing_id], shared_batches=True)
             row = db.execute('SELECT * FROM listings WHERE id=?', (listing_id,)).fetchone()
             if not row:
                 raise HTTPException(404, '商品不存在')
@@ -292,18 +293,24 @@ def editing_routes(catalog):
                 if sorted(changes, key=identity) == sorted(prior_changes, key=identity) and previous_review:
                     changes = prior_changes
                     changes.append(dict(field='_manual_review', variant_sku='', key='', value=previous_review))
-            if encoded(changes) == before:
-                return catalog.get(listing_id)
-            now = datetime.now(timezone.utc).isoformat()
-            db.execute('''INSERT INTO product_edits VALUES(?,?,?,?,?) ON CONFLICT(listing_id)
-                DO UPDATE SET revision=excluded.revision,source_digest=excluded.source_digest,
-                    changes_json=excluded.changes_json,updated_at=excluded.updated_at''',
-                (listing_id, version + 1, row['digest'], encoded(changes), now))
-            db.execute('INSERT INTO product_edit_events(listing_id,at,actor_id,action,data_json) VALUES(?,?,?,?,?)',
-                (listing_id, now, user['id'] if user else None, 'review' if review else 'reset' if reset else 'edit',
-                 encoded({'before': json.loads(before), 'after': changes})))
-            catalog.refresh(db, listing_id)
-        return catalog.get(listing_id)
+            if encoded(changes) != before:
+                now = datetime.now(timezone.utc).isoformat()
+                db.execute('''INSERT INTO product_edits VALUES(?,?,?,?,?) ON CONFLICT(listing_id)
+                    DO UPDATE SET revision=excluded.revision,source_digest=excluded.source_digest,
+                        changes_json=excluded.changes_json,updated_at=excluded.updated_at''',
+                    (listing_id, version + 1, row['digest'], encoded(changes), now))
+                db.execute('INSERT INTO product_edit_events(listing_id,at,actor_id,action,data_json) VALUES(?,?,?,?,?)',
+                    (listing_id, now, user['id'] if user else None, 'review' if review else 'reset' if reset else 'edit',
+                     encoded({'before': json.loads(before), 'after': changes})))
+                if catalog.postgres:
+                    from .projection import refresh
+                    refresh(db, listing_id, row=row,
+                            edit=dict(revision=version+1, source_digest=row['digest'],
+                                      changes_json=encoded(changes), updated_at=now),
+                            sellers_changed=reset or (not review and data.field=='seller'))
+                if getattr(db, 'cache_changes', None) is not None:
+                    db.cache_changes.product_source = raw.get('source')
+            return catalog.get(listing_id, connection=db)
 
     @router.patch('/{listing_id}/edits')
     def edit(listing_id: str, data: EditInput, request: Request):

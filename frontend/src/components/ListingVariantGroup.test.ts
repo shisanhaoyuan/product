@@ -179,7 +179,7 @@ describe('variant review table', () => {
     expect(priceOnlyGroup([rows[0]!], 'parent').members).toHaveLength(1);
   });
 
-  it('keeps Keepa total out of the editable price plus fee pair until manual entry', async () => {
+  it('lets operators edit the Keepa landed amount beside selling price without adding shipping twice', async () => {
     const doc = { rows, store: {}, currency: 'CAD', basis: { multiplier: '1.2',
       items: [{ listing_id: 'parent', source: 'Amazon_CA', variants: [
         { platform_sku: 'red', price_source: 'KEEPA_NEW', landed: '34.99', price: '41.99' },
@@ -187,7 +187,7 @@ describe('variant review table', () => {
     const render = (prices: ReturnType<typeof listingVariantPrices>) =>
       renderToString(createSSRApp(ListingVariantGroup, { ...props, prices }));
     const html = await render(listingVariantPrices(doc));
-    for (const value of ['已含运费', 'CAD 34.99', 'CAD 41.99', '手填商品价和运费']) expect(html).toContain(value);
+    for (const value of ['已含运费', 'aria-label="red 亚马逊价格"', 'value="34.99"', 'CAD 41.99', '手填商品价和运费']) expect(html).toContain(value);
     expect(html).not.toContain('aria-label="red 来源运费"');
     const manual = await render(listingVariantPrices(doc, { red: { original_price: '', shipping_fee: '' } }));
     expect(manual).toContain('aria-label="red 来源运费"');

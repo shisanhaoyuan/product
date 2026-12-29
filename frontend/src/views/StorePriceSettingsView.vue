@@ -11,6 +11,8 @@ interface Setting {
   marketplace: 'US' | 'CA';
   partner_id: string;
   multiplier: string;
+  version: number;
+  conflicts?: string[];
 }
 interface Row extends Setting {
   draft: string;
@@ -31,7 +33,7 @@ const visible = computed(() => {
       (row.name.toLowerCase().includes(term) || String(row.id) === term),
   );
 });
-const changed = (row: Row) => !valid(row) || Number(row.draft) !== Number(row.multiplier);
+const changed = (row: Row) => row.draft !== row.multiplier && (!valid(row) || Number(row.draft) !== Number(row.multiplier));
 const pending = computed(() => rows.value.filter(changed));
 const saving = computed(() => rows.value.some((row) => row.saving));
 const sample = { original_price: '20.50', shipping_fee: '0' };
@@ -79,15 +81,17 @@ async function save(row: Row) {
   row.saving = true;
   row.error = '';
   try {
-    const saved = await request<{ multiplier: string }>(
+    const saved = await request<{ multiplier: string; version: number }>(
       '/api/store-items/' + row.id + '/price-settings',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ partner: row.partner_id, multiplier: row.draft }),
+        body: JSON.stringify({ partner: row.partner_id, version: row.version, multiplier: row.draft }),
       },
     );
     row.draft = row.multiplier = saved.multiplier;
+    row.version = saved.version;
+    row.conflicts = undefined;
     row.saved = true;
   } catch (e) {
     row.error = errorMessage(e);
@@ -101,7 +105,7 @@ async function save(row: Row) {
     <div>
       <p class="eyebrow">WALMART / PRICING</p>
       <h1>寻店价格设置</h1>
-      <p class="subtitle">每家店可以使用不同倍率，只影响你看到的调价建议，不会修改沃尔玛售价。</p>
+      <p class="subtitle">同一家店的所有运营共用倍率。保存后用于调价建议和一键跟涨，保存本身不会修改沃尔玛售价。</p>
     </div>
     <RouterLink :to="storeLink(selected)" class="btn">{{
       selected ? '返回 ' + selected.name : '查看店铺商品'
@@ -167,7 +171,10 @@ async function save(row: Row) {
                 <small v-if="row === selected">当前店铺</small>
               </td>
               <td>{{ row.marketplace === 'CA' ? '加拿大 · CAD' : '美国 · USD' }}</td>
-              <td>× {{ row.multiplier }}</td>
+              <td>
+                <span v-if="row.conflicts" class="pending">历史倍率 {{ row.conflicts.join('、') }}，请确认并保存</span>
+                <span v-else>× {{ row.multiplier }}</span>
+              </td>
               <td>
                 <form class="actions" @submit.prevent="saveChanges([row])">
                   <input
@@ -196,7 +203,7 @@ async function save(row: Row) {
                   </button>
                   <span v-else-if="row.saved" role="status">已保存</span>
                 </form>
-                <span v-if="!valid(row)" role="alert"
+                <span v-if="!valid(row) && (!row.conflicts || row.draft)" role="alert"
                   >请输入 0.0001 至 9999.9999，最多四位小数</span
                 >
                 <span v-else-if="row.error" role="alert">{{ row.error }}</span>

@@ -6,7 +6,7 @@ import { request } from '../api/client';
 import { errorMessage } from '../utils/display';
 import ProductImage from '../components/ProductImage.vue';
 import { safeUrl } from '../utils/display';
-import { useAuth } from '../composables/useAuth';
+
 
 interface Store {
   id: number;
@@ -39,7 +39,20 @@ interface Item extends StoreItemImage {
   price: string | null;
   currency: string;
 }
+interface RaiseProgress {
+  id: string;
+  state: string;
+  message: string;
+  total: number;
+  part: number;
+  parts: number;
+  counts: Record<string, number>;
+  visible: { id: string; sku: string; target: string; status: string }[];
+}
 interface Page {
+  multiplier: string;
+  snapshot?: string;
+  raise_plan?: { count: number; fingerprint: string; size: number; interval: number } | null;
   lookup_message?: string;
   as_of?: string;
   cached_at?: number;
@@ -66,7 +79,7 @@ interface History {
   target: string;
   message: string;
 }
-const { auth } = useAuth();
+
 const route = useRoute();
 // 所有已登录成员都可以修改店铺商品。
 const editable = computed(() => true);
@@ -77,6 +90,8 @@ const stores = ref<Store[]>([]),
 const currency = computed(() =>
   stores.value.find((s) => String(s.id) === sid.value)?.marketplace === 'CA' ? 'CAD' : 'USD',
 );
+const historyPage = ref(1);
+const pendingOnly = ref(false);
 const histories = ref<History[]>([]),
   nodes = ref<Node[]>([]);
 const busy = ref(false),
@@ -97,6 +112,7 @@ const labels: Record<string, string> = {
   price: '修改售价',
   stock: '调整库存',
   retire: '永久下架',
+  skipped: '已跳过',
   pending: '结果待确认',
   verified: '平台已确认',
   failed: '未完成',
@@ -125,13 +141,102 @@ const rankProgress = ref('');
 let listRequest: AbortController | undefined;
 let imageRequest: AbortController | undefined;
 const lifetime = new AbortController();
+const progress = ref<RaiseProgress | null>(null);
+const running = computed(() => !!progress.value && progress.value.state !== 'done');
+let progressTimer: ReturnType<typeof setTimeout> | undefined;
+let progressRequest: AbortController | undefined;
+let loadedSku = '';
+
+function applyPrice(sku: string, value: string) {
+  const item = data.value?.items.find(row => row.sku === sku);
+  if (!item) return;
+  item.price = value;
+  const info = item.comparison;
+  if (!info.suggested || info.reason) return;
+  const delta = Math.round(Number(info.suggested)*100) - Math.round(Number(value)*100);
+  info.advice = delta > 0 ? 'up' : delta < 0 ? 'down' : 'same';
+  info.difference = (Math.abs(delta) / 100).toFixed(2);
+}
+
+async function readProgress(afterStart = false) {
+  clearTimeout(progressTimer);
+  progressRequest?.abort();
+  const ctrl = progressRequest = new AbortController();
+  const params = new URLSearchParams();
+  if (running.value || afterStart) data.value?.items.forEach(item => params.append('sku', item.sku));
+  try {
+    const result = await request<RaiseProgress | null>(base() + '/raises?' + params, { signal: ctrl.signal });
+    if (ctrl.signal.aborted || lifetime.signal.aborted) return;
+    const wasRunning = running.value || afterStart;
+    progress.value = result;
+    if (wasRunning && result) {
+      if (data.value) data.value.raise_plan = null;
+      for (const row of result.visible) {
+        if (row.status === 'verified') applyPrice(row.sku, row.target);
+      }
+      if (!running.value) void history().catch(() => {});
+    }
+  } catch {
+    if (afterStart) notice.value = '已提交任务，正在重试读取进度';
+  }
+  if (!ctrl.signal.aborted && !lifetime.signal.aborted && (running.value || (afterStart && !progress.value))) {
+    progressTimer = setTimeout(() => void readProgress(true), 10000);
+  }
+}
+
+async function raisePrices() {
+  if (busy.value || running.value) return;
+  if (!data.value?.raise_plan || loadedSku !== search.value.trim()) {
+    advice.value = 'up';
+    await load(true);
+  }
+  const page = data.value;
+  const plan = page?.raise_plan;
+  if (!plan || !page.snapshot || advice.value !== 'up' || busy.value) return;
+  if (!plan.count) {
+    notice.value = '当前范围没有可跟涨的商品。';
+    return;
+  }
+  const name = stores.value.find(s => String(s.id) === sid.value)?.name;
+  const scope = [loadedSku && 'SKU ' + loadedSku, stock.value && changes[stock.value as keyof typeof changes]].filter(Boolean).join(' · ') || '全店';
+  if (!window.confirm(name + ' · ' + currency.value + ' · 倍率 × ' + page.multiplier + '\n' +
+      scope + '，跨页共 ' + plan.count + ' 件低价商品将上调到建议价，分 ' +
+      Math.ceil(plan.count / plan.size) + ' 批提交。确认提交到沃尔玛？')) return;
+  busy.value = true;
+  error.value = '';
+  try {
+    const result = await request<{ total: number }>(base() + '/raises', post({
+      snapshot: page.snapshot, fingerprint: plan.fingerprint, sku: loadedSku, stock: stock.value,
+    }));
+    notice.value = result.total + ' 件商品已加入跟涨队列，可离开页面。';
+    page.raise_plan = null;
+    await readProgress(true);
+    void history().catch(() => {});
+  } catch (e) {
+    page.raise_plan = null;
+    error.value = errorMessage(e);
+    void readProgress();
+  } finally {
+    busy.value = false;
+  }
+}
 onBeforeUnmount(() => {
   lifetime.abort();
+  clearTimeout(progressTimer);
+  progressRequest?.abort();
   listRequest?.abort();
   imageRequest?.abort();
 });
-async function history() {
-  histories.value = await request<History[]>(base() + '/history');
+let historySerial = 0;
+async function history(page = 1) {
+  const serial = ++historySerial;
+  const store = sid.value;
+  const params = new URLSearchParams({ page: String(page), pending_only: String(pendingOnly.value) });
+  const list = await request<History[]>(base() + '/history?' + params, { signal: lifetime.signal });
+  if (sid.value === store && serial === historySerial) {
+    histories.value = list;
+    historyPage.value = page;
+  }
 }
 async function load(reset = false, refresh = false) {
   if (!sid.value || lifetime.signal.aborted) return;
@@ -150,11 +255,17 @@ async function load(reset = false, refresh = false) {
     pages.value = [];
   }
   try {
-    const params = new URLSearchParams({ cursor: cursor.value, sku: search.value.trim() });
+    const requestedSku = search.value.trim();
+    const params = new URLSearchParams({ cursor: cursor.value, sku: requestedSku });
     if (sort.value === 'default' && !advice.value && !stock.value) {
       if (refresh) params.set('refresh', 'true');
       if (pageKey.value) params.set('page_key', pageKey.value);
-      data.value = await request<Page>(base() + '?' + params, { signal });
+      const page = await request<Page>(base() + '?' + params, { signal });
+      if (signal.aborted) return;
+      data.value = page;
+      if (reset && !requestedSku && !refresh) {
+        void request(base() + '/ranking?metric=catalog&warm=true', {signal: lifetime.signal}).catch(() => {});
+      }
     } else {
       data.value = undefined;
       rankProgress.value = '正在读取店铺统计…';
@@ -183,7 +294,11 @@ async function load(reset = false, refresh = false) {
     if (signal.aborted || !data.value) return;
     imageRequest = new AbortController();
     void loadStoreItemImages(sid.value, data.value, imageRequest.signal);
-    histories.value = await request<History[]>(base() + '/history', { signal });
+    loadedSku = requestedSku;
+    if (reset) {
+      void history().catch(() => {});
+      void readProgress();
+    }
   } catch (e) {
     if (signal.aborted) return;
     data.value = undefined;
@@ -196,8 +311,13 @@ async function load(reset = false, refresh = false) {
   }
 }
 async function changeStore() {
+  clearTimeout(progressTimer);
+  progressRequest?.abort();
+  progress.value = null;
   data.value = undefined;
   histories.value = [];
+  pendingOnly.value = false;
+  historyPage.value = 1;
   nodes.value = [];
   search.value = '';
   notice.value = '';
@@ -283,22 +403,33 @@ async function save() {
       }),
     );
     notice.value = result.message;
+    if (kind.value === 'price') {
+      if (result.status === 'verified') applyPrice(selection.value.sku, String(target.value));
+      data.value.raise_plan = null;
+    } else if (kind.value === 'retire' && result.status === 'verified') {
+      selection.value.lifecycle = 'RETIRED';
+      data.value.raise_plan = null;
+    }
     selection.value = undefined;
   } catch (e) {
     error.value = errorMessage(e);
   } finally {
     busy.value = false;
   }
-  await history().catch(() => {});
-  if (!selection.value) await load(true, true);
+  void history().catch(() => {});
 }
 async function check(h: History) {
   busy.value = true;
   error.value = '';
   try {
-    const result = await request<{ message: string }>(base() + `/changes/${h.id}/check`, post({}));
+    const result = await request<{ status: string; message: string }>(base() + `/changes/${h.id}/check`, post({}));
     notice.value = result.message;
-    await history();
+    if (h.kind === 'price' && result.status === 'verified') {
+      applyPrice(h.sku, h.target);
+      if (data.value) data.value.raise_plan = null;
+    }
+    await history(historyPage.value);
+    void readProgress();
   } catch (e) {
     error.value = errorMessage(e);
   } finally {
@@ -333,7 +464,7 @@ onMounted(async () => {
     </div>
     <div class="actions">
       <RouterLink :to="{ path: '/store-price-settings', query: { store: sid || undefined } }" class="btn">
-        寻店价格设置<span v-if="data?.items[0]?.comparison?.multiplier"> · 本店 × {{ data.items[0].comparison.multiplier }}</span>
+        寻店价格设置<span v-if="data?.multiplier"> · 本店 × {{ data.multiplier }}</span>
       </RouterLink>
       <RouterLink to="/listing-stores" class="btn">店铺管理</RouterLink>
     </div>
@@ -379,7 +510,16 @@ onMounted(async () => {
       {{ busy ? '正在查询…' : '查询' }}
     </button>
     <button type="button" class="btn" :disabled="busy || !sid" @click="load(true, true)">刷新平台数据</button>
+    <button type="button" class="btn primary" :disabled="busy || !data || running || !data.multiplier"
+      @click="raisePrices">{{ running ? '跟涨处理中' : '一键跟涨' }}{{ !running && data?.raise_plan ? '（' + data.raise_plan.count + '）' : '' }}</button>
   </form>
+  <p v-if="data && !data.multiplier" class="notice">本店存在多个历史倍率，请到「寻店价格设置」确认共用倍率。</p>
+  <div v-if="progress" class="notice raise-status" role="status">
+    <strong>{{ running ? '跟涨中' : '最近一次跟涨' }} · 第 {{ progress.part }} / {{ progress.parts }} 批</strong>
+    <span>共 {{ progress.total }} 件 · 已确认 {{ progress.counts.verified || 0 }} · 排队或待确认 {{ progress.counts.pending || 0 }}
+      · 跳过 {{ progress.counts.skipped || 0 }} · 失败 {{ progress.counts.failed || 0 }}</span>
+    <span>{{ progress.message }}</span>
+  </div>
   <p v-if="!stores.length && !busy" class="notice">
     暂无已绑定并验证的店铺，请先到店铺管理完成绑定。
   </p>
@@ -600,10 +740,15 @@ onMounted(async () => {
       </div>
     </div>
   </dialog>
-  <section v-if="histories.length" class="section offer-history">
+  <section v-if="histories.length || pendingOnly || historyPage > 1" class="section offer-history">
     <div class="section-head">
       <h2>最近操作记录</h2>
-      <span>当前店铺 · 最近 50 条</span>
+      <div class="actions">
+        <label><input type="checkbox" v-model="pendingOnly" @change="history()" /> 只看待确认</label>
+        <button class="btn small" :disabled="historyPage === 1" @click="history(historyPage-1)">上一页</button>
+        <span>第 {{ historyPage }} 页</span>
+        <button class="btn small" :disabled="histories.length < 50" @click="history(historyPage+1)">下一页</button>
+      </div>
     </div>
     <div class="table-scroll">
       <table class="data-table">
@@ -648,6 +793,7 @@ onMounted(async () => {
   </section>
 </template>
 <style scoped>
+.raise-status { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
 .live-filters {
   display: flex;
   gap: 16px;
@@ -775,6 +921,7 @@ onMounted(async () => {
 </style>
 
 <style scoped>
+.raise-status { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
 .edit-offer .section-head {
   padding: 20px 24px;
   margin: 0;
@@ -785,6 +932,7 @@ onMounted(async () => {
 </style>
 
 <style scoped>
+.raise-status { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
 .image-column {
   width: 112px;
   min-width: 112px;

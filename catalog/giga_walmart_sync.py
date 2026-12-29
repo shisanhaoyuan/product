@@ -12,6 +12,7 @@ from fastapi import HTTPException
 
 from . import platform_sku
 from .credential_vault import decrypt, VaultError
+from .sku_operations import lock_skus
 from .database import write_lock
 from .giga_presentation import number, summary
 from .walmart_client import WalmartError
@@ -99,6 +100,9 @@ def check_identity(db, action, ev, namespace, account_token, run_token, bound=No
                         "AND status='pending'", (action['store_id'], action['partner_id'], action['platform_sku'])).fetchone()
     if manual:
         raise WalmartError('此商品有人工修改待确认，请先在店铺商品管理中核对')
+    from .sku_operations import stock_pending
+    if stock_pending(db, action['store_id'], [action['platform_sku']]):
+        raise WalmartError('该商品首次库存尚未核对')
     current = db.execute('SELECT namespace,sku,external_id,data_json FROM listings WHERE id=?', (action['listing_id'],)).fetchone()
     expected = ev['source']
     if (not current or current['namespace'] != namespace or current['sku'] != action['source_sku']
@@ -152,7 +156,8 @@ def perform(catalog, action, ev, namespace, account_token, run_token, publisher)
             bound = check_identity(db, action, ev, namespace, account_token, run_token)
         with publisher.session(decrypt(action['store_id'], bound['encrypted_credentials']), action['partner_id']) as remote:
             with catalog.connect() as db:
-                write_lock(db)
+                from .listing_submit_queue import poll_lock
+                poll_lock(db, action['store_id'], action['attempt_id'], sku=action['platform_sku'])
                 check_identity(db, action, ev, namespace, account_token, run_token, bound)
                 prior = db.execute('SELECT * FROM walmart_listing_polls WHERE attempt_id=?', (action['attempt_id'],)).fetchone()
                 if prior and prior['started_at'] > time.time() - 180:
@@ -167,7 +172,7 @@ def perform(catalog, action, ev, namespace, account_token, run_token, publisher)
             action['before'] = read_value(remote, action)
             # Reconcile ALL ambiguous earlier requests before considering another write.
             with catalog.connect() as db:
-                write_lock(db)
+                lock_skus(db, action['store_id'], [action['platform_sku']])
                 for old in unresolved:
                     detail = json.loads(old['details_json'])
                     same_owner = (detail['partner_id'] == action['partner_id'] and detail['node'] == action['node'])
@@ -182,12 +187,12 @@ def perform(catalog, action, ev, namespace, account_token, run_token, publisher)
                         return
             if action.get('skip_reason'):
                 with catalog.connect() as db:
-                    write_lock(db)
+                    lock_skus(db, action['store_id'], [action['platform_sku']])
                     update(db, action, 'skipped', action['skip_reason'])
                 return
             remote.require_scope('price' if action['kind'] == 'price' else 'inventory')
             with catalog.connect() as db:
-                write_lock(db)
+                lock_skus(db, action['store_id'], [action['platform_sku']])
                 check_identity(db, action, ev, namespace, account_token, run_token, bound, poll_token)
                 already_at_target = (Decimal(action['before']) >= Decimal(action['target'])
                                      if action['kind'] == 'price' else action['before'] == '0')
@@ -196,19 +201,15 @@ def perform(catalog, action, ev, namespace, account_token, run_token, publisher)
                     update(db, action, 'unchanged', '当前售价已达到或高于计算目标，保留现价' if action['kind'] == 'price' else '当前库存已经为 0，无需重复写入')
                     return
                 update(db, action, 'sending', '已记录更新意图，正在提交；中断后先回读，不直接重发')
-            # Sending is durable. Hold the common write lock across this single PUT
-            # so a local rebind/new claim cannot race the final ownership check.
-            with catalog.connect() as db:
-                write_lock(db)
-                check_identity(db, action, ev, namespace, account_token, run_token, bound, poll_token)
-                write_started = True
-                if action['kind'] == 'price':
-                    remote.set_price(action['platform_sku'], action['target'])
-                else:
-                    remote.set_inventory(action['platform_sku'], 0, action['node'])
+            # The committed sending record guards rebinding, submission and manual edits.
+            write_started = True
+            if action['kind'] == 'price':
+                remote.set_price(action['platform_sku'], action['target'])
+            else:
+                remote.set_inventory(action['platform_sku'], 0, action['node'])
             action['after'] = read_value(remote, action)
             with catalog.connect() as db:
-                write_lock(db)
+                lock_skus(db, action['store_id'], [action['platform_sku']])
                 matched = Decimal(action['after']) == Decimal(action['target'])
                 update(db, action, 'verified' if matched else 'pending',
                        '沃尔玛回读确认修改成功' if matched else '接口已接收，但回读尚未达到目标；下次巡查只核对，不重复提交')
@@ -220,12 +221,12 @@ def perform(catalog, action, ev, namespace, account_token, run_token, publisher)
         else:
             message = '店铺更新异常，请检查连接与配置；未确认结果不计成功'
         with catalog.connect() as db:
-            write_lock(db)
+            lock_skus(db, action['store_id'], [action['platform_sku']])
             update(db, action, 'pending' if write_started else 'failed', message)
     finally:
         if poll_token:
             with catalog.connect() as db:
-                write_lock(db)
+                write_lock(db, 'walmart-poll:' + action['attempt_id'])
                 db.execute('DELETE FROM walmart_listing_polls WHERE attempt_id=? AND token=?', (action['attempt_id'], poll_token))
 
 
@@ -296,7 +297,7 @@ def sync_batch(catalog, run_id, namespace, targets, account_token, run_token, pu
                         if Decimal(action['target']) <= 0:
                             reason = '计算后的售价不是有效正数，未改价'
                 with catalog.connect() as db:
-                    write_lock(db)
+                    lock_skus(db, action['store_id'], [action['platform_sku']])
                     pending = db.execute("SELECT 1 FROM giga_patrol_actions WHERE store_id=? AND platform_sku=? AND kind=? AND status IN ('sending','pending') LIMIT 1",
                                          (action['store_id'], action['platform_sku'], kind)).fetchone()
                     if reason and pending:

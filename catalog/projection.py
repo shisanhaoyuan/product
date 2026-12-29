@@ -13,9 +13,11 @@ def category(data):
     return '' if value.lower() in ('', '请选择', '请选择类目', 'please select', 'select', '--') else value
 
 
-def refresh(db, lid):
-    row = db.execute('SELECT * FROM listings WHERE id=?', (lid,)).fetchone()
-    edit = db.execute('SELECT * FROM product_edits WHERE listing_id=?', (lid,)).fetchone() or {}
+def refresh(db, lid, *, row=None, edit=None, sellers_changed=True):
+    if row is None:
+        row = db.execute('SELECT * FROM listings WHERE id=?', (lid,)).fetchone()
+    if edit is None:
+        edit = db.execute('SELECT * FROM product_edits WHERE listing_id=?', (lid,)).fetchone() or {}
     raw = local_product(row['data_json'], edit.get('changes_json'), edit.get('revision'),
                         edit.get('updated_at'), edit.get('source_digest'), row['digest'])
     data = json.loads(raw)
@@ -31,6 +33,8 @@ def refresh(db, lid):
     updates = ','.join(f'{k}=excluded.{k}' for k in values if k != 'id')
     db.execute(f'INSERT INTO current_listings({columns}) VALUES({",".join("?" for _ in values)}) '
                f'ON CONFLICT(id) DO UPDATE SET {updates}', list(values.values()))
+    if not sellers_changed:
+        return
     db.execute('DELETE FROM current_listing_sellers WHERE listing_id=?', (lid,))
     sellers = {seller_key(data.get('seller')), *[seller_key(v.get('seller')) for v in data['variants']]}
     db.executemany('INSERT INTO current_listing_sellers VALUES(?,?,?)',

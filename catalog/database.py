@@ -4,12 +4,16 @@ SQL dialect differences belong in repository queries/schema, not in a SQL rewrit
 SQLite remains available for offline access to historical files and migrations.
 """
 import logging
+from functools import wraps
+import random
 import re
 import sqlite3
 import sys
 import time
 
 import psycopg
+
+from .write_timing import Timing
 
 logger = logging.getLogger(__name__)
 SLOW_LOCK_SECONDS = 2
@@ -54,10 +58,12 @@ def stored_jsonb(column):
 class PostgresConnection:
     dialect = 'postgresql'
 
-    def __init__(self, connection, changes=None):
+    def __init__(self, connection, changes=None, timing=None):
         self.raw = connection
         self.cache_changes = changes
         self.catalog_lock = None
+        self.timing = timing or Timing()
+        self.wrote = False
 
     def log_lock_duration(self):
         if self.catalog_lock:
@@ -67,14 +73,28 @@ class PostgresConnection:
                 logger.warning('Catalog lock held: pid=%s caller=%s scope=%s seconds=%.2f', pid, caller, scope, elapsed)
 
     def execute(self, query, params=()):
-        cursor = self.raw.execute(bound_sql(query), tuple(params))
-        if self.cache_changes is not None and cursor.rowcount != 0:
-            self.cache_changes.sql(query)
-        return cursor
+        return self._execute(query, tuple(params), many=False)
 
     def executemany(self, query, rows):
-        cursor = self.raw.cursor()
-        cursor.executemany(bound_sql(query), rows)
+        return self._execute(query, rows, many=True)
+
+    def _execute(self, query, params, *, many):
+        started = time.perf_counter()
+        try:
+            if many:
+                cursor = self.raw.cursor()
+                cursor.executemany(bound_sql(query), params)
+            else:
+                cursor = self.raw.execute(bound_sql(query), params)
+        finally:
+            elapsed = time.perf_counter() - started
+            self.timing.calls += 1
+            if query.lstrip().lower().startswith('select pg_advisory'):
+                self.timing.advisory += elapsed
+            else:
+                self.timing.sql += elapsed
+        if not self.wrote and cursor.rowcount != 0:
+            self.wrote = (cursor.statusmessage or '').startswith(('INSERT ', 'UPDATE ', 'DELETE ', 'MERGE '))
         if self.cache_changes is not None and cursor.rowcount != 0:
             self.cache_changes.sql(query)
         return cursor
@@ -90,29 +110,51 @@ def cache_batch(db, bid):
         changes.batch_id = bid
 
 
-def _lock_listings(db, listing_ids, source_keys):
-    # The shared catalog fence prevents new batch memberships while we look
-    # them up. Take all identities before any batch, in a stable order even
-    # when two imports list the same products in reverse order.
-    keys = {'jiwu:listing-write:' + lid for lid in listing_ids}
-    keys.update('jiwu:source-write:' + key for key in source_keys)
-    db.execute('''SELECT pg_advisory_xact_lock(hashtextextended(k,0))
-                  FROM unnest(?::text[]) WITH ORDINALITY AS locks(k,n) ORDER BY n''',
-               (sorted(keys),))
-    db.execute("""SELECT pg_advisory_xact_lock(hashtextextended('jiwu:listing-batch:' || batch_id,0))
+def resource_locks(db, keys, *, shared=False):
+    # Include absent rows (first edit/import). All callers use the same order.
+    keys = sorted(set(keys))
+    if not is_postgres(db):
+        if not db.in_transaction:
+            db.execute('BEGIN IMMEDIATE')
+    elif keys:
+        fn = 'pg_advisory_xact_lock_shared' if shared else 'pg_advisory_xact_lock'
+        db.execute(f'''SELECT {fn}(hashtextextended('jiwu:' || k,0))
+                    FROM unnest(?::text[]) WITH ORDINALITY AS locks(k,n) ORDER BY n''', (keys,))
+
+
+def lock_batches(db, ids):
+    resource_locks(db, ('listing-batch:' + bid for bid in ids))
+
+
+def retry_transaction(fn):
+    """Only wrap DB-only operations with a single commit, never a remote write."""
+    @wraps(fn)
+    def run(*args, **kwargs):
+        for attempt in range(3):
+            try:
+                return fn(*args, **kwargs)
+            except (psycopg.errors.DeadlockDetected, psycopg.errors.SerializationFailure) as exc:
+                if attempt == 2:
+                    raise DatabaseBusy(reason='transaction_conflict', sqlstate=exc.sqlstate) from None
+                logger.warning('Retrying rolled-back transaction %s (%s)', fn.__name__, exc.sqlstate)
+                time.sleep(random.uniform(.01, .04) * (2 ** attempt))
+    return run
+
+
+def _lock_listings(db, listing_ids, source_keys, shared_batches):
+    keys = {'listing-write:' + lid for lid in listing_ids}
+    keys.update('source-write:' + key for key in source_keys)
+    resource_locks(db, keys)
+    # Creators take the same listing identities before adding memberships.
+    fn = 'pg_advisory_xact_lock_shared' if shared_batches else 'pg_advisory_xact_lock'
+    db.execute(f'''SELECT {fn}(hashtextextended('jiwu:listing-batch:' || batch_id,0))
                   FROM (SELECT DISTINCT batch_id FROM prelisting_items
-                        WHERE listing_id=ANY(?::text[])) batches ORDER BY batch_id""",
+                        WHERE listing_id=ANY(?::text[])) batches ORDER BY batch_id''',
                (list(listing_ids),))
 
 
-def write_lock(db, scope='catalog', *, batch_id=None, listing_ids=None, source_keys=()):
-    """Serialize related decisions across workers, without blocking readers.
-
-Catalog writes share a lock so batch confirmation sees consistent edits, seller
-decisions and store status. A batch-only writer takes the catalog lock shared
-first, then its own exclusive lock. Never upgrade it to a global write lock.
-Authentication has an independent lock.
-"""
+def write_lock(db, scope='catalog', *, batch_id=None, listing_ids=None, source_keys=(), shared_batches=False):
+    """Scoped transaction locks. Unscoped calls are reserved for offline maintenance."""
     if batch_id is not None and (scope != 'catalog' or not batch_id):
         raise ValueError('Invalid batch lock scope')
     if listing_ids is not None and (scope != 'catalog' or batch_id is not None or not listing_ids):
@@ -128,9 +170,8 @@ Authentication has an independent lock.
             if batch_id is None and listing_ids is None:
                 db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', ('jiwu:' + scope,))
             else:
-                db.execute('SELECT pg_advisory_xact_lock_shared(hashtextextended(?,0))', ('jiwu:catalog',))
                 if listing_ids is not None:
-                    _lock_listings(db, listing_ids, source_keys)
+                    _lock_listings(db, listing_ids, source_keys, shared_batches)
                 else:
                     db.execute('SELECT pg_advisory_xact_lock(hashtextextended(?,0))', ('jiwu:listing-batch:' + batch_id,))
             acquired = True
@@ -149,7 +190,7 @@ Authentication has an independent lock.
                                    pid, name, kind, now - started, acquired)
                 if acquired:
                     db.catalog_lock = now, name, pid, kind
-    else:
+    elif not db.in_transaction:
         db.execute('BEGIN IMMEDIATE')
 
 

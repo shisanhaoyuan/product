@@ -10,11 +10,13 @@ def stop_automatic_repairs(db, bid=None, skus=()):
     jobs = db.execute("""SELECT j.* FROM listing_generation_jobs j
         WHERE j.state IN ('awaiting_sources','queued','running') AND EXISTS (
             SELECT 1 FROM listing_result_tasks t WHERE t.repair_job_id=j.id)
-        """ + (' AND j.batch_id=?' if bid else ''), (bid,) if bid else ()).fetchall()
+        """ + (' AND j.batch_id=?' if bid else '') + ' ORDER BY j.id' +
+        (' FOR UPDATE OF j' if getattr(db, 'dialect', '') == 'postgresql' else ''), (bid,) if bid else ()).fetchall()
     stamp = int(time.time())
     for job in jobs:
         message = '已停止旧版自动重填，保留已保存资料；重试仅校验并提交，修改资料请手动编辑或生成'
-        report = json.loads(job['report_json'])
+        current = db.execute('SELECT report_json FROM live_generation_jobs WHERE id=?', (job['id'],)).fetchone()
+        report = json.loads(current[0])
         report['retry_takeover'] = {'skus': list(skus), 'at': stamp, 'reason': 'automatic_repair_disabled'}
         db.execute("""UPDATE listing_generation_jobs SET state='interrupted',message=?,
             report_json=?,updated_at=? WHERE id=?""", (message, json.dumps(report, ensure_ascii=False), stamp, job['id']))

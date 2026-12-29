@@ -1,6 +1,7 @@
 """Manual management of offers returned by the bound US or Canadian Marketplace account."""
 import json
 import re
+import time
 from collections import OrderedDict
 from threading import Lock
 from time import monotonic
@@ -64,8 +65,12 @@ class Change(BaseModel):
 
 
 class PriceSetting(BaseModel):
+    version: int | None = Field(default=None, ge=0)
     multiplier: Decimal = Field(gt=0, max_digits=8, decimal_places=4)
     partner: str = Field(min_length=1, max_length=200)
+
+
+from . import sku_operations
 
 
 def initialize(db):
@@ -77,6 +82,12 @@ def initialize(db):
         user_id INTEGER NOT NULL, store_id INTEGER NOT NULL, partner TEXT NOT NULL,
         marketplace TEXT NOT NULL, multiplier TEXT NOT NULL,
         PRIMARY KEY(user_id,store_id,partner,marketplace))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS store_shared_prices(
+        store_id INTEGER NOT NULL, partner TEXT NOT NULL, marketplace TEXT NOT NULL,
+        multiplier TEXT NOT NULL, version BIGINT NOT NULL, actor BIGINT NOT NULL, updated_at TEXT NOT NULL,
+        PRIMARY KEY(store_id,partner,marketplace))""")
+    from . import store_raises
+    store_raises.initialize(db)
     store_performance.initialize(db)
     store_page_cache.initialize(db)
     db.execute("""CREATE TABLE IF NOT EXISTS walmart_offer_changes(
@@ -84,7 +95,10 @@ def initialize(db):
         partner TEXT NOT NULL,sku TEXT NOT NULL,kind TEXT NOT NULL,node TEXT NOT NULL,
         actor INTEGER NOT NULL,at TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,
         target TEXT NOT NULL,message TEXT NOT NULL)""")
+    db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS pending_store_price
+        ON walmart_offer_changes(store_id,partner,sku) WHERE status='pending' AND kind IN ('price','retire')""")
     db.execute('CREATE INDEX IF NOT EXISTS offer_changes_store ON walmart_offer_changes(store_id,partner,at)')
+    sku_operations.initialize(db)
 
 
 def image_url(value):
@@ -249,7 +263,7 @@ def attach_submitted_details(db, by_sku, store_id, partner, markets, identities)
         return
     attempts = ','.join('?' for _ in claims)
     records = db.execute(f"""SELECT a.id,a.rows_json,d.basis_json FROM walmart_listing_attempts a
-            LEFT JOIN walmart_listing_documents d ON d.batch_id=a.batch_id WHERE a.id IN ({attempts})""", tuple(claims))
+            LEFT JOIN live_listing_documents d ON d.batch_id=a.batch_id WHERE a.id IN ({attempts})""", tuple(claims))
     for record in records:
         submitted = {r['platform_sku']: r for r in json.loads(record['rows_json']) if r['platform_sku'] in claims[record['id']]}
         basis = json.loads(record['basis_json'] or '{}')
@@ -371,9 +385,38 @@ def check_node(remote, node):
         raise HTTPException(409, '目标发货仓不属于当前店铺或已停用')
 
 
+def patch_prices(db, sid, partner, revision, prices):
+    if not prices:
+        return
+    from .store_price_watch import values_sql
+    rows = db.execute(f"""SELECT i.metric,i.sku,i.item_json FROM walmart_store_rank_items i
+        JOIN walmart_store_rankings r ON i.store_id=r.store_id AND i.metric=r.metric
+        WHERE i.store_id=? AND r.partner=? AND r.revision=? AND i.sku IN ({values_sql(db)})""",
+        (sid, partner, revision, json.dumps(list(prices))))
+    updates = []
+    for row in rows:
+        item = json.loads(row['item_json'])
+        item['price'] = prices[row['sku']]
+        updates.append((json.dumps(item, ensure_ascii=False), sid, row['metric'], row['sku'], row['item_json']))
+    db.executemany("""UPDATE walmart_store_rank_items SET item_json=?
+        WHERE store_id=? AND metric=? AND sku=? AND item_json=?""", updates)
+    db.execute("DELETE FROM walmart_page_refresh WHERE store_id=? AND kind='items'", (sid,))
+    db.execute("DELETE FROM walmart_store_pages WHERE store_id=? AND kind='items'", (sid,))
+
+
 def finish(db, key, status, message):
-    db.execute('UPDATE walmart_offer_changes SET status=?,message=? WHERE id=?', (status, message, key))
+    sku_operations.release(db, key)
+    if not db.execute("UPDATE walmart_offer_changes SET status=?,message=? WHERE id=? AND status='pending'",
+                      (status, message, key)).rowcount:
+        return dict(db.execute("SELECT status,message FROM walmart_offer_changes WHERE id=?", (key,)).fetchone())
+    if status == 'verified':
+        row = db.execute('SELECT * FROM walmart_offer_changes WHERE id=?', (key,)).fetchone()
+        if row['kind'] == 'price':
+            patch_prices(db, row['store_id'], row['partner'], json.loads(row['payload'])['revision'],
+                         {row['sku']: row['target']})
+            return dict(status=status, message=message)
     if status in ('verified', 'pending'):
+        db.execute("DELETE FROM walmart_page_refresh WHERE kind='items' AND store_id=(SELECT store_id FROM walmart_offer_changes WHERE id=?)", (key,))
         db.execute("DELETE FROM walmart_store_pages WHERE kind='items' AND store_id=(SELECT store_id FROM walmart_offer_changes WHERE id=?)", (key,))
     return dict(status=status, message=message)
 
@@ -405,26 +448,31 @@ def store_item_routes(catalog):
 
     @router.get('/price-settings')
     def settings(request: Request):
-        from .store_price_watch import DEFAULT_MULTIPLIER, operator_id
+        from .store_price_watch import store_setting
         items = stores()
         with catalog.connect() as db:
-            saved = {(r['store_id'], r['partner'], r['marketplace']): r['multiplier']
-                     for r in db.execute('SELECT * FROM store_price_settings WHERE user_id=?', (operator_id(request),))}
-        for item in items:
-            key = (item['id'], item['partner_id'], item['marketplace'])
-            item['multiplier'] = saved.get(key, DEFAULT_MULTIPLIER)
+            for item in items:
+                item.update(store_setting(db, item['id'], item['partner_id'], item['marketplace']))
         return items
 
     @router.post('/{sid}/price-settings')
     def save_setting(sid: int, request: Request, data: PriceSetting):
-        from .store_price_watch import operator_id
+        from .store_price_watch import operator_id, store_setting
         with catalog.connect() as db:
             _, bound = binding(db, sid, data.partner, include_spec=False)
-            db.execute("""INSERT INTO store_price_settings VALUES(?,?,?,?,?)
-                ON CONFLICT(user_id,store_id,partner,marketplace) DO UPDATE SET multiplier=excluded.multiplier""",
-                (operator_id(request), sid, bound['partner_id'],
-                 bound['marketplace'], str(data.multiplier)))
-        return dict(multiplier=str(data.multiplier))
+            key = sid, data.partner, bound['marketplace']
+            previous = store_setting(db, *key)
+            version = data.version if data.version is not None else previous['version']
+            error = '其他运营已调整本店倍率，请刷新后再保存'
+            if previous['version'] != version:
+                raise HTTPException(409, error)
+            result = db.execute("""INSERT INTO store_shared_prices VALUES(?,?,?,?,1,?,?)
+                ON CONFLICT(store_id,partner,marketplace) DO UPDATE SET multiplier=excluded.multiplier,
+                actor=excluded.actor,updated_at=excluded.updated_at,version=store_shared_prices.version+1
+                WHERE store_shared_prices.version=?""", (*key,str(data.multiplier),operator_id(request),now(),version))
+            if not result.rowcount:
+                raise HTTPException(409, error)
+            return store_setting(db, *key)
 
     @router.get('/{sid}')
     def fetch(sid: int, request: Request, cursor: str = Query('*', min_length=1, max_length=8192),
@@ -434,11 +482,11 @@ def store_item_routes(catalog):
         if sku in ('.', '..') or any(ord(c) < 32 for c in sku):
             raise HTTPException(422, '无效 SKU')
 
-        def read(db, bound):
+        def read(bound):
             with session(request, sid, bound=bound) as (remote, _):
-                return fetch_page(db, bound, remote)
+                return fetch_page(bound, remote)
 
-        def fetch_page(db, bound, remote):
+        def fetch_page(bound, remote):
             if sku:
                 items = lookup_sku(remote, sku)
                 raw = {'totalItems': len(items)}
@@ -447,10 +495,14 @@ def store_item_routes(catalog):
                 items = [item_info(row) for row in item_rows(raw)]
                 if len({i['sku'] for i in items}) != len(items) or not isinstance(raw.get('nextCursor') or '', str):
                     raise WalmartError('沃尔玛分页或 SKU 响应异常')
-            attach_images(db, items, sid, bound['partner_id'])
             page = dict(items=items, next_page_key=uuid4().hex, cursor=raw.get('nextCursor') or '', total=raw.get('totalItems'),
                         partner=bound['partner_id'], revision=bound['revision'],
                         marketplace=bound['marketplace'], currency='CAD' if bound['marketplace']=='CA' else 'USD')
+            return page
+
+        def enrich(db, page, bound):
+            items = page['items']
+            attach_images(db, items, sid, bound['partner_id'])
             if sku and not items:
                 claim = db.execute('''SELECT a.results_json FROM walmart_listing_claims c
                     JOIN walmart_listing_attempts a ON a.id=c.attempt_id AND a.store_id=c.store_id
@@ -463,19 +515,24 @@ def store_item_routes(catalog):
             return page
 
         if sku:
-            result = store_page_cache.cached_page(catalog, sid, 'items', ['exact', sku], refresh, read, cache_empty=False)
+            result = store_page_cache.cached_page(catalog, sid, 'items', ['exact', sku], refresh, read, cache_empty=False, enrich=enrich)
         # 美站滚动游标有时保持相同；每个已读页另发本地键，避免后一页误命中前页。
         elif cursor != '*' and not page_key:
-            with session(request, sid) as (remote, bound), catalog.connect() as db:
-                result = fetch_page(db, bound, remote)
+            with session(request, sid) as (remote, bound):
+                result = fetch_page(bound, remote)
+            with catalog.connect() as db:
+                _, live = binding(db, sid, bound['partner_id'], include_spec=False)
+                if live['revision'] != bound['revision']:
+                    raise HTTPException(409, '店铺绑定已变化，请刷新')
+                enrich(db, result, bound)
         else:
-            result = store_page_cache.cached_page(catalog, sid, 'items', [sku, cursor, page_key], refresh, read)
+            result = store_page_cache.cached_page(catalog, sid, 'items', [sku, cursor, page_key], refresh, read, enrich=enrich)
         # 用户倍率、商品库权限与最新采购信息不能写入共享的沃尔玛页面缓存。
         from .store_price_watch import compare
         from .database import read_snapshot
         with catalog.connect() as db:
             read_snapshot(db)
-            compare(db, request, sid, result['partner'], result['marketplace'], result['items'])
+            result['multiplier'] = compare(db, request, sid, result['partner'], result['marketplace'], result['items'])
         return result
 
     @router.get('/{sid}/quality')
@@ -485,7 +542,7 @@ def store_item_routes(catalog):
                 scope: Literal['full', 'summary', 'items'] = 'full'):
         sku, product_type = sku.strip(), product_type.strip()
 
-        def read(db, bound):
+        def read(bound):
             market = bound['marketplace']
             try:
                 credentials = decrypt(sid, bound['encrypted_credentials'], market)
@@ -515,27 +572,32 @@ def store_item_routes(catalog):
         if as_of and as_of.tzinfo is None:
             raise HTTPException(422, '订单查询时间须包含时区')
         end = as_of.astimezone(timezone.utc) if as_of else datetime.now(timezone.utc)
-        def read(db, bound):
+        def read(bound):
             with session(request, sid, bound=bound) as (remote, _):
                 if remote.marketplace == 'CA' and channel == '3PLFulfilled':
                     raise HTTPException(422, '加拿大站仅支持自发货和 WFS 订单')
                 page = store_orders.order_page(remote, bound, channel, days, end, sku.strip(), cursor)
-                attach_images(db, [line for order in page['items'] for line in order['lines']], sid, bound['partner_id'])
                 return page
 
+        def enrich(db, page, bound):
+            attach_images(db, [line for order in page['items'] for line in order['lines']], sid, bound['partner_id'])
+
         return store_page_cache.cached_page(catalog, sid, 'orders',
-            [channel, days, sku.strip(), end.isoformat() if as_of else '', cursor], refresh, read)
+            [channel, days, sku.strip(), end.isoformat() if as_of else '', cursor], refresh, read, enrich=enrich)
 
     @router.get('/{sid}/ranking')
     def ranking(sid: int, request: Request, background: BackgroundTasks,
                 metric: Literal['sales', 'returns', 'refunds', 'catalog'], direction: Literal['desc', 'asc'] = 'desc',
                 page: int = Query(1, ge=1, le=10_000_000), sku: str = Query('', max_length=200),
-                refresh: bool = False, retry_failed: bool = False,
+                refresh: bool = False, retry_failed: bool = False, warm: bool = False,
                 advice: Literal['', 'up', 'down', 'same', 'unknown', 'unmatched'] = '',
                 stock: Literal['', 'lost', 'restored', 'same', 'unknown'] = ''):
         """读取指定店铺的近 30 天 SKU 排行；首次查询或手动刷新时后台更新。"""
         return store_performance.ranking(catalog, session, request, background, sid, metric,
-                                         direction, page, sku, refresh, retry_failed, advice, stock)
+                                         direction, page, sku, refresh, retry_failed, advice, stock, warm)
+
+    from .store_raises import register
+    register(router, catalog)
 
     @router.get('/{sid}/nodes')
     def nodes(sid: int, request: Request):
@@ -595,26 +657,37 @@ def store_item_routes(catalog):
             return dict(quantity=stock_value(remote, sku, node))
 
     @router.get('/{sid}/history')
-    def history(sid: int):
+    def history(sid: int, page: int = Query(1,ge=1), pending_only: bool = False):
         with catalog.connect() as db:
-            _, bound = binding(db, sid)
-            return [dict(row) for row in db.execute("""SELECT id,sku,kind,node,at,status,target,message
-                FROM walmart_offer_changes WHERE store_id=? AND partner=? ORDER BY at DESC LIMIT 50""",
-                (sid, bound['partner_id']))]
+            _, bound = binding(db, sid, include_spec=False)
+            predicate = " AND status='pending'" if pending_only else ''
+            return [dict(row) for row in db.execute(f"""SELECT id,sku,kind,node,at,status,target,message
+                FROM walmart_offer_changes WHERE store_id=? AND partner=?{predicate}
+                ORDER BY at DESC,id LIMIT 50 OFFSET ?""", (sid,bound['partner_id'],(page-1)*50))]
 
     @router.post('/{sid}/changes/{key}/check')
     def recheck(sid: int, key: UUID, request: Request):
-        with session(request, sid) as (remote, bound), catalog.connect() as db:
-            write_lock(db)
-            _, current = binding(db, sid, bound['partner_id'])
-            if current['revision'] != bound['revision']:
-                raise HTTPException(409, '店铺绑定已变化，请刷新后核对')
-            row = db.execute('SELECT * FROM walmart_offer_changes WHERE id=? AND store_id=? AND partner=?',
-                             (str(key), sid, bound['partner_id'])).fetchone()
-            if not row:
-                raise HTTPException(404, '操作记录不存在')
-            if row['status'] == 'pending':
-                value = observed(remote, exact_item(remote, row['sku']), row['kind'], row['node'])
+        with session(request, sid) as (remote, bound):
+            with catalog.connect() as db:
+                op = db.execute('SELECT state,started FROM walmart_sku_operations WHERE operation_id=?',(str(key),)).fetchone()
+                row = db.execute('SELECT * FROM walmart_offer_changes WHERE id=? AND store_id=? AND partner=?',
+                                 (str(key),sid,bound['partner_id'])).fetchone()
+                if not row:
+                    raise HTTPException(404, '操作记录不存在')
+                if op and op['started'] > time.time() - 180:
+                    return dict(status=row['status'], message=row['message'])
+                if op and op['state']=='preparing' and db.execute(
+                        "DELETE FROM walmart_sku_operations WHERE operation_id=? AND state='preparing'",(str(key),)).rowcount:
+                    return finish(db,str(key),'failed','操作在发送前中断，可重新操作')
+                if row['status'] != 'pending' or db.execute("""SELECT 1 FROM store_raise_rows r
+                    JOIN store_raise_jobs j ON j.id=r.job WHERE r.change_id=? AND j.state<>'done'
+                    AND r.part>=j.part""", (str(key),)).fetchone():
+                    return dict(status=row['status'], message=row['message'])
+            value = observed(remote, exact_item(remote, row['sku']), row['kind'], row['node'])
+            with catalog.connect() as db:
+                _, current = binding(db, sid, bound['partner_id'], include_spec=False)
+                if current['revision'] != bound['revision']:
+                    raise HTTPException(409, '店铺绑定已变化，请刷新后核对')
                 if equivalent(row['kind'], value, row['target']):
                     return finish(db, str(key), 'verified', '沃尔玛回读已确认')
             return dict(status=row['status'], message=row['message'])
@@ -631,52 +704,60 @@ def store_item_routes(catalog):
         if data.partner != bound['partner_id'] or data.revision != bound['revision']:
             raise HTTPException(409, '店铺绑定有变化，请重新加载商品')
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, 'offer-request:' + key)
+            sku_operations.lock_skus(db, sid, [data.sku])
             prior = db.execute('SELECT * FROM walmart_offer_changes WHERE id=?', (key,)).fetchone()
             if prior:
                 if prior['store_id'] != sid or prior['payload'] != payload:
                     raise HTTPException(409, '操作编号已用于其他请求')
                 return dict(status=prior['status'], message=prior['message'])
+            _, current = binding(db, sid, data.partner, include_spec=False)
+            if current['revision'] != data.revision:
+                raise HTTPException(409, '绑定发生变化，请刷新页面')
+            assert_not_sending(db, sid, skus=[data.sku])
             automatic = db.execute("SELECT 1 FROM giga_patrol_actions WHERE store_id=? AND platform_sku=? "
                                    "AND status IN ('pending','sending','queued')", (sid, data.sku)).fetchone()
             if automatic:
                 raise HTTPException(409, '巡查更新正在执行或待确认，请先核对巡查明细')
             # Record intent before sending so a disconnected browser cannot replay the write.
             pending = db.execute("""SELECT 1 FROM walmart_offer_changes WHERE store_id=? AND partner=?
-                AND sku=? AND status='pending' AND (kind='retire' OR ?='retire' OR (kind=? AND node=?))""",
-                (sid, data.partner, data.sku, data.kind, data.kind, data.node)).fetchone()
+                AND sku=? AND status='pending'""", (sid, data.partner, data.sku)).fetchone()
             if pending:
                 raise HTTPException(409, '已有待确认的修改，请先在操作记录中核对')
-            db.execute('INSERT INTO walmart_offer_changes VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+            inserted = db.execute('INSERT INTO walmart_offer_changes VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING',
                        (key, sid, data.partner, data.sku, data.kind, data.node, actor, now(), payload,
                         'pending', data.target, '等待沃尔玛结果，请回读核对'))
+            if not inserted.rowcount:
+                raise HTTPException(409,'该商品已有操作正在提交')
+            sku_operations.reserve(db, key, sid, data.sku, data.revision)
         sent = False
         try:
             remote.require_scope({'price':'price','stock':'inventory','retire':'item'}[data.kind])
             if data.kind == 'stock':
                 check_node(remote, data.node)
+            item = lookup(remote, data.sku)
+            current_value = observed(remote, item, data.kind, data.node)
             with catalog.connect() as db:
-                write_lock(db)
-                _, current = binding(db, sid, data.partner)
+                sku_operations.lock_skus(db, sid, [data.sku])
+                _, current = binding(db, sid, data.partner, include_spec=False)
                 if current['revision'] != data.revision:
                     raise HTTPException(409, '绑定发生变化，请刷新页面')
                 if before_write:
                     before_write(db)
-                item = lookup(remote, data.sku)
-                current_value = observed(remote, item, data.kind, data.node)
                 if equivalent(data.kind, current_value, data.target):
                     return finish(db, key, 'verified', '沃尔玛当前值已达到目标')
                 if item['lifecycle'] == 'RETIRED' or not equivalent(data.kind, current_value, data.expected):
                     raise HTTPException(409, '商品状态或原值已变化，请刷新后重新确认')
-                sent = True
-                if data.kind == 'price':
-                    remote.set_price(data.sku, Decimal(data.target))
-                elif data.kind == 'stock':
-                    remote.set_inventory(data.sku, int(data.target), data.node)
-                else:
-                    ack = remote.retire(data.sku)
-                    if ack.get('sku') != data.sku:
-                        raise WalmartError('下架回执 SKU 不匹配')
+                sku_operations.sending(db, key)
+            sent = True
+            if data.kind == 'price':
+                remote.set_price(data.sku, Decimal(data.target))
+            elif data.kind == 'stock':
+                remote.set_inventory(data.sku, int(data.target), data.node)
+            else:
+                ack = remote.retire(data.sku)
+                if ack.get('sku') != data.sku:
+                    raise WalmartError('下架回执 SKU 不匹配')
             value = observed(remote, lookup(remote, data.sku), data.kind, data.node)
             with catalog.connect() as db:
                 if equivalent(data.kind, value, data.target):
@@ -699,7 +780,7 @@ def store_item_routes(catalog):
 
         def membership(db):
             record=db.execute("""SELECT b.status,b.settings_json,d.revision,d.rows_json FROM prelisting_batches b
-                JOIN walmart_listing_documents d ON d.batch_id=b.id WHERE b.id=?""",(bid,)).fetchone()
+                JOIN live_listing_documents d ON d.batch_id=b.id WHERE b.id=?""",(bid,)).fetchone()
             if not record or record['status']=='cancelled' or record['revision']!=data.revision:
                 raise HTTPException(409,'批次已取消、资料已变化或不存在，请刷新批次')
             if json.loads(record['settings_json'])['store_id']!=sid:
@@ -752,7 +833,7 @@ def store_item_routes(catalog):
                 """写入前复核归属与并行任务，避免使用已失效的目标库存。"""
                 latest=membership(db)
                 assert_not_sending(db,sid,skus=[data.sku])
-                if inventory_target(catalog,latest)!=target:
+                if inventory_target(catalog,latest,db=db)!=target:
                     raise HTTPException(409,'该 SKU 目标库存已变化，请重新同步')
 
             return execute_change(sid,change,request,remote,bound,before_write=guard,lookup=writable_offer)

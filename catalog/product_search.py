@@ -80,7 +80,7 @@ def batch_keyword_sql(postgres):
         WHERE {matches(item_fields)} OR EXISTS (
             SELECT 1 FROM {array('search_item.value', 'variants', 'search_variant')}
             WHERE {matches(variant_fields)})) OR EXISTS (
-        SELECT 1 FROM walmart_listing_documents search_doc
+        SELECT 1 FROM live_listing_documents search_doc
         CROSS JOIN {array('search_doc.rows_json', '', 'search_row')}
         WHERE search_doc.batch_id=b.id AND ({matches(doc_fields)})))"""
     return clause, len(item_fields) + len(variant_fields) + len(doc_fields)

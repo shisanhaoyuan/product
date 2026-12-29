@@ -541,7 +541,7 @@ def source_routes(catalog):
             return
         from .listing_shared_collection import check_source_lease
         from urllib.parse import unquote
-        job = db.execute('SELECT actor_id,state,report_json FROM listing_generation_jobs WHERE id=?', (jid,)).fetchone()
+        job = db.execute('SELECT actor_id,state,report_json FROM live_generation_jobs WHERE id=?', (jid,)).fetchone()
         actor_id = getattr(request.state, 'user', {}).get('id')
         if not job or job['actor_id'] != actor_id or job['state'] != 'awaiting_sources':
             raise HTTPException(409, '本轮采集已结束或属于其他操作者')
@@ -564,7 +564,7 @@ def source_routes(catalog):
         if result['status'] == 'browser_required' and not (result.get('image_collection') or {}).get('images'):
             return result | {'asin': asin, 'source_url': url, 'method': method}
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, listing_ids=[lid])
             actor_id = getattr(request.state, 'user', {}).get('id')
             jid = request.headers.get('X-Generation-Job')
             platform_sku = verify_job(db, request, lid, sku, asin)
@@ -641,7 +641,7 @@ def source_routes(catalog):
     def sync_existing(lid: str, data: CaptureInput, request: Request):
         v = target(lid, data.variant_sku)
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, listing_ids=[lid])
             row = db.execute('SELECT data_json FROM listings WHERE id=?', (lid,)).fetchone()
             p = json.loads(row[0]) if row else {}
             current = p if not data.variant_sku else next(
@@ -696,9 +696,9 @@ def source_routes(catalog):
         page = verified_page(catalog, old['asin'], asin, data.html, data.source_url, 'browser', old['_marketplace'])
         from .listing_amazon_replacement import replace_variant
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, listing_ids=[lid], source_keys=[('Amazon_CA' if old['_marketplace']=='CA' else 'Amazon') + ':' + asin])
             sku = verify_job(db, request, lid, data.variant_sku, old['asin'])
-            job = dict(db.execute('SELECT * FROM listing_generation_jobs WHERE id=?', (jid,)).fetchone())
+            job = dict(db.execute('SELECT * FROM live_generation_jobs WHERE id=?', (jid,)).fetchone())
             return replace_variant(catalog, db, job, json.loads(job['report_json']), sku, page)
 
     return router

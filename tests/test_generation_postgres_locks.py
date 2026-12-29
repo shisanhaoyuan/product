@@ -56,11 +56,11 @@ def pg_catalog(request, tmp_path):
     return Catalog(tmp_path/'db')
 
 
-def test_batch_and_global_lock_compatibility(pg_catalog):
+def test_batch_writes_are_independent_of_legacy_global_lock(pg_catalog):
     with pg_catalog.connect() as first, pg_catalog.connect() as second:
         write_lock(first, batch_id='a')
         lock = "SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))"
-        assert not second.execute(lock, ('jiwu:catalog',)).fetchone()[0]
+        assert second.execute(lock, ('jiwu:catalog',)).fetchone()[0]
         assert not second.execute(lock, ('jiwu:listing-batch:a',)).fetchone()[0]
         write_lock(second, batch_id='b')
     with pg_catalog.connect() as first, pg_catalog.connect() as second:
@@ -133,7 +133,8 @@ def test_poll_isolated_by_attempt_and_store_sku(pg_catalog):
         poll_lock(first, 2, 'a', sku='same')
         poll_lock(other, 2, 'b', sku='different', batch_id='other')
         # Binding changes, the same SKU, and replacing the feed lease must wait.
-        for name in ('catalog', store_scope(2), 'walmart-inventory:2:same', 'walmart-poll:a'):
+        assert other.execute(take, ('jiwu:catalog',)).fetchone()[0]
+        for name in (store_scope(2), 'walmart-inventory:2:same', 'walmart-poll:a'):
             assert not other.execute(take, ('jiwu:'+name,)).fetchone()[0]
         poll_lock(other, 3, 'c', sku='same')
         with pg_catalog.connect() as check:

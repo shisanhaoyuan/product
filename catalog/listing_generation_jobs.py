@@ -19,6 +19,7 @@ from .generation_dispatch import GenerationExecutor, sku_pool, row_capacity, sku
 from . import listing_copy_registry as copy_registry
 from .listing_copy_diversity import differentiate
 from .database import write_lock, DatabaseBusy, is_postgres, cache_batch
+from . import incremental
 from .redis_cache import audience
 from .concurrency import WorkQueueFull, background_call, setting
 from .walmart_markets import session as market_session
@@ -28,7 +29,7 @@ from .listing_generation import (RULES_VERSION, source_facts, choose_type, fill_
 from .prelisting import PROCESSED_GENERATION_STATES, encoded, fingerprint
 from .walmart_accounts import now
 from datetime import datetime,timezone
-from .listing_prerequisites import resource_digest, apply_prerequisites, validation_current, needs_identifier
+from .listing_prerequisites import resource_digest, apply_prerequisites, validation_current
 from .listing_repair import repair_row, repair_fields, MAX_REPAIR_ROUNDS, prerequisite_issue
 from .listing_source_evidence import supplement_facts
 from .listing_vision import image_evidence, vision_identity
@@ -55,7 +56,7 @@ def generation_connection(catalog, stopped, *, locked=False, batch_id=None):
                 if batch_id is not None:
                     write_lock(db, batch_id=batch_id)
                 elif locked:
-                    write_lock(db)
+                    write_lock(db, locked if isinstance(locked, str) else 'generation-admission')
                 entered = True
                 yield db
             return
@@ -133,7 +134,7 @@ def dispatch_queued(catalog, publisher):
         if db.execute("""SELECT 1 FROM listing_generation_jobs j
                 JOIN listing_result_tasks t ON t.repair_job_id=j.id
                 WHERE j.state IN ('awaiting_sources','queued','running') LIMIT 1""").fetchone():
-            write_lock(db)
+            write_lock(db, 'legacy-repair')
             stop_automatic_repairs(db)
     if not ListingAISettings().configured and not any(c['configured'] for c in public_channels()):
         return
@@ -142,7 +143,7 @@ def dispatch_queued(catalog, publisher):
         if db.execute("""SELECT 1 FROM listing_generation_jobs
                 WHERE (state='running' AND updated_at<?) OR (state='awaiting_sources' AND updated_at<?)
                 LIMIT 1""", (stamp - 600, stamp - 3600)).fetchone():
-            write_lock(db)
+            write_lock(db, 'generation-timeouts')
             db.execute("""UPDATE listing_generation_jobs SET state='interrupted',message=? || message
                           WHERE state='running' AND updated_at<?""",
                        ('超过 10 分钟未收到进度更新，已保留进度，请点击继续生成。最后进度：', stamp - 600))
@@ -172,7 +173,7 @@ def dispatch_queued(catalog, publisher):
                 else ListingAIClient())
         except ListingAIError as exc:
             with catalog.connect() as db:
-                write_lock(db)
+                write_lock(db, 'generation-job:' + row['id'])
                 db.execute("UPDATE listing_generation_jobs SET message=? WHERE id=? AND state='queued' AND message<>?",
                            (str(exc),row['id'],str(exc)))
             continue
@@ -206,6 +207,8 @@ def initialize(db):
     db.execute('INSERT INTO migrations VALUES(17) ON CONFLICT DO NOTHING')
     from .listing_prerequisites import initialize as initialize_preparation
     initialize_preparation(db)
+    from .incremental import initialize as initialize_rows
+    initialize_rows(db)
 
 
 # 从任务记录生成可展示的状态、行级报告及进度信息。
@@ -277,7 +280,7 @@ def public_job(row, db=None, *, detail_sku=None, readiness=None):
 
 # 按批次定位最近的生成任务，供刷新、重进或恢复页面使用。
 def latest(db, bid, recover=False):
-    row = db.execute('SELECT * FROM listing_generation_jobs WHERE batch_id=? ORDER BY started_at DESC,id DESC LIMIT 1', (bid,)).fetchone()
+    row = db.execute('SELECT * FROM live_generation_jobs WHERE batch_id=? ORDER BY started_at DESC,id DESC LIMIT 1', (bid,)).fetchone()
     legacy = False
     if row and row['state'] == 'awaiting_sources':
         report = json.loads(row['report_json'])
@@ -291,11 +294,11 @@ def latest(db, bid, recover=False):
     if legacy:
         db.execute("UPDATE listing_generation_jobs SET state='interrupted',message=? WHERE id=? AND state='awaiting_sources'",
                    ('采集策略已更新，点击重新生成即可使用商品库资料，仅补采缺项', row['id']))
-        row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=?', (row['id'],)).fetchone()
+        row = db.execute('SELECT * FROM live_generation_jobs WHERE id=?', (row['id'],)).fetchone()
     elif row and row['state'] in ('running','awaiting_sources') and row['updated_at'] < time.time()-(3600 if row['state']=='awaiting_sources' else 600):
         db.execute("UPDATE listing_generation_jobs SET state='interrupted',message=? WHERE id=? AND state IN ('queued','running','awaiting_sources')",
                    ('生成任务已中断，已保存的商品资料保留，请重新生成未完成项', row['id']))
-        row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=?', (row['id'],)).fetchone()
+        row = db.execute('SELECT * FROM live_generation_jobs WHERE id=?', (row['id'],)).fetchone()
     return row
 
 
@@ -333,7 +336,7 @@ def recover_legacy_rows(db, prior, report, checkpoints, stored, bound, source_di
             or prior['binding_revision'] != bound['revision'] or prior['partner_id'] != bound['partner_id']
             or report.get('source_digests') != source_digests or report.get('resources_digest') != resources):
         return 0
-    previous = db.execute("""SELECT * FROM listing_generation_jobs
+    previous = db.execute("""SELECT * FROM live_generation_jobs
         WHERE batch_id=? AND started_at<? ORDER BY started_at DESC,id DESC LIMIT 1""",
         (prior['batch_id'], prior['started_at'])).fetchone()
     if (not previous or previous['state'] not in ('failed', 'interrupted')
@@ -371,23 +374,8 @@ def check_queue_limits(db, actor_id):
 
 @contextmanager
 def start_transaction(catalog,bid):
-    # Ordinary drafts never allocate across batches. Only a missing identifier
-    # with a nonempty pool needs the global lock. Never upgrade a shared lock.
     with catalog.connect() as db:
-        if not is_postgres(db):
-            write_lock(db)
-            yield db
-            return
-        write_lock(db,batch_id=bid)
-        doc=db.execute('SELECT rows_json FROM walmart_listing_documents WHERE batch_id=?',(bid,)).fetchone()
-        if doc and not any(needs_identifier(r) for r in json.loads(doc[0])):
-            yield db
-            return
-        if not db.execute('SELECT 1 FROM listing_real_identifiers LIMIT 1').fetchone():
-            yield db
-            return
-    with catalog.connect() as db:
-        write_lock(db)
+        write_lock(db, batch_id=bid)
         yield db
 
 
@@ -463,10 +451,10 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
             db.execute('INSERT INTO listing_generation_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
                        (jid,bid,state,stored['revision'],basis['store']['id'],bound['partner_id'],bound['revision'],
                         fingerprint(report),actor_id,encoded(report),message,started,timestamp))
-            return public_job(db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone())
+            return public_job(db.execute('SELECT * FROM live_generation_jobs WHERE id=?',(jid,)).fetchone())
         # 单独采集不是一次 AI 填充，继续沿用上一轮真实的生成证据和中断进度。
         if prior_report.get('source_mode') == 'collect':
-            prior = db.execute('SELECT * FROM listing_generation_jobs WHERE id=? AND batch_id=?',
+            prior = db.execute('SELECT * FROM live_generation_jobs WHERE id=? AND batch_id=?',
                                (prior_report.get('previous_job'),bid)).fetchone()
             prior_report = json.loads(prior['report_json']) if prior else {}
         same_scope = prior_report.get('selected_skus') == (sorted(scope) if scope else None)
@@ -601,7 +589,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
             write_lock(db, 'generation-admission')
             check_queue_limits(db, actor_id)
         db.execute('INSERT INTO listing_generation_jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',params)
-        row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone()
+        row = db.execute('SELECT * FROM live_generation_jobs WHERE id=?',(jid,)).fetchone()
     if schedule and state=='queued':
         schedule_job(catalog,publisher,jid,ai)
     return public_job(row)
@@ -612,7 +600,7 @@ def auto_start(catalog, publisher, bid, actor_id=None):
     try:
         if public_channels() or ListingAISettings().configured:
             with catalog.connect() as db:
-                write_lock(db)
+                write_lock(db, batch_id=bid)
                 ensure_document(catalog, db, batch(db, bid))
     except (ValueError, HTTPException):
         # Unbound stores remain valid draft batches. The editor explains the prerequisite.
@@ -673,8 +661,8 @@ def run_job(catalog, publisher, jid, ai):
         return checked_context(db, active_job)
 
     try:
-        with generation_connection(catalog, stopped, locked=True) as db:
-            row=db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone()
+        with generation_connection(catalog, stopped, locked='generation-job:' + jid) as db:
+            row=db.execute('SELECT * FROM live_generation_jobs WHERE id=?',(jid,)).fetchone()
             if not row or row['state']!='queued':
                 return
             condition = 'actor_id IS NULL' if row['actor_id'] is None else 'actor_id=?'
@@ -682,6 +670,7 @@ def run_job(catalog, publisher, jid, ai):
             report=json.loads(row['report_json'])
             profiles=public_channels()
             channel=job_channel(report, profiles)
+            write_lock(db, f"generation-lane:{row['actor_id']}:{channel}")
             own=[other for other in db.execute(
                 "SELECT id,state,report_json FROM listing_generation_jobs WHERE state IN ('queued','running') AND "
                 + condition + ' ORDER BY started_at,id', params).fetchall()
@@ -706,13 +695,16 @@ def run_job(catalog, publisher, jid, ai):
                              setting('CATALOG_GENERATION_SKU_PARALLEL', row_capacity(ai.settings), maximum=320))
             report['sku_parallel']=sku_parallel
             report['total']=total
-            db.execute("UPDATE listing_generation_jobs SET state='running',updated_at=? WHERE id=?",(int(time.time()),jid))
+            if not db.execute("UPDATE listing_generation_jobs SET state='running',report_json=?,updated_at=? WHERE id=? AND state='queued' AND revision=?",
+                              (encoded(report),int(time.time()),jid,row['revision'])).rowcount:
+                return
             ca_bundle = bound.get('_ca_bundle')
             if ca_bundle:
                 from .canada_tax_codes import FamilyTaxCodes, synchronize_tax_codes
 
         progress_saved_at = 0.0
         progress_message = ''
+        dirty_progress = set()
 
         # Status-only writes never need the global catalog lock or full source/code scans.
         # Draft writes below still validate the complete context before persisting.
@@ -726,15 +718,22 @@ def run_job(catalog, publisher, jid, ai):
             try:
                 with catalog.connect() as db:
                     cache_batch(db, job['batch_id'])
-                    result = db.execute('''UPDATE listing_generation_jobs
-                        SET report_json=?,message=?,updated_at=?
+                    snapshot = not is_postgres(db)
+                    fields = 'report_json=?,' if snapshot else ''
+                    result = db.execute(f'''UPDATE listing_generation_jobs
+                        SET {fields}message=?,updated_at=?
                         WHERE id=? AND state='running' AND revision=?
                           AND EXISTS (SELECT 1 FROM walmart_listing_documents
                                       WHERE batch_id=? AND revision=?)''',
-                        (encoded(report),progress_message,int(time.time()),jid,job['revision'],
+                        ((encoded(report),) if snapshot else ()) + (progress_message,int(time.time()),jid,job['revision'],
                          job['batch_id'],job['revision']))
                     if result.rowcount != 1:
                         raise ListingAIError('生成任务已停止或资料已修改，已保存资料保留')
+                    if not snapshot and dirty_progress:
+                        updates = {s: report['rows'][s] for s in dirty_progress}
+                        updates[''] = {'usage': report.get('usage', [])}
+                        incremental.checkpoint(db, jid, updates)
+                dirty_progress.clear()
             except DatabaseBusy:
                 # Only the transient display update can be coalesced; checkpoints are mandatory.
                 logger.warning('Generation progress delayed: job=%s', jid)
@@ -754,6 +753,7 @@ def run_job(catalog, publisher, jid, ai):
                 entry['preparation_state']=stage
                 report['rows'][sku]=copy.deepcopy(entry)
                 report['usage']=getattr(ai,'usage_history',[])
+                dirty_progress.add(sku)
                 progress_message = message
                 persist_progress()
 
@@ -798,7 +798,6 @@ def run_job(catalog, publisher, jid, ai):
                     synchronize_tax_codes(siblings, latest, ca_bundle['specs'])
                 prepared = encoded(live_rows)
                 checkpoint = copy.deepcopy(entry)
-                next_report = encoded(dict(report, rows={**report['rows'], sku: checkpoint}))
                 with generation_connection(catalog, stopped, batch_id=job['batch_id']) as db:
                     current,_=guarded_context(db,job)
                     if current['rows_json'] != draft['rows_json']:
@@ -822,18 +821,22 @@ def run_job(catalog, publisher, jid, ai):
                             DO UPDATE SET data_json=excluded.data_json''',(job['batch_id'],sku,encoded(blockers)))
                     revision = job['revision']
                     if prepared != draft['rows_json']:
-                        saved = db.execute('''UPDATE walmart_listing_documents
-                            SET revision=revision+1,rows_json=?,validation_json=?,updated_at=?
-                            WHERE batch_id=? AND revision=? RETURNING rows_json''',
-                            (prepared,'{}',now(),job['batch_id'],revision)).fetchone()
-                        if not saved or saved[0] != prepared:
+                        original_rows = json.loads(current['rows_json'])
+                        changed = [r for r, old in zip(live_rows, original_rows) if r != old]
+                        if not incremental.save_rows(db, current, live_rows, changed, now(), previous=original_rows):
                             raise ListingAIError('生成资料保存回读不一致')
                         revision += 1
-                    result = db.execute("""UPDATE listing_generation_jobs SET revision=?,report_json=?,updated_at=?
+                    snapshot = not is_postgres(db)
+                    fields = 'report_json=?,' if snapshot else ''
+                    values = (encoded(dict(report, rows={**report['rows'], sku: checkpoint})),) if snapshot else ()
+                    result = db.execute(f"""UPDATE listing_generation_jobs SET revision=?,{fields}updated_at=?
                         WHERE id=? AND revision=? AND state='running'""",
-                        (revision,next_report,int(time.time()),jid,job['revision']))
+                        (revision, *values, int(time.time()), jid, job['revision']))
                     if result.rowcount != 1:
                         raise ListingAIError('生成任务已停止，已保存资料保留')
+                    if not snapshot:
+                        incremental.checkpoint(db, jid, {sku: checkpoint})
+                dirty_progress.discard(sku)
                 draft['rows_json'] = prepared
                 # A rolled-back checkpoint must not invalidate a sibling's revision guard.
                 job['revision'] = revision
@@ -869,7 +872,7 @@ def run_job(catalog, publisher, jid, ai):
                 from .walmart_publishing import normalize_nodes
                 nodes=normalize_nodes(remote.nodes())
             if refresh_types or refresh_nodes:
-                with generation_connection(catalog, stopped, locked=True) as db:
+                with generation_connection(catalog, stopped, batch_id=job['batch_id']) as db:
                     checked_context(db,job)
                     if refresh_types:
                         cache_put(db,bound,'taxonomy',types)
@@ -893,7 +896,7 @@ def run_job(catalog, publisher, jid, ai):
 
             @contextmanager
             def allocation_transaction():
-                with job_lock, generation_connection(catalog, stopped, locked=True) as db:
+                with job_lock, generation_connection(catalog, stopped, batch_id=job['batch_id']) as db:
                     guarded_context(db,job)
                     yield db
 
@@ -1054,7 +1057,7 @@ def run_job(catalog, publisher, jid, ai):
                             schema=cache_value(db,bound,'spec',stored['version'],pt)
                         if schema is None:
                             schema=normalize_spec(remote.spec(pt,stored['version']),pt,stored['version'])
-                            with job_lock, generation_connection(catalog, stopped, locked=True) as db:
+                            with job_lock, generation_connection(catalog, stopped, batch_id=job['batch_id']) as db:
                                 guarded_context(db,job);cache_put(db,bound,'spec',schema,stored['version'],pt)
                     # Only the first worker of a fully selected new family asks the model.
                     # Its siblings need not wait: the guarded final planner consumes the choice.
@@ -1411,7 +1414,7 @@ def generation_routes(catalog, publisher):
     @generation.post('/{jid}/source-session/{action}')
     def session_action(bid: str, jid: str, action: str, request: Request):
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, batch_id=bid)
             return source_lease(db, bid, jid, getattr(request.state, 'user', {}).get('id'),
                                 request.headers.get('X-Generation-Session'), action)
 
@@ -1429,8 +1432,8 @@ def generation_routes(catalog, publisher):
     @generation.post('/{jid}/cancel-sources')
     def cancel_sources(bid: str, jid: str, request: Request):
         with catalog.connect() as db:
-            write_lock(db)
-            row=db.execute('SELECT * FROM listing_generation_jobs WHERE id=? AND batch_id=?',(jid,bid)).fetchone()
+            write_lock(db, batch_id=bid)
+            row=db.execute('SELECT * FROM live_generation_jobs WHERE id=? AND batch_id=?',(jid,bid)).fetchone()
             if not row or row['actor_id']!=getattr(request.state,'user',{}).get('id'):
                 raise HTTPException(409,'该采集任务不属于当前批次或操作者')
             if row['state']!='awaiting_sources':
@@ -1440,7 +1443,7 @@ def generation_routes(catalog, publisher):
                 check_source_lease(report, request.headers.get('X-Generation-Session'))
             db.execute("UPDATE listing_generation_jobs SET state='interrupted',message=?,updated_at=? WHERE id=?",
                        ('本轮采集已停止，可重新采集；商品库已取得的记录保留',int(time.time()),jid))
-            return public_job(db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone())
+            return public_job(db.execute('SELECT * FROM live_generation_jobs WHERE id=?',(jid,)).fetchone())
 
     @generation.post('/{jid}/cancel')
     def cancel(bid: str, jid: str, request: Request):
@@ -1448,7 +1451,7 @@ def generation_routes(catalog, publisher):
         actor_id = getattr(request.state, 'user', {}).get('id')
         with catalog.connect() as db:
             write_lock(db, batch_id=bid)
-            row = db.execute('SELECT * FROM listing_generation_jobs WHERE id=? AND batch_id=?',
+            row = db.execute('SELECT * FROM live_generation_jobs WHERE id=? AND batch_id=?',
                              (jid, bid)).fetchone()
             if not row or row['actor_id'] != actor_id:
                 raise HTTPException(409, '该生成任务不属于当前批次或操作者')
@@ -1460,6 +1463,6 @@ def generation_routes(catalog, publisher):
                     signal.set()
             db.execute("UPDATE listing_generation_jobs SET state='interrupted',message=?,updated_at=? WHERE id=?",
                        ('已手动停止，已完成 SKU 和已保存资料保留；可继续未完成项', int(time.time()), jid))
-            return public_job(db.execute('SELECT * FROM listing_generation_jobs WHERE id=?', (jid,)).fetchone())
+            return public_job(db.execute('SELECT * FROM live_generation_jobs WHERE id=?', (jid,)).fetchone())
     router.include_router(generation)
     return router

@@ -41,7 +41,7 @@ def tick(app):
         if not is_postgres(db) or db.execute("""SELECT 1 FROM listing_result_tasks t
                 JOIN listing_generation_jobs j ON j.id=t.repair_job_id
                 WHERE t.repair_job_id<>'' AND j.state IN ('awaiting_sources','queued','running') LIMIT 1""").fetchone():
-            write_lock(db)
+            write_lock(db, 'legacy-repair')
             from .listing_retry_takeover import stop_automatic_repairs
             stop_automatic_repairs(db)
         else:

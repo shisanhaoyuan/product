@@ -127,7 +127,7 @@ def collect_before_generation(catalog, job, report, progress, checked_context):
             # Record this failed attempt so an old successful quote cannot masquerade as fresh.
             captured=dict(status='verification_required', asin=asin, issues=[outcome['message']])
         with catalog.connect() as db:
-            write_lock(db);stored,_=checked_context(db,job)
+            write_lock(db, listing_ids=[item['listing_id']]);stored,_=checked_context(db,job)
             if captured is not None and (captured.get('status') in ('captured','partial','verification_required','browser_required') or (captured.get('image_collection') or {}).get('images')):
                 save_capture(catalog,db,item['listing_id'],variant.get('capture_sku') or None,asin,captured,
                              job.get('actor_id'),product_url(asin,market),'wraith_background' if method=='wraith_background' else 'generation_background')

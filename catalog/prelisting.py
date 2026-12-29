@@ -13,7 +13,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 
 from .catalog_access import catalog_actor, visibility, can_open
 from .blacklist import active_entries, matches, seller_key
-from .database import INTEGRITY_ERRORS, write_lock, read_snapshot, insert_id, is_postgres, stored_jsonb
+from .database import retry_transaction, INTEGRITY_ERRORS, write_lock, read_snapshot, insert_id, is_postgres, stored_jsonb
 from . import platform_sku
 from .product_search import normalize_identifiers
 from .product_ranges import ProductRanges
@@ -640,6 +640,7 @@ def batch_sku_checks(db, ids, postgres):
 
 # 注册店铺维护、选择预览及批次创建、查询与管理端点。
 def prelisting_routes(catalog):
+    from .database import lock_batches, resource_locks
     router = APIRouter()
 
     # 从请求上下文提取当前操作人，用于本次批次的记录。
@@ -681,8 +682,12 @@ def prelisting_routes(catalog):
     def add_store(data: StoreInput):
         try:
             with catalog.connect() as db:
-                write_lock(db)
+                write_lock(db, 'store-name:' + seller_key(data.name))
                 code = data.sku_code or platform_sku.available_code(db, data.name)
+                if code:
+                    write_lock(db, 'store-prefix:' + platform_sku.prefix(code))
+                    if not data.sku_code and platform_sku.code_in_use(db, code):
+                        code = None
                 if data.sku_code and platform_sku.code_in_use(db, code):
                     raise HTTPException(409, 'SKU 前缀已被其他店铺使用')
                 store_id = insert_id(db, "INSERT INTO listing_stores(name,name_key,marketplace_name,origin,sku_code) VALUES(?,?,?,'manual',?)",
@@ -698,7 +703,7 @@ def prelisting_routes(catalog):
     @router.patch('/api/listing-stores/{store_id}')
     def store_status(store_id: int, data: StoreState):
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, f'walmart-submit-store:{store_id}')
             store = db.execute('SELECT * FROM listing_stores WHERE id=?', (store_id,)).fetchone()
             if not store:
                 raise HTTPException(404, '店铺不存在')
@@ -706,6 +711,8 @@ def prelisting_routes(catalog):
                 if len(data.sku_code or '') != 4 and db.execute(
                         'SELECT 1 FROM platform_skus WHERE store_id=?', (store_id,)).fetchone():
                     raise HTTPException(409, '该店铺已分配 SKU，请填写完整四位前缀')
+                if data.sku_code:
+                    write_lock(db, 'store-prefix:' + platform_sku.prefix(data.sku_code))
                 if data.sku_code and platform_sku.code_in_use(db, data.sku_code, store_id):
                     raise HTTPException(409, 'SKU 前缀已被其他店铺使用')
                 db.execute('UPDATE listing_stores SET sku_code=? WHERE id=?', (data.sku_code, store_id))
@@ -768,19 +775,26 @@ def prelisting_routes(catalog):
     def create(data: CreateInput, request: Request, background_tasks: BackgroundTasks):
         request_hash = fingerprint(data.model_dump(mode='json'))
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, 'batch-request:' + str(data.request_key))
             prior = db.execute('SELECT id,request_hash FROM prelisting_batches WHERE request_key=?', (str(data.request_key),)).fetchone()
             if prior:
                 if prior['request_hash'] != request_hash:
                     raise HTTPException(409, '重复请求的参数发生变化，请重新预览')
                 return batch(db, prior['id'])
+            selected = data.listing_ids or [r['id'] for r in selected_rows(catalog, db, data, actor_id=catalog_actor(request))]
+            resource_locks(db, ('listing-write:' + lid for lid in selected))
+            resource_locks(db, ['seller-rules', f'walmart-submit-store:{data.store_id}'], shared=True)
             result, rows = build_preview(catalog, db, data, actor_id=catalog_actor(request))
+            if data.filters and set(selected) != {r['id'] for r in rows}:
+                raise HTTPException(409, '筛选结果已变化，请刷新预览')
             mark_preview_changes(result, data)
             if not result['can_create']:
                 raise HTTPException(409, '本次选择包含重复商品，请调整选择')
             bid, now = uuid.uuid4().hex, datetime.now(timezone.utc).isoformat()
             from .listing_prerequisites import pool_assignment
             candidates = {}
+            resource_locks(db, ('ean-owner:' + encoded([item['source'], v['sku'], result['brand']])
+                                for item in result['items'] for v in item['variants']))
             for item in result['items']:
                 for variant in item['variants']:
                     variant['platform_sku'] = platform_sku.allocate(db, result['store'], item['source'], variant, now)
@@ -900,7 +914,7 @@ def prelisting_routes(catalog):
             read_snapshot(db)
             checks = batch_sku_checks(db, ids, catalog.postgres) if include_checks else {}
             jobs = db.execute(f"""SELECT j.batch_id,j.state,j.report_json FROM prelisting_batches b
-                JOIN listing_generation_jobs j ON j.id=(SELECT id FROM listing_generation_jobs
+                JOIN live_generation_jobs j ON j.id=(SELECT id FROM listing_generation_jobs
                     WHERE batch_id=b.id ORDER BY started_at DESC,id DESC LIMIT 1)
                 WHERE b.id IN ({marks})""", tuple(ids)).fetchall()
         progress = {}
@@ -926,9 +940,10 @@ def prelisting_routes(catalog):
     # 请求体按 BatchBulkAction 校验，字段包括 ids、action。
     # 显式错误：409 所选批次已有沃尔玛提交记录，请在审核进度中处理，不能直接删除。
     @router.post('/api/prelisting/batches/bulk-action')
+    @retry_transaction
     def bulk_action(data:BatchBulkAction,request:Request):
         with catalog.connect() as db:
-            write_lock(db)
+            lock_batches(db, data.ids)
             # Validate the whole selection first, so mixed-status requests change nothing.
             for bid in data.ids:
                 current=batch(db,bid)
@@ -980,10 +995,14 @@ def prelisting_routes(catalog):
     # 请求体按 BatchAction 校验，字段包括 action。
     # 显式错误：409 批次已移入回收站，请先恢复记录；409 该批次已有沃尔玛提交记录，不能取消或重新分配 SKU；请在上架资料中修正失败项；409 已取消的批次不能确认，请重新创建。
     @router.post('/api/prelisting/batches/{bid}/action')
+    @retry_transaction
     def action(bid: str, data: BatchAction, request: Request):
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, batch_id=bid)
             current=batch(db,bid)
+            resource_locks(db, ['seller-rules'], shared=True)
+            resource_locks(db, ['walmart-submit-store:' + str(current['preview']['store']['id'])],
+                           shared=data.action != 'upgrade_skus')
             if current['deleted_at']:
                 raise HTTPException(409,'批次已移入回收站，请先恢复记录')
             if data.action in ('cancel','upgrade_skus') and db.execute(

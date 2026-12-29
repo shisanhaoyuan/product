@@ -127,7 +127,7 @@ def check_source_lease(report, token):
 def source_lease(db, bid, jid, actor_id, token, action):
     if not re.fullmatch('[a-f0-9]{32}', token or ''):
         raise HTTPException(422, '无效的采集会话')
-    job = db.execute('SELECT * FROM listing_generation_jobs WHERE batch_id=? AND id=?', (bid, jid)).fetchone()
+    job = db.execute('SELECT * FROM live_generation_jobs WHERE batch_id=? AND id=?', (bid, jid)).fetchone()
     if not job or job['actor_id'] != actor_id or job['state'] != 'awaiting_sources':
         raise HTTPException(409, '该采集任务已结束或属于其他操作者')
     report = json.loads(job['report_json'])
@@ -150,7 +150,7 @@ def source_lease(db, bid, jid, actor_id, token, action):
 # 在采集事务内核对操作人、任务和商品，将合格回执计入该 SKU 进度。
 def record_source_progress(db,jid,platform_sku,actor_id,lid,sku,asin,capture):
     # Same transaction as the capture. Progress is informational; resume still verifies all receipts.
-    job=db.execute("SELECT actor_id,report_json FROM listing_generation_jobs WHERE id=? AND state='awaiting_sources'",(jid,)).fetchone()
+    job=db.execute("SELECT actor_id,report_json FROM live_generation_jobs WHERE id=? AND state='awaiting_sources'",(jid,)).fetchone()
     if not job or job['actor_id']!=actor_id:
         return
     report=json.loads(job['report_json'])
@@ -203,7 +203,7 @@ def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=Non
     # 在读快照构建预览，取得批次锁后再核对草稿版本和回执归属。
     with catalog.connect() as db:
         read_snapshot(db)
-        request = db.execute('SELECT * FROM listing_generation_jobs WHERE id=? AND batch_id=?',
+        request = db.execute('SELECT * FROM live_generation_jobs WHERE id=? AND batch_id=?',
                              (jid,bid)).fetchone()
         prepared = None
         if request and request['actor_id']==actor_id and request['state']=='awaiting_sources':
@@ -213,7 +213,7 @@ def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=Non
             prepared = fresh_basis(catalog,db,batch(db,bid))
     with catalog.connect() as db:
         write_lock(db, batch_id=bid)
-        row=db.execute('SELECT * FROM listing_generation_jobs WHERE id=? AND batch_id=?',(jid,bid)).fetchone()
+        row=db.execute('SELECT * FROM live_generation_jobs WHERE id=? AND batch_id=?',(jid,bid)).fetchone()
         if not row or row['actor_id']!=actor_id:
             raise HTTPException(409,'该采集任务不属于当前批次或操作者')
         report=json.loads(row['report_json'])
@@ -255,7 +255,7 @@ def resume_sources(catalog, publisher, bid, jid, receipts, actor_id=None, ai=Non
             state, message = 'queued', '已核对本轮来源，开始为资料就绪的商品生成刊登资料'
         db.execute("UPDATE listing_generation_jobs SET state=?,report_json=?,message=?,updated_at=? WHERE id=?",
                    (state,encoded(report),message,int(time.time()),jid))
-        row=db.execute('SELECT * FROM listing_generation_jobs WHERE id=?',(jid,)).fetchone()
+        row=db.execute('SELECT * FROM live_generation_jobs WHERE id=?',(jid,)).fetchone()
     # 事务提交后才启动调度，使执行线程能读到已保存的回执和新版本。
     if schedule and state == 'queued':
         schedule_job(catalog,publisher,jid,ai)

@@ -50,7 +50,6 @@ def apply_costs(basis, rows, previous, latest, costs):
     from fastapi import HTTPException
     from .amazon_pricing import selling_price
     from .prelisting import money
-    from .listing_prices import fill_msrp, suggested_msrp
     from .walmart_publishing import DRAFT_EDITABLE
 
     variants = {v['platform_sku']: (item, v) for item in basis['items']
@@ -71,12 +70,8 @@ def apply_costs(basis, rows, previous, latest, costs):
         except ValueError as exc:
             raise HTTPException(422, f'{sku} 计算售价无效：{exc}') from None
         orderable = row['orderable']
-        old = previous[sku]['orderable']
         orderable['price'] = float(price)
-        if (orderable.get('msrp') == old.get('msrp') and old.get('msrp') is not None
-                and str(old['msrp']) == str(suggested_msrp(old.get('price')))):
-            orderable.pop('msrp', None)
-        fill_msrp(orderable)
+        orderable['msrp'] = float(price * 2)
         yield dict(key=review_key(basis,item,variant,row), platform_sku=sku, source_sku=row['source_sku'],
                    store_id=basis['store']['id'], price=orderable['price'], method='manual_cost',
                    original_price=str(cost.original_price), shipping_fee=str(cost.shipping_fee),

@@ -185,3 +185,17 @@ def test_redis_failure_does_not_undo_commit_or_replay_loader(local, monkeypatch,
     with pytest.raises(RuntimeError, match='business failure'):
         cache.read('products', 'other', broken_loader)
     assert calls == [1]
+
+
+def test_edit_invalidates_only_affected_product_source(local, monkeypatch):
+    from test_editing import edit
+    client, catalog = local
+    us = '/api/products?source=Amazon'
+    ca = '/api/products?source=Amazon_CA'
+    before = client.get(ca).json()
+    assert client.get(us).json()['total'] > 0
+    assert edit(client, {'field':'copy.title'}, 'Updated product').status_code == 200
+    with monkeypatch.context() as patch:
+        patch.setattr(catalog, 'connect', lambda: pytest.fail('unrelated source cache was invalidated'))
+        assert client.get(ca).json() == before
+    assert any(row['title'] == 'Updated product' for row in client.get(us).json()['items'])

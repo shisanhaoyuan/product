@@ -196,7 +196,7 @@ def sync_lease(catalog, namespace):
     # One database-backed lease across web workers; survives process interruption
     # until expiry. No DB transaction is held open during outbound network calls.
     with catalog.connect() as db:
-        write_lock(db)
+        write_lock(db, 'lease:' + namespace)
         old = db.execute('SELECT expires_at FROM integration_leases WHERE name=?', (namespace,)).fetchone()
         if old and old[0] > time.time():
             raise HTTPException(409, '此供应商账号正在同步，请等待本页完成后重试')
@@ -206,7 +206,7 @@ def sync_lease(catalog, namespace):
         yield token
     finally:
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, 'lease:' + namespace)
             db.execute('DELETE FROM integration_leases WHERE name=? AND token=?', (namespace, token))
 
 

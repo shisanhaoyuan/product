@@ -19,6 +19,20 @@ class SubmissionUnknown(WalmartError):
     """Walmart may have accepted the feed; a second POST is unsafe."""
 
 
+class PriceFeedRateLimited(WalmartError):
+    """A rejected price feed may be submitted again after Retry-After."""
+    def __init__(self, header):
+        super().__init__(rate_limit_message(header))
+        self.delay = 370
+        if header:
+            try:
+                from time import time
+                seconds = int(header) if header.isdigit() else int(parsedate_to_datetime(header).timestamp()-time())+1
+                self.delay = max(self.delay, seconds)
+            except (ValueError, TypeError, OverflowError):
+                pass
+
+
 class InventoryWriteRateLimited(WalmartError):
     """库存 PUT 被平台明确限流，可以按后台退避策略重试。"""
 
@@ -164,6 +178,8 @@ class WalmartPublishingClient:
                             raise WalmartError('请检查店铺授权及备货时间（lagtime）写入权限')
                         raise WalmartError('沃尔玛授权失效或权限不足，请检查该店铺的绑定')
                     if code == 429:
+                        if feed_post and params.get('feedType') == 'PRICE_AND_PROMOTION':
+                            raise PriceFeedRateLimited(response.headers.get('Retry-After'))
                         message = rate_limit_message(response.headers.get('Retry-After'))
                         if method == 'PUT' and path == '/v3/inventory':
                             raise InventoryWriteRateLimited(message)
@@ -230,6 +246,21 @@ class WalmartSession:
         result = self.call('POST', '/v3/feeds', feed_post=True, params={'feedType': self.feed_type},
                            files={'file': (f'jiwu-{attempt_id}.json', raw, 'application/json')})
         return self._feed_id(result)
+
+    def submit_prices(self, prices):
+        # The CA spec and US pricing guide define distinct MPItem objects.
+        if self.marketplace == 'CA':
+            field = 'Price'
+            header = dict(mart='WALMART_CA', tenant='WALMART_CA', feedType='PRICE_AND_PROMOTION',
+                          processMode='REPLACE', subset='EXTERNAL', subCategory='price-mp',
+                          locale=['en', 'fr'], version='5.0.20250801-18_47_55')
+        else:
+            field = 'Promo&Discount'
+            header = dict(businessUnit='WALMART_US', locale='en', version='2.0.20240126-12_25_52-api')
+        payload = dict(MPItemFeedHeader=header,
+                       MPItem=[{field: {'sku': sku, 'price': float(value)}} for sku, value in prices.items()])
+        return self._feed_id(self.call('POST', '/v3/feeds', feed_post=True,
+                                       params={'feedType': 'PRICE_AND_PROMOTION'}, json=payload))
 
     def submit_ca_lag(self, days):
         if self.marketplace != 'CA' or not days or any(type(v) is not int or not 0 <= v <= 99 for v in days.values()):

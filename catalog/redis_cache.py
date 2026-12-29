@@ -22,6 +22,7 @@ class Changes:
     def __init__(self):
         self.scopes = set()
         self.batch_id = None
+        self.product_source = None
 
     def sql(self, query):
         match = WRITE.match(query)
@@ -45,9 +46,9 @@ class Changes:
             self.scopes.update(('products', 'batches', 'progress'))
         elif table in ('walmart_listing_metadata', 'listing_real_identifiers', 'listing_store_preparation'):
             self.scopes.add('checks')
-        elif table in ('walmart_listing_documents', 'listing_generation_jobs'):
+        elif table in ('walmart_listing_documents', 'listing_generation_jobs', 'listing_generation_sku_state', 'walmart_listing_rows'):
             self.scopes.add('progress:' + self.batch_id if self.batch_id else 'progress')
-            if table == 'walmart_listing_documents':
+            if table in ('walmart_listing_documents', 'walmart_listing_rows'):
                 self.scopes.add('batches')
 
 
@@ -143,7 +144,14 @@ class RedisCache:
             return
         try:
             with self.client.pipeline(transaction=False) as pipe:
-                for scope in changes.scopes:
+                # Unfiltered lists depend on :all; unknown sources invalidate every partition.
+                scopes = changes.scopes.copy()
+                if changes.product_source:
+                    for view in ('products', 'stats'):
+                        if view in scopes:
+                            scopes.remove(view)
+                            scopes.update((view + ':all', view + ':source:' + changes.product_source))
+                for scope in scopes:
                     pipe.set(self.prefix + 'version:' + digest(scope), uuid.uuid4().hex, ex=86400)
                 pipe.execute()
         except Exception:
@@ -218,6 +226,9 @@ class RedisCache:
                 params = dict(kwargs)
                 principal = audience(params.pop('request'))
                 scopes = [view]
+                if view in ('products', 'stats'):
+                    source = params.get('source')
+                    scopes.append(view + (':source:' + source if source else ':all'))
                 if view == 'products' and params['imports']['keepa_status']:
                     scopes.append('quotes')
                 return self.read(view, [principal, params], lambda: fn(**kwargs), scopes=scopes)

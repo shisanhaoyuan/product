@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+import sys
 import threading
 import time
 import weakref
@@ -15,12 +16,13 @@ from .giga_presentation import summary as giga_summary
 from .categories import CATEGORY_SQL, category_option
 from .blacklist import initialize, seller_key, BLOCKED_SQL, active_entries, matches
 from .editing import initialize as initialize_editing, register as register_editing
-from .database import DatabaseBusy, PostgresConnection, row_factory, write_lock, read_snapshot
+from .database import DatabaseBusy, PostgresConnection, is_postgres, row_factory, write_lock, read_snapshot
 from .concurrency import setting
 from .generation_dispatch import sku_database_stop
 from .product_search import identifier_sql, keyword_sql
 from .amazon_pricing import purchase_price
 from .redis_cache import Changes, RedisCache
+from .write_timing import Timing, current
 
 
 class _TrackedSQLite(sqlite3.Connection):
@@ -44,21 +46,17 @@ def _listing_id(namespace, item):
 
 def _lock_import(db, bundle):
     from .import_sources import canonical_source
-    # File replays need the global history check. Bound the advisory lock
-    # footprint for large bundles and preserve legacy source identity rules.
-    if (bundle.import_context is None and 0 < len(bundle.listings) <= 25
-            and sum(len(item.variants) for item in bundle.listings) <= 100):
-        keys = set()
-        for item in bundle.listings:
-            source = canonical_source(bundle.namespace, item.source)
-            if source not in ('Amazon', 'Amazon_CA'):
-                break
-            keys.add(f'{source}:{item.asin}')
-            keys.update(f'{source}:{v.asin}' for v in item.variants if v.asin)
-        else:
-            ids = {_listing_id(bundle.namespace, item) for item in bundle.listings}
-            return write_lock(db, listing_ids=ids, source_keys=keys)
-    write_lock(db)
+    keys = set()
+    ids = set()
+    for item in bundle.listings:
+        source = canonical_source(bundle.namespace, item.source)
+        ids.add(_listing_id(bundle.namespace, item))
+        keys.add(f'{source}:{item.asin or item.external_id}')
+        keys.update(f'{source}:{v.asin}' for v in item.variants if v.asin)
+    if ids:
+        write_lock(db, listing_ids=ids, source_keys=keys)
+    elif not is_postgres(db):
+        write_lock(db, 'empty-import')
 
 
 class Catalog:
@@ -258,12 +256,20 @@ class Catalog:
             import psycopg
             from psycopg_pool import PoolTimeout, TooManyRequests
             db = None
+            request_timing = current.get()
+            timing = request_timing or Timing()
+            started = time.perf_counter()
+            releasing = None
             try:
                 with self._checkout() as connection:
-                    connection.execute("SET LOCAL lock_timeout='20s'")
-                    connection.execute("SET LOCAL statement_timeout='120s'")
-                    db = PostgresConnection(connection, changes)
-                    yield db
+                    timing.pool += time.perf_counter() - started
+                    db = PostgresConnection(connection, changes, timing)
+                    try:
+                        db.execute("SET LOCAL lock_timeout='20s'")
+                        db.execute("SET LOCAL statement_timeout='120s'")
+                        yield db
+                    finally:
+                        releasing = time.perf_counter()
             except (PoolTimeout, TooManyRequests, psycopg.errors.LockNotAvailable,
                     psycopg.errors.QueryCanceled) as exc:
                 reason = ('pool_timeout' if isinstance(exc, PoolTimeout) else
@@ -275,10 +281,20 @@ class Catalog:
                 logging.getLogger(__name__).warning('Database busy: reason=%s sqlstate=%s', reason, sqlstate)
                 raise DatabaseBusy(reason=reason, sqlstate=sqlstate) from None
             finally:
+                if releasing is not None:
+                    timing.release += time.perf_counter() - releasing
+                elif db is None:
+                    timing.pool += time.perf_counter() - started
                 if db is not None:
                     db.log_lock_duration()
             if changes:
+                invalidating = time.perf_counter()
                 self.cache.invalidate(changes)
+                timing.invalidate += time.perf_counter() - invalidating
+            if request_timing is None and db.wrote:
+                caller = sys._getframe(2)
+                name = f"{caller.f_globals.get('__name__')}.{caller.f_code.co_qualname}"
+                timing.report('TX', name, 200, time.perf_counter() - started, -1)
             return
         db = sqlite3.connect(self.path, timeout=20, factory=_TrackedSQLite if changes else sqlite3.Connection)
         if changes:
@@ -324,6 +340,7 @@ class Catalog:
                     (listing_id, actor_key, actor_id, actor_name, imported_at))
             bundle_digest = hashlib.sha256(encoded(bundle.model_dump()).encode()).hexdigest()
             if context:
+                write_lock(db, "import:" + encoded([context[k] for k in ("batch_id","file_id","actor")]))
                 previous = previous_result(db, self.postgres, context, bundle_digest)
                 if previous is not None:
                     for item in bundle.listings:
@@ -647,16 +664,18 @@ class Catalog:
                     store_history=store_history[r['id']],listing_stores=coverage.get((d['source'], d['asin']), [dict(store=d['store'],count=1)])))
             return dict(items=items,total=total,page=page,page_size=page_size)
 
-    def get(self, listing_id):
-        with self.connect() as db:
-            read_snapshot(db)
+    def get(self, listing_id, *, connection=None):
+        from contextlib import nullcontext
+        with (self.connect() if connection is None else nullcontext(connection)) as db:
+            if connection is None:
+                read_snapshot(db)
             r=db.execute(f"SELECT data_json,{self.category_sql} AS category FROM current_listings WHERE id=?",(listing_id,)).fetchone()
             if not r:return None
             data = json.loads(r[0])
             from .product_store_history import histories
             return data | dict(id=listing_id,category=r['category'],store_history=histories(db,[listing_id])[listing_id],
                 giga_summary=giga_summary(data.get('source_facts')) if data['source'] in ('GigaB2B', 'GigaB2B_CA') else None,
-                seller_blacklist=matches(json.loads(r[0]), active_entries(db)),history=[dict(h) for h in db.execute(
+                seller_blacklist=matches(data, active_entries(db)),history=[dict(h) for h in db.execute(
                 "SELECT id,observed_at,evidence_kind,digest FROM snapshots WHERE listing_id=? ORDER BY observed_at DESC",(listing_id,))])
 
     def imports(self):

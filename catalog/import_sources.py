@@ -21,7 +21,7 @@ def initialize(db, postgres=False):
     if db.execute('SELECT 1 FROM migrations WHERE version=?', (MIGRATION_VERSION,)).fetchone():
         return
     if postgres or not db.in_transaction:
-        write_lock(db)
+        write_lock(db, 'schema')
     if db.execute('SELECT 1 FROM migrations WHERE version=?', (MIGRATION_VERSION,)).fetchone():
         return
     from .db import encoded

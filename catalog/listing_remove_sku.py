@@ -35,7 +35,7 @@ def trim(snapshot, target):
 
 def trim_progress(db, bid, sku, remaining):
     """Keep the latest resume selection and counters aligned without losing other checkpoints."""
-    job = db.execute("""SELECT id,report_json FROM listing_generation_jobs WHERE batch_id=?
+    job = db.execute("""SELECT id,report_json FROM live_generation_jobs WHERE batch_id=?
                         ORDER BY started_at DESC,id DESC LIMIT 1""", (bid,)).fetchone()
     if not job:
         return

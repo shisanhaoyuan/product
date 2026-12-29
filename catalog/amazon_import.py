@@ -18,7 +18,7 @@ from .amazon_markets import product_path_matches, market_config, product_url, lo
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from .database import write_lock, read_snapshot
+from .database import write_lock, read_snapshot, resource_locks, retry_transaction
 from .models import ImportBundle, Listing, Variant
 from .source_capture import Document, amazon_source, save_capture
 from .source_prices import FULFILLMENT_QUOTE_KEYS
@@ -227,7 +227,7 @@ def verified_page(catalog,root,asin,html,url,method,marketplace="US"):
 
 def save_page(catalog,jid,uid,root,asin,token,data):
     with catalog.connect() as db:
-        write_lock(db);job,row=target(db,jid,uid,root,asin,token)
+        write_lock(db, f'amazon-job:{jid}');job,row=target(db,jid,uid,root,asin,token)
         if row['state']=='done':return public_job(db,jid,uid)
         if row['state'] not in ('running','fallback_queued','fallback_running') or row['lease_until']<time.time():
             raise HTTPException(409,'采集任务已暂停或过期，请继续任务后重试')
@@ -269,8 +269,7 @@ def run_fallback(catalog):
     from .amazon_browser import fetch_page, configured
     if not configured():return False
     with catalog.connect() as db:
-        # An idle two-second poll should not queue an exclusive catalog writer
-        # behind active submissions. Recheck the real claim under the lock.
+        # Skip the browser lease when idle. Recheck the claim under its job lock.
         now = int(time.time())
         if not db.execute("""SELECT 1 WHERE EXISTS (
                 SELECT 1 FROM amazon_import_execution WHERE runner_id<>'' AND lease_until<=?)
@@ -278,14 +277,19 @@ def run_fallback(catalog):
                        WHERE i.state='fallback_queued' AND j.state='collecting' AND i.lease_until>?)""",
                           (now, now)).fetchone():
             return False
-        write_lock(db)
+        write_lock(db, 'amazon-browser')
         for expired in db.execute("SELECT job_id FROM amazon_import_execution WHERE runner_id<>'' AND lease_until<=?",(int(time.time()),)).fetchall():
+            write_lock(db, "amazon-job:" + expired[0])
             recover_execution(db,expired[0])
         if db.execute("SELECT 1 FROM amazon_import_items WHERE state='fallback_running' AND lease_until>? LIMIT 1",(int(time.time()),)).fetchone():return False
         row=db.execute('''SELECT i.*,j.actor_id,j.result_json FROM amazon_import_items i JOIN amazon_import_jobs j ON j.id=i.job_id
             WHERE i.state='fallback_queued' AND j.state='collecting' AND i.lease_until>? ORDER BY j.created_at,i.asin LIMIT 1''',(int(time.time()),)).fetchone()
         if not row:return False
         row=dict(row)
+        write_lock(db, "amazon-job:" + row['job_id'])
+        if not db.execute("SELECT 1 FROM amazon_import_items WHERE job_id=? AND root_asin=? AND asin=? AND token=? AND state='fallback_queued' AND lease_until>?",
+                          (row['job_id'],row['root_asin'],row['asin'],row['token'],int(time.time()))).fetchone():
+            return False
         if row['actor_id']:
             user=db.execute('SELECT active,role FROM users WHERE id=?',(row['actor_id'],)).fetchone()
             if not user or not user['active']:
@@ -304,7 +308,7 @@ def run_fallback(catalog):
     except Exception as exc:
         message=exc.detail if isinstance(exc,HTTPException) else str(exc) if isinstance(exc,ValueError) else '服务器 Wraith 采集失败'
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, 'amazon-job:' + row['job_id'])
             db.execute("UPDATE amazon_import_items SET state='running',message=? WHERE job_id=? AND root_asin=? AND asin=? AND token=? AND state='fallback_running'",
                 ('Wraith 未完成：'+message[:700]+'；请在员工浏览器人工处理',row['job_id'],row['root_asin'],row['asin'],row['token']))
             touch(db,row['job_id'])
@@ -384,7 +388,8 @@ def routes(catalog):
         asins=parse_inputs(data.text,data.marketplace);uid=actor(request);jid=data.request_id
         signature=hashlib.sha256(json.dumps([asins,data.include_variants,data.marketplace]).encode()).hexdigest()
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, f'amazon-actor:{uid}')
+            write_lock(db, f'amazon-job:{jid}')
             if db.execute('SELECT 1 FROM amazon_import_jobs WHERE id=?',(jid,)).fetchone():
                 job=owned(db,jid,uid)
                 previous=json.loads(job['result_json'])
@@ -419,9 +424,14 @@ def routes(catalog):
     def claim(jid:str,request:Request):
         uid=actor(request);now=int(time.time())
         with catalog.connect() as db:
-            write_lock(db);job=owned(db,jid,uid)
+            write_lock(db, f'amazon-actor:{uid}')
+            expired_jobs = db.execute("""SELECT e.job_id FROM amazon_import_execution e
+                JOIN amazon_import_jobs j ON j.id=e.job_id
+                WHERE j.actor_id=? AND e.runner_id<>'' AND e.lease_until<=?""",(uid,now)).fetchall()
+            resource_locks(db, ['amazon-job:' + jid, *('amazon-job:' + r[0] for r in expired_jobs)])
+            job=owned(db,jid,uid)
             if job['state'] in ('complete','cancelled'):return dict(task=None,job=public_job(db,jid,uid))
-            for expired in db.execute("SELECT e.job_id FROM amazon_import_execution e JOIN amazon_import_jobs j ON j.id=e.job_id WHERE j.actor_id=? AND e.runner_id<>'' AND e.lease_until<=?",(uid,now)).fetchall():
+            for expired in expired_jobs:
                 recover_execution(db,expired[0])
             identity=runner(request)
             execution_check(db,jid,identity)
@@ -446,7 +456,7 @@ def routes(catalog):
     @router.post('/jobs/{jid}/heartbeat')
     def heartbeat(jid:str,request:Request):
         with catalog.connect() as db:
-            write_lock(db);job=owned(db,jid,actor(request));active_actor(db,actor(request))
+            write_lock(db, f'amazon-job:{jid}');job=owned(db,jid,actor(request));active_actor(db,actor(request))
             if job['state']!='collecting':return public_job(db,jid,actor(request))
             identity=runner(request)
             record=execution_check(db,jid,identity)
@@ -460,7 +470,7 @@ def routes(catalog):
     @router.post('/jobs/{jid}/progress')
     def progress(jid:str,data:Progress,request:Request):
         with catalog.connect() as db:
-            write_lock(db);_,row=target(db,jid,actor(request),data.root_asin,data.asin,data.token)
+            write_lock(db, f'amazon-job:{jid}');_,row=target(db,jid,actor(request),data.root_asin,data.asin,data.token)
             if row['state']=='running':
                 messages={'browser':'员工浏览器后台采集中','location':'等待执行设备设置配送邮编',
                           'verification':'等待网页验证处理','processing':'页面已取得，正在解析商品与缓存图片'}
@@ -483,7 +493,7 @@ def routes(catalog):
         from .amazon_browser import configured
         if not configured():raise HTTPException(409,'服务器尚未启用 Wraith，请在员工浏览器完成人工验证')
         with catalog.connect() as db:
-            write_lock(db);_,row=target(db,jid,actor(request),data.root_asin,data.asin,data.token)
+            write_lock(db, f'amazon-job:{jid}');_,row=target(db,jid,actor(request),data.root_asin,data.asin,data.token)
             if row['state']=='running':
                 queued=db.execute("SELECT COUNT(*) FROM amazon_import_items WHERE state IN ('fallback_queued','fallback_running')").fetchone()[0]
                 if queued>=20:raise HTTPException(429,'Wraith 等待队列已满，请在员工浏览器处理')
@@ -494,7 +504,7 @@ def routes(catalog):
     @router.post('/jobs/{jid}/fail')
     def fail(jid:str,data:Failed,request:Request):
         with catalog.connect() as db:
-            write_lock(db);_,row=target(db,jid,actor(request),data.root_asin,data.asin,data.token)
+            write_lock(db, f'amazon-job:{jid}');_,row=target(db,jid,actor(request),data.root_asin,data.asin,data.token)
             if row['state']!='done':db.execute("UPDATE amazon_import_items SET state='failed',message=? WHERE job_id=? AND root_asin=? AND asin=?",(data.message,jid,data.root_asin,data.asin))
             touch(db,jid)
             return public_job(db,jid,actor(request))
@@ -502,7 +512,7 @@ def routes(catalog):
     @router.post('/jobs/{jid}/pause')
     def pause(jid:str,request:Request,data:Pause|None=None):
         with catalog.connect() as db:
-            write_lock(db);uid=actor(request);owned(db,jid,uid)
+            write_lock(db, f'amazon-job:{jid}');uid=actor(request);owned(db,jid,uid)
             recover_execution(db,jid)
             job=owned(db,jid,uid)
             if job['state']=='collecting':
@@ -515,7 +525,7 @@ def routes(catalog):
     def cancel(jid:str,request:Request):
         uid=actor(request)
         with catalog.connect() as db:
-            write_lock(db);active_actor(db,uid);job=owned(db,jid,uid)
+            write_lock(db, f'amazon-job:{jid}');active_actor(db,uid);job=owned(db,jid,uid)
             if job['state']=='complete':
                 raise HTTPException(409,'该任务已结束并保存，不能取消；已入库商品请在商品库管理')
             if job['state']!='cancelled':
@@ -532,9 +542,10 @@ def routes(catalog):
     return router
 
 
+@retry_transaction
 def finalize(catalog,jid,uid,identity=''):
     with catalog.connect() as db:
-        write_lock(db);active_actor(db,uid);job=owned(db,jid,uid)
+        write_lock(db, f'amazon-job:{jid}');active_actor(db,uid);job=owned(db,jid,uid)
         marketplace=json.loads(job['result_json']).get('_marketplace','US')
         config=market_config(marketplace)
         if job['state']=='complete':return public_job(db,jid,uid)
@@ -544,6 +555,10 @@ def finalize(catalog,jid,uid,identity=''):
         rows=[dict(r) for r in db.execute('SELECT * FROM amazon_import_items WHERE job_id=?',(jid,))]
         if any(r['state'] in ('running','fallback_queued','fallback_running') for r in rows):
             raise HTTPException(409,'请先暂停正在采集的任务，再保存已采集商品')
+        if rows:
+            ids = {hashlib.sha256(f'{config["namespace"]}:{r["root_asin"]}'.encode()).hexdigest()[:24] for r in rows}
+            source = 'Amazon_CA' if marketplace == 'CA' else 'Amazon'
+            write_lock(db, listing_ids=ids, source_keys={source + ':' + r['asin'] for r in rows})
         listings=[];captures=[];failures=[];stale=[]
         for root in dict.fromkeys(r['root_asin'] for r in rows):
             group=[r for r in rows if r['root_asin']==root]

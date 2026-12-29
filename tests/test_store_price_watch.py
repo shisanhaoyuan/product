@@ -179,7 +179,7 @@ def test_cached_receipt_restores_missing_cost_but_not_a_different_market(offers,
         assert db.execute('SELECT COUNT(*) FROM source_captures').fetchone()[0] == 1
 
 
-def test_operator_multiplier_is_private_and_ambiguous_sku_never_suggests(team, vault):
+def test_operator_multiplier_is_shared_and_ambiguous_sku_never_suggests(team, vault):
     from catalog.walmart_publishing_client import WalmartPublishingClient
     import httpx
     admin, _ = login(team, 'admin')
@@ -196,7 +196,7 @@ def test_operator_multiplier_is_private_and_ambiguous_sku_never_suggests(team, v
     team.state.catalog.ingest(ImportBundle(namespace='test', label='test', listings=[
         product(platform_sku='REMOTE-ONLY'), product(1, sku='REMOTE-ONLY')]))
     assert compare(editor)['multiplier'] == '1.25'
-    assert compare(admin)['multiplier'] == '1.1'
+    assert compare(admin)['multiplier'] == '1.25'
     assert compare(admin)['advice'] == 'unmatched' and 'suggested' not in compare(admin)
     assert not admin.get(api).json()['items'][0].get('amazon_url')
     assert not remote.writes

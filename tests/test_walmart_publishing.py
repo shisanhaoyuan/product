@@ -206,6 +206,74 @@ def test_editor_entry_keeps_preview_lazy_and_returns_one_compressed_draft(publis
     assert plain.json() == entry and len(response.content) == len(plain.content)
 
 
+@pytest.mark.parametrize('warehouse', [tuple(f'W{i}' for i in range(1, 101))], indirect=True)
+def test_compact_editor_defers_only_source_evidence_and_preserves_edits(publishing):
+    client, _, _, _, _, base, _ = publishing
+    full = client.post(base+'/prepare?editor=true', headers={'accept-encoding': 'gzip'})
+    light = client.post(base+'/prepare?editor=true&compact=true', headers={'accept-encoding': 'gzip'})
+    assert full.headers['content-encoding'] == light.headers['content-encoding'] == 'gzip'
+    assert int(light.headers['content-length']) < int(full.headers['content-length'])
+    original = full.json()['document']
+    doc = light.json()['document']
+    assert doc['source_details_deferred']
+    for key in ('rows', 'variant_groups', 'validation', 'requirements', 'results', 'revision'):
+        assert doc[key] == original[key]
+    assert client.get(base+'?compact=true').json() == doc
+    expected = original['basis']['items'][-1]['variants'][0]
+    variant = doc['basis']['items'][-1]['variants'][0]
+    assert 'source_facts' not in variant and 'attributes' not in variant['content']
+    assert variant['content']['copy'] == {'title': expected['content']['copy']['title']}
+    assert variant['content']['images'] == expected['content']['images'][:1]
+    for key in ('sku', 'price', 'stock', 'shipping_fee', 'platform_sku'):
+        assert variant[key] == expected[key]
+    params = dict(sku=variant['platform_sku'], revision=doc['revision'])
+    assert client.get(base+'/source-detail', params=params).json() == expected
+    assert client.get(base+'/source-detail', params=params | {'sku': 'foreign'}).status_code == 404
+    doc['rows'][-1]['orderable']['price'] = 123.45
+    response = client.patch(base+'?compact=true', json={k:doc[k] for k in ('revision','version','rows')})
+    assert response.json()['source_details_deferred']
+    assert client.get(base+'/source-detail', params=params).status_code == 409
+    assert client.get(base).json()['basis'] == original['basis']
+    assert client.get(base).json()['rows'][-1]['orderable']['price'] == 123.45
+
+
+def test_existing_editor_and_stock_skip_full_preparation(publishing, monkeypatch):
+    client, catalog, _, _, batch, base, remote = publishing
+    before = ready(publishing)
+    def unexpected(*args, **kwargs):
+        pytest.fail('reopening or changing stock must not rerun preparation or full validation')
+    monkeypatch.setattr('catalog.listing_generation_jobs.start_transaction', unexpected)
+    monkeypatch.setattr('catalog.walmart_publishing.check_rows', unexpected)
+    reopened = client.post(base+'/prepare?editor=true')
+    assert reopened.json()['document'] == before
+    sku = before['rows'][0]['platform_sku']
+    data = dict(skus=[sku], revision=before['revision'], quantity=0)
+    def change(**overrides):
+        return client.patch(base+'/draft-stock', json=data | overrides)
+    for params in [dict(skus=[sku,sku]), dict(skus=[sku,'unknown']), dict(quantity=-1),
+                   dict(quantity=1.5), dict(quantity=True), dict(quantity=1000000000)]:
+        assert change(**params).status_code == 422
+    with monkeypatch.context() as blocked:
+        blocked.setattr('catalog.walmart_publishing.latest_results',
+                        lambda *args: {sku: {'status': 'published'}})
+        assert change().status_code == 409
+    with monkeypatch.context() as light:
+        light.setattr('catalog.walmart_publishing.public_document', unexpected)
+        result = change()
+        assert result.status_code == 200 and result.json()['changed'] == [sku]
+        assert result.json()['revision'] == data['revision']+1
+        assert change(quantity=9).status_code == 409
+        assert change(revision=result.json()['revision']).json() == result.json() | {'changed': []}
+    saved = client.get(base).json()
+    assert saved['rows'] == [before['rows'][0] | {'target_stock': 0}, before['rows'][1]]
+    assert not saved['validation']['current'] and not saved['validation'].get('id')
+    assert not remote.posts and not remote.stock
+    with catalog.connect() as db:
+        records = db.execute("SELECT details_json FROM walmart_listing_events WHERE batch_id=? AND action='draft_stock'",
+                             (batch['id'],)).fetchall()
+        assert len(records) == 1 and json.loads(records[0][0])['quantity'] == 0
+
+
 def test_opening_active_generation_keeps_revision_and_selected_sku_detail(publishing, monkeypatch):
     from catalog.listing_generation_jobs import start_job
     from test_listing_generation import AI

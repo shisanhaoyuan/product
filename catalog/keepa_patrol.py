@@ -258,6 +258,8 @@ def _save(catalog, job, target, quote, cached, actor):
     market, asin = job['market'], job['asin']
     with catalog.connect() as db:
         write_lock(db, listing_ids=[lid])
+        if getattr(db, 'cache_changes', None) is not None:
+            db.cache_changes.product_source = market_config(market)['source']
         # Keep the claim stable until the capture commits, even if the lease
         # expired while waiting for another writer on this listing.
         sql = 'SELECT lease FROM keepa_checks WHERE market=? AND asin=?'

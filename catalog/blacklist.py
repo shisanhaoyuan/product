@@ -121,7 +121,7 @@ def blacklist_routes(catalog):
         now = datetime.now(timezone.utc).isoformat()
         try:
             with catalog.connect() as db:
-                write_lock(db)
+                write_lock(db, 'seller-rules')
                 entry_id = insert_id(db, '''INSERT INTO seller_blacklist
                     (source,seller,source_key,seller_key,reason,created_at,updated_at) VALUES(?,?,?,?,?,?,?)''',
                     (data.source, data.seller, seller_key(data.source), seller_key(data.seller), data.reason, now, now))
@@ -134,7 +134,7 @@ def blacklist_routes(catalog):
     @router.patch('/{entry_id}')
     def update(entry_id: int, data: SellerUpdate, request: Request):
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, 'seller-rules')
             old = db.execute('SELECT * FROM seller_blacklist WHERE id=?', (entry_id,)).fetchone()
             if not old:
                 raise HTTPException(404, '黑名单记录不存在')

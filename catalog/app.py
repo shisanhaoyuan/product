@@ -32,6 +32,7 @@ from .product_search import normalize_identifiers
 from .product_ranges import ProductRanges
 from .database import DatabaseBusy
 from .concurrency import AdmissionMiddleware, RequestGate, busy_response, setting
+from .write_timing import WriteTimingMiddleware
 from starlette.concurrency import run_in_threadpool
 
 ROOT=Path(__file__).resolve().parent.parent
@@ -65,7 +66,8 @@ def create_app(database=None):
         limiter.total_tokens=setting('CATALOG_HTTP_THREADS',32,minimum=16,maximum=128)
         catalog._closing=False
         from .listing_submit_queue import serve as serve_submit_queue
-        tasks=[asyncio.create_task(serve_submit_queue(app))]
+        from .store_raises import serve as serve_raises
+        tasks=[asyncio.create_task(serve_submit_queue(app)), asyncio.create_task(serve_raises(app))]
         from . import keepa_patrol
         if os.getenv('KEEPA_API_KEY', '').strip():
             tasks.append(asyncio.create_task(keepa_patrol.serve(catalog)))
@@ -206,9 +208,10 @@ def create_app(database=None):
         result.headers['Content-Security-Policy']="default-src 'self'; img-src 'self' https: http: data:; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
         return result
 
-    # Added last so admission happens before session lookup, request body reads
+    # Admission happens before session lookup, request body reads
     # and synchronous route dispatch. Long requests cannot fill every lane.
     app.add_middleware(AdmissionMiddleware,gate=gate)
+    app.add_middleware(WriteTimingMiddleware)
 
     @app.get('/api/keepa/quota')
     def keepa_quota(refresh: bool = False):

@@ -5,11 +5,13 @@ import asyncio
 import os
 import re
 import threading
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
 from starlette.responses import JSONResponse
+from .write_timing import current
 
 
 # 读取并限制并发环境配置，使异常值不会产生无界的执行器。
@@ -173,13 +175,19 @@ class AdmissionMiddleware:
     @asynccontextmanager
     async def _admit(self, scope, receive, send):
         context = self.gate.enter(request_lane(scope))
+        timing = current.get()
+        started = time.perf_counter()
         try:
             await context.__aenter__()
         except AdmissionBusy:
+            if timing:
+                timing.queue = time.perf_counter() - started
             await busy_response(not_started=True)(scope, receive, send)
             yield False
         else:
             try:
+                if timing:
+                    timing.queue = time.perf_counter() - started
                 yield True
             finally:
                 await context.__aexit__(None, None, None)

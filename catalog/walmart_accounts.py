@@ -214,7 +214,7 @@ def walmart_routes(catalog):
         except (VaultError, WalmartError) as exc:
             raise HTTPException(400, str(exc)) from None
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, f'walmart-submit-store:{data.store_id}')
             store(db, data.store_id)
             check_revision(account(db, data.store_id), expected)
             compatible(db, data.store_id, identity, data.marketplace)
@@ -237,7 +237,7 @@ def walmart_routes(catalog):
     def bind_sync(store_id, data, request):
         try:
             with catalog.connect() as db:
-                write_lock(db)
+                write_lock(db, f'walmart-submit-store:{store_id}')
                 from .walmart_publishing import assert_not_sending
                 assert_not_sending(db, store_id)
                 store(db, store_id)
@@ -287,7 +287,7 @@ def walmart_routes(catalog):
         except (VaultError, WalmartError) as exc:
             error = str(exc)
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, f'walmart-submit-store:{store_id}')
             from .walmart_publishing import assert_not_sending
             assert_not_sending(db, store_id)
             store(db, store_id)
@@ -308,7 +308,7 @@ def walmart_routes(catalog):
 
     def unbind_sync(store_id, data, request):
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, f'walmart-submit-store:{store_id}')
             from .walmart_publishing import assert_not_sending
             assert_not_sending(db, store_id)
             # Unbinding a disabled store is allowed.

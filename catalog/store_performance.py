@@ -229,7 +229,7 @@ def build(catalog, session, request, sid, metric, job, bound, end):
 
 
 def ranking(catalog, session, request, background, sid, metric, direction, page, sku, refresh, retry_failed,
-            advice='', stock=''):
+            advice='', stock='', warm=False):
     """同店同指标复用一次完整快照，先全店排序再分页，允许查询零销量商品。"""
     from .walmart_publishing import binding
     from .store_items import attach_images
@@ -238,15 +238,26 @@ def ranking(catalog, session, request, background, sid, metric, direction, page,
     metric = 'returns' if metric == 'refunds' else metric
     timestamp = int(time())
     with catalog.connect() as db:
-        write_lock(db, f'store-ranking:{sid}:{metric}')
-        _, bound = binding(db, sid)
+        _, bound = binding(db, sid, include_spec=False)
         row = db.execute('SELECT * FROM walmart_store_rankings WHERE store_id=? AND metric=?',
                          (sid, metric)).fetchone()
+        if metric == 'catalog' and not refresh and (not row or row['state'] != 'loading'):
+            # Sales/return snapshots also contain the full platform catalog.
+            recent = db.execute("""SELECT * FROM walmart_store_rankings WHERE store_id=? AND partner=?
+                AND revision=? AND state='ready' AND updated>? ORDER BY updated DESC,metric LIMIT 1""",
+                (sid,bound['partner_id'],bound['revision'],timestamp-900)).fetchone()
+            if recent:
+                row = recent
         same = row and row['partner'] == bound['partner_id'] and row['revision'] == bound['revision']
         running = same and row['state'] == 'loading' and timestamp - row['updated'] < 300
         expired = same and page == 1 and row['state'] == 'ready' and timestamp - row['updated'] >= 900
         retry = same and retry_failed and row['state'] == 'failed'
         if not running and (not same or refresh or retry or expired or row['state'] == 'loading'):
+            write_lock(db, f'store-ranking:{sid}:{metric}')
+            current_job = db.execute('SELECT job,state FROM walmart_store_rankings WHERE store_id=? AND metric=?',
+                                     (sid,metric)).fetchone()
+            if current_job and (not row or current_job['job'] != row['job'] or current_job['state'] != row['state']):
+                return dict(state='loading',message='正在更新商品列表')
             end = datetime.fromtimestamp(timestamp, timezone.utc)
             job = uuid4().hex
             db.execute("""INSERT INTO walmart_store_rankings VALUES(?,?,?,?,?,'loading',?,?,'准备读取')
@@ -258,13 +269,17 @@ def ranking(catalog, session, request, background, sid, metric, direction, page,
             return dict(state='loading', message='准备读取')
         if row['state'] != 'ready':
             return dict(state=row['state'], message=row['message'])
+        if warm:
+            return dict(state='ready')
+        catalog_order = metric == 'catalog'
+        metric = row['metric']
         where, args = 'store_id=? AND metric=?', [sid, metric]
         if sku:
             where += ' AND sku=?'
             args.append(sku)
         snapshot = dict(row)
     # Release the ranking lock before comparing with local catalog data.
-    from .store_price_watch import compare
+    from .store_price_watch import compare, add_stock, stock_events, market_config, catalog_actor
     from .database import read_snapshot
     with catalog.connect() as db:
         read_snapshot(db)
@@ -276,19 +291,29 @@ def ranking(catalog, session, request, background, sid, metric, direction, page,
         order = 'DESC' if direction == 'desc' else 'ASC'
         filtered = bool(advice or stock)
         limit = '' if filtered else ' LIMIT 50 OFFSET ?'
+        ordering = 'sku' if catalog_order else f'{column} {order} NULLS LAST,sku'
         rows = db.execute(f"""SELECT units,refunded,item_json FROM walmart_store_rank_items WHERE {where}
-            ORDER BY {column} {order} NULLS LAST,sku{limit}""", args if filtered else [*args, (page-1)*50])
+            ORDER BY {ordering}{limit}""", args if filtered else [*args, (page-1)*50])
         items = [dict(json.loads(r['item_json']), units=r['units'], refunded=r['refunded']) for r in rows]
-        compare(db, request, sid, bound['partner_id'], bound['marketplace'], items)
+        factor = compare(db, request, sid, bound['partner_id'], bound['marketplace'], items,
+                         include_stock=not advice or bool(stock))
+        plan = None
         if filtered:
             items = [i for i in items if (not advice or i['comparison']['advice'] == advice)
                      and (not stock or i['comparison']['stock'] == stock)]
+            if advice == 'up':
+                from .store_raises import preview
+                plan = preview(db, sid, bound, items, factor)
             total = len(items)
             items = items[(page-1)*50:page*50]
         else:
             total = db.execute(f'SELECT COUNT(*) FROM walmart_store_rank_items WHERE {where}', args).fetchone()[0]
+        if advice and not stock:
+            asins = {i['comparison']['asin'] for i in items if i['comparison'].get('asin')}
+            add_stock(items, stock_events(db, asins, market_config(bound['marketplace']), catalog_actor(request)))
         attach_images(db, items, sid, bound['partner_id'])
         return dict(state='ready', as_of=snapshot['as_of'], items=items, total=total,
+                    multiplier=factor, raise_plan=plan, snapshot=snapshot['job'],
                     cursor=str(page+1) if page*50 < total else '', partner=bound['partner_id'],
                     revision=bound['revision'], marketplace=bound['marketplace'],
                     currency='CAD' if bound['marketplace']=='CA' else 'USD')

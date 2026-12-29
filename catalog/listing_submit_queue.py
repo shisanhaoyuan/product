@@ -65,11 +65,13 @@ def receipt(db, first):
 
 
 def submit_lock(db, bid, store_id, request_key):
-    """Order: catalog (shared), batch, global idempotency key, then store FIFO."""
+    """Order: batch, idempotency key, then store FIFO."""
     write_lock(db, batch_id=bid)
     if is_postgres(db):
         write_lock(db, f'walmart-submit-request:{request_key}')
         write_lock(db, store_scope(store_id))
+        from .database import resource_locks
+        resource_locks(db, ["seller-rules"], shared=True)
 
 
 def store_scope(store_id):
@@ -77,12 +79,8 @@ def store_scope(store_id):
 
 
 def queue_catalog_lock(db):
-    # Keep legacy cancellation / result reconciliation mutually exclusive while
-    # allowing queue operations and other batches to progress in parallel.
-    if is_postgres(db):
-        db.execute("SELECT pg_advisory_xact_lock_shared(hashtextextended('jiwu:catalog',0))")
-    elif not db.in_transaction:
-        write_lock(db)
+    if not is_postgres(db) and not db.in_transaction:
+        write_lock(db, 'sqlite-queue')
 
 
 def poll_lock(db, store_id, aid, *, sku=None, batch_id=None):
@@ -90,10 +88,10 @@ def poll_lock(db, store_id, aid, *, sku=None, batch_id=None):
 
     Only a change to visible submission results also needs the draft's batch
     lock. Different attempts in one store may poll in parallel. A binding
-    change or legacy sync still takes the exclusive catalog lock.
+    change takes the exclusive store lock.
     """
     if not is_postgres(db):
-        write_lock(db)
+        write_lock(db, 'sqlite-poll')
         return
     if batch_id is not None:
         write_lock(db, batch_id=batch_id)

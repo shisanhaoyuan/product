@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Request, Query
 from pydantic import BaseModel, ConfigDict, Field
 
-from .database import write_lock, is_postgres
+from .database import write_lock, is_postgres, resource_locks, stored_jsonb
 from .prelisting import encoded, fingerprint
 from .credential_vault import VaultError
 from .walmart_listing_schema import identifier_errors
@@ -84,14 +84,14 @@ def resource_digest(db, bound):
     return fingerprint(resources)
 
 
-def evidence_errors(db, doc, row, item):
-    record=db.execute('SELECT data_json FROM listing_preparation_blockers WHERE batch_id=? AND platform_sku=?',
+def evidence_errors(db, doc, row, item, records=None):
+    record=records.get(row["platform_sku"]) if records is not None else db.execute('SELECT data_json FROM listing_preparation_blockers WHERE batch_id=? AND platform_sku=?',
                       (doc['batch_id'],row['platform_sku'])).fetchone()
     if not record:
         return []
     from .listing_legacy_status import is_legacy_issue
     from .amazon_pricing import unknown_shipper
-    blockers=json.loads(record[0]);issues=[]
+    blockers=json.loads(record["data_json"]);issues=[]
     for blocker in blockers:
         if is_legacy_issue(blocker) or unknown_shipper(blocker.get('message')):
             continue
@@ -112,12 +112,12 @@ def identifier_owners(rows):
     return owners
 
 
-def identifier_ownership_errors(db,row,item,owners,source_brand):
+def identifier_ownership_errors(db,row,item,owners,source_brand,assigned_codes=None):
     identity=row['identification']
     if identity['mode']!='identifier' or not identity.get('value'):
         return []
     key=identity['value'].zfill(14);brand=row['visible'].get('brand','')
-    assigned=db.execute('SELECT * FROM listing_real_identifiers WHERE code_key=?',(key,)).fetchone()
+    assigned=assigned_codes.get(key) if assigned_codes is not None else db.execute('SELECT * FROM listing_real_identifiers WHERE code_key=?',(key,)).fetchone()
     errors=[]
     if assigned and (assigned['brand']!=brand or assigned['source_system']!=item['source'] or assigned['source_sku']!=row['source_sku']):
         errors.append(dict(path='identification',message='真实编码池归属与当前来源 SKU 或品牌不符，不能借用其他商品编码'))
@@ -216,9 +216,11 @@ def pool_lookup(db, source_system, source_sku, brand):
 
 
 def pool_assignment(db, source_system, source_sku, brand, actor_id=None, *, candidates=None):
-    """Caller holds the catalog write lock. Candidate lists live only for this transaction."""
+    """Serialize identical source claims, never unrelated drafts."""
     if not source_system or not source_sku or not brand:
         raise HTTPException(422,'编码分配必须有来源、子 SKU 和品牌')
+    if is_postgres(db):
+        write_lock(db, 'ean-owner:' + encoded([source_system,source_sku,brand]))
     existing = pool_lookup(db, source_system, source_sku, brand)
     if existing:
         return dict(existing)
@@ -232,17 +234,24 @@ def pool_assignment(db, source_system, source_sku, brand, actor_id=None, *, cand
                     SELECT 1 FROM listing_identifier_usage u WHERE u.code_key=p.code_key)
                 ORDER BY p.code_key""", (scope,))]
         available = candidates[scope]
-        if not available:
-            continue
-        index = secrets.randbelow(len(available))
-        available[index], available[-1] = available[-1], available[index]
-        key = available.pop()
-        row = db.execute("""UPDATE listing_real_identifiers
-            SET source_system=?,source_sku=?,brand=?,package_key='each'
-            WHERE code_key=? AND source_sku='' RETURNING *""",
-            (source_system,source_sku,brand,key)).fetchone()
+        row = None
+        while available:
+            index = secrets.randbelow(len(available))
+            available[index], available[-1] = available[-1], available[index]
+            key = available.pop()
+            if is_postgres(db):
+                if not db.execute('''SELECT 1 FROM listing_real_identifiers WHERE code_key=?
+                        AND source_sku='' FOR UPDATE SKIP LOCKED''', (key,)).fetchone():
+                    continue
+            row = db.execute("""UPDATE listing_real_identifiers
+                SET source_system=?,source_sku=?,brand=?,package_key='each'
+                WHERE code_key=? AND source_sku='' AND NOT EXISTS
+                    (SELECT 1 FROM listing_identifier_usage WHERE code_key=?) RETURNING *""",
+                (source_system,source_sku,brand,key,key)).fetchone()
+            if row:
+                break
         if not row:
-            raise HTTPException(409,'编码归属已变化，请重新分配')
+            continue
         db.execute('INSERT INTO listing_identifier_events VALUES(?,?,?,?,?,?)',
             (uuid.uuid4().hex,key,actor_id,'assign',encoded(dict(source_system=source_system,
              source_sku=source_sku,brand=brand,package_key='each')),int(time.time())))
@@ -265,6 +274,9 @@ def allocate_document_identifiers(db, doc, actor_id=None, *, skus=None):
     rows=json.loads(doc['rows_json']);latest=latest_results(db,doc['batch_id'])
     changed=[];missing=[];skipped=[]
     candidates = {}
+    resource_locks(db, ('ean-owner:' + encoded([sources.get((r['listing_id'],r['source_sku'])),
+                                                r['source_sku'],basis['brand']])
+                        for r in rows if needs_identifier(r) and (skus is None or r['platform_sku'] in skus)))
     for row in rows:
         sku=row['platform_sku']
         if skus is not None and sku not in skus:
@@ -377,6 +389,10 @@ class CodeImport(BaseModel):
 
 def import_identifier_rows(db, items, actor_id=None):
     """Shared atomic import; duplicates never overwrite allocation or metadata."""
+    if is_postgres(db):
+        items = [RealCode.model_validate(v) if isinstance(v,dict) else v for v in items]
+        resource_locks(db, ('ean-owner:' + encoded([i.source_system,i.source_sku,i.brand])
+                            for i in items if i.source_sku))
     existing={r['code_key']:dict(r) for r in db.execute('SELECT * FROM listing_real_identifiers')}
     owners={(r['source_system'],r['source_sku'],r['brand']) for r in existing.values() if r['source_sku']}
     new=[];events=[];seen=set();duplicates=0;at=datetime.now(timezone.utc).isoformat()
@@ -426,7 +442,7 @@ def prerequisite_routes(catalog):
             with market_session(request.app.state.walmart_publisher,bound) as remote:
                 nodes=normalize_nodes(remote.nodes());types=taxonomy_options(remote.taxonomy())
             with catalog.connect() as db:
-                write_lock(db);_,live=binding(db,sid,bound['partner_id'])
+                write_lock(db, f'walmart-submit-store:{sid}');_,live=binding(db,sid,bound['partner_id'])
                 if live['revision']!=bound['revision']:
                     raise HTTPException(409,'店铺绑定已改变，请刷新')
                 cache_put(db,bound,'nodes',nodes);cache_put(db,bound,'taxonomy',types)
@@ -458,7 +474,7 @@ def prerequisite_routes(catalog):
                         if not approved_exemption(remote,row,ex.category,ex.submission_id):
                             raise HTTPException(422,'未查到该店铺、品牌及类目准确的 APPROVED 豁免')
             with catalog.connect() as db:
-                write_lock(db);_,live=binding(db,sid,bound['partner_id'])
+                write_lock(db, f'walmart-submit-store:{sid}');_,live=binding(db,sid,bound['partner_id'])
                 current=preparation_settings(db,live)
                 if current['revision']!=data.revision or live['revision']!=bound['revision']:
                     raise HTTPException(409,'店铺或生成配置已变化，请刷新')
@@ -469,9 +485,11 @@ def prerequisite_routes(catalog):
                     DO UPDATE SET partner_id=excluded.partner_id,revision=excluded.revision,data_json=excluded.data_json,updated_at=excluded.updated_at''',
                     (sid,bound['partner_id'],data.revision+1,encoded(record),datetime.now(timezone.utc).isoformat()))
                 # Configuration affects readiness, including drafts in other tabs.
-                for b in db.execute('SELECT id,preview_json FROM prelisting_batches'):
-                    if json.loads(b['preview_json'])['store']['id']==sid:
-                        db.execute("UPDATE walmart_listing_documents SET validation_json='{}' WHERE batch_id=?",(b['id'],))
+                preview = stored_jsonb('preview_json') if is_postgres(db) else 'preview_json'
+                db.execute(f"""UPDATE walmart_listing_documents SET validation_json='{{}}'
+                    WHERE validation_json<>'{{}}' AND batch_id IN (
+                       SELECT id FROM prelisting_batches WHERE CAST({preview}->'store'->>'id' AS TEXT)=?)""",
+                    (str(sid),))
                 from .walmart_accounts import event
                 event(db,sid,getattr(request.state,'user',{}).get('id',0),'preparation_settings','已更新并核验生成前提配置')
                 return record | {'revision':data.revision+1}
@@ -501,7 +519,7 @@ def prerequisite_routes(catalog):
         if len({i.value.zfill(14) for i in data.items})!=len(data.items):
             raise HTTPException(422,'导入中包含重复或等价编码')
         with catalog.connect() as db:
-            write_lock(db)
+            write_lock(db, 'identifier-import')
             return import_identifier_rows(db,data.items,getattr(request.state,'user',{}).get('id'))
 
     @router.post('/identifiers/spreadsheet')
@@ -520,7 +538,7 @@ def prerequisite_routes(catalog):
             if preview:
                 return report | dict(preview=True)
             with catalog.connect() as db:
-                write_lock(db)
+                write_lock(db, 'identifier-import')
                 result=import_identifier_rows(db,items,actor)
                 report |= result | dict(brand=brand.strip(),at=datetime.now(timezone.utc).isoformat())
                 db.execute('INSERT INTO listing_identifier_imports VALUES(?,?,?,?,?,?,?)',
@@ -529,3 +547,38 @@ def prerequisite_routes(catalog):
         return await run_in_threadpool(process)
 
     return router
+
+
+def validation_inputs(db, bid, rows):
+    """Batch even negative lookups. Images stay scoped by listing, child and URL."""
+    blockers, codes, evidence, assets = {}, {}, {}, set()
+    def select(sql, keys):
+        keys = sorted(set(keys))
+        for start in range(0, len(keys), 400):
+            group = keys[start:start+400]
+            yield from db.execute(sql + ' IN (' + ','.join('?' for _ in group) + ')', group)
+    for start in range(0, len(rows), 400):
+        skus = [r['platform_sku'] for r in rows[start:start+400]]
+        marks = ','.join('?' for _ in skus)
+        for record in db.execute(f"""SELECT platform_sku,data_json FROM listing_preparation_blockers
+                WHERE batch_id=? AND platform_sku IN ({marks})""", (bid,*skus)):
+            blockers[record['platform_sku']] = record
+    keys = (r['identification']['value'].zfill(14) for r in rows if r['identification'].get('value'))
+    for record in select('SELECT * FROM listing_real_identifiers WHERE code_key', keys):
+        codes[record['code_key']] = record
+    for r in select('SELECT listing_id,source_sku,url_hash,digest FROM listing_image_evidence WHERE listing_id',
+                    (r['listing_id'] for r in rows)):
+        evidence.setdefault((r[0], r[1], r[2]), set()).add(r[3])
+    local = set()
+    for row in rows:
+        v = row['visible']
+        urls = [v.get('mainImageUrl')]
+        if isinstance(v.get('productSecondaryImageURL'),list):
+            urls.extend(v['productSecondaryImageURL'])
+        if isinstance(v.get('swatchImages'),list):
+            urls.extend(x.get('swatchImageUrl') for x in v['swatchImages'] if isinstance(x,dict))
+        local.update(u.rsplit('/',1)[1] for u in urls if isinstance(u,str) and u.startswith('/api/products/images/assets/'))
+    assets.update(r[0] for r in select('SELECT digest FROM image_objects WHERE digest',local))
+    if not is_postgres(db):
+        assets.update(r[0] for r in select('SELECT digest FROM image_assets WHERE digest',local-assets))
+    return blockers, codes, evidence, assets

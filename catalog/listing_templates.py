@@ -17,7 +17,7 @@ def target_variants(source, selected=None):
 
 
 def resolve(db, listing_id, bid, source, selected=None):
-    record=db.execute('''SELECT d.*,b.preview_json FROM walmart_listing_documents d
+    record=db.execute('''SELECT d.*,b.preview_json FROM live_listing_documents d
         JOIN prelisting_batches b ON b.id=d.batch_id
         LEFT JOIN prelisting_batch_trash t ON t.batch_id=b.id
         WHERE d.batch_id=? AND t.batch_id IS NULL''',(bid,)).fetchone()
@@ -53,7 +53,7 @@ def template_options(db, records, data):
     # Read each document once, then only consider products actually in its frozen basis.
     candidates={r['id']:[] for r in records}
     marks=','.join('?' for _ in candidates)
-    for doc in db.execute(f'''SELECT d.batch_id,d.basis_json FROM walmart_listing_documents d
+    for doc in db.execute(f'''SELECT d.batch_id,d.basis_json FROM live_listing_documents d
             LEFT JOIN prelisting_batch_trash t ON t.batch_id=d.batch_id
             WHERE t.batch_id IS NULL AND EXISTS(SELECT 1 FROM prelisting_items i
                 WHERE i.batch_id=d.batch_id AND i.listing_id IN ({marks}))
@@ -161,5 +161,5 @@ def create_document(catalog, db, bid, data, actor_id):
         (bid,1,version or DEFAULT_VERSION,encoded(rows),encoded(basis),'{}',at))
     db.execute('INSERT INTO walmart_listing_events VALUES(?,?,?,?,?,?)',
         (uuid.uuid4().hex,bid,actor_id,'reuse_template',at,encoded(dict(copies=copies))))
-    doc=db.execute('SELECT * FROM walmart_listing_documents WHERE batch_id=?',(bid,)).fetchone()
+    doc=db.execute('SELECT * FROM live_listing_documents WHERE batch_id=?',(bid,)).fetchone()
     allocate_document_identifiers(db,dict(doc),actor_id)
