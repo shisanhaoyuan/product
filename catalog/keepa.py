@@ -21,6 +21,13 @@ OFFER_BUDGET = 12
 BUYBOX_BUDGET = 3
 
 
+class RetainedPrice(HTTPException):
+    """A completed lookup without a usable replacement; keep HTTP errors for manual callers."""
+    def __init__(self, outcome, detail, status_code=422):
+        super().__init__(status_code, detail)
+        self.outcome = outcome
+
+
 def _request(key, market, asin, *, offers=False, buybox=False):
     # The key is part of Keepa's URL. Do not follow redirects or log any request URL.
     params = urlencode(dict(key=key, domain=DOMAINS[market], asin=asin, stats=1, history=0))
@@ -60,13 +67,17 @@ def _product(data, market, asin):
     if not isinstance(data, dict) or data.get('error'):
         raise HTTPException(502, 'Keepa 未成功返回报价，请检查订阅和额度')
     products = data.get('products')
+    if products == []:
+        raise RetainedPrice('no_quote', 'Keepa 未找到该 ASIN 的商品，保留原价')
     if not isinstance(products, list) or len(products) != 1 or not isinstance(products[0], dict):
         raise HTTPException(422, 'Keepa 未找到该 ASIN 的唯一商品')
     product = products[0]
-    if product.get('productType') != 0 or product.get('isBusinessExclusive'):
-        raise HTTPException(422, 'Keepa 未找到可用的标准商品报价')
     if product.get('asin') != asin or product.get('domainId') != DOMAINS[market]:
         raise HTTPException(502, 'Keepa 返回的站点或 ASIN 不匹配')
+    if type(product.get('productType')) is not int:
+        raise HTTPException(502, 'Keepa 商品类型数据异常，保留原价')
+    if product['productType'] != 0 or product.get('isBusinessExclusive'):
+        raise RetainedPrice('nonstandard', 'Keepa 未找到可用的标准商品报价')
     return product
 
 
@@ -75,9 +86,12 @@ def parse(data, market, asin):
     stats = product.get('stats')
     current = stats.get('current') if isinstance(stats, dict) else None
     cents = current[NEW] if isinstance(current, list) and len(current) > NEW else None
-    if (type(cents) is not int or not valid_price(Decimal(cents) / 100)
-            or len(current) > COUNT_NEW and current[COUNT_NEW] == 0):
-        raise HTTPException(422, 'Keepa 暂无有效的新品含运费总价，未更新价格')
+    if isinstance(current, list) and len(current) > COUNT_NEW and current[COUNT_NEW] == 0:
+        raise RetainedPrice('no_quote', 'Keepa 新品报价数量为零，保留原价')
+    if type(cents) is int and cents == -1:
+        raise RetainedPrice('no_quote', 'Keepa 暂无有效的新品含运费总价，未更新价格')
+    if type(cents) is not int or not valid_price(Decimal(cents) / 100):
+        raise HTTPException(422, 'Keepa 新品价格字段缺失或异常，保留原价')
     # PRIME_EXCL is normally absent without offers. Never use it as a fallback
     # or treat its absence as evidence of non-member eligibility.
     if len(current) > PRIME_EXCL and current[PRIME_EXCL] == cents:
@@ -102,15 +116,15 @@ def parse_buybox(data, market, asin):
     product = _product(data, market, asin)
     stats = product.get('stats')
     if not isinstance(stats, dict) or stats.get('buyBoxIsPrimeExclusive') is not False:
-        raise HTTPException(422, 'Buy Box 为会员专享或会员资格不明，保留原价')
+        raise RetainedPrice('no_quote', 'Buy Box 为会员专享或会员资格不明，保留原价')
     if (stats.get('buyBoxIsShippable') is not True or type(stats.get('buyBoxIsFBA')) is not bool
             or any(stats.get('buyBoxIs' + flag) for flag in
                    ('Unqualified', 'Preorder', 'Backorder', 'MAP'))):
-        raise HTTPException(422, 'Buy Box 未确认可售或发货方式，保留原价')
+        raise RetainedPrice('no_quote', 'Buy Box 未确认可售或发货方式，保留原价')
     cents, shipping = stats.get('buyBoxPrice'), stats.get('buyBoxShipping')
     if (type(cents) is not int or cents <= 0 or type(shipping) is not int or shipping < 0
             or not valid_price(Decimal(cents + shipping) / 100)):
-        raise HTTPException(422, 'Buy Box 价格或运费无效，保留原价')
+        raise RetainedPrice('no_quote', 'Buy Box 价格或运费无效，保留原价')
     updated = stats.get('lastBuyBoxUpdate')
     if updated is None:
         updated = product.get('lastUpdate')
@@ -187,7 +201,7 @@ def parse_offers(data, market, asin, reason):
     offers, live = product.get('offers'), product.get('liveOffersOrder')
     if (product.get('offersSuccessful') is not True or not isinstance(offers, list)
             or not isinstance(live, list)):
-        raise HTTPException(422, 'Keepa 未取得实时在售报价，保留原价')
+        raise RetainedPrice('no_quote', 'Keepa 未取得实时在售报价，保留原价')
     best = None
     now = (time.time() - KEEPA_EPOCH) / 60
     for i in live:
@@ -214,7 +228,7 @@ def parse_offers(data, market, asin, reason):
         if best is None or price + fee < best[0]:
             best = price + fee, price, fee, seen, offer['isFBA']
     if best is None:
-        raise HTTPException(422, 'Offers 未找到可核验的非会员新品含运费报价，保留原价')
+        raise RetainedPrice('no_quote', 'Offers 未找到可核验的非会员新品含运费报价，保留原价')
     total, price, fee, seen, fba = best
     item, shipping = f'{Decimal(price)/100:.2f}', f'{Decimal(fee)/100:.2f}'
     selection, _, _ = select_fulfillment_offer([dict(fulfillment='FBA' if fba else 'FBM',

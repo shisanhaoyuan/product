@@ -14,10 +14,12 @@ from . import keepa, keepa_quota
 from .keepa_control import policy
 from .amazon_markets import market_config, source_market, product_url
 from .amazon_pricing import latest_capture
-from .database import write_lock
+from .database import is_postgres, write_lock
 from .source_prices import later_than, valid_price
 
-WEEK = 7 * 86400
+DAY = 86400
+WEEK = 7 * DAY
+RECHECK = {'no_quote': DAY, 'nonstandard': WEEK, 'newer': WEEK}
 logger = logging.getLogger(__name__)
 
 
@@ -32,6 +34,27 @@ def rate():
         return 20
 
 
+def _reschedule_legacy(db):
+    """Only known old messages can be reclassified; the old generic 409 is ambiguous."""
+    reasons = {
+        'no_quote': ('Keepa 暂无有效的新品含运费总价，未更新价格',
+                     'Keepa 未取得实时在售报价，保留原价',
+                     'Offers 未找到可核验的非会员新品含运费报价，保留原价',
+                     'Buy Box 为会员专享或会员资格不明，保留原价',
+                     'Buy Box 未确认可售或发货方式，保留原价',
+                     'Buy Box 价格或运费无效，保留原价'),
+        'nonstandard': ('Keepa 未找到可用的标准商品报价',),
+        'newer': ('Keepa 报价早于已有有效报价，未覆盖',),
+    }
+    for outcome, messages in reasons.items():
+        matches = ' OR '.join('error LIKE ?' for _ in messages)
+        # Old schedule was last attempt + 6h / 12h / 24h. Never restart from deployment time.
+        db.execute(f"""UPDATE keepa_checks SET outcome=?,manual_after=due,
+            due=due+?-(CASE failures WHEN 1 THEN 21600 WHEN 2 THEN 43200 ELSE 86400 END),failures=0
+            WHERE outcome='' AND failures>0 AND priority=2 AND review='' AND lease='' AND due>0
+            AND ({matches})""", (outcome, RECHECK[outcome], *(msg+'%' for msg in messages)))
+
+
 def initialize(db):
     keepa_quota.initialize(db)
     db.execute("""CREATE TABLE IF NOT EXISTS keepa_checks(
@@ -41,6 +64,20 @@ def initialize(db):
         failures INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '',
         review TEXT NOT NULL DEFAULT '', basic_cost INTEGER NOT NULL DEFAULT 0,
         receipt TEXT NOT NULL DEFAULT '', PRIMARY KEY(market,asin))""")
+    fields = {"outcome": "TEXT NOT NULL DEFAULT ''", "manual_after": "BIGINT NOT NULL DEFAULT 0"}
+    if is_postgres(db):
+        for name, definition in fields.items():
+            db.execute(f'ALTER TABLE keepa_checks ADD COLUMN IF NOT EXISTS {name} {definition}')
+    else:
+        existing = {r['name'] for r in db.execute('PRAGMA table_info(keepa_checks)')}
+        for name, definition in fields.items():
+            if name not in existing:
+                db.execute(f'ALTER TABLE keepa_checks ADD COLUMN {name} {definition}')
+    db.execute("""CREATE TABLE IF NOT EXISTS keepa_daily_outcomes(
+        day TEXT NOT NULL, outcome TEXT NOT NULL, attempts INTEGER NOT NULL,
+        PRIMARY KEY(day,outcome))""")
+    if db.execute('INSERT INTO migrations VALUES(2026122901) ON CONFLICT DO NOTHING').rowcount:
+        _reschedule_legacy(db)
     db.execute('CREATE INDEX IF NOT EXISTS keepa_due ON keepa_checks(priority,due,market,asin)')
     db.execute('CREATE INDEX IF NOT EXISTS keepa_market_due ON keepa_checks(market,priority,due,asin)')
     db.execute("""CREATE TABLE IF NOT EXISTS keepa_patrol_spend(
@@ -65,7 +102,7 @@ def enqueue(db, source, asins, *, imported=True):
     rows = [(source_market(source), asin, 0 if imported else 1)
             for asin in sorted(set(asins)) if asin and re.fullmatch('[A-Z0-9]{10}', asin)]
     if rows:
-        conflict = ("DO UPDATE SET priority=0,due=0 WHERE keepa_checks.failures=0"
+        conflict = ("DO UPDATE SET priority=0,due=0 WHERE keepa_checks.failures=0 AND keepa_checks.outcome=''"
                     if imported else "DO NOTHING")
         db.executemany("""INSERT INTO keepa_checks(market,asin,priority) VALUES(?,?,?)
                           ON CONFLICT(market,asin) """ + conflict, rows)
@@ -85,8 +122,14 @@ def _seed(db, cursor):
     db.execute('UPDATE keepa_budget SET cursor_id=? WHERE id=1', (rows[-1]['id'] if rows else '~',))
 
 
-def _usage(db, now, tokens=0, basics=0, reviews=0, successes=0, errors=0):
+def _usage(db, now, tokens=0, basics=0, reviews=0, successes=0, outcome=None):
     day = datetime.fromtimestamp(now, timezone(timedelta(hours=8))).date().isoformat()
+    if outcome:
+        db.execute("""INSERT INTO keepa_daily_outcomes(day,outcome,attempts) VALUES(?,?,1)
+                      ON CONFLICT(day,outcome) DO UPDATE SET attempts=keepa_daily_outcomes.attempts+1""",
+                   (day, outcome))
+    # Preserve the historical all-unapplied counter for older clients.
+    errors = int(bool(outcome))
     db.execute("""INSERT INTO keepa_usage VALUES(?,?,?,?,?,?) ON CONFLICT(day) DO UPDATE SET
         tokens=keepa_usage.tokens+excluded.tokens, basics=keepa_usage.basics+excluded.basics,
         reviews=keepa_usage.reviews+excluded.reviews, successes=keepa_usage.successes+excluded.successes,
@@ -177,7 +220,8 @@ def _claim(catalog, target=None):
         if target:
             db.execute('INSERT INTO keepa_checks(market,asin) VALUES(?,?) ON CONFLICT DO NOTHING', target)
             row = db.execute('SELECT * FROM keepa_checks WHERE market=? AND asin=?', target).fetchone()
-            if row['error'] and row['due'] > now and not row['review']:
+            retry_at = row['manual_after'] if row['outcome'] in RECHECK else row['due']
+            if row['error'] and retry_at > now and not row['review']:
                 raise HTTPException(429, '上次查价未成功，稍后重试：' + row['error'])
             if row['lease_until'] > now:
                 raise HTTPException(409, '正在查询该 ASIN，请稍后再试')
@@ -270,7 +314,7 @@ def _save(catalog, job, target, quote, cached, actor):
         old_time = (old.get('keepa') or {}).get('updated_at') or old.get('captured_at')
         updated = quote['keepa']['updated_at']
         if old.get('selected_price') and later_than(old_time, updated):
-            raise HTTPException(409, 'Keepa 报价早于已有有效报价，未覆盖')
+            raise keepa.RetainedPrice('newer', 'Keepa 报价早于已有有效报价，未覆盖', 409)
         receipt = quote | {'keepa': quote['keepa'] | {'cache_hit': cached}}
         if cached:
             receipt['keepa']['tokens_consumed'] = 0
@@ -295,24 +339,36 @@ def _complete(catalog, job, *, quote=None, cached=False, error=None, review='', 
             return
         if error:
             limited = error.status_code == 429
-            failures = job['failures'] + int(not limited)
+            outcome = getattr(error, 'outcome', 'conflict' if error.status_code == 409 else 'technical')
             if limited:
-                delay = 5
+                # A quota wait is not a lookup outcome. A manual attempt must not
+                # shorten an existing automatic cooldown if no request was sent.
+                due = max(job['due'], now+5) if job['manual'] and not review else now+5
+                db.execute("""UPDATE keepa_checks SET lease='',lease_until=0,due=?,review=?,basic_cost=?
+                    WHERE market=? AND asin=? AND lease=?""", (due, review, basic_cost, *identity))
+                return
+            failures = job['failures'] + 1
+            manual_after = 0
+            if outcome in RECHECK:
+                failures = 0
+                delay = RECHECK[outcome]
+                # Protect the manual button from repeat charges without locking
+                # operators out for the entire automatic patrol interval.
+                if job['manual']:
+                    manual_after = now + 6*3600
             elif error.status_code in (409, 422):
-                delay = min(86400, 21600 * 2**min(2, failures-1))
+                delay = min(DAY, 21600 * 2**min(2, failures-1))
             else:
-                delay = min(86400, 900 * 2**min(7, failures-1))
-            db.execute("""UPDATE keepa_checks SET lease='',lease_until=0,due=?,priority=?,failures=?,
-                error=?,review=?,basic_cost=? WHERE market=? AND asin=? AND lease=?""",
-                (now+delay, job['priority'] if limited else 2, failures,
-                 job['error'] if limited else str(error.detail)[:200], review if limited else '',
-                 basic_cost if limited else 0, *identity))
-            if not limited:
-                _usage(db, now, errors=1)
+                delay = min(DAY, 900 * 2**min(7, failures-1))
+            updated = db.execute("""UPDATE keepa_checks SET lease='',lease_until=0,due=?,priority=2,failures=?,
+                error=?,outcome=?,manual_after=?,review='',basic_cost=0 WHERE market=? AND asin=? AND lease=?""",
+                (now+delay, failures, str(error.detail)[:200], outcome, manual_after, *identity))
+            if updated.rowcount:
+                _usage(db, now, outcome=outcome)
             return
         checked = job['checked'] if cached else now
         updated = db.execute("""UPDATE keepa_checks SET lease='',lease_until=0,checked=?,due=?,
-            priority=1,failures=0,error='',review='',basic_cost=0,receipt=?
+            priority=1,failures=0,error='',outcome='',manual_after=0,review='',basic_cost=0,receipt=?
             WHERE market=? AND asin=? AND lease=?""",
             (checked, 0 if distribute else checked+WEEK, json.dumps(quote, ensure_ascii=False), *identity))
         if not cached and updated.rowcount:
@@ -366,6 +422,7 @@ def run_one(catalog, *, manual=None, actor=None):
                 quote = keepa.parse_offers(data, market, asin, review)
                 quote['keepa'].update(tokens_consumed=basic_cost+cost, tokens_left=data.get('tokensLeft'))
         result = None
+        conflict = None
         for target in targets:
             try:
                 saved = _save(catalog, job, target, quote, cached or result is not None, actor)
@@ -374,8 +431,11 @@ def run_one(catalog, *, manual=None, actor=None):
             except HTTPException as exc:
                 if exc.status_code != 409 or (manual and result is None):
                     raise
-        if not result:
-            raise HTTPException(409, '无可更新的商品，已有更新报价或变体变更')
+                # A changed target must not be hidden by a different store's newer price.
+                if conflict is None or not isinstance(exc, keepa.RetainedPrice):
+                    conflict = exc
+        if result is None and conflict is not None:
+            raise conflict
         _complete(catalog, job, quote=quote, cached=cached, distribute=distribute and (not cached or job['due']==0))
         return result
     except HTTPException as exc:
@@ -393,6 +453,8 @@ async def serve(catalog):
         try:
             if enabled():
                 await asyncio.to_thread(run_one, catalog)
+        except keepa.RetainedPrice as exc:
+            logger.info('Keepa patrol retained (%s): %s', exc.outcome, exc.detail)
         except HTTPException as exc:
             if exc.status_code != 429:
                 logger.warning('Keepa patrol: %s', exc.detail)
@@ -428,7 +490,12 @@ def status(catalog):
     day = datetime.fromtimestamp(now, timezone(timedelta(hours=8))).date().isoformat()
     with catalog.connect() as db:
         budget = db.execute('SELECT * FROM keepa_budget WHERE id=1').fetchone()
-        today = db.execute('SELECT * FROM keepa_usage WHERE day=?', (day,)).fetchone()
+        today = dict(db.execute('SELECT * FROM keepa_usage WHERE day=?', (day,)).fetchone() or {})
+        outcomes = {r[0]: r[1] for r in db.execute(
+            'SELECT outcome,attempts FROM keepa_daily_outcomes WHERE day=?', (day,))}
+        if today:
+            today['outcomes'] = outcomes
+            today['unclassified'] = max(0, today['errors'] - sum(outcomes.values()))
         speed = min(rate(), budget['refill'] or rate())
         limit, used, _ = _patrol_window(db, settings, speed, now)
         active = configured and settings.active
@@ -436,9 +503,12 @@ def status(catalog):
         totals = db.execute(f"""SELECT COUNT(*) AS total,
             COUNT(CASE WHEN checked>? THEN 1 END) AS covered,
             COUNT(CASE WHEN review<>'' THEN 1 END) AS pending_review,
-            COUNT(CASE WHEN error<>'' THEN 1 END) AS failed,
+            COUNT(CASE WHEN error<>'' AND review='' THEN 1 END) AS failed,
+            COUNT(CASE WHEN outcome IN ('newer','no_quote','nonstandard') AND review='' THEN 1 END) AS retained,
+            COUNT(CASE WHEN outcome IN ('newer','no_quote','nonstandard') AND review=''
+                       AND checked<=? AND due>? THEN 1 END) AS cooling,
             COUNT(CASE WHEN priority=0 AND checked=0 THEN 1 END) AS imports
-            FROM keepa_checks WHERE market IN ({allowed})""", (now-WEEK,*settings.markets)).fetchone()
+            FROM keepa_checks WHERE market IN ({allowed})""", (now-WEEK,now-WEEK,now,*settings.markets)).fetchone()
         issues = db.execute(f"""SELECT market,asin,checked,due,error,review FROM keepa_checks
             WHERE market IN ({allowed}) AND (error<>'' OR review<>'') ORDER BY due LIMIT 30""",
                             settings.markets).fetchall()
@@ -448,4 +518,4 @@ def status(catalog):
                     hourly_used=used, hourly_reserved=speed*60-effective, hourly_total=speed*60,
                     seeded=budget['cursor_id']=='~', reported=budget['reported'], remaining=budget['remaining'],
                     rate=speed, deviation=keepa.deviation_percent(),
-                    today=dict(today) if today else {}, totals=dict(totals), issues=[dict(r) for r in issues])
+                    today=today, totals=dict(totals), issues=[dict(r) for r in issues])

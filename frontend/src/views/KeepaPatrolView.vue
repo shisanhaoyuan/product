@@ -27,12 +27,20 @@ type Status = {
   manual_today: number;
   patrol_today: number;
   patrol_speed: number;
-  today: Partial<Record<'basics' | 'reviews' | 'tokens' | 'successes' | 'errors', number>>;
+  today: Partial<
+    Record<'basics' | 'reviews' | 'tokens' | 'successes' | 'errors' | 'unclassified', number>
+  > & {
+    outcomes?: Partial<
+      Record<'no_quote' | 'newer' | 'nonstandard' | 'conflict' | 'technical', number>
+    >;
+  };
   totals: {
     total: number;
     covered: number;
     pending_review: number;
     failed: number;
+    retained: number;
+    cooling: number;
     imports: number;
   };
   issues: {
@@ -54,8 +62,9 @@ const coverage = computed(() => {
 const eta = computed(() => {
   const d = data.value;
   if (!d || !d.seeded || !d.totals.total) return '—';
-  const left = d.totals.total - d.totals.covered;
-  if (!left) return '已覆盖';
+  if (d.totals.total === d.totals.covered) return '已覆盖';
+  const left = d.totals.total - d.totals.covered - (d.totals.cooling ?? 0);
+  if (!left) return '等待复查';
   if (!d.patrol_speed || patrolState.value !== '已开启') return '—';
   const minutes = Math.ceil((60 * left) / d.patrol_speed);
   return minutes < 60 ? '约 ' + minutes + ' 分钟' : '约 ' + (minutes / 60).toFixed(1) + ' 小时';
@@ -173,7 +182,7 @@ onUnmounted(() => {
         <div class="row">
           <span
             >近 1 小时成功 <b>{{ fmt(data.patrol_speed) }}</b> 个</span
-          ><span title="按近一小时成功数量估算，实际受重试和新增商品影响"
+          ><span title="按近一小时成功数量估算，不含保留原价且尚未到复查时间的商品"
             >预计剩余 <b>{{ eta }}</b></span
           >
         </div>
@@ -230,10 +239,26 @@ onUnmounted(() => {
           <dd v-if="(data.today.tokens ?? 0) > data.patrol_today + data.manual_today">
             {{ fmt((data.today.tokens ?? 0) - data.patrol_today - data.manual_today) }}
           </dd>
-          <dt>首次查询 / Offers 复核</dt>
+          <dt>主查询 / Offers 复核</dt>
           <dd>{{ fmt(data.today.basics ?? 0) }} / {{ fmt(data.today.reviews ?? 0) }}</dd>
-          <dt>成功 / 失败次数</dt>
-          <dd>{{ fmt(data.today.successes ?? 0) }} / {{ fmt(data.today.errors ?? 0) }}</dd>
+          <dt>有效报价 / 无可用报价</dt>
+          <dd>
+            {{ fmt(data.today.successes ?? 0) }} / {{ fmt(data.today.outcomes?.no_quote ?? 0) }}
+          </dd>
+          <dt>已有新价 / 非标准商品</dt>
+          <dd>
+            {{ fmt(data.today.outcomes?.newer ?? 0) }} /
+            {{ fmt(data.today.outcomes?.nonstandard ?? 0) }}
+          </dd>
+          <dt>写入冲突 / 系统异常</dt>
+          <dd>
+            {{ fmt(data.today.outcomes?.conflict ?? 0) }} /
+            {{ fmt(data.today.outcomes?.technical ?? 0) }}
+          </dd>
+          <template v-if="data.today.unclassified ?? data.today.errors">
+            <dt title="旧版未区分无报价、保留原价和技术异常">旧版未分类（次）</dt>
+            <dd>{{ fmt(data.today.unclassified ?? data.today.errors ?? 0) }}</dd>
+          </template>
         </dl>
       </section>
       <section class="card">
@@ -250,20 +275,22 @@ onUnmounted(() => {
           />
         </div>
         <dl>
-          <dt>已查 / 已登记</dt>
+          <dt>有效报价 / 已登记</dt>
           <dd>{{ fmt(data.totals.covered) }} / {{ fmt(data.totals.total) }}</dd>
-          <dt>待巡查 / 新导入待查</dt>
+          <dt>未覆盖 / 新导入待查</dt>
           <dd>
             {{ fmt(data.totals.total - data.totals.covered) }} / {{ fmt(data.totals.imports) }}
           </dd>
-          <dt>待复核 / 失败</dt>
-          <dd>{{ data.totals.pending_review }} / {{ data.totals.failed }}</dd>
+          <dt>保留原价 / 待复核</dt>
+          <dd>{{ fmt(data.totals.retained ?? 0) }} / {{ fmt(data.totals.pending_review) }}</dd>
+          <dt>异常或旧版未分类</dt>
+          <dd>{{ fmt(data.totals.failed - (data.totals.retained ?? 0)) }}</dd>
         </dl>
       </section>
     </div>
     <section class="card">
       <div class="row">
-        <h2>异常与待复核</h2>
+        <h2>保留原价、异常与待复核</h2>
         <small>按计划时间展示前 30 条 · 北京时间</small>
       </div>
       <div class="section-body">
@@ -274,6 +301,9 @@ onUnmounted(() => {
           基础查询含运费，不逐笔核验会员资格。价格偏离达到 {{ data.deviation }}%
           或疑似会员价时追加复核，未确认则保留原价。
         </p>
+        <p class="subtitle">
+          无可用报价 24 小时后复查，已有更新价格或非标准商品 7 天后复查。无报价不代表缺货。
+        </p>
         <table v-if="data.issues.length">
           <thead>
             <tr>
@@ -281,7 +311,7 @@ onUnmounted(() => {
               <th>ASIN</th>
               <th>原因</th>
               <th>上次成功</th>
-              <th>计划重试</th>
+              <th>计划复查</th>
             </tr>
           </thead>
           <tbody>
@@ -290,11 +320,11 @@ onUnmounted(() => {
               <td>{{ row.asin }}</td>
               <td>{{ row.review || row.error }}</td>
               <td data-label="上次成功">{{ clock(row.checked) }}</td>
-              <td data-label="计划重试">{{ data.enabled ? clock(row.due) : '手动查询' }}</td>
+              <td data-label="计划复查">{{ data.enabled ? clock(row.due) : '手动查询' }}</td>
             </tr>
           </tbody>
         </table>
-        <p v-else class="empty">暂无异常或待复核的商品</p>
+        <p v-else class="empty">暂无保留原价、异常或待复核的商品</p>
       </div>
     </section>
   </template>

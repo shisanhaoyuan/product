@@ -542,3 +542,108 @@ def test_operator_capture_is_scoped_then_worker_shares_without_another_request(l
     with catalog.connect() as db:
         assert db.execute('SELECT count(DISTINCT listing_id) FROM source_captures').fetchone()[0] == 2
     assert calls == ['B000000000']
+
+
+@pytest.mark.parametrize('changes,kind,delay', [
+    ({'stats': {'current': [-1, -1]}}, 'no_quote', 86400),
+    ({'stats': {'current': [-1, 4799] + [-1]*9 + [0]}}, 'no_quote', 86400),
+    ({'productType': 3}, 'nonstandard', 604800),
+    ({'stats': {'current': [-1, 4799]},
+      'lastUpdate': int(keepa.LANDED_FROM)+1}, 'newer', 604800),
+    ({'stats': None}, 'technical', 21600),
+    ({'domainId': 6, 'productType': 3}, 'technical', 900),
+])
+def test_patrol_outcomes_preserve_prices_and_recheck_when_due(local, monkeypatch, changes, kind, delay):
+    from catalog import keepa_patrol as patrol
+    client, catalog = local
+    monkeypatch.setenv('KEEPA_API_KEY', 'test')
+    original = detail(client)
+    now = int(time.time())
+    monkeypatch.setattr(time, 'time', lambda: now)
+    calls = []
+    def lookup(key, market, asin):
+        calls.append(asin)
+        return response(asin, **changes) if len(calls) == 1 else response(asin, stats={'current': [-1, 4799]})
+    monkeypatch.setattr(keepa, '_request', lookup)
+    with catalog.connect() as db:
+        db.execute("UPDATE keepa_checks SET due=? WHERE asin<>'B000000000'", (now+2*patrol.WEEK,))
+    with pytest.raises(HTTPException):
+        patrol.run_one(catalog)
+    state = patrol.status(catalog)
+    assert state['today']['outcomes'] == {kind: 1}
+    assert state['today']['unclassified'] == 0 and state['today']['tokens'] == 1
+    assert state['totals']['covered'] == 0 and state['totals']['retained'] == int(kind!='technical')
+    assert state['issues'][0]['due'] == now + delay
+    assert detail(client)['variants'] == original['variants']
+    with catalog.connect() as db:
+        patrol.enqueue(db, 'Amazon', ['B000000000'])
+    now += delay-1
+    assert patrol.run_one(catalog) is None
+    assert calls == ['B000000000']
+    now += 1
+    assert patrol.run_one(catalog)['selected_price'] == 47.99
+    assert calls == ['B000000000']*2
+    assert not patrol.status(catalog)['issues']
+
+
+def test_patrol_cooldown_does_not_block_operator_or_count_lost_leases(local, monkeypatch):
+    from catalog import keepa_patrol as patrol
+    client, catalog = local
+    monkeypatch.setenv('KEEPA_API_KEY', 'test')
+    monkeypatch.setattr(keepa, '_request', lambda key, market, asin: response(asin, stats={'current': [-1, -1]}))
+    target = ('US', 'B000000000', detail(client)['id'], 'child-0')
+    with pytest.raises(keepa.RetainedPrice):
+        patrol.run_one(catalog)
+    with catalog.connect() as db:
+        db.execute('UPDATE keepa_usage SET errors=errors+616')
+    with pytest.raises(keepa.RetainedPrice):
+        patrol.run_one(catalog, manual=target)
+    with pytest.raises(HTTPException) as paused:
+        patrol.run_one(catalog, manual=target)
+    assert paused.value.status_code == 429
+    patrol._complete(catalog, dict(market='US', asin=target[1], lease='expired', failures=0),
+                     error=HTTPException(409, 'changed'))
+    today = patrol.status(catalog)['today']
+    assert today['outcomes'] == {'no_quote': 2} and today['unclassified'] == 616
+    assert today['tokens'] == 2
+
+
+def test_price_retained_is_distinct_from_target_change(local, monkeypatch):
+    from catalog import keepa_patrol as patrol
+    _, catalog = local
+    monkeypatch.setenv('KEEPA_API_KEY', 'test')
+    monkeypatch.setattr(keepa, '_request', lambda key, market, asin: response(asin, stats={'current': [-1, 4799]}))
+    def changed(*args):
+        raise HTTPException(409, '商品站点或变体已变更')
+    monkeypatch.setattr(patrol, '_save', changed)
+    with pytest.raises(HTTPException, match='变体已变更'):
+        patrol.run_one(catalog)
+    state = patrol.status(catalog)
+    assert state['today']['outcomes'] == {'conflict': 1}
+    assert state['totals']['retained'] == 0
+
+
+def test_existing_patrol_queue_rescheduled_once_from_last_attempt(local):
+    from catalog import keepa_patrol as patrol
+    _, catalog = local
+    stamp = int(time.time()) - 60
+    cases = [
+        ('Keepa 暂无有效的新品含运费总价，未更新价格（本次消耗 1 tokens）', 1, 6, 24, 'no_quote'),
+        ('Keepa 未找到可用的标准商品报价', 2, 12, 168, 'nonstandard'),
+        ('Keepa 报价早于已有有效报价，未覆盖', 4, 24, 168, 'newer'),
+        ('无可更新的商品，已有更新报价或变体变更', 1, 6, 6, ''),
+    ]
+    with catalog.connect() as db:
+        db.execute('DELETE FROM migrations WHERE version=2026122901')
+        for i, (reason, fails, before, *_rest) in enumerate(cases):
+            db.execute("""INSERT INTO keepa_checks(market,asin,priority,error,failures,due)
+                          VALUES('CA',?,2,?,?,?)""", (f'A{i:09}', reason, fails, stamp + before*3600))
+        patrol.initialize(db)
+        patrol.initialize(db)
+        rows = db.execute("SELECT * FROM keepa_checks WHERE market='CA' ORDER BY asin").fetchall()
+        for row, (_, fails, before, after, kind) in zip(rows, cases, strict=True):
+            assert row['outcome'] == kind and row['due'] == stamp + after*3600
+            assert row['failures'] == (0 if kind else fails)
+            assert row['manual_after'] == (stamp + before*3600 if kind else 0)
+    state = patrol.status(catalog)
+    assert not state['today'] and state['totals']['cooling'] == 3
