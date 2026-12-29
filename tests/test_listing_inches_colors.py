@@ -99,6 +99,65 @@ def test_duplicate_manual_axis_gets_child_size_in_wire_but_product_color_is_pure
         assert entry['Visible'][PT]['color']==label
 
 
+@pytest.mark.parametrize('mode', ['theme', 'attributes', 'style'])
+def test_shape_and_size_stay_separate_through_group_planning_and_feed(mode):
+    pairs = [('3 INCH', 'Queen'), ('2 ICNH', 'King'), ('2 ICNH', 'Queen'), ('3 INCH', 'Twin')]
+    rows, basis, schemas = family(range(len(pairs)))
+    item = basis['items'][0]
+    item['source'] = 'Amazon_CA'
+    props = sections(schemas[PT], PT)['visible']['properties']
+    props.update(shape={'type': 'array', 'items': {'type': 'string'}}, size={'type': 'string'})
+    props['variantAttributeNames']['items']['enum'] = ['shape', 'size']
+    field = 'style' if mode == 'style' else 'shape'
+    for variant, (depth, size) in zip(item['variants'], pairs):
+        attrs = {field: f'{depth} ({size})', 'size': size}
+        variant['content'] = {'attributes': attrs}
+        if mode != 'attributes':
+            variant['content']['variant_evidence'] = dict(dimensions=[field, 'size'], values=attrs)
+    preferences = {'parent': {'style': {'target': 'shape', 'reason': '厚度'}}}
+    group, = plan(rows, basis, schemas, apply=True, variant_preferences=preferences)
+    assert not group['errors'] and set(group['axes']) == {'shape', 'size'}
+    for row, (depth, size) in zip(rows, pairs):
+        wire, _ = feed_item(listing() | row, schemas[PT], DEFAULT_VERSION, '')
+        visible = wire['Visible'][PT]
+        assert visible['shape'] == [depth.replace('ICNH', 'INCH')] and visible['size'] == size
+    saved = copy.deepcopy(rows)
+    repeated, = plan(rows, basis, schemas, apply=True)
+    assert not repeated['errors'] and rows == saved
+
+
+def test_existing_shape_labels_do_not_hide_real_duplicates_or_change_reviewed_rows():
+    rows, basis, schemas = family(range(5))
+    props = sections(schemas[PT], PT)['visible']['properties']
+    props.update(shape={'type': 'string'}, size={'type': 'string'})
+    props['variantAttributeNames']['items']['enum'] = ['shape', 'size']
+    for row, shape in zip(rows, ['2 INCH (Queen)', '2 INCH', '3 INCH (Queen)', '4 INCH (Queen)', '5 INCH (Queen)']):
+        row['visible'].update(shape=shape, size='Queen', variantAttributeNames=['shape', 'size'])
+    rows[3].update(variant_manual=True, variant_reviewed_fields=['shape'])
+    latest = {'SKU-4': {'status': 'published'}}
+    group, = plan(rows, basis, schemas, latest=latest, apply=True)
+    assert [r['visible']['shape'] for r in rows] == ['2 INCH', '2 INCH', '3 INCH', '4 INCH (Queen)', '5 INCH (Queen)']
+    assert {e['platform_sku'] for e in group['errors'] if '组合重复' in e['message']} == {'SKU-0', 'SKU-1'}
+
+
+def test_fill_removes_only_matching_size_and_preserves_reviewed_shape():
+    schema = spec()
+    props = sections(schema, PT)['visible']['properties']
+    props.update(shape={'type': 'string'}, size={'type': 'string'})
+    row = listing()
+    row['visible'].update(shape='3 INCH ( queen )', size='Queen')
+    audit = {}
+    filled, _ = fill_row(row, schema, {}, AI(), audit)
+    assert filled['visible']['shape'] == audit['visible.shape']['value'] == '3 INCH'
+    for size, reviewed in [('California King', False), ('', False), ('King', True)]:
+        row = listing()
+        row['visible'].update(shape='2 INCH (King)', size=size)
+        if reviewed:
+            row.update(variant_manual=True, variant_reviewed_fields=['shape'])
+        filled, _ = fill_row(row, schema, {}, AI(), {})
+        assert filled['visible']['shape'] == '2 INCH (King)'
+
+
 def beds(pairs, *, theme=True):
     rows, basis, schemas = family([color for color, _, _ in pairs])
     item = basis['items'][0]

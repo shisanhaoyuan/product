@@ -60,12 +60,42 @@ def test_missing_price_generates_before_manual_keepa_and_never_reopens_browser(a
     assert not generated['validation']['rows'][first['platform_sku']]['valid']
     assert not any(row['state'] == 'skipped' for row in done['report']['rows'].values())
     outcome = fill(c, base, generated).json()
-    assert list(outcome['prices']) == [first['platform_sku']]
-    assert len(lookups) == 1
+    # Both lack Amazon quotes, but only the first is missing a selling price.
+    assert list(outcome['prices']) == [first['platform_sku'], second['platform_sku']]
+    assert outcome['prices'][second['platform_sku']]['price'] == '102.05'
+    assert len(lookups) == 2
     updated = c.get(base).json()
     assert updated['rows'][0]['orderable']['price'] == 41.99
     assert updated['rows'][0]['visible'] == generated['rows'][0]['visible']
     assert updated['rows'][1] == generated['rows'][1]
+    assert fill(c, base, updated).json()['prices'] == {}
+    assert len(lookups) == 2
+
+
+@pytest.mark.parametrize('market', ['US', 'CA'])
+def test_fill_only_missing_amazon_cost_preserves_manual_selling_and_stock(market, request, lookups):
+    client, catalog, *_ = request.getfixturevalue('publishing' if market == 'US' else 'ca_publishing')
+    lid = import_market(client, market, '0.00', [A, B])
+    source = 'Amazon_CA' if market == 'CA' else 'Amazon'
+    batch, _ = create(client, inputs(client, filters={'source': source}))
+    base = f"/api/prelisting/batches/{batch['id']}/walmart"
+    doc = client.post(base+'/prepare').json()
+    first, second = doc['rows']
+    first['orderable'].update(price=91.25, msrp=199)
+    first['target_stock'] = 6
+    second['orderable']['price'] = 64.75
+    doc = save(client, base, doc)
+    sku = first['platform_sku']
+    result = fill(client, base, doc, [sku, sku]).json()
+    assert result['prices'][sku]['price'] == '91.25'
+    updated = client.get(base).json()
+    assert updated['rows'] == doc['rows']
+    variants = {v['platform_sku']: v for v in updated['basis']['items'][0]['variants']}
+    assert variants[sku]['landed'] == '34.99' and variants[sku]['price_source'] == 'KEEPA_NEW'
+    assert not variants[second['platform_sku']]['landed']
+    assert catalog.get(lid)['variants'][0]['price'] == '34.99'
+    assert fill(client, base, updated, [sku]).json()['prices'] == {}
+    assert lookups == [(market, first['source_sku'])]
 
 
 @pytest.mark.parametrize('market', ['US', 'CA'])
@@ -177,11 +207,12 @@ def test_simultaneous_manual_change_preserved_and_resume_reuses_catalog(amazon, 
         save(c, base, doc)
         return response(asin)
     monkeypatch.setattr(keepa, '_request', lookup)
-    assert fill(c, base, doc).status_code == 409
+    skus = [doc['rows'][0]['platform_sku']]
+    assert fill(c, base, doc, skus).status_code == 409
     updated = c.get(base).json()
     assert updated['rows'][0]['orderable']['price'] == 98.76
     updated['rows'][0]['orderable'].pop('price')
     saved = save(c, base, updated)
-    result = fill(c, base, saved).json()
+    result = fill(c, base, saved, skus).json()
     assert result['prices'][saved['rows'][0]['platform_sku']]['cached'], result
     assert len(lookups) == 1

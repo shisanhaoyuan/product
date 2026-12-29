@@ -73,13 +73,18 @@ def main():
         # Six reviewed children: conflicting saved choices mixed with blanks.
         incomplete = copy.deepcopy(doc['rows'])
         incomplete[1]['visible']['size'] = '18 in'
-        for row in incomplete[-2:]:
-            row['orderable'].pop('price', None)
+        # A missing Amazon quote alone must be eligible even with a saved selling price.
+        incomplete[-2]['orderable']['price'] = 89.25
+        incomplete[-1]['orderable'].pop('price', None)
+        basis = doc['basis']
+        quote_missing = next(v for v in basis['items'][0]['variants']
+                             if v['platform_sku'] == incomplete[-2]['platform_sku'])
+        quote_missing.update(original=None, source_price=None, price_source='NONE', landed=None, selected_price=None)
         for row, pt in zip(incomplete, [PT, other_type, '', '', PT, '']):
             row['product_type'] = pt
         with catalog.connect() as db:
-            db.execute('UPDATE walmart_listing_documents SET rows_json=?,validation_json=? WHERE batch_id=?',
-                       (json.dumps(incomplete), '{}', batch['id']))
+            db.execute('UPDATE walmart_listing_documents SET rows_json=?,basis_json=?,validation_json=? WHERE batch_id=?',
+                       (json.dumps(incomplete), json.dumps(basis), '{}', batch['id']))
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
@@ -143,16 +148,23 @@ def main():
                 expect(page.locator('.listing-gaps')).to_contain_text('售价')
                 table.locator('tbody tr').first.locator('.sheet-sku button.sheet-link').click()
                 print('Expired axis menu recovered once, first row neutral, required badge navigated to missing SKU.', flush=True)
-                button = table.get_by_role('button', name='Keepa 批量补价（2）')
+                button = table.locator('th[data-section="prices"] .keepa-fill')
                 expect(button).to_be_visible()
+                expect(button).to_have_text('Keepa 补价 · 2 SKU')
+                expect(button).to_be_enabled()
+                assert not keepa_calls
                 table.get_by_role('button', name='价格与库存').click()
                 table.locator('.sheet-viewport').screenshot(path=str(output / 'keepa-empty-prices.png'))
                 button.click()
                 expect(page.locator('.keepa-feedback')).to_contain_text('已补价并回写 2 个')
                 expect(table.locator('.listing-price input').last).to_have_value('54.99')
-                expect(button).to_have_count(0)
+                expect(button).to_have_text('Keepa 补价 · 0 SKU')
+                expect(button).to_be_disabled()
                 page.reload()
-                expect(table.locator('.listing-price input').nth(4)).to_have_value('52.99')
+                expect(button).to_be_visible()
+                expect(button).to_be_disabled()
+                expect(table.locator('.source-cost input').nth(4)).to_have_value('44.00')
+                expect(table.locator('.listing-price input').nth(4)).to_have_value('89.25')
                 expect(table.locator('.listing-price input').last).to_have_value('54.99')
                 assert keepa_calls == ['B000000004', 'B000000005'], keepa_calls
                 assert client.get(base).json()['rows'][0]['orderable']['price'] == first['orderable']['price']

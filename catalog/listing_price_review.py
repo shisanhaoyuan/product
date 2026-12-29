@@ -31,9 +31,14 @@ def reviews(db, doc):
     basis=json.loads(doc['basis_json'])
     entries={v['platform_sku']:(i,v) for i in basis['items'] for v in i['variants']}
     rows={r['platform_sku']:r for r in json.loads(doc['rows_json'])}
+    return snapshot_reviews(db, doc['batch_id'], basis, entries, rows)
+
+
+def snapshot_reviews(db, bid, basis, entries, rows):
+    """Reuse the frozen draft already parsed by batch price operations."""
     result={}
     for event in db.execute('SELECT actor_id,at,details_json FROM walmart_listing_events WHERE batch_id=? AND action=? ORDER BY at DESC,id DESC',
-                            (doc['batch_id'],ACTION)):
+                            (bid,ACTION)):
         data=json.loads(event['details_json']);sku=data.get('platform_sku')
         if sku in result or sku not in rows or sku not in entries:
             continue

@@ -163,6 +163,35 @@ def size_text(value):
     return inch_copy(text_value(value))
 
 
+def separate_shape_size(values, props):
+    """Keep the distinct part of a compound Shape when this SKU already has Size."""
+    from .listing_variants import valid_attribute, value_key
+    original = values.get('shape')
+    if not original or 'shape' not in props or 'size' not in props:
+        return False
+    size = text_value(values.get('size'))
+    if not usable_axis_value(size):
+        return False
+
+    def clean(label):
+        if not isinstance(label, str):
+            return label
+        match = re.search(r'(?:[(（]([^()（）]+)[)）]|\*([^*]+))$', label.rstrip())
+        if not match or value_key(match[1] or match[2]) != value_key(size):
+            return label
+        base = label[:match.start()].strip()
+        if not usable_axis_value(base):
+            return label
+        return re.sub(r'(?<=\d)\s*ICNH\b', ' INCH', base, flags=re.I)
+
+    result = [clean(v) for v in original] if isinstance(original, list) else clean(original)
+    if (result == original or not available('shape', props['shape'])
+            or not valid_attribute(props['size'], values['size']) or not valid_attribute(props['shape'], result)):
+        return False
+    values['shape'] = result
+    return True
+
+
 def pack_count(attrs):
     """Use explicit pack counts, never stock, shelf counts, model numbers or titles."""
     found = set()
@@ -620,6 +649,9 @@ def mapped_source(rows, content, allowed, props, *, preferences=None, suggest=No
                 break
     proposed = copy.deepcopy(rows)
     for row in proposed:
+        sku = row['platform_sku']
         for key, values in targets.items():
-            row['visible'][key] = values[row['platform_sku']]
+            row['visible'][key] = values[sku]
+        if 'shape' in targets and 'size' in targets and separate_shape_size(row['visible'], props):
+            targets['shape'][sku] = row['visible']['shape']
     return proposed, mappings

@@ -52,13 +52,15 @@ export function amazonSellingPrice(cost: AmazonCost, multiplier: string) {
 }
 
 // The price column acts on the entire batch, independent of table filters and selection.
-export function missingKeepaSkus(doc: ListingDocument) {
-  const amazon = new Set(doc.basis.items.filter(item => ['Amazon', 'Amazon_CA'].includes(item.source || ''))
-    .map(item => item.listing_id));
-  return doc.rows.filter(row => amazon.has(row.listing_id) &&
-    ['unsubmitted', 'failed', 'rejected', 'unpublished'].includes(doc.results[row.platform_sku]?.status || 'unsubmitted') &&
-    ['', '0', '0.0', '0.00'].includes(String(row.orderable.price ?? '').trim()))
-    .map(row => row.platform_sku);
+export function missingKeepaSkus(doc: ListingDocument, prices = listingVariantPrices(doc)) {
+  return doc.rows.filter(({ platform_sku: sku }) => {
+    const price = prices[sku];
+    if (!price?.amazon || !['unsubmitted', 'failed', 'rejected', 'unpublished'].includes(
+      doc.results[sku]?.status || 'unsubmitted')) return false;
+    // 与亚马逊价格列共用同一份金额，包含手填成本和 Keepa 含运费价。
+    const amount = Number(price.amount);
+    return !(amount > 0 && amount <= 10000000) || ['', '0', '0.0', '0.00'].includes(price.selling.trim());
+  }).map(row => row.platform_sku);
 }
 
 export type VariantPriceDisplay = ReturnType<typeof listingVariantPrices>[string];

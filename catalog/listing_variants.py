@@ -199,6 +199,7 @@ def fill_shared_attributes(rows, basis, schemas, latest, content=None, history=N
     member was reviewed. Measured size also corrects older automatic labels.
     Keep reviewed and submitted values and do not borrow sibling facts.
     """
+    from .listing_variant_rules import separate_shape_size
     content = content if content is not None else {v['platform_sku']: v.get('content') or {}
                for item in basis['items'] for v in item['variants']}
     for row in rows:
@@ -215,12 +216,15 @@ def fill_shared_attributes(rows, basis, schemas, latest, content=None, history=N
             value = source_value(own, key, props[key])
             if value is not None:
                 row['visible'][key] = copy.deepcopy(value)
+        if ('shape' not in reviewed and row['platform_sku'] not in (history or {})
+                and latest.get(row['platform_sku'], {}).get('status', 'unsubmitted') == 'unsubmitted'):
+            separate_shape_size(row['visible'], props)
 
 
 
 def amazon_theme(members, content, props, allowed):
     """Resolve exact source axes in Amazon's order, without inventing dimensions."""
-    from .listing_variant_rules import adapt, color_value, name, usable_axis_value
+    from .listing_variant_rules import adapt, color_value, name, separate_shape_size, usable_axis_value
     by_sku = {row['platform_sku']: content.get(row['platform_sku'], {}).get('variant_evidence') or {}
               for row in members}
     themes = [tuple(dict.fromkeys(name(k) for k in evidence['dimensions'] if isinstance(k, str)))
@@ -248,6 +252,8 @@ def amazon_theme(members, content, props, allowed):
             return theme, {}, f'ERP 类目无法匹配亚马逊 {dimension} 的实际规格'
     if not valid_attribute(props.get('variantAttributeNames', {}), axes):
         return theme, {}, 'ERP 类目无法容纳完整的亚马逊 Variation Theme'
+    for own in values.values():
+        separate_shape_size(own, props)
     return theme, values, ''
 
 
@@ -597,7 +603,15 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                                     set_variant_value(row, key, value)
             elif automatic and theme:
                 candidates = list(dict.fromkeys(m['target'] for m in mappings))
-                axes = choose_axes(proposals, candidates) or ([candidates[0]] if candidates else [])
+                # A previously mapped Shape is no longer a free semantic target.
+                # Keep it alongside Size on subsequent fills and validations.
+                if ('size' in candidates and 'shape' in axes and 'shape' in allowed
+                        and 'shape' not in candidates):
+                    candidates.append('shape')
+                if not (set(axes) == {'shape', 'size'} and set(axes) <= set(candidates)
+                        and valid_attribute(props['variantAttributeNames'], axes)
+                        and all(valid_value(r, k) for r in proposals for k in axes)):
+                    axes = choose_axes(proposals, candidates) or ([candidates[0]] if candidates else [])
                 for row in current:
                     for key in axes:
                         if key not in row.get('variant_reviewed_fields', []):

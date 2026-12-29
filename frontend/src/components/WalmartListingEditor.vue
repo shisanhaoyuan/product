@@ -1534,7 +1534,7 @@ async function validate() {
   });
   validationStage.value = '';
 }
-const keepaTargets = computed(() => doc.value ? missingKeepaSkus(doc.value) : []);
+const keepaTargets = computed(() => doc.value ? missingKeepaSkus(doc.value, variantPrices.value) : []);
 const keepaProgress = ref<{ total: number; done: number; filled: number; cached: number; running: boolean;
   stop: boolean; note: string; issues: Record<string, string> }>();
 async function fillKeepaPrices() {
@@ -2315,14 +2315,14 @@ onBeforeUnmount(() => {
             </div>
             <ListingVariantGroup v-bind="groupEditorProps" :group="displayedVariantGroup" :prices-only="!variantGroup"
               :comparison="comparison" :matching="sheetMatches" @attribute="(sku, path, variant) => attributeEditor = { sku, path, variant }" v-on="groupEvents">
-              <template #keepa v-if="canEdit && !reviewTarget && (keepaTargets.length || keepaProgress?.running)">
+              <template #keepa v-if="canEdit && !reviewTarget && (variantPrices[activeSku]?.amazon || keepaProgress?.running)">
                 <button v-if="keepaProgress?.running" type="button" class="keepa-fill" :disabled="keepaProgress.stop"
                   @click.stop="keepaProgress.stop = true">
                   {{ keepaProgress.stop ? '正在停止' : '停止补价' }} {{ keepaProgress.done }}/{{ keepaProgress.total }}
                 </button>
                 <button v-else type="button" class="keepa-fill"
-                  :disabled="busy || saving || generating || allocatingCodes || !!draftConflict"
-                  title="本批全部空价 SKU，含筛选外商品。Keepa 含运费价按倍率计算，同时回写商品库，保留已有售价和库存。"
+                  :disabled="!keepaTargets.length || busy || saving || generating || allocatingCodes || !!draftConflict"
+                  :title="keepaTargets.length ? '补齐本批缺少亚马逊价格或上架价的 SKU，含筛选外商品。回写商品库，保留已有上架价、建议零售价和库存。' : '本批没有可补价的亚马逊 SKU'"
                   @click.stop="fillKeepaPrices">Keepa 补价 · {{ keepaTargets.length }} SKU</button>
                 <small class="keepa-balance" :data-level="severity"
                   title="全站共享余额。复用缓存不扣费，异常报价可能额外复核。">{{ quotaOld && quota?.observed ? '上次' : '余额' }} {{ balance }}{{ quota?.remaining != null ? ' tokens' : '' }}</small>

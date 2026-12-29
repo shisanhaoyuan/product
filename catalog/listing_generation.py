@@ -1106,6 +1106,14 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
     fill_copy_material(row, spec['visible'], facts, provenance, index)
     for section in ('visible', 'orderable'):
         fill_discovery_attributes(row, spec[section], facts, provenance, section=section, index=index)
+    from .listing_variant_rules import separate_shape_size
+    shape_record = provenance.get('visible.shape', {})
+    before_shape = row['visible'].get('shape')
+    if ('shape' not in row.get('variant_reviewed_fields', []) and not shape_record.get('manual_locked')
+            and shape_record.get('kind') != 'manual'
+            and separate_shape_size(row['visible'], spec['visible'].get('properties', {}))):
+        provenance['visible.shape'] = dict(kind='user_rule', value=row['visible']['shape'],
+            previous_value=before_shape, refs=shape_record.get('refs', []), reason='移除与本 SKU 的 Size 重复的形状后缀')
     for key in row.get('variant_reviewed_fields',[]):
         provenance['visible.'+key]=dict(kind='manual',value=row['visible'].get(key),refs=[],reason='保留人工复验的变体参数')
     # A legacy reviewed field can restore the source manufacturer during the merge.

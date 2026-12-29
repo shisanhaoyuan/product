@@ -10,8 +10,10 @@ from .amazon_markets import source_market
 from .amazon_pricing import latest_capture, price_plan
 from .catalog_access import can_open, catalog_actor
 from .database import read_snapshot, write_lock
+from .listing_price_review import snapshot_reviews
 from .listing_prices import fill_msrp
 from .prelisting import encoded, money
+from .source_prices import valid_price
 from .walmart_accounts import now
 from .walmart_publishing import EDITABLE, batch, document, event, latest_results, revision_check
 
@@ -26,7 +28,8 @@ def _snapshot(db, bid, revision):
     basis = json.loads(doc['basis_json'])
     rows = {row['platform_sku']: row for row in json.loads(doc['rows_json'])}
     variants = {v['platform_sku']: (i, v) for i in basis['items'] for v in i['variants']}
-    return doc, basis, rows, variants, latest_results(db, bid)
+    reviewed = snapshot_reviews(db, bid, basis, variants, rows)
+    return basis, rows, variants, latest_results(db, bid), reviewed
 
 
 def _product(db, item, actor):
@@ -52,20 +55,35 @@ def _target(row, item, variant, product, market):
     return market, asin, row['listing_id'], child['sku'] if children else ''
 
 
-def _blank(row, latest):
-    return (latest.get(row['platform_sku'], {}).get('status', 'unsubmitted') in EDITABLE
-            and str(row['orderable'].get('price') or '').strip() in ('', '0', '0.0', '0.00'))
+def _missing_selling(row):
+    return str(row['orderable'].get('price') or '').strip() in ('', '0', '0.0', '0.00')
+
+
+def _needs_price(row, variant, latest, reviewed):
+    sku = row['platform_sku']
+    if latest.get(sku, {}).get('status', 'unsubmitted') not in EDITABLE:
+        return False
+    # Match the editor's Amazon column, including a verified manual cost.
+    amount = reviewed.get(sku, {}).get('original_price')
+    if amount is None:
+        if variant.get('price_source') == 'KEEPA_NEW':
+            amount = variant.get('landed')
+        else:
+            amount = variant.get('original')
+            if amount is None:
+                amount = variant.get('source_price')
+    return _missing_selling(row) or not valid_price(amount)
 
 
 def _apply(db, bid, revision, receipts, actor, request, issues):
-    _, basis, rows, variants, latest = _snapshot(db, bid, revision)
+    basis, rows, variants, latest, reviewed = _snapshot(db, bid, revision)
     products, changes = {}, {}
     for sku, receipt in receipts.items():
         row = rows[sku]
-        if not _blank(row, latest):
+        item, variant = variants[sku]
+        if not _needs_price(row, variant, latest, reviewed):
             issues[sku] = '已有价格或已提交，未覆盖'
             continue
-        item, variant = variants[sku]
         lid = item['listing_id']
         try:
             if lid not in products:
@@ -96,10 +114,11 @@ def _apply(db, bid, revision, receipts, actor, request, issues):
         item.setdefault('price_review_digest', item['source_digest'])
         item['source_digest'] = digest
         item['status'] = 'review' if item['errors'] else 'ready'
-        row['orderable']['price'] = float(plan['price'])
-        fill_msrp(row['orderable'])
+        if _missing_selling(row):
+            row['orderable']['price'] = float(plan['price'])
+            fill_msrp(row['orderable'])
         changes[sku] = dict(asin=variant['asin'], capture_id=receipt['capture_id'],
-                            base=plan['base'], price=plan['price'], currency=plan['currency'],
+                            base=plan['base'], price=str(row['orderable']['price']), currency=plan['currency'],
                             cached=receipt['keepa'].get('cache_hit', False))
     if changes:
         basis['ready_count'] = sum(i['status'] == 'ready' for i in basis['items'])
@@ -116,12 +135,12 @@ def fill_missing(catalog, bid, revision, skus, request):
     targets, products, issues, receipts = {}, {}, {}, {}
     with catalog.connect() as db:
         read_snapshot(db)
-        _, basis, rows, variants, latest = _snapshot(db, bid, revision)
+        basis, rows, variants, latest, reviewed = _snapshot(db, bid, revision)
         for sku in dict.fromkeys(skus):
             if sku not in rows or sku not in variants:
                 raise HTTPException(404, '商品不属于当前批次')
             item, variant = variants[sku]
-            if item['source'] not in ('Amazon', 'Amazon_CA') or not _blank(rows[sku], latest):
+            if item['source'] not in ('Amazon', 'Amazon_CA') or not _needs_price(rows[sku], variant, latest, reviewed):
                 issues[sku] = '已有价格、不可编辑或非亚马逊商品，已跳过'
                 continue
             lid = item['listing_id']
