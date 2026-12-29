@@ -214,3 +214,24 @@ def test_one_price_patches_cached_filter_without_platform_reload(offers):
     assert c.get(api + "/ranking?metric=catalog&advice=up").json()["total"] == 0
     assert c.get(api + "/ranking?metric=catalog&advice=down").json()["items"][0]["price"] == "30"
     assert sum(r.url.path == "/v3/items" for r in remote.calls) == 1
+
+
+@pytest.mark.parametrize('updated', [4.25, 6, None])
+def test_raise_rechecks_seller_shipping_and_sends_only_item_price(ca_offers, monkeypatch, updated):
+    remote = ca_offers[1]
+    remote.shipping = 4.25
+    c, api, _, feeds, _, _ = fixture(ca_offers, monkeypatch, 2)
+    query = api + '/ranking?metric=catalog&advice=up'
+    page = c.get(query).json()
+    assert page['total'] == 2 and page['items'][0]['comparison']['suggested'] == '29.74'
+    assert c.post(api + '/raises', json=plan(c, api)).status_code == 200
+    remote.shipping = updated
+    store_raises.tick(c.app)
+    if updated == 4.25:
+        assert feeds == [{'S000': 29.74, 'S001': 29.74}]
+    else:
+        assert not feeds and c.get(api + '/raises').json()['counts'] == dict(skipped=2)
+        if updated is None:
+            assert c.get(query).json()['total'] == 0
+        else:
+            assert c.get(query).json()['items'][0]['comparison']['suggested'] == '27.99'

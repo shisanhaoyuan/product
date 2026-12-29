@@ -61,7 +61,8 @@ def candidates(db, sid, bound, items):
         )
     }
     return sorted(
-        (i["sku"], i["comparison"]["asin"], i["price"], i["comparison"]["suggested"])
+        (i["sku"], i["comparison"]["asin"], i["price"], i["comparison"]["suggested"],
+         i["comparison"]["shipping"], i["comparison"]["postal_code"])
         for i in items
         if i["comparison"]["advice"] == "up"
         and i["sku"] not in busy
@@ -126,7 +127,7 @@ def register(router, catalog):
         job, actor, created = uuid4().hex, operator_id(request), now()
         parts = (len(rows) + BATCH_SIZE - 1) // BATCH_SIZE
         changes, members = [], []
-        for index, (sku, asin, expected, target) in enumerate(rows):
+        for index, (sku, asin, expected, target, shipping, postal) in enumerate(rows):
             change = Change(
                 request_id=uuid4(),
                 partner=bound["partner_id"],
@@ -147,7 +148,8 @@ def register(router, catalog):
                     "",
                     actor,
                     created,
-                    change.model_dump_json(),
+                    json.dumps(dict(change.model_dump(mode="json"), shipping=shipping,
+                                    postal_code=postal)),
                     "pending",
                     target,
                     "跟涨排队中",
@@ -242,7 +244,7 @@ def pending(db, job):
     return [
         dict(r)
         for r in db.execute(
-            """SELECT c.id,c.sku,c.target,r.expected,r.asin,r.multiplier
+            """SELECT c.id,c.sku,c.target,c.payload,r.expected,r.asin,r.multiplier
         FROM store_raise_rows r JOIN walmart_offer_changes c ON c.id=r.change_id
         WHERE r.job=? AND r.part=? AND c.status='pending'""",
             (job["id"], job["part"]),
@@ -307,6 +309,10 @@ def send(app, remote, job):
     # One paged catalog read per batch, no individual GET/PUT storm.
     live = store_catalog(remote, lambda: time.sleep(PAGE_PAUSE))
     sid = job["store_id"]
+    from .store_shipping import attach_shipping
+    with catalog.connect() as db:
+        requested = pending(db, job)
+    attach_shipping(remote, [live[r["sku"]] for r in requested if r["sku"] in live])
     with catalog.connect() as db:
         read_snapshot(db)
         bound, request = current(db, app, job)
@@ -320,11 +326,13 @@ def send(app, remote, job):
             sku = row["sku"]
             item = live.get(sku)
             info = item["comparison"] if item else {}
+            original = json.loads(row["payload"])
             if (
                 factor == row["multiplier"]
                 and info.get("asin") == row["asin"]
                 and info.get("advice") == "up"
                 and info.get("suggested") == row["target"]
+                and all(info.get(k) == original.get(k) for k in ("shipping", "postal_code"))
                 and number(item["price"]) == number(row["expected"])
                 and item["lifecycle"].upper() != "RETIRED"
                 and (not job["stock"] or info["stock"] == job["stock"])
@@ -334,7 +342,7 @@ def send(app, remote, job):
                 skipped.append(row)
     with catalog.connect() as db:
         current(db, app, job)
-        mark(db, skipped, "skipped", "商品、报价、倍率或平台状态已变化，未提交")
+        mark(db, skipped, "skipped", "商品、报价、运费、倍率或平台状态已变化或无法核实，未提交")
         patch_prices(
             db,
             sid,
@@ -346,6 +354,7 @@ def send(app, remote, job):
                 if r["sku"] in live
                 and live[r["sku"]]["currency"] == ("CAD" if remote.marketplace == "CA" else "USD")
             },
+            live=live,
         )
         if not targets:
             advance(db, job, "已完成核对")

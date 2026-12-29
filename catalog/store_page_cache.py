@@ -10,7 +10,7 @@ from fastapi import HTTPException
 from .database import resource_locks
 
 TTL = 900
-PAGE_VERSION = 2  # 新版页面会为美国站旧 ERP 编码补全来源链接。
+PAGE_VERSION = 3  # 商品页缓存包含采集地区的配送计费规则。
 _locks = [Lock() for _ in range(64)]
 
 

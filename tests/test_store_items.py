@@ -15,6 +15,7 @@ class ItemsRemote(Remote):
     def __init__(self):
         super().__init__()
         self.price = 25
+        self.shipping = 0
         self.quantity = 7
         self.life = 'ACTIVE'
         self.scopes = {'item':'full_access', 'inventory':'full_access', 'price':'full_access'}
@@ -39,6 +40,22 @@ class ItemsRemote(Remote):
         if path in ('/v3/token','/v3/settings/partnerprofile'):
             return super().handler(r)
         self.calls.append(r)
+        if path == '/v3/items/associations':
+            assert r.method == 'POST' and r.headers['WM_GLOBAL_VERSION'] == '3.1'
+            batch = json.loads(r.content)['items']
+            assert 0 < len(batch) <= 50
+            return httpx.Response(200, json=dict(items=[
+                dict(sku=i['sku'], associations=[dict(shippingTemplate=dict(id='122'))]) for i in batch]))
+        if path == '/v3/settings/shipping/templates/122':
+            assert r.method == 'GET' and r.headers['WM_GLOBAL_VERSION'] == '3.1'
+            if self.shipping is None:
+                return httpx.Response(403)
+            ca = r.headers['WM_MARKET'] == 'ca'
+            return httpx.Response(200, json=dict(id='122', status='ACTIVE', rateModelType='TIERED_PRICING',
+                shippingMethods=[dict(shipMethod='STANDARD', status='ACTIVE', configurations=[
+                    dict(addressTypes=['STREET'], regions=[dict(regionCode='2001' if ca else 'C')],
+                         tieredShippingCharges=[dict(minLimit=0, maxLimit=-1,
+                             shipCharge=dict(currency='CAD' if ca else 'USD', amount=self.shipping))])])]))
         if path == '/v3/token/detail':
             return httpx.Response(200, json={'is_valid': True, 'scopes':self.scopes})
         if path == '/v3/settings/shipping/shipnodes':
@@ -100,7 +117,7 @@ def test_remote_listing_cursor_exact_sku_and_zero_local_products(offers):
     response = c.get(f'/api/store-items/{sid}').json()
     assert response['items'][0]['sku'] == 'REMOTE-ONLY' and response['cursor'] == 'next-page'
     c.get(f'/api/store-items/{sid}?cursor=next-page')
-    assert r.calls[-1].url.params['nextCursor'] == 'next-page'
+    assert [r.url.params['nextCursor'] for r in r.calls if r.url.path == '/v3/items'] == ['*', 'next-page']
     assert c.get(f'/api/store-items/{sid}?sku=NOT-EXIST').json()['items'] == []
     assert c.get('/api/store-items/99999').status_code == 404
 
@@ -369,7 +386,7 @@ def test_precise_lookup_cross_checks_missing_list_and_retries_empty_results(ca_o
     checks = []
 
     def handler(r):
-        if not r.url.path.startswith('/v3/items'):
+        if not r.url.path.startswith('/v3/items') or r.url.path == '/v3/items/associations':
             return remote.handler(r)
         assert r.method == 'GET' and r.headers['WM_MARKET'] == 'ca'
         checks.append(r.url.path)

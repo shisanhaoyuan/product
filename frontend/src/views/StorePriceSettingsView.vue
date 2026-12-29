@@ -115,7 +115,7 @@ async function save(row: Row) {
     <div class="section-head">
       <div>
         <h2>各店铺对比倍率</h2>
-        <p>未设置时使用 1.1。含运费成本 × 本店倍率，向下取整后加 0.99。Keepa 报价已含运费。</p>
+        <p>未设置时使用 1.1。亚马逊含运费成本 × 本店倍率，向下取整后加 0.99，得到目标总价。减去本店对应 SKU 的买家运费后，与沃尔玛零售价比较。</p>
       </div>
       <button
         v-if="rows.length"
@@ -160,7 +160,7 @@ async function save(row: Row) {
               <th>站点</th>
               <th>生效倍率</th>
               <th>设置本店倍率</th>
-              <th>试算建议价（成本 20.50）</th>
+              <th>目标总价（成本 20.50）</th>
               <th>操作</th>
             </tr>
           </thead>

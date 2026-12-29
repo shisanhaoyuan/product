@@ -23,6 +23,11 @@ interface Item extends StoreItemImage {
     cost?: string;
     basis?: string;
     at?: string;
+    shipping?: string;
+    shipping_error?: string;
+    postal_code: string;
+    total?: string;
+    target_total?: string;
     suggested?: string;
     difference?: string;
     stock: 'lost' | 'restored' | 'same' | 'unknown';
@@ -36,6 +41,7 @@ interface Item extends StoreItemImage {
   gtin: string;
   published: string;
   lifecycle: string;
+  shipping_rates?: [number, number, number][];
   price: string | null;
   currency: string;
 }
@@ -152,8 +158,21 @@ function applyPrice(sku: string, value: string) {
   if (!item) return;
   item.price = value;
   const info = item.comparison;
+  const price = Math.round(Number(value) * 100);
+  const rate = item.shipping_rates?.find(([low, high]) => price >= low && (high < 0 || price <= high));
+  const previousFee = info.shipping;
+  if (rate && !info.shipping_error && info.shipping != null) {
+    info.shipping = (rate[2] / 100).toFixed(2);
+    info.total = ((price + rate[2]) / 100).toFixed(2);
+  }
+  if (previousFee !== info.shipping && info.target_total) {
+    info.suggested = undefined;
+    info.advice = 'unknown';
+    info.reason = '运费分档已变化，请刷新核价';
+    return;
+  }
   if (!info.suggested || info.reason) return;
-  const delta = Math.round(Number(info.suggested)*100) - Math.round(Number(value)*100);
+  const delta = Math.round(Number(info.suggested) * 100) - price;
   info.advice = delta > 0 ? 'up' : delta < 0 ? 'down' : 'same';
   info.difference = (Math.abs(delta) / 100).toFixed(2);
 }
@@ -200,7 +219,7 @@ async function raisePrices() {
   const name = stores.value.find(s => String(s.id) === sid.value)?.name;
   const scope = [loadedSku && 'SKU ' + loadedSku, stock.value && changes[stock.value as keyof typeof changes]].filter(Boolean).join(' · ') || '全店';
   if (!window.confirm(name + ' · ' + currency.value + ' · 倍率 × ' + page.multiplier + '\n' +
-      scope + '，跨页共 ' + plan.count + ' 件低价商品将上调到建议价，分 ' +
+      scope + '，跨页共 ' + plan.count + ' 件含运费总价偏低的商品将上调至建议零售价，分 ' +
       Math.ceil(plan.count / plan.size) + ' 批提交。确认提交到沃尔玛？')) return;
   busy.value = true;
   error.value = '';
@@ -493,7 +512,7 @@ onMounted(async () => {
       <select v-model="advice" :disabled="busy && !rankProgress" @change="load(true)">
         <option value="">全部建议</option>
         <option v-for="(label, key) in recommendations" :key="key" :value="key">{{ label }}</option>
-        <option value="unknown">报价不足</option>
+        <option value="unknown">报价或运费待核实</option>
         <option value="unmatched">SKU 未匹配或冲突</option>
       </select>
     </label>
@@ -548,6 +567,7 @@ onMounted(async () => {
             <th v-if="sort !== 'default'">{{ metric === 'sales' ? '销量（件）' : '申请退货（件）' }}</th>
             <th v-if="metric === 'returns' || metric === 'refunds'">已退款（件）</th>
             <th>沃尔玛售价</th>
+            <th>沃尔玛运费</th>
             <th>调价建议 / {{ currency }}</th>
             <th>亚马逊货源</th>
             <th>平台状态</th>
@@ -597,7 +617,13 @@ onMounted(async () => {
             </td>
             <td v-if="sort !== 'default'">{{ item.units }}</td>
             <td v-if="metric === 'returns' || metric === 'refunds'">{{ item.refunded ?? '未提供' }}</td>
-            <td class="live-price">{{ item.currency }} {{ item.price ?? '未知' }}</td>
+            <td class="live-price"><strong>{{ item.currency }} {{ item.price ?? '未知' }}</strong></td>
+            <td class="live-price" :title="item.comparison.shipping_error || '店铺配送模板 · 单件标准配送，税前'">
+              <strong v-if="item.comparison.shipping != null">{{ item.currency }} {{ item.comparison.shipping }}</strong>
+              <strong v-else class="muted">待核实</strong>
+              <div v-if="item.comparison.total">含运费总价 {{ item.comparison.total }}</div>
+              <small class="muted">{{ item.comparison.postal_code }} · 标准配送</small>
+            </td>
             <td class="price-watch">
               <strong v-if="item.comparison.reason" class="muted">{{ item.comparison.reason }}</strong>
               <strong v-else-if="item.comparison.advice !== 'unknown' && item.comparison.advice !== 'unmatched'" :class="item.comparison.advice">
@@ -607,7 +633,10 @@ onMounted(async () => {
               <template v-if="item.comparison.cost">
                 <div :title="item.comparison.basis">
                   成本 {{ item.comparison.cost }} × {{ item.comparison.multiplier }}
-                  → 建议 <b>{{ item.comparison.suggested }}</b>
+                  → 目标总价 <b>{{ item.comparison.target_total }}</b>
+                </div>
+                <div v-if="item.comparison.suggested">
+                  减运费 {{ item.comparison.shipping }} → 建议零售价 <b>{{ item.comparison.suggested }}</b>
                 </div>
                 <small class="muted">{{ item.comparison.basis }}
                   <template v-if="item.comparison.at"> · 入库 {{ new Date(item.comparison.at).toLocaleString('zh-CN') }}</template>
@@ -704,10 +733,14 @@ onMounted(async () => {
         <p>
           沃尔玛当前值：<strong>{{ labels[expected] || expected || '请先读取' }}</strong>
         </p>
+        <p v-if="kind === 'price' && selection.comparison.total">
+          当前总价 {{ selection.comparison.total }}（含买家运费 {{ selection.comparison.shipping }}）
+          <template v-if="selection.comparison.target_total"> · 目标总价 {{ selection.comparison.target_total }}</template>
+        </p>
         <button v-if="kind === 'price' && selection.comparison.suggested && !selection.comparison.reason"
           type="button" class="btn small" :disabled="busy"
           @click="target = selection.comparison.suggested; pendingRequest = undefined">
-          填入建议价 {{ selection.comparison.suggested }}
+          填入建议零售价 {{ selection.comparison.suggested }}
         </button>
         <label v-if="kind !== 'retire'"
           >{{ kind === 'price' ? `新售价（${currency}）` : '新库存数量'
@@ -861,11 +894,13 @@ onMounted(async () => {
 .price-watch .down { color: #155ea8; }
 .price-watch .restored, .price-watch .same { color: #127052; }
 .price-watch .unknown { color: var(--muted); }
+.price-watch strong.muted { display: block; max-width: 22em; white-space: normal; }
 .live-price {
-  font-size: 17px;
-  font-weight: 650;
+  white-space: nowrap;
+  line-height: 1.8;
   font-variant-numeric: tabular-nums;
 }
+.live-price strong { font-size: 17px; font-weight: 650; }
 .live-status {
   padding: 5px 10px;
   border-radius: 20px;

@@ -385,7 +385,7 @@ def check_node(remote, node):
         raise HTTPException(409, '目标发货仓不属于当前店铺或已停用')
 
 
-def patch_prices(db, sid, partner, revision, prices):
+def patch_prices(db, sid, partner, revision, prices, *, live=None):
     if not prices:
         return
     from .store_price_watch import values_sql
@@ -397,6 +397,13 @@ def patch_prices(db, sid, partner, revision, prices):
     for row in rows:
         item = json.loads(row['item_json'])
         item['price'] = prices[row['sku']]
+        if live is not None:
+            # A skipped raise may have found a new delivery fee or a missing template.
+            fresh = live[row['sku']]
+            for field in ('shipping_rates', 'shipping_postal', 'shipping_error'):
+                item.pop(field, None)
+                if field in fresh:
+                    item[field] = fresh[field]
         updates.append((json.dumps(item, ensure_ascii=False), sid, row['metric'], row['sku'], row['item_json']))
     db.executemany("""UPDATE walmart_store_rank_items SET item_json=?
         WHERE store_id=? AND metric=? AND sku=? AND item_json=?""", updates)
@@ -495,6 +502,8 @@ def store_item_routes(catalog):
                 items = [item_info(row) for row in item_rows(raw)]
                 if len({i['sku'] for i in items}) != len(items) or not isinstance(raw.get('nextCursor') or '', str):
                     raise WalmartError('沃尔玛分页或 SKU 响应异常')
+            from .store_shipping import attach_shipping
+            attach_shipping(remote, items)
             page = dict(items=items, next_page_key=uuid4().hex, cursor=raw.get('nextCursor') or '', total=raw.get('totalItems'),
                         partner=bound['partner_id'], revision=bound['revision'],
                         marketplace=bound['marketplace'], currency='CAD' if bound['marketplace']=='CA' else 'USD')

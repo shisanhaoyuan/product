@@ -203,6 +203,9 @@ def build(catalog, session, request, sid, metric, job, bound, end):
                 totals, refunded, unknown_refunds = returns(remote, start, finish, progress)
             message, page_count = '读取店铺商品', 0
             items = store_catalog(remote, progress)
+            from .store_shipping import attach_shipping
+            message, page_count = '读取配送模板', 0
+            attach_shipping(remote, list(items.values()), progress)
             with catalog.connect() as db:
                 write_lock(db, f'store-ranking:{sid}:{metric}')
                 updated = db.execute("""UPDATE walmart_store_rankings SET state='ready',updated=?,message=''

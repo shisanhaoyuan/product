@@ -10,6 +10,7 @@ from .blacklist import seller_key
 from .catalog_access import catalog_actor, visibility
 from .database import is_postgres, stored_jsonb
 from .giga_presentation import money
+from .store_shipping import quote, recommend
 from .source_prices import later_than, valid_price
 
 
@@ -196,6 +197,7 @@ def compare(db, request, sid, partner, market, items, *, include_stock=True):
     prices, stocks = observations(db, set(needed), config, actor, include_stock=include_stock) if needed else ({}, {})
     for item in items:
         info = item['comparison'] = dict(multiplier=value, advice='unknown', stock='unknown')
+        quote(item, config, info)
         ids = mapped[item['sku']]
         if len(ids) != 1:
             if ids:
@@ -214,13 +216,12 @@ def compare(db, request, sid, partner, market, items, *, include_stock=True):
             info['reason'] = '暂无有效含运费报价'
             continue
         amount, label = cost
-        suggested = selling_price(amount, factor)
-        info.update(cost=money(amount), basis=label, suggested=money(suggested), at=stamp)
+        target = selling_price(amount, factor)
+        info.update(cost=money(amount), basis=label, target_total=money(target), at=stamp)
         if item.get('currency') != config['currency'] or not valid_price(item.get('price')):
             info['reason'] = '平台售价缺失或币种不符'
             continue
-        delta = suggested - Decimal(str(item['price']))
-        info.update(advice='up' if delta > 0 else 'down' if delta < 0 else 'same', difference=money(abs(delta)))
+        recommend(item, info, target)
     if include_stock:
         add_stock(items, stocks)
     return value

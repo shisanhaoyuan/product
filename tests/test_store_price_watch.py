@@ -200,3 +200,65 @@ def test_operator_multiplier_is_shared_and_ambiguous_sku_never_suggests(team, va
     assert compare(admin)['advice'] == 'unmatched' and 'suggested' not in compare(admin)
     assert not admin.get(api).json()['items'][0].get('amazon_url')
     assert not remote.writes
+
+
+def test_ca_deducts_seller_shipping_after_rounding_and_never_assumes_free(ca_offers):
+    c, remote, sid, page = ca_offers
+    api = f'/api/store-items/{sid}'
+    remote.price = 30.99
+    remote.shipping = 5.25
+    entry = product(source='Amazon_CA', sku='REMOTE-ONLY', variants=[],
+                    source_facts=dict(price_source='KEEPA_NEW', selected_price=30.67, currency='CAD'))
+    c.app.state.catalog.ingest(ImportBundle(namespace='test', label='shipping', listings=[entry]))
+    assert c.post(api+'/price-settings', json=dict(partner=page['partner'], multiplier='1.0')).status_code == 200
+
+    def read():
+        return c.get(api+'?refresh=true').json()['items'][0]['comparison']
+
+    result = read()
+    assert result['postal_code'] == 'M5V 3L9'
+    assert (result['shipping'], result['total'], result['target_total']) == ('5.25', '36.24', '30.99')
+    assert (result['suggested'], result['advice'], result['difference']) == ('25.74', 'down', '5.25')
+    remote.shipping = 0
+    assert read()['advice'] == 'same'
+    remote.shipping = 31
+    assert 'suggested' not in read()
+    remote.shipping = None
+    missing = read()
+    assert missing['advice'] == 'unknown' and 'suggested' not in missing and 'shipping' not in missing
+    assert '权限不足' in missing['reason'] and not remote.writes
+
+
+def test_shipping_regions_charges_and_threshold():
+    import pytest
+    from decimal import Decimal
+    from catalog.amazon_markets import market_config
+    from catalog.store_shipping import quote, recommend, schedule
+
+    def fee(amount):
+        return dict(currency='USD', amount=amount)
+
+    config = market_config('US')
+    ny = dict(stateCode='NY', stateSubregions=[dict(stateSubregionCode='NY1')])
+    def rule(state, base):
+        return dict(regions=[dict(regionCode='C', subRegions=[dict(subRegionCode='NE', states=[state])])],
+                    addressTypes=['STREET'], perShippingCharge=dict(shippingAndHandling=fee(base), chargePerItem=fee(1.25)))
+    local = rule(ny, 4.5)
+    template = dict(rateModelType='PER_SHIPMENT_PRICING', status='ACTIVE',
+                    shippingMethods=[dict(shipMethod='STANDARD', status='ACTIVE',
+                                          configurations=[rule(dict(stateCode='PA'), 1), local])])
+    assert schedule(template, config) == [[0, -1, 575]]
+    local['perShippingCharge']['chargePerItem']['currency'] = 'CAD'
+    with pytest.raises(ValueError):
+        schedule(template, config)
+    local['tieredShippingCharges'] = [dict(minLimit=30, maxLimit=-1, shipCharge=fee(0)),
+                                     dict(minLimit=0, maxLimit=29.99, shipCharge=fee(3))]
+    rates = schedule(template | dict(rateModelType='TIERED_PRICING'), config)
+    item = dict(shipping_rates=rates, shipping_postal='10001', price='29.99', currency='USD')
+    info = {}
+    quote(item, config, info)
+    assert info['total'] == '32.99'
+    recommend(item, info, Decimal('33.99'))
+    assert 'suggested' not in info and '运费' in info['reason']
+    quote(item | dict(price='30.00'), config, info)
+    assert info['shipping'] == '0.00'
