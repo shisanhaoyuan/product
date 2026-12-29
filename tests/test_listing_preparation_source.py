@@ -336,19 +336,25 @@ def test_fresh_quote_and_ai_preserve_manual_target_inventory(amazon,monkeypatch)
     assert all(row['target_stock']==17 for row in doc['rows'])
 
 
-def test_recapture_without_stock_only_zeroes_affected_draft_sku(amazon, monkeypatch):
-    def fetch(asin):
-        body = offer()
-        if asin.endswith('70'):
-            body = body.replace('In Stock', 'Add to Cart')
-        return page(asin, body)
-    monkeypatch.setattr('catalog.images.fetch_amazon_page', fetch)
-    doc, status = execute(amazon)
-    assert status['state'] == 'complete', status
+def test_recapture_low_stock_only_zeroes_affected_draft_sku(amazon):
+    c, catalog, _, _, batch, base, remote = amazon
+    doc = c.get(base).json()
+    row = next(r for r in doc['rows'] if r['source_sku'] == 'child-70')
+    asin = 'B000000070'
+    c.post(f"/api/products/{row['listing_id']}/source-capture/browser", json={
+        'variant_sku': row['source_sku'], 'source_url': 'https://www.amazon.com/dp/' + asin,
+        'html': page(asin, offer().replace('In Stock', 'Only 3 left in stock')),
+    }).raise_for_status()
+    publisher, ai = c.app.state.walmart_publisher, AI()
+    job = start_job(catalog, publisher, batch['id'], ai=ai, schedule=False, source_mode='fill')
+    run_job(catalog, publisher, job['id'], ai)
+    doc = c.get(base).json()
+    assert c.get(base+'/generation').json()['job']['state'] == 'complete'
     assert {r['source_sku']: r['target_stock'] for r in doc['rows']} == {'child-70': 0, 'child-71': 10}
+    assert not remote.posts and not remote.stock
 
 
-def test_refresh_source_without_homepage_price_drops_old_stock(amazon):
+def test_refresh_source_without_homepage_price_preserves_unverified_stock(amazon):
     client, _, _, _, _, base, _ = amazon
     doc = client.get(base).json()
     row = doc['rows'][0]
@@ -359,6 +365,6 @@ def test_refresh_source_without_homepage_price_drops_old_stock(amazon):
         'html': page(asin, '<a id="aod-ingress-link">See All Buying Options</a>'),
     }).raise_for_status()
     updated = client.post(base+'/refresh-source', json={'revision': doc['revision']}).json()
-    assert updated['rows'][0]['target_stock'] == 0
+    assert updated['rows'][0]['target_stock'] == row['target_stock'] == 10
     assert 'price' not in updated['rows'][0]['orderable']
     assert updated['rows'][1]['target_stock'] == doc['rows'][1]['target_stock']

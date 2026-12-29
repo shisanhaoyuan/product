@@ -183,7 +183,7 @@ defineExpose({ selectVariant, selectedSku });
             {{ variant.source_facts.price_source === 'KEEPA_NEW' ? 'Keepa ' : '' }}采购价 · {{ money(variant.purchase_price, source === 'Amazon_CA' ? 'CAD' : 'USD') }}
           </small>
           <small v-if="variant.source_facts.web_adjustment != null">
-            {{ variant.source_facts.price_source }} · 计价 {{ money(Number(variant.source_facts.selected_price), source === 'Amazon_CA' ? 'CAD' : 'USD') }}
+            {{ variant.source_facts.price_source === 'WEB' ? '网页普通价' : variant.source_facts.price_source }} · 计价 {{ money(Number(variant.source_facts.selected_price), source === 'Amazon_CA' ? 'CAD' : 'USD') }}
           </small>
           <small v-else-if="variant.source_facts.price_source === 'NONE'">无可用报价</small>
           <span

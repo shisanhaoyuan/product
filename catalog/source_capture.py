@@ -3,6 +3,7 @@
 from .amazon_markets import product_path_matches, market_config, source_market, location_matches, product_url
 from .amazon_pricing import usable_quote
 from .source_prices import homepage_quote
+from .listing_stock import AMAZON_MIN_STOCK, availability_state, web_inventory
 import json
 import logging
 import re
@@ -218,7 +219,8 @@ def ordinary_buybox(root, asin):
         regions = root.ids('desktop_buybox', 'buybox', 'buybox_feature_div', 'mobile_buybox',
                            'buyBoxAccordion', 'corePriceDisplay_desktop_feature_div', 'corePrice_feature_div',
                            'apex_desktop', 'apex_mobile', 'corePrice_desktop', 'corePrice_mobile_feature_div',
-                           'pep_feature_div', 'primeExclusivePricingMessage', 'availability', 'outOfStock', 'merchant-info', 'tabular-buybox',
+                           'pep_feature_div', 'primeExclusivePricingMessage', 'availability', 'outOfStock',
+                           'availabilityInsideBuyBox_feature_div', 'availability_feature_div', 'merchant-info', 'tabular-buybox',
                            'merchantInfoFeature_feature_div', 'fulfillerInfoFeature_feature_div',
                            'deliveryBlockMessage', 'deliveryMessageMirId', 'price_inside_buybox',
                            'newBuyBoxPrice', 'priceblock_ourprice', 'priceblock_dealprice')
@@ -288,11 +290,11 @@ def ordinary_buybox(root, asin):
 
 
 def stock_state(root):
-    text = ' '.join(n.text() for n in root.ids('availability', 'availabilityInsideBuyBox_feature_div',
-                                                 'availability_feature_div', 'outOfStock'))
-    unavailable = bool(re.search(r'currently unavailable|out of stock|cannot be shipped|not available|not in stock|in stock (?:soon|on\b)|back[- ]?ordered', text, re.I))
-    in_stock = bool(re.search(r'\bin\s+stock\b', text, re.I)) and not unavailable
-    return dict(in_stock=in_stock, unavailable=unavailable, availability=text[:200])
+    text = ' '.join(unique(n.text() for n in root.ids('availability', 'availabilityInsideBuyBox_feature_div',
+                                                      'availability_feature_div', 'outOfStock')))
+    state = availability_state(text)
+    return dict(in_stock=state in ('in', 'low'), unavailable=state == 'out',
+                stock_state=state, availability=text[:200])
 
 
 # 在同一报价区域内区分划线价、现价和单位价；混用不同区域的金额会造成错误定价。
@@ -447,10 +449,14 @@ def amazon_source(html, asin, marketplace="US"):
         issues.append(selection['price_reason'])
     else:
         result['basis_price'] = f"{selection['selected_price']:.2f}"
-    # 10 is the catalog's existing in-stock default, never an Amazon quantity estimate.
-    result['stock'] = '10' if primary.get('in_stock') and selection['selected_price'] is not None else '0'
-    if not primary.get('in_stock'):
-        issues.append('首页普通购买区未显示 In Stock，库存按 0 处理')
+    state = result.setdefault('stock_state', 'unknown')
+    result['stock'] = '10' if state == 'in' else '0'
+    if state == 'unknown':
+        issues.append('首页普通购买区库存未核实，首次入库默认 0')
+    elif state == 'low':
+        issues.append(f'首页普通购买区剩余不足 {AMAZON_MIN_STOCK} 件，目标库存按 0 处理')
+    elif state == 'out':
+        issues.append('首页普通购买区当前不可售，目标库存按 0 处理')
     for key, label in [('seller', '卖家'), ('price', '商品价格'), ('delivery', '配送时间')]:
         if not result.get(key):
             issues.append(('当前售价读取到多个金额：' + result['price_text'] + '；需区分普通价与会员价')
@@ -519,6 +525,20 @@ def save_capture(catalog, db, lid, sku, asin, result, actor_id, url, method, *, 
 
 
 # 为商品档案注册采集上下文、重新读取与浏览器页面接收接口。
+def saved_quote(raw, target):
+    """按当前计价和库存规则展示或同步历史回执，保留原始采集记录。"""
+    result = usable_quote(json.loads(raw), target['_marketplace'])
+    inventory = web_inventory(result, target['asin'], target['_marketplace'])
+    if inventory:
+        result.update(stock=inventory['web_stock'], stock_state=inventory['stock_state'])
+        if 'issues' in result:
+            result['issues'] = [issue for issue in result['issues']
+                                if not issue.startswith('首页普通购买区剩余不足 ')]
+            if inventory['stock_state'] == 'low':
+                result['issues'].append(f'首页普通购买区剩余不足 {AMAZON_MIN_STOCK} 件，目标库存按 0 处理')
+    return result
+
+
 def source_routes(catalog):
     router = APIRouter(prefix='/api/products')
 
@@ -594,7 +614,7 @@ def source_routes(catalog):
             row = db.execute('''SELECT data_json FROM source_captures
                 WHERE listing_id=? AND variant_sku=? AND asin=? ORDER BY captured_at DESC,id DESC LIMIT 1''',
                 (lid, variant_sku, v['asin'])).fetchone()
-        return usable_quote(json.loads(row[0])) if row else None
+        return saved_quote(row[0], v) if row else None
 
     @router.post('/{lid}/source-capture/keepa')
     def keepa_price(lid: str, data: CaptureInput, request: Request):
@@ -653,7 +673,7 @@ def source_routes(catalog):
                 (lid, data.variant_sku or '', v['asin'])).fetchone()
             if not row:
                 raise HTTPException(404, '没有可补齐的采集记录，请先采集来源信息')
-            result = usable_quote(json.loads(row[0]))
+            result = saved_quote(row[0], v)
             from .source_sync import sync_capture
             user = getattr(request.state, 'user', None)
             result['sync'] = sync_capture(catalog, db, lid, data.variant_sku, v['asin'], result,

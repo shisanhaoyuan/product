@@ -1,6 +1,7 @@
 import type { AmazonCost, ListingDocument, ListingRow, ListingVariantGroup } from '../api/publishing';
 import { money } from './display';
 import { listingCardSource } from './listingCardSource';
+import { amazonStockLabel } from './listingStock';
 
 /** 按来源商品和平台 SKU 精确关联价格；倍率价沿用后端计价结果，实际售价读取最新草稿。 */
 export function listingVariantPrices(doc: ListingDocument, edits: Record<string, AmazonCost> = {}) {
@@ -17,6 +18,8 @@ export function listingVariantPrices(doc: ListingDocument, edits: Record<string,
     const calculated = edit ? amazonSellingPrice(edit, doc.basis.multiplier) : review?.price ?? variant?.price;
     return [row.platform_sku, {
       amazon: source.amazon, currency, sourceCurrency: source.sourceCurrency,
+      stockLabel: amazonStockLabel(variant?.stock_state),
+      availability: variant?.availability,
       amount: source.sourceAmount, shipping: edit?.shipping_fee ?? source.shippingAmount,
       invalidCost: !!edit && calculated == null,
       selling: String(row.orderable.price ?? ''),

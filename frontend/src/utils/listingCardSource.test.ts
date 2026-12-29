@@ -23,6 +23,15 @@ function sample() {
 }
 
 describe('listing card source details', () => {
+  it('shows a regular price without assigning an unknown shipper to FBA or FBM', () => {
+    const { row, item } = sample();
+    Object.assign(item.variants[1]!, { price_source: 'WEB', original: null, selected_price: 20,
+      web_adjustment: 0, shipping_fee: '0.00' });
+    expect(listingCardSource(row, item, 'CAD')).toMatchObject({
+      sourceAmount: '20', sourceLabel: '网页普通价 · 不加价', shippingKnown: true,
+      shippingAmount: '0.00', fulfillment: undefined,
+    });
+  });
   it('shows Keepa landed total without guessing fulfillment or a zero shipping fee', () => {
     const { row, item } = sample();
     Object.assign(item.variants[1]!, { price_source: 'KEEPA_NEW', landed: '34.99', shipping_fee: null });

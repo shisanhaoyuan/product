@@ -27,7 +27,7 @@ export function listingCardSource(row: ListingRow, item: SourceItem | undefined,
     amazon,
     shippingIncluded,
     feeLabel: reviewedPrice == null && variant?.web_adjustment != null ? '固定加价' : '来源运费',
-    fulfillment: variant?.price_source && variant.price_source !== 'KEEPA_NEW' ? {
+    fulfillment: variant?.price_source && variant.price_source !== 'KEEPA_NEW' && variant.price_source !== 'WEB' ? {
       kind: variant.price_source, reason: variant.price_reason, legacy: variant.legacy_offer,
       fba: money(variant.fba_price, sourceCurrency), fbm: money(variant.fbm_price, sourceCurrency),
       selected: money(variant.selected_price, sourceCurrency),
@@ -35,7 +35,7 @@ export function listingCardSource(row: ListingRow, item: SourceItem | undefined,
     asin,
     sourceCurrency, sourceAmount: String(sourcePrice ?? ''), shippingAmount: shippingKnown ? String(shipping) : '',
     sourceLabel: reviewedPrice != null ? '核对原价' : shippingIncluded ? 'Keepa 新品最低价（含运费）' : variant?.keepa?.review_reason ? 'Keepa 复核商品价' : variant?.keepa ? 'Keepa 普通 Buy Box 商品价' : variant?.price_source === 'FBA' || variant?.price_source === 'FBM'
-      ? `来源售价（${variant.price_source}）` : original != null ? '来源原价' : '来源售价',
+      ? `来源售价（${variant.price_source}）` : variant?.price_source === 'WEB' ? '网页普通价 · 不加价' : original != null ? '来源原价' : '来源售价',
     sourcePrice: sourcePrice != null ? money(sourcePrice, sourceCurrency) : '未采集',
     shippingPrice: shippingIncluded ? '已含运费' : shippingKnown ? money(shipping, sourceCurrency) : '须人工核实',
     shippingKnown,

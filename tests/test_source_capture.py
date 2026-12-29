@@ -25,7 +25,7 @@ def test_unit_price_does_not_conflict_with_struck_original(marketplace, unit_pri
     result = amazon_source(html, 'B0FRG4YN3M', marketplace)
     assert result['status'] == 'partial' and result['stock'] == '0'
     assert result['price'] == '80.99'
-    assert result['original_price'] == '95.99' and result['basis_price'] is None
+    assert result['original_price'] == '95.99' and result['basis_price'] == '80.99'
     assert result['original_price_state'] == 'verified'
 
 
@@ -103,10 +103,20 @@ def test_canadian_fba_buybox_ignores_fbm_drawer():
 def test_unknown_shipper_does_not_inherit_seller_or_look_like_missing_price():
     unknown = amazon_source(canadian_buybox(''), 'B0HNRYCFDN', 'CA')
     assert unknown['price'] == '349.99' and unknown['seller'] == 'LONTEK_4'
-    assert unknown['price_source'] == 'NONE' and unknown['selected_price'] is None
-    assert '无法识别发货方' in unknown['price_reason']
+    assert unknown['price_source'] == 'WEB' and unknown['selected_price'] == 349.99
+    assert unknown['web_adjustment'] == 0 and unknown['fba_price'] is unknown['fbm_price'] is None
+    assert not unknown['issues']
     missing = amazon_source(canadian_buybox('Amazon', price=''), 'B0HNRYCFDN', 'CA')
     assert missing['selected_price'] is None and '未取得有效商品价格' in missing['price_reason']
+    assert unknown['stock'] == missing['stock'] == '10'
+
+
+def test_unknown_shipper_does_not_trigger_another_browser_capture(monkeypatch):
+    from catalog.source_capture import collect_quote_page
+    monkeypatch.setattr('catalog.amazon_browser.configured', lambda: True)
+    monkeypatch.setattr('catalog.amazon_browser.fetch_page', lambda asin: pytest.fail('unexpected browser retry'))
+    _, quote, method = collect_quote_page('B000000000', lambda asin: page(asin, offer(seller='Amazon.com')))
+    assert method == 'server' and quote['selected_price'] == 37.99
 
 
 # 无明确运费时保留未知。
@@ -395,7 +405,12 @@ def test_homepage_restricted_offer_never_supplies_price_or_inventory(label):
     assert result['price_source'] == 'NONE' and result['stock'] == '0'
 
 
-@pytest.mark.parametrize('text,stock', [('In Stock.', '10'), ('Only 3 left in stock', '10'),
+@pytest.mark.parametrize('text,stock', [('In Stock.', '10'), ('Only 3 left in stock', '0'),
+                                        ('Only 4 left in stock', '0'), ('Only 5 left in stock', '10'),
+                                        ('Only 9 left in stock - order soon.', '10'), ('Only 10 left', '10'),
+                                        ('Only 11 left in stock.', '10'), ('8 in stock', '10'),
+                                        ('In Stock: 6', '10'), ('0 left in stock', '0'),
+                                        ('Currently unavailable.', '0'), ('Out of Stock', '0'),
                                         ('', '0'), ('Only 3 left', '0'), ('Not in stock', '0'),
                                         ('Add to Cart', '0'), ('In stock soon', '0')])
 def test_homepage_requires_explicit_current_stock(text, stock):
@@ -425,4 +440,12 @@ def test_non_buybox_price_or_drawer_cannot_supply_a_missing_ordinary_price():
         '<a data-action="show-all-offers-display">New (3) from <span class="a-offscreen">$1.00</span></a>') + (
         '<span class="a-offscreen">$4.99</span><div id="aod-container">' + verified_offer() + '</div></div>')
     result = amazon_source(markup, 'B000000000')
-    assert result['selected_price'] is None and result['stock'] == '0'
+    assert result['selected_price'] is None and result['stock'] == '10'
+
+
+def test_http_stock_wrapper_keeps_price_and_excludes_unrelated_messages():
+    html = '<div id="ppd">' + page(content=verified_offer().replace('<div id="availability">In Stock</div>', ''))
+    html += '<div id="availabilityInsideBuyBox_feature_div">Only <b>4</b> left in stock</div>'
+    html += '<div data-asin="B000000001"><div id="availability">Out of stock</div></div></div>'
+    result = amazon_source(html, 'B000000000')
+    assert (result['stock_state'], result['stock'], result['selected_price']) == ('low', '0', 44.99)

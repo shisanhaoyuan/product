@@ -396,6 +396,9 @@ def preview_identities(preview):
 def build_preview(catalog, db, data, exclude_batch=None, *, actor_id=None, frozen=None):
     from .listing_prerequisites import pool_lookup
     from .amazon_pricing import PRICE_RULE as AMAZON_PRICE_RULE, price_plan as amazon_price
+    from .amazon_pricing import batch_captures, matching_capture
+    from .amazon_markets import source_market
+    from .listing_stock import web_inventory
     has_pool = bool(db.execute('SELECT 1 FROM listing_real_identifiers LIMIT 1').fetchone())
     store = db.execute('SELECT * FROM listing_stores WHERE id=? AND active=1', (data.store_id,)).fetchone()
     if not store:
@@ -406,13 +409,16 @@ def build_preview(catalog, db, data, exclude_batch=None, *, actor_id=None, froze
     if not store['sku_code']:
         raise HTTPException(409, '请先在店铺管理中设置该店铺唯一的四位 SKU 前缀')
     rows = selected_rows(catalog, db, data, actor_id=actor_id)
+    products = [(row, json.loads(row['data_json'])) for row in rows]
+    captures = batch_captures(db, [row['id'] for row, d in products if d['source'] in ('Amazon', 'Amazon_CA')])
+    keepa_ids = {key[0] for key, (_, facts) in captures.items() if facts.get('method') == 'keepa'}
+    web = batch_captures(db, keepa_ids, web_only=True)
     entries = active_entries(db)
     # 当初整件选入的商品，后续新增子变体不自动进入旧批次。
     selected_skus = {i['listing_id']: {v['sku'] for v in i['variants']}
                      for i in frozen['items']} if frozen else {}
     items, seen, seen_variants, conflict = [], set(), set(), False
-    for row in rows:
-        d = json.loads(row['data_json'])
+    for row, d in products:
         require_sources([d], marketplace)
         is_supplier = d['source'] in ('GigaB2B', 'GigaB2B_CA', 'Saleyee')
         key = (seller_key(d['source']), claim_identity(d))
@@ -459,17 +465,21 @@ def build_preview(catalog, db, data, exclude_batch=None, *, actor_id=None, froze
                                'swatch_attribute', 'swatch_image', 'shipping_weight', 'copy', 'source_url', 'seller')},
                                'attributes': child_attributes(v), 'images': variant_images(d, v),
                                'variant_evidence': (v.get('source_facts') or {}).get('variant_evidence') or {}},
-                           **(amazon_price(db, row['id'], d, v, data.multiplier) if d['source'] in ('Amazon', 'Amazon_CA')
+                           **(amazon_price(db, row['id'], d, v, data.multiplier, captures=captures) if d['source'] in ('Amazon', 'Amazon_CA')
                               else planned_price(v, v['price_check'], data.multiplier, True))) for v in children]
         else:
             raw_checks = d['checks'].get('pricing_checks', [])
             checks = [c for c in raw_checks if isinstance(c, dict) and c.get('field') == 'dc_price'] if isinstance(raw_checks, list) else []
             priced = [dict(sku=d['sku'], asin=d['asin'], current_price=d['price'], stock=d['stock'],
-                           **(amazon_price(db, row['id'], d, d, data.multiplier) if d['source'] in ('Amazon', 'Amazon_CA')
+                           **(amazon_price(db, row['id'], d, d, data.multiplier, captures=captures) if d['source'] in ('Amazon', 'Amazon_CA')
                               else planned_price(d, checks[0] if len(checks) == 1 else {}, data.multiplier, False)))]
-        for variant in priced:
-            if variant.get('web_stock') == '0':
-                variant['stock'] = '0'
+        if d['source'] in ('Amazon', 'Amazon_CA'):
+            records = web if row['id'] in keepa_ids else captures
+            for variant in priced:
+                receipt = matching_capture(records, row['id'], d, variant)
+                variant.update(web_inventory(receipt, variant['asin'], source_market(d['source'])))
+                if 'web_stock' in variant:
+                    variant['stock'] = variant['web_stock']
         identities = [platform_sku.identity(d['source'], v) for v in priced]
         if len(set(identities)) != len(identities) or seen_variants.intersection(identities):
             errors.append('多个子 SKU 对应同一商品身份，无法分配唯一平台 SKU')

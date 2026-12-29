@@ -10,6 +10,7 @@ globalThis.jiwuOfferReader = function () {
   let referenceAsin = '';
   const drawer = '[id^="aod-" i], [id*="otherSellers" i], [id*="all-offers" i], [id^="buybox-see-all-buying-choices"], #olpLinkWidget_feature_div, [data-action="show-all-offers-display"], a[href*="offer-listing"], a[href*="aod"]';
   const box = '#buyBoxAccordion, [id^="newAccordionRow"], #desktop_buybox, #buybox, #buybox_feature_div, #mobile_buybox';
+  const stockSelector = '#availability, #availabilityInsideBuyBox_feature_div, #availability_feature_div, #outOfStock';
   const rowSelector = '.a-accordion-row, [role="button"][aria-expanded], button[aria-expanded], [aria-controls][aria-expanded]';
   const regularLabel = /\b(?:one[-\s]?time (?:purchase|payment)|buy new|(?:regular|non[-\s]deal) price)\b/i;
   let clicked = false;
@@ -91,7 +92,7 @@ globalThis.jiwuOfferReader = function () {
     }
     const wrapper = document.createElement('section'); wrapper.id = 'catalog-main-offer';
     const selectors = ['#buyBoxAccordion', '#pep_feature_div', '#primeExclusivePricingMessage', '[id^="newAccordionRow"]','#corePriceDisplay_desktop_feature_div', '#corePrice_feature_div', '#apex_desktop', '#apex_mobile', '#corePrice_desktop', '#corePrice_mobile_feature_div', '#desktop_buybox', '#buybox', '#buybox_feature_div', '#mobile_buybox',
-      '#merchant-info', '#merchantInfoFeature_feature_div', '#fulfillerInfoFeature_feature_div', '#tabular-buybox', '#sellerProfileTriggerId', '#availability', '#outOfStock',
+      '#merchant-info', '#merchantInfoFeature_feature_div', '#fulfillerInfoFeature_feature_div', '#tabular-buybox', '#sellerProfileTriggerId', stockSelector,
       '[tabular-attribute-name="Ships from"]', '[tabular-attribute-name="Ships from and sold by"]', '[tabular-attribute-name="Sold by"]', '#deliveryBlockMessage', '#deliveryMessageMirId',
       '#price_inside_buybox', '#newBuyBoxPrice', '#priceblock_ourprice', '#priceblock_dealprice',
       '[id^="mir-layout-DELIVERY_BLOCK-slot-PRIMARY_DELIVERY_MESSAGE"]'];
@@ -101,9 +102,26 @@ globalThis.jiwuOfferReader = function () {
     else for (const node of nodes) {
       if (!nodes.some(other => other !== node && other.contains(node))) wrapper.append(clone(node));
     }
+    // 普通购买区有时将库存放在折叠面板旁。只补可见的同一购买框库存文字，不带入其他报价。
+    const selected = controlled || panel;
+    if (selected && wrapper.firstElementChild && !wrapper.querySelector(stockSelector)?.textContent.trim()) {
+      const owner = selected.closest('#desktop_buybox, #buybox, #buybox_feature_div, #mobile_buybox');
+      const nearby = [...(owner?.querySelectorAll(stockSelector) || [])].filter(node =>
+        visible(node) && !excluded(node) && !selected.contains(node) && !node.contains(selected) &&
+        !node.closest('#buyBoxAccordion, [id^="newAccordionRow"], .a-accordion-row, [role="tabpanel"]') &&
+        !node.closest('[id*="usedBuyBox" i], [id*="subscribe" i], [id*="prime" i]'));
+      const messages = [...new Set(nearby.map(node => node.innerText.trim()).filter(Boolean))];
+      if (messages.length === 1) {
+        const stock = document.createElement('span');
+        stock.id = 'availability';
+        stock.textContent = messages[0];
+        wrapper.firstElementChild.append(stock);
+      }
+    }
     const priceNodes = wrapper.querySelectorAll('.a-price, .a-offscreen, .apex-pricetopay-accessibility-label, .apex-basisprice-offscreen-label, #price_inside_buybox, #priceblock_ourprice, #priceblock_dealprice');
     const hasPrice = [...priceNodes].some(/* 检查报价文本是否有明确币种或金额标记。 */ node => /(?:\$|CAD|USD)\s*[0-9]/.test(node.textContent));
-    const unavailable = /currently unavailable|out of stock/i.test(wrapper.querySelector('#availability')?.textContent || '');
+    const availability = [...wrapper.querySelectorAll(stockSelector)].map(node => node.textContent.trim()).join(' ').trim();
+    const unavailable = /currently unavailable|out of stock/i.test(availability);
     const signature = wrapper.textContent;
     quoteStable = signature === quoteSignature ? quoteStable + 1 : 0;
     quoteSignature = signature;
@@ -111,6 +129,7 @@ globalThis.jiwuOfferReader = function () {
     // then preserve partial data and diagnostics instead of dropping the product.
     const elapsed = Date.now() - started;
     const optionsOnly = !hasPrice && !header && [...document.querySelectorAll(drawer)].some(visible);
+    if (hasPrice && !availability && elapsed < 5000) return '';
     if (elapsed < 30000 && (!hasPrice && !unavailable && !optionsOnly || document.readyState !== 'complete' || quoteStable < 2)) return '';
     let state = 'price_missing_after_wait';
     if (hasPrice) state = 'price_present';

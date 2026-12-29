@@ -77,7 +77,7 @@ def test_failed_web_capture_recovered_without_touching_stock_or_other_sku(market
     base = f"/api/prelisting/batches/{batch['id']}/walmart"
     doc = client.post(base+'/prepare').json()
     first, second = doc['rows']
-    assert not first['orderable'].get('price') and first['target_stock'] == 0
+    assert not first['orderable'].get('price') and first['target_stock'] == 10
     first['orderable']['msrp'] = 184
     second['orderable']['price'] = 73.25
     second['target_stock'] = 17
@@ -101,7 +101,7 @@ def test_failed_web_capture_recovered_without_touching_stock_or_other_sku(market
     assert updated['revision'] == doc['revision'] + 1
     assert updated['rows'][0]['orderable']['price'] == 41.99
     assert updated['rows'][0]['orderable']['msrp'] == 184
-    assert updated['rows'][0]['target_stock'] == 0
+    assert updated['rows'][0]['target_stock'] == 10
     assert updated['rows'][1] == doc['rows'][1]
     assert updated['source_price_reviews'][sibling] == doc['source_price_reviews'][sibling]
     item = updated['basis']['items'][0]
@@ -111,7 +111,7 @@ def test_failed_web_capture_recovered_without_touching_stock_or_other_sku(market
     assert not any(e.startswith(first['source_sku']+'：') for e in item['errors'])
     variants = {v['sku']:v for v in catalog.get(lid)['variants']}
     assert variants[first['source_sku']]['price'] == '34.99'
-    assert variants[first['source_sku']]['stock'] == '0'
+    assert variants[first['source_sku']]['stock'] == '10'
     assert not variants[second['source_sku']]['price']
     assert fill(client, base, updated).json()['prices'] == {}
     assert fill(client, base, doc).status_code == 409

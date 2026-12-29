@@ -1,4 +1,9 @@
 import type { ListingRow } from '../api/publishing';
+import type { SourceCapture } from '../api/types';
+
+export function amazonStockLabel(state: SourceCapture['stock_state']) {
+  return ({ in: '有货', low: '不足 5 件', out: '缺货', unknown: '未核实' })[state ?? 'unknown'];
+}
 
 /** 保存和校验不能改变已填写的目标库存；回包不一致时保留本地输入并中止后续操作。 */
 export function assertTargetStockPreserved(before: ListingRow[], after: ListingRow[]) {

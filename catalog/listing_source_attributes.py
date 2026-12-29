@@ -73,7 +73,7 @@ def weight_sources(facts):
     yield from fallback
 
 
-def physical_measurement(attrs, key, units, *, step=None):
+def physical_measurement(attrs, key, units, *, step=None, allow_pair=False):
     """完整三维规格优先于单轴；不取包装尺寸，不猜测单位。"""
     from .listing_variant_rules import name, text_value
     from .listing_generation import converted
@@ -125,7 +125,8 @@ def physical_measurement(attrs, key, units, *, step=None):
             continue
         parts = re.split(r'\s*[x×✕]\s*', text.casefold())
         matches = [_MEASURE.fullmatch(part) for part in parts]
-        if len(parts) != 3 or not all(matches):
+        pair = allow_pair and len(parts) == 2 and not is_size
+        if (len(parts) != 3 and not pair) or not all(matches):
             continue
         explicit_units = {_UNIT[m[3]] for m in matches if m[3]}
         if len(explicit_units) != 1:
@@ -138,10 +139,15 @@ def physical_measurement(attrs, key, units, *, step=None):
         # Amazon often supplies only "75 x 25 x 15 inches". Keep source order,
         # including when a separate Item Depth happens to equal the height.
         implicit = not order and not all(stated)
-        if implicit:
+        if pair and implicit:
+            order = 'dw' if 'd' in stated else 'lw'
+        elif implicit:
             order = 'dwh' if 'd' in stated else 'lwh'
         labels = stated if all(stated) else list(order or '')
-        if set(labels) not in ({'l', 'w', 'h'}, {'d', 'w', 'h'}):
+        if pair:
+            if len(set(labels)) != 2 or not set(labels) <= set('ldwh') or {'l', 'd'} <= set(labels):
+                continue
+        elif set(labels) not in ({'l', 'w', 'h'}, {'d', 'w', 'h'}):
             continue
         if any(stated[i] and stated[i] != v for i, v in enumerate(labels)):
             continue

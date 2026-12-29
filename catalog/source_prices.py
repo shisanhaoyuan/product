@@ -31,7 +31,7 @@ def newer_import_price(item, product, change):
     facts = item.get('source_facts') or {}
     observed = facts.get('collected_at') or product.get('observed_at')
     return (product.get('source') in ('Amazon', 'Amazon_CA')
-            and (facts.get('price_source') in {'FBA', 'FBM', 'NONE'} or valid_price(facts.get('price')))
+            and (facts.get('price_source') in {'FBA', 'FBM', 'WEB', 'NONE'} or valid_price(facts.get('price')))
             and later_than(observed, change.get('captured_at')))
 
 
@@ -41,6 +41,10 @@ FULFILLMENT_QUOTE_KEYS = (*FULFILLMENT_PRICE_KEYS, 'fba_shipping', 'web_adjustme
 PRICE_KEYS.update(FULFILLMENT_QUOTE_KEYS)
 
 
+def web_adjustment(kind):
+    return 7 if kind == 'FBA' else 0
+
+
 def homepage_quote(offer, currency, location_ok):
     """Only a regular, direct Buy Box offer. Keep actual shipping as evidence, not a fee."""
     kind = offer.get('fulfillment')
@@ -48,21 +52,22 @@ def homepage_quote(offer, currency, location_ok):
         reason = '配送地区未核验，未采用报价'
     elif not valid_price(offer.get('price')):
         reason = '首页未取得有效商品价格（无普通报价）'
-    elif kind not in ('FBA', 'FBM'):
-        reason = '已取得商品价格，无法识别发货方（FBA/FBM）'
     elif offer.get('unavailable'):
         reason = '首页普通报价明确不可售'
     else:
-        item = Decimal(offer['price'])
-        adjustment = 7 if kind == 'FBA' else 0
+        item = Decimal(str(offer['price']))
+        if kind not in ('FBA', 'FBM'):
+            kind = 'WEB'
+        adjustment = web_adjustment(kind)
+        reason = {'FBA': f'FBA 固定加 {adjustment:.2f} {currency}', 'FBM': 'FBM 不加价',
+                  'WEB': '发货方未识别，不加价'}[kind]
         fee = offer.get('shipping')
         return dict(fba_price=float(item) if kind == 'FBA' else None,
                     fbm_price=float(item) if kind == 'FBM' else None,
                     fba_shipping=float(fee) if kind == 'FBA' and fee else None,
                     fbm_shipping=float(fee) if kind == 'FBM' and fee else None,
                     web_adjustment=adjustment, selected_price=float(item + adjustment),
-                    price_source=kind, price_reason=('首页普通价 · FBA 固定加 7.00 ' + currency
-                                                     if adjustment else '首页普通价 · FBM 不加价'))
+                    price_source=kind, price_reason='首页普通价 · ' + reason)
     return dict.fromkeys(FULFILLMENT_QUOTE_KEYS) | dict(price_source='NONE', price_reason=reason)
 
 

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { refreshQuota } from '../composables/useKeepaQuota';
+import { amazonStockLabel } from '../utils/listingStock';
 import CollectorPluginLinks from './CollectorPluginLinks.vue';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import type { SourceCapture } from '../api/types';
@@ -70,14 +71,16 @@ const facts = computed(() => [
     ['选价说明', record.value.price_reason || '—'],
   ] : [
     ...(record.value?.price_source ? [
-      ['FBA 商品价', money(record.value.fba_price ?? null, currency.value)],
-      ['FBM 商品价', money(record.value.fbm_price ?? null, currency.value)],
+      ...(record.value.price_source === 'WEB' ? [] : [
+        ['FBA 商品价', money(record.value.fba_price ?? null, currency.value)],
+        ['FBM 商品价', money(record.value.fbm_price ?? null, currency.value)],
+      ]),
       ...(record.value.stock != null
         ? [['固定加价', money(record.value.web_adjustment, currency.value)],
-           ['采集库存', record.value.stock === '0' ? '0 · 待核对' : '10 · In Stock（默认量）']]
+           ['网页库存', [amazonStockLabel(record.value.stock_state), record.value.availability].filter(Boolean).join(' · ')]]
         : [['FBM 运费', money(record.value.fbm_shipping ?? null, currency.value)]]),
       ['采用报价', money(record.value.selected_price ?? null, currency.value) + ' · ' +
-        (record.value.price_source === 'NONE' ? '未采用' : record.value.price_source)],
+        (record.value.price_source === 'NONE' ? '未采用' : record.value.price_source === 'WEB' ? '网页普通价' : record.value.price_source)],
       ['选价说明', record.value.price_reason || '—'],
     ] : []),
     ['来源卖家', record.value?.seller || '未核验'],
@@ -268,7 +271,7 @@ onBeforeUnmount(stopCurrentRequest);
       <dl class="source-capture-grid">
         <div v-for="[label, value] in facts" :key="label">
           <dt>{{ label }}</dt>
-          <dd :class="{ 'quote-alert': (label === '采集库存' && record.stock === '0') ||
+          <dd :class="{ 'quote-alert': (label === '网页库存' && record.stock === '0') ||
             (label === '采用报价' && record.price_source === 'NONE') }">{{ value }}</dd>
         </div>
       </dl>

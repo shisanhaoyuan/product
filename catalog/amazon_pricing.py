@@ -2,7 +2,7 @@
 # 来源价格和目标售价分别保存。
 """Amazon prelisting uses the current verified fulfillment quote."""
 from .amazon_markets import source_market, market_config, location_matches
-from .source_prices import FULFILLMENT_QUOTE_KEYS, valid_price
+from .source_prices import FULFILLMENT_QUOTE_KEYS, homepage_quote, valid_price, web_adjustment
 import json
 import re
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
@@ -49,6 +49,21 @@ def selling_price(basis, multiplier):
     return (basis * multiplier).to_integral_value(rounding=ROUND_FLOOR) + Decimal('.99')
 
 
+def web_cost(facts):
+    """Use the same ordinary offer for catalog comparisons and prelisting."""
+    kind = facts.get('price_source')
+    if (kind not in ('FBA', 'FBM', 'WEB') or facts.get('unavailable')
+            or facts.get('method') == 'keepa' or facts.get('offers_need_browser')):
+        return None
+    item = facts.get('price' if kind == 'WEB' else kind.lower() + '_price')
+    total = facts.get('selected_price')
+    adjustment = web_adjustment(kind)
+    if (not valid_price(item) or not valid_price(total) or facts.get('web_adjustment') != adjustment
+            or Decimal(str(total)) != Decimal(str(item)) + adjustment):
+        return None
+    return Decimal(str(item)), Decimal(adjustment)
+
+
 def purchase_cost(facts, market, asin):
     """Read a single current catalog quote, never the editable Walmart price."""
     from .giga_presentation import money, number
@@ -62,19 +77,23 @@ def purchase_cost(facts, market, asin):
         if valid_price(total):
             return Decimal(str(total)), 'Keepa 含运费'
         return None
+    if facts.get('web_adjustment') is not None or kind == 'WEB':
+        cost = web_cost(facts)
+        if not cost:
+            return None
+        item, adjustment = cost
+        label = '网页普通价' if kind == 'WEB' else kind
+        return item + adjustment, f'{label} {money(item)} + 固定加价 {money(adjustment)}'
     if kind not in ('FBA', 'FBM') or facts.get('unavailable'):
         return None
     item = facts.get(kind.lower() + '_price')
     fee = number(facts.get(kind.lower() + '_shipping'))
     if fee is None:
         fee = number(facts.get('shipping'))
-    label = '运费'
-    if fee is None and kind == 'FBA' and facts.get('web_adjustment') == 7:
-        fee, label = Decimal(7), '固定加价'
     if not valid_price(item) or fee is None or fee > 10000000:
         return None
     item = Decimal(str(item))
-    return item + fee, f'{kind} {money(item)} + {label} {money(fee)}'
+    return item + fee, f'{kind} {money(item)} + 运费 {money(fee)}'
 
 
 def purchase_price(item, source):
@@ -90,8 +109,17 @@ def invalid_reference(reference, sale):
             and Decimal(str(reference)) < Decimal(str(sale)))
 
 
-def usable_quote(facts):
-    """历史回执保留原文，读取、同步和计价时剔除误采的低原价。"""
+def usable_quote(facts, market=None):
+    """历史回执保留原文，仅恢复因未识别发货方而弃用的首页普通价。"""
+    if (market and facts.get('price_source') == 'NONE' and unknown_shipper(facts.get('price_reason'))
+            and facts.get('offer_scope') == 'main_offer' and facts.get('method') != 'keepa'
+            and facts.get('status') in ('captured', 'partial') and not facts.get('offers_need_browser')
+            and not facts.get('offer_ambiguous') and not facts.get('unavailable')
+            and facts.get('currency') == market_config(market)['currency']
+            and location_matches(facts.get('delivery_location'), market) and valid_price(facts.get('price'))):
+        facts = facts | homepage_quote(facts, facts['currency'], True)
+        facts.update(basis_price=f"{facts['selected_price']:.2f}",
+                     issues=[s for s in facts.get('issues') or [] if not unknown_shipper(s)])
     if not invalid_reference(facts.get('original_price'), facts.get('price')):
         return facts
     return facts | dict(original_price=None, original_price_state='not_displayed',
@@ -151,22 +179,53 @@ def regular_price_basis(facts):
 
 
 # 定价和资料生成使用相同的 ASIN/子 SKU 范围。仅唯一对应父 ASIN 的子项能复用父级回执。
-def latest_capture(db, listing_id, product, variant, *, web_only=False):
+def capture_scopes(product, variant):
     asin = variant.get('asin')
     children = product.get('variants') or []
     scopes = [variant['sku'] if children else '']
     if children and product.get('asin') == asin and sum(v.get('asin') == asin for v in children) == 1:
         scopes.append('')
+    return scopes
+
+
+def web_condition(db):
+    from .database import is_postgres, stored_jsonb
+    method = f"{stored_jsonb('data_json')}->>'method'" if is_postgres(db) else "json_extract(data_json,'$.method')"
+    return f"AND COALESCE({method},'') <> 'keepa'"
+
+
+def latest_capture(db, listing_id, product, variant, *, web_only=False):
+    scopes = capture_scopes(product, variant)
+    asin = variant.get('asin')
     marks = ','.join('?' for _ in scopes)
-    # 只查图文时跳过 Keepa 巡价回执，定价仍严格取最新记录。
-    condition = ''
-    if web_only:
-        from .database import is_postgres, stored_jsonb
-        method = f"{stored_jsonb('data_json')}->>'method'" if is_postgres(db) else "json_extract(data_json,'$.method')"
-        condition = f"AND COALESCE({method},'') <> 'keepa'"
+    condition = web_condition(db) if web_only else ''
     return db.execute(f"""SELECT data_json FROM source_captures WHERE listing_id=? AND asin=?
         AND variant_sku IN ({marks}) {condition} ORDER BY captured_at DESC,id DESC LIMIT 1""",
         (listing_id, asin, *scopes)).fetchone()
+
+
+def batch_captures(db, listing_ids, *, web_only=False):
+    """批量读取每个精确身份的最新回执，只对最新为 Keepa 的商品补查网页记录。"""
+    if not listing_ids:
+        return {}
+    marks = ','.join('?' for _ in listing_ids)
+    condition = web_condition(db) if web_only else ''
+    rows = db.execute(f"""WITH ranked AS (
+        SELECT id,ROW_NUMBER() OVER (PARTITION BY listing_id,variant_sku,asin
+            ORDER BY captured_at DESC,id DESC) AS pos
+        FROM source_captures WHERE listing_id IN ({marks}) {condition})
+        SELECT c.listing_id,c.variant_sku,c.asin,c.captured_at,c.id,c.data_json
+        FROM ranked r JOIN source_captures c ON c.id=r.id WHERE r.pos=1""", tuple(listing_ids))
+    records = {}
+    for row in rows:
+        key = (row['listing_id'], row['variant_sku'], row['asin'])
+        records[key] = ((row['captured_at'], row['id']), json.loads(row['data_json']))
+    return records
+
+
+def matching_capture(records, listing_id, product, variant):
+    candidates = (records.get((listing_id, sku, variant.get('asin'))) for sku in capture_scopes(product, variant))
+    return max(filter(None, candidates), default=((), {}), key=lambda pair: pair[0])[1]
 
 
 def display_shipping(db, basis):
@@ -205,7 +264,7 @@ def display_shipping(db, basis):
 
 
 # 按变体身份读取最近报价，返回计价依据、目标售价及缺价或需补采的原因。
-def price_plan(db, listing_id, product, variant, multiplier):
+def price_plan(db, listing_id, product, variant, multiplier, *, captures=None):
     from .prelisting import money
     market=source_market(product['source'])
     config=market_config(market)
@@ -219,8 +278,12 @@ def price_plan(db, listing_id, product, variant, multiplier):
     try:
         if not asin or not re.fullmatch('[A-Z0-9]{10}', asin):
             raise ValueError('缺少明确的 Amazon ASIN，无法采集原价')
-        capture = latest_capture(db, listing_id, product, variant)
-        facts = usable_quote(json.loads(capture[0]) if capture else variant.get('source_facts') or {})
+        if captures is None:
+            record = latest_capture(db, listing_id, product, variant)
+            capture = json.loads(record[0]) if record else {}
+        else:
+            capture = matching_capture(captures, listing_id, product, variant)
+        facts = usable_quote(capture or variant.get('source_facts') or {}, market)
         if facts.get('asin') and facts['asin'] != asin:
             raise ValueError('来源 ASIN 与当前商品不一致，请重新采集')
         if capture and facts.get('method') == 'keepa':
@@ -232,8 +295,6 @@ def price_plan(db, listing_id, product, variant, multiplier):
             raise ValueError(f'来源配送地区尚未核验为 {config["postal_code"]}，请重新采集')
         if facts.get('currency') not in (None, '', config['currency']) or facts.get('offer_ambiguous'):
             raise ValueError('来源报价币种或报价归属异常，请重新采集')
-        if facts.get('stock') in ('0', '10') and facts.get('method') != 'keepa':
-            result['web_stock'] = facts['stock']
         if facts.get('offers_need_browser'):
             raise ValueError('报价列表尚未加载完整，请重新采集')
         if facts.get('price_source') in (None, ''):
@@ -253,18 +314,19 @@ def price_plan(db, listing_id, product, variant, multiplier):
             result.update(base=f'{base:.2f}', landed=f'{base:.2f}', price=f'{final:.2f}',
                           price_basis='amazon_keepa_new_landed')
             return result
-        if kind not in ('FBM', 'FBA') or not valid_price(result['selected_price']):
+        if kind not in ('FBM', 'FBA', 'WEB') or not valid_price(result['selected_price']):
             result.update(price_source='NONE', selected_price=None,
                           price_reason=facts.get('price_reason') or '无已核验的履约报价')
             raise ValueError(result['price_reason'] + '，请重新采集')
         base = money(result['selected_price'])
-        item = money(result['fbm_price'] if kind == 'FBM' else result['fba_price'])
-        if result.get('web_adjustment') is not None:
-            fee = money(result['web_adjustment'], zero=True)
-            if fee != (7 if kind == 'FBA' else 0) or base != item + fee:
+        if result.get('web_adjustment') is not None or kind == 'WEB':
+            cost = web_cost(facts)
+            if not cost:
                 raise ValueError('首页普通价与固定加价不一致，请重新采集')
+            item, fee = cost
         else:
             # Keepa Offers and captures predating the homepage policy use actual shipping.
+            item = money(result['fbm_price'] if kind == 'FBM' else result['fba_price'])
             fee = money(result['fbm_shipping'] if kind == 'FBM' else result['fba_shipping'], zero=True)
             if base != item + fee:
                 raise ValueError('选用报价与商品价及运费不一致，请重新采集')

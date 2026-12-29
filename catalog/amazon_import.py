@@ -132,7 +132,7 @@ def public_job(db,jid,uid):
         missing=[key for key in ('seller','delivery') if not quote.get(key)]
         if not quote.get('selected_price'):
             missing.append('price')
-        if data.get('stock') == '0':
+        if quote.get('stock_state') == 'unknown' or ('stock_state' not in quote and data.get('stock') == '0'):
             missing.append('stock')
         rows.append({k:r[k] for k in ('root_asin','asin','state','message')} | {
             'needs_review':r['state']=='done' and bool(missing),
@@ -574,8 +574,14 @@ def finalize(catalog,jid,uid,identity=''):
             if old_data.get('observed_at','')>earliest or newer:
                 stale.append(root)
                 continue
+            previous_stocks = {}
+            if old and any(value['quote'].get('stock_state') == 'unknown' for value in completed):
+                current = json.loads(db.execute('SELECT data_json FROM current_listings WHERE id=?', (lid,)).fetchone()[0])
+                previous_stocks = {v['asin']: v.get('stock') for v in current['variants'] if v['sku'] == v['asin']}
             for value in completed:
                 quote=value['quote']
+                if quote.get('stock_state') == 'unknown' and previous_stocks.get(value['asin']) in ('0', '10'):
+                    value['stock'] = previous_stocks[value['asin']]
                 variant=Variant(sku=value['asin'],asin=value['asin'],source_url=value['source_url'],
                     copy=value['copy'],attributes=value['attributes'],images=value['images'],price=value['price'],stock=value['stock'],
                     seller=value['seller'],source_facts={k:quote.get(k) for k in ('price','original_price','basis_price','shipping','currency', *FULFILLMENT_QUOTE_KEYS)},
@@ -590,7 +596,7 @@ def finalize(catalog,jid,uid,identity=''):
             listing=Listing(external_id=root,asin=root,sku=root,source=config['source'],source_url=main_data['source_url'],
                 store=f'Amazon {marketplace} 直接采集',template='自有插件采集',observed_at=max(v['observed_at'] for v in completed),
                 evidence_kind='source_only',copy=main_data['copy'],fields=main_data['attributes'],images=main_data['images'],
-                price=main_data['price'],stock=main_data['stock'],seller=main_data['seller'],
+                price=main_data['price'],stock=variants[root]['stock'],seller=main_data['seller'],
                 variants=list(variants.values()),source_facts={**{k:main_data['quote'].get(k) for k in ('price','original_price','basis_price','shipping','currency', *FULFILLMENT_QUOTE_KEYS)},'collector':{'job_id':jid,'root_asin':root,'incomplete_asins':incomplete,'variant_evidence':main_data.get('variant_evidence',{})}},
                 issues=([{'message':'部分子变体尚未采集：'+', '.join(incomplete)}] if incomplete else []) +
                     [{'sku':value['asin'],'section':'source_collection','message':warning}

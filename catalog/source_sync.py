@@ -79,11 +79,25 @@ def sync_capture(catalog, db, lid, sku, asin, result, actor_id):
     raw = json.loads(row['data_json'])
     raw_target = raw if not sku else next(v for v in raw['variants'] if v['sku'] == sku)
     raw_facts = raw_target.get('source_facts') or {}
+    from .listing_stock import web_inventory
+    web_stock = web_inventory(result, asin, market).get('web_stock')
+    if web_stock is not None:
+        from .amazon_pricing import web_condition
+        # 更晚的 Keepa 价格不影响网页库存的先后顺序。
+        newest_web = newest_quote
+        if newest_quote.get('method') == 'keepa':
+            latest = db.execute(f"""SELECT data_json FROM source_captures
+                WHERE listing_id=? AND asin=? AND variant_sku IN ({','.join('?' for _ in scopes)})
+                {web_condition(db)} ORDER BY captured_at DESC,id DESC LIMIT 1""", (lid, asin, *scopes)).fetchone()
+            newest_web = json.loads(latest[0]) if latest else {}
+        if (later_than(newest_web.get('captured_at'), result.get('captured_at'))
+                or later_than(raw_facts.get('collected_at'), result.get('captured_at'))):
+            web_stock = None
     stale_price = stale_price or ((raw_facts.get('price_source') or valid_price(raw_facts.get('price'))) and later_than(
         raw_facts.get('collected_at') or raw.get('observed_at'), result.get('captured_at')))
     snapshot = (quote_in_market and not stale_price and not result.get('offers_need_browser')
                 and result.get('status') != 'browser_required'
-                and (result.get('price_source') in ('FBA', 'FBM', 'NONE')
+                and (result.get('price_source') in ('FBA', 'FBM', 'WEB', 'NONE')
                      or result.get('method') == 'keepa' and result.get('price_source') == 'KEEPA_NEW'))
     if snapshot:
         result['price'] = result.get('price') if result['price_source'] != 'NONE' else None
@@ -120,7 +134,6 @@ def sync_capture(catalog, db, lid, sku, asin, result, actor_id):
         prior = next((c for c in changes if identity(c) == identity(change)), None)
         if prior and not prior.get('capture_asin') and not (
                 field == 'source_facts' and refresh_price(key)
-                or field == 'stock' and snapshot and result.get('stock') == '0' and current['evidence_kind'] == 'source_only'
                 or field == 'price' and current['evidence_kind'] == 'source_only' and (snapshot or quote_valid)
                 or field in ('fields', 'attributes') and refresh_price(next(
                     (name for name, names in ALIASES.items() if key.casefold() in names), ''))):
@@ -136,9 +149,9 @@ def sync_capture(catalog, db, lid, sku, asin, result, actor_id):
         # 自有采集库的 price 是来源售价；ERP 证据中的 price 则可能是上架价，不能混改。
         if not shared_seller and (snapshot or quote_valid) and current['evidence_kind'] == 'source_only' and item.get('price') != result['price']:
             add(target_sku, 'price', '', result['price'])
-        if (snapshot and not shared_seller and result.get('stock') in ('0', '10')
-                and current['evidence_kind'] == 'source_only' and item.get('stock') != result['stock']):
-            add(target_sku, 'stock', '', result['stock'])
+        if (web_stock is not None and not shared_seller
+                and current['evidence_kind'] == 'source_only' and item.get('stock') != web_stock):
+            add(target_sku, 'stock', '', web_stock)
         collection = result.get('image_collection') or {}
         if not shared_seller and collection.get('images'):
             mapping = {r['source_url']: r['url'] for r in collection.get('saved', [])}

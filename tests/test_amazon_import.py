@@ -477,6 +477,19 @@ def test_canada_unread_offer_list_keeps_location_and_continues_batch(local_impor
     assert desk['stock'] == desk['variants'][0]['stock'] == '0'
 
 
+def test_unverified_reimport_keeps_previous_stock_and_reports_missing_evidence(local_import):
+    client, catalog = local_import
+    lid = import_market(client, 'US', '26.00')
+    jid = new(client)
+    task = action(client, jid, 'claim')['task']
+    job = action(client, jid, 'page', task | dict(html=html().replace('In Stock', 'See all buying options'),
+                                                 source_url='https://www.amazon.com/dp/'+A))
+    assert 'stock' in job['items'][0]['missing_fields']
+    action(client, jid, 'finish')
+    product = catalog.get(lid)
+    assert product['stock'] == product['variants'][0]['stock'] == '10'
+
+
 def test_pause_reason_survives_reload_and_tracks_current_pause(local_import):
     client,catalog=local_import
     jid=new(client)

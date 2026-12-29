@@ -46,7 +46,7 @@ def test_ca_selected_validation_preserves_manual_stock_on_other_sku(ca_publishin
 
 
 def test_new_draft_defaults_and_generation_repairs_legacy_empty_stock(amazon):
-    """系统先保存默认 10，再创建 AI 任务；已手填的零不被默认值覆盖。"""
+    """未知库存不推定有货；刷新商品库后只补空值，保留已填零。"""
     from catalog.walmart_publishing import default_rows
     from catalog.listing_generation_jobs import start_job
     from test_listing_generation import AI
@@ -55,7 +55,7 @@ def test_new_draft_defaults_and_generation_repairs_legacy_empty_stock(amazon):
     for item in doc['basis']['items']:
         for variant in item['variants']:
             variant['stock'] = None
-    assert all(row['target_stock'] == 10 for row in default_rows(doc['basis']))
+    assert all(row['target_stock'] == 0 for row in default_rows(doc['basis']))
     rows = doc['rows']
     rows[0]['target_stock'] = 0
     rows[1].pop('target_stock', None)
@@ -66,3 +66,50 @@ def test_new_draft_defaults_and_generation_repairs_legacy_empty_stock(amazon):
     stored = client.get(base).json()
     assert [row['target_stock'] for row in stored['rows']] == [0, 10]
     assert job['revision'] == stored['revision']
+
+
+@pytest.mark.parametrize('manual', ['edit', 'draft_stock'])
+def test_fill_restores_legacy_system_zero_after_keepa_but_preserves_manual_zero(amazon, manual):
+    from catalog import keepa
+    from catalog.listing_generation_jobs import start_job, run_job
+    from catalog.source_capture import amazon_source, save_capture
+    from test_keepa import response
+    from test_listing_generation import AI
+    from test_source_capture import page
+
+    c, catalog, _, _, batch, base, remote = amazon
+    doc = c.get(base).json()
+    first, other = doc['rows']
+    skus = [r['platform_sku'] for r in doc['rows']]
+    if manual == 'edit':
+        other['target_stock'] = 0
+        c.patch(base, json={key: doc[key] for key in ('revision','version','rows')}).raise_for_status()
+    else:
+        c.patch(base+'/draft-stock', json=dict(revision=doc['revision'], skus=[skus[1]], quantity=0)).raise_for_status()
+    variants = {v['platform_sku']: v for item in doc['basis']['items'] for v in item['variants']}
+    with catalog.connect() as db:
+        # 两种旧版误置零：未取得报价、或旧阈值将剩余 5 件判为低库存。后来又有 Keepa 补价。
+        for row in doc['rows']:
+            asin = variants[row['platform_sku']]['asin']
+            args = (catalog, db, row['listing_id'], row['source_sku'], asin)
+            url = 'https://www.amazon.com/dp/' + asin
+            old = amazon_source(page(asin, '<div id="availability">In Stock</div>'), asin)
+            old.pop('stock_state')
+            if row is first:
+                old.update(stock_state='low', availability='Only 5 left in stock')
+            old['stock'] = '0'
+            save_capture(*args, old, None, url, 'browser', sync_to_catalog=False)
+            save_capture(*args, keepa.parse(response(asin), 'US', asin), None, url, 'keepa')
+        first['target_stock'] = other['target_stock'] = 0
+        db.execute('UPDATE walmart_listing_documents SET rows_json=? WHERE batch_id=?',
+                   (json.dumps(doc['rows']), batch['id']))
+    publisher, ai = c.app.state.walmart_publisher, AI()
+    job = start_job(catalog, publisher, batch['id'], ai=ai, schedule=False, source_mode='fill')
+    run_job(catalog, publisher, job['id'], ai)
+    filled = c.get(base).json()
+    assert [r['target_stock'] for r in filled['rows']] == [10, 0]
+    assert all(v['stock_state'] == 'in' and v['price_source'] == 'KEEPA_NEW'
+               for item in filled['basis']['items'] for v in item['variants'])
+    refreshed = c.post(base+'/refresh-source', json={'revision': filled['revision']}).json()
+    assert [r['target_stock'] for r in refreshed['rows']] == [10, 0]
+    assert not remote.posts and not remote.stock

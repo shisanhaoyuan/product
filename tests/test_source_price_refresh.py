@@ -3,7 +3,7 @@ from decimal import Decimal
 from datetime import datetime, timezone
 import pytest
 
-from catalog.amazon_pricing import price_plan
+from catalog.amazon_pricing import price_plan, purchase_cost, usable_quote
 from catalog.models import ImportBundle, Listing
 from catalog.source_capture import amazon_source, save_capture
 from test_editing import local, detail
@@ -45,6 +45,64 @@ def test_repeated_capture_updates_prices_aliases_and_pricing_basis(local):
         plan = price_plan(db, current['id'], current, child, Decimal('1.4'))
     assert plan['source_price'] == '51.99'
     assert plan['price'] == '82.99'
+
+
+@pytest.mark.parametrize('shippers,kind,base,price', [
+    (['Amazon.com'], 'FBA', '30.00', '42.99'),
+    (['Garden Store'], 'FBM', '23.00', '32.99'),
+    ([], 'WEB', '23.00', '32.99'),
+    (['Garden Store', 'Amazon.com'], 'WEB', '23.00', '32.99'),
+])
+def test_web_price_only_adds_seven_for_confirmed_fba(local_import, shippers, kind, base, price):
+    from test_source_capture import offer as ordinary_offer
+    client, catalog = local_import
+    lid = import_market(client, 'US', '37.99')
+    child = catalog.get(lid)['variants'][0]
+    assert child['source_facts']['price_source'] == 'FBA'
+    asin = child['asin']
+    markup = ordinary_offer(seller='Amazon.com', price='23.00', delivery='$5.99 delivery')
+    markup += ''.join(f'<div tabular-attribute-name="Ships from">{s}</div>' for s in shippers)
+    response = client.post(f'/api/products/{lid}/source-capture/browser', json={
+        'variant_sku': child['sku'], 'source_url': 'https://www.amazon.com/dp/' + asin,
+        'html': page(asin, markup + '<div id="availability">In Stock</div>')})
+    response.raise_for_status()
+    product = catalog.get(lid)
+    child = product['variants'][0]
+    facts = child['source_facts']
+    assert child['stock'] == '10' and facts['price_source'] == kind
+    assert facts['shipping'] == '5.99'
+    if kind == 'WEB':
+        assert facts['fba_price'] is facts['fbm_price'] is None
+    assert purchase_cost(facts, 'US', asin)[0] == Decimal(base)
+    with catalog.connect() as db:
+        plan = price_plan(db, lid, product, child, Decimal('1.4'))
+    assert not plan['capture_required'] and not plan['error']
+    assert (plan['source_price'], plan['base'], plan['price']) == ('23.00', base, price)
+    assert plan['shipping_fee'] == ('7.00' if kind == 'FBA' else '0.00')
+
+
+def test_old_unknown_shipper_receipt_can_reuse_only_a_valid_regular_price(local_import):
+    client, catalog = local_import
+    lid = import_market(client, 'US', '37.99')
+    product = catalog.get(lid)
+    child = product['variants'][0]
+    reason = '已取得商品价格，无法识别发货方（FBA/FBM）'
+    receipt = record(catalog, product, '23.00', '43.99', '2030-01-01T00:00:00+00:00',
+                     price_source='NONE', price_reason=reason, selected_price=None, web_adjustment=None,
+                     fulfillment=None, fba_price=None, fba_shipping=None, basis_price=None,
+                     status='partial', issues=[reason])
+    for invalid in [dict(unavailable=True), dict(delivery_location=None), dict(currency='CAD'),
+                    dict(price=None), dict(method='keepa'), dict(offer_ambiguous=True)]:
+        assert usable_quote(receipt | dict(price='23.00') | invalid, 'US')['selected_price'] is None
+    with catalog.connect() as db:
+        plan = price_plan(db, lid, product, child, Decimal('1.4'))
+    assert (plan['base'], plan['price'], plan['capture_required']) == ('23.00', '32.99', False)
+    url = f'/api/products/{lid}/source-capture'
+    for response in (client.get(url, params={'variant_sku': child['sku']}),
+                     client.post(url + '/sync', json={'variant_sku': child['sku']})):
+        response.raise_for_status()
+        quote = response.json()
+        assert (quote['price_source'], quote['selected_price'], quote['issues']) == ('WEB', 23, [])
 
 
 def test_keepa_after_homepage_capture_does_not_inherit_the_adjustment(local_import):
@@ -140,3 +198,36 @@ def test_recapture_clears_only_affected_inventory_and_new_import_restores_it(loc
     assert result['stock'] == '0' and result['source_facts']['selected_price'] == 30
     assert import_market(client, 'US', '39.00') == lid
     assert catalog.get(lid)['variants'][0]['stock'] == '10'
+
+
+def test_old_low_stock_receipt_uses_current_threshold_for_display_and_sync(local_import):
+    client, catalog = local_import
+    lid = import_market(client, 'US', '37.99')
+    product = catalog.get(lid)
+    sku = product['variants'][0]['sku']
+    record(catalog, product, '37.99', '43.99', '2030-01-01T00:00:00+00:00',
+           availability='Only 5 left in stock', stock_state='low', stock='0',
+           issues=['首页普通购买区剩余不足 10 件，目标库存按 0 处理'])
+    url = f'/api/products/{lid}/source-capture'
+    for result in (client.get(url, params={'variant_sku': sku}),
+                   client.post(url + '/sync', json={'variant_sku': sku})):
+        result.raise_for_status()
+        quote = result.json()
+        assert (quote['stock_state'], quote['stock'], quote['issues']) == ('in', '10', [])
+
+
+def test_stock_changes_independently_of_price_and_unknown_or_stale_captures(local_import):
+    client, catalog = local_import
+    lid = import_market(client, 'US', '37.99')
+    child = catalog.get(lid)['variants'][0]
+    asin = child['asin']
+    def observe(text, when):
+        quote = amazon_source(page(asin, f'<div id="availability">{text}</div>'), asin)
+        with catalog.connect() as db:
+            save_capture(catalog, db, lid, child['sku'], asin, quote, None,
+                         'https://www.amazon.com/dp/' + asin, 'browser', observed_at=when)
+        return catalog.get(lid)['variants'][0]['stock']
+    assert observe('Only 4 left in stock', '2030-01-01T00:00:00+00:00') == '0'
+    assert observe('Only 5 left in stock', '2030-01-03T00:00:00+00:00') == '10'
+    assert observe('Out of stock', '2030-01-02T00:00:00+00:00') == '10'
+    assert observe('See all buying options', '2030-01-04T00:00:00+00:00') == '10'

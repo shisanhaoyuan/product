@@ -26,6 +26,7 @@ def positive(value):
 # 根据已核实的来源刷新亚马逊草稿，按行保留应受保护的价格和库存。
 def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_skus=(), *, prepared=None, skus=None):
     from .amazon_pricing import legacy_offer
+    from .listing_stock import stock_refresher
     from .walmart_publishing import batch, document, fresh_basis, latest_results, EDITABLE
     old=json.loads(doc['basis_json'])
     if not any(i.get('source') in ('Amazon', 'Amazon_CA') for i in old['items']):
@@ -34,6 +35,7 @@ def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_skus=
     fresh={i['listing_id']:i for i in current['items']}
     basis=copy.deepcopy(old)
     rows=json.loads(doc['rows_json']);statuses=latest_results(db,doc['batch_id'])
+    refresh_stock = stock_refresher(db, doc['batch_id'])
     grouped = {}
     for row in rows:
         grouped.setdefault(row['listing_id'], []).append(row)
@@ -55,9 +57,8 @@ def refresh_amazon(catalog, db, doc, actor_id=None, job_id=None, refreshed_skus=
             automatic=not positive(price) or (positive(previous.get('price')) and Decimal(str(price))==Decimal(str(previous['price'])))
             before=copy.deepcopy(row['orderable'])
             prior_stock = row.get('target_stock')
-            if new.get('web_stock') == '0' and (
-                    row['platform_sku'] in refreshed_skus or previous.get('web_stock') != '0'):
-                row['target_stock'] = 0
+            if not refreshed_skus or row['platform_sku'] in refreshed_skus:
+                refresh_stock(row, new)
             if automatic:
                 if positive(new.get('price')):
                     row['orderable']['price']=float(new['price'])

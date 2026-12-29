@@ -330,8 +330,8 @@ def test_default_pounds_are_replaced_when_product_weight_becomes_available(marke
 
 @pytest.mark.parametrize('axis,values,expected', [
     ('color', ('Red', 'Green', 'Blue'), ('Red', 'Green', 'Blue')),
-    ('color', ('Red', 'red ', 'Blue'), ('Red (L)', 'red (M)', 'Blue')),
-    ('style', ('Classic', 'classic ', 'Modern'), ('Classic (L)', 'classic (M)', 'Modern')),
+    ('color', ('Red', 'red ', 'Blue'), ('Red', 'red', 'Blue')),
+    ('style', ('Classic', 'classic ', 'Modern'), ('Classic', 'classic ', 'Modern')),
 ])
 def test_amazon_theme_and_duplicate_labels(axis, values, expected):
     rows, basis, schemas = family(values)

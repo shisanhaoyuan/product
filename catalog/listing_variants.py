@@ -251,49 +251,69 @@ def amazon_theme(members, content, props, allowed):
     return theme, values, ''
 
 
-def duplicate_axis_suffixes(members, axes, props, content, can_edit, *, related=None):
-    """Only change members of duplicate non-Size labels; use each child's size."""
-    from .listing_source_attributes import product_dimension
-    from .listing_variant_rules import adapt, name, size_suffix, size_text, usable_axis_value
+def duplicate_axis_suffixes(members, axes, props, content, can_edit, *, supplier_sizes=False):
+    """Resolve a whole combination with one shared physical axis, never a serial number."""
+    from .listing_source_attributes import physical_measurement
+    from .listing_variant_rules import DIMENSION_SERIES, custom_field, name, size_suffix, size_text, usable_axis_value
+
+    if 'color' not in axes or not custom_field('color', props['color']):
+        return []
+    buckets = {}
+    for row in members:
+        values = [variant_value(row, key) for key in axes]
+        if all(usable_axis_value(v) and valid_attribute(props[k], v) for k, v in zip(axes, values)):
+            buckets.setdefault(tuple(map(value_key, values)), []).append(row)
+    occupied = set(buckets)
+    index = axes.index('color')
     changes = []
-    for key in axes:
-        if 'size' in name(key) or 'size' in name(props[key].get('title', '')):
+    for combo, siblings in buckets.items():
+        if len(siblings) < 2:
             continue
-        current = {r['platform_sku']: variant_value(r, key) for r in members}
-        for sku, own in (related or {}).items():
-            if sku not in current:
-                observed = (own.get('variant_evidence') or {}).get('values') or {}
-                value = next((v for label, v in observed.items()
-                              if name(label) in (name(key), name(props[key].get('title', '')))), None)
-                current[sku] = value if value is not None else source_value(own, key, props[key])
-        clusters = {}
-        for sku, value in current.items():
-            if usable_axis_value(value):
-                clusters.setdefault(value_key(value), []).append(sku)
-        for cluster in clusters.values():
-            if len(cluster) < 2:
+        writable = {r['platform_sku'] for r in siblings if can_edit(r)}
+        if not writable or len(writable) < len(siblings) - 1:
+            continue
+        attrs = [(content.get(r['platform_sku']) or {}).get('attributes') or {} for r in siblings]
+
+        def options():
+            for field, label in (('Length', '长'), ('Width', '宽'), ('Height', '高')):
+                measures = [physical_measurement(a, 'assembledProduct' + field, ['in'], step='.01', allow_pair=True)
+                            for a in attrs]
+                if all(measures):
+                    yield label, [f"{m['measure']:.2f}".rstrip('0').rstrip('.') for m in measures]
+            # A Color-only category can still use real, distinct supplier sizes (e.g. S/M).
+            if supplier_sizes and axes == ['color']:
+                sizes = []
+                for row, own in zip(siblings, attrs):
+                    evidence = (content.get(row['platform_sku'], {}).get('variant_evidence') or {}).get('values') or {}
+                    choices = {size_suffix(size_text(v)) for k, v in own.items() if name(k) == 'size'}
+                    size = next((size_suffix(size_text(v)) for k, v in evidence.items() if name(k) == 'size'), None)
+                    sizes.append(size or (choices.pop() if len(choices) == 1 else None))
+                if all(sizes) and not any(DIMENSION_SERIES.search(s) for s in sizes):
+                    yield 'Size', sizes
+
+        for label, numbers in options():
+            if len(set(map(value_key, numbers))) != len(siblings):
                 continue
-            for row in members:
-                sku = row['platform_sku']
-                if sku not in cluster or not can_edit(row, key):
+            proposed = {}
+            for row, number in zip(siblings, numbers):
+                if row['platform_sku'] not in writable:
                     continue
-                own = content.get(sku, {})
-                attrs = own.get('attributes') or {}
-                evidence = (own.get('variant_evidence') or {}).get('values') or {}
-                label = next((v for k, v in evidence.items() if name(k) == 'size'), None)
-                observed_sizes = {v for k, raw in attrs.items() if name(k) == 'size'
-                                  and (v := size_suffix(size_text(raw)))}
-                size = (size_suffix(size_text(label)) if label else None) or (
-                    next(iter(observed_sizes)) if len(observed_sizes) == 1 else None) or product_dimension(attrs)
-                base = current[sku]
-                text = base[0] if isinstance(base, list) and len(base) == 1 else base
-                if not size or not isinstance(text, str) or value_key(size) == value_key(text):
-                    continue
-                proposed = adapt(f'{text.strip()} ({size})', props[key])
-                if proposed is not None and all(value_key(proposed) != value_key(v)
-                                                for other, v in current.items() if other not in cluster):
-                    changes.append((row, key, proposed))
+                original = variant_value(row, 'color')
+                text = original[-1] if isinstance(original, list) else original
+                if not isinstance(text, str) or re.search(r' \(\d+(?:\.\d+)?\)$', text):
+                    break
+                extended = f'{text.strip()} ({number})'
+                value = [*original[:-1], extended] if isinstance(original, list) else extended
+                candidate = combo[:index] + (value_key(value),) + combo[index+1:]
+                if candidate in occupied or candidate in proposed or not valid_attribute(props['color'], value):
+                    break
+                proposed[candidate] = (row, value, label)
+            else:
+                occupied.update(proposed)
+                changes.extend(proposed.values())
+                break
     return changes
+
 
 def plan_selection(rows, basis, skus, **options):
     """Only selected drafts participate. Store history still fixes existing group routing."""
@@ -333,7 +353,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                                         distinguish_combinations, mapped_source, name as rule_name)
     if len({r['platform_sku'] for r in rows}) != len(rows):
         raise ValueError('同批次平台 SKU 重复，无法安全匹配变体')
-    from .listing_source_attributes import attributes, contents
+    from .listing_source_attributes import contents
     source_content = contents(basis, sources)
     by_sku = {r['platform_sku']: r for r in rows}
     for item in basis['items']:
@@ -507,6 +527,27 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                         selected = reduced
             return selected
         suffix_mappings = []
+        def can_extend(row):
+            sku = row['platform_sku']
+            return (sku in writable_skus and sku not in fixed_skus
+                    and 'color' not in row.get('variant_reviewed_fields', [])
+                    and not (row.get('variant_manual') and 'color' in (row.get('variant_values') or {})))
+
+        def repair_dimensions(keys, *, supplier_sizes=False):
+            if (not apply or errors or legacy or 'color' not in keys or len(set(keys)) != len(keys)
+                    or not all(k in allowed for k in keys) or len(set(combinations(keys))) == len(members)):
+                return False
+            changes = duplicate_axis_suffixes(members, keys, props, content, can_extend, supplier_sizes=supplier_sizes)
+            for row, value, label in changes:
+                sku = row['platform_sku']
+                before = variant_value(row, 'color')
+                set_variant_value(row, 'color', value)
+                suffix_mappings.append(dict(source='Size' if label == 'Size' else 'Product Dimensions',
+                    target='color', method='duplicate_axis_size',
+                    reason='同色追加本 SKU 尺码' if label == 'Size' else f'组合重复，追加本 SKU 商品{label}度的英寸数值',
+                    source_values={sku: before}, values={sku: value}))
+            return bool(changes)
+
         missing_theme = False
         if amazon:
             theme, exact_values, warning = amazon_theme(current, content, props, allowed)
@@ -543,7 +584,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             automatic = apply and not errors and not legacy and not manual and not fixed_rows
             if exact_values:
                 source_axes = list(next(iter(exact_values.values())).keys())
-                if (fixed_rows or manual) and not infer_empty and axes != source_axes:
+                if (fixed_rows or manual) and not infer_empty and set(axes) != set(source_axes):
                     warnings.append('已提交或人工确认的维度与亚马逊原维度不同，请复核；保留已确认资料')
                     if manual and not fixed_rows:
                         issue('请沿用亚马逊原变体维度，当前类目支持这些属性')
@@ -561,24 +602,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                     for key in axes:
                         if key not in row.get('variant_reviewed_fields', []):
                             set_variant_value(row, key, proposed_by_sku[row['platform_sku']]['visible'][key])
-            if apply and not errors and not legacy and axes and all(k in props for k in axes):
-                def writable(row, key):
-                    return (row['platform_sku'] in writable_skus - fixed_skus and not row.get('variant_manual')
-                            and key not in row.get('variant_reviewed_fields', []))
-                member_source_skus = {r['source_sku'] for r in members}
-                related = {
-                    v['asin']: {'attributes': attributes(v), 'variant_evidence': evidence}
-                    for v in (sources.get(lid) or {}).get('variants', [])
-                    if v.get('asin') and v['sku'] not in member_source_skus
-                    and set((evidence := (v.get('source_facts') or {}).get('variant_evidence') or {}).get('parent_asins', [])) == parent_map
-                    and parent_map}
-                for row, key, value in duplicate_axis_suffixes(members, axes, props, content, writable, related=related):
-                    sku = row['platform_sku']
-                    before = variant_value(row, key)
-                    set_variant_value(row, key, value)
-                    suffix_mappings.append(dict(source='Amazon Size / Product Dimensions', target=key,
-                        method='duplicate_axis_size', reason='同一组只有重复的非尺寸属性值追加本 SKU 尺寸',
-                        source_values={sku: before}, values={sku: value}))
+            repair_dimensions(axes, supplier_sizes=True)
         else:
             preferences = (variant_preferences or {}).get(lid)
             proposals, mappings = mapped_source(current, content, allowed, props, preferences=preferences)
@@ -604,16 +628,18 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                         source_value(content[r['platform_sku']], 'color', props['color'])) for r in current):
                     for row in current:
                         set_variant_value(row, 'color', quantity_mapping['values'][row['platform_sku']])
-            if (apply and not errors and not legacy and 'color' in allowed and
-                    len(set(combinations(['color']))) < len(members) and
-                    not reviewed and
-                    (axes == ['color'] or not axes and not manual and not historical and not choose_axes(members, allowed))):
+            infer_color = (not axes and auto and not errors and 'color' in allowed
+                           and not choose_axes(members, allowed))
+            if infer_color and ('size' in allowed and all(valid_value(r, 'size') and valid_value(r, 'color')
+                                                          for r in members)
+                                and valid_attribute(props['variantAttributeNames'], ['color', 'size'])):
+                axes = ['color', 'size']
+            if repair_dimensions(axes or (['color'] if infer_color else [])) and not axes:
+                axes = ['color']
+            if (apply and not errors and not legacy and 'color' in allowed and not reviewed
+                    and (axes == ['color'] or not axes and infer_color)
+                    and len(set(combinations(['color']))) < len(members)):
                 from .listing_variant_rules import dimension_colors
-                def can_extend(row):
-                    sku = row['platform_sku']
-                    return (sku in current_skus and latest.get(sku, old.get(sku, {})).get('status', 'unsubmitted') in EDITABLE
-                            and 'color' not in row.get('variant_reviewed_fields', [])
-                            and not (row.get('variant_manual') and 'color' in (row.get('variant_values') or {})))
                 sizes = dimension_colors(members, content, props['color'], can_extend)
                 if sizes:
                     before = {r['platform_sku']: variant_value(r, 'color') for r in current}

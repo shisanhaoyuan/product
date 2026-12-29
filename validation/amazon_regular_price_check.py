@@ -147,6 +147,24 @@ with sync_playwright() as p:
         assert result['stock'] == ('10' if target == 'ordinary' else '0')
         tab.close()
     print('aria-controls: ordinary panel only; outside and AOD clicks: 0')
+    # 已展开面板旁的可见库存属于同一购买框；隐藏节点和其他卖家的库存不参与判断。
+    for message, expected in [('In Stock', '10'), ('Only 4 left in stock', '0'), ('Only 5 left', '10'),
+                              ('Only 9 left in stock', '10')]:
+        tab = context.new_page()
+        tab.set_content(f'''<input id="ASIN" value="{ASIN}"><span id="glow-ingress-line2">10001</span>
+            <div id="desktop_buybox">
+              <button aria-controls="ordinary" aria-expanded="true">Buy new</button>
+              <div id="ordinary">{amount('23.99')}</div>
+              <div id="availability_feature_div">{message}</div>
+              <div id="availability" hidden>Out of stock</div>
+              <div id="aod-offer-list"><div id="availability">Out of stock</div></div>
+            </div>''')
+        tab.add_script_tag(path=str(ROOT/'browser-helper/offers.js'))
+        snippet = tab.evaluate('() => { const read = jiwuOfferReader(); read(); read(); return read(); }')
+        result = amazon_source(f'<input id="ASIN" value="{ASIN}">' + snippet, ASIN)
+        assert result['availability'] == message and result['stock'] == expected, result
+        assert result['selected_price'] == 23.99 and result['web_adjustment'] == 0, result
+        tab.close()
     # 加拿大普通价标题的 aria-expanded 在子节点，促销倒计时每秒刷新。
     # 用可控的页面时钟覆盖“展开有价格”和“只展示购物车提示”两种结果。
     for show_amount in (True, False):
@@ -183,6 +201,7 @@ with sync_playwright() as p:
         assert parsed['price'] == ('18.99' if show_amount else None), parsed
         assert parsed['status'] == ('captured' if show_amount else 'partial'), parsed
         assert parsed['selected_price'] == (25.99 if show_amount else None), parsed
+        assert parsed['stock'] == '10', parsed
         if not show_amount:
             assert any('购物车' in issue for issue in parsed['issues'])
         print('CA dynamic non-deal row:', parsed['status'], parsed['price'])

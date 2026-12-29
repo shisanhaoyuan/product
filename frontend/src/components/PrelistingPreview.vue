@@ -82,7 +82,7 @@ function money(value: string | number | null | undefined) {
         }}× {{ preview.multiplier }}，结果保留两位小数。
       </p>
       <p v-if="item.variants.some(v => v.web_adjustment != null)" class="subtitle">
-        网页普通价：FBA 固定加 {{ money(7) }}，FBM 不加价。计价基准 × {{ preview.multiplier }}，保留整数部分，尾价为 .99。
+        网页普通价：仅确认 FBA 时加 {{ money(7) }}，其他情况按商品价计算。计价基准 × {{ preview.multiplier }}，保留整数部分，尾价为 .99。
       </p>
       <p v-else-if="item.variants.some((v) => v.price_basis?.startsWith('amazon_') && v.price_basis.endsWith('_v2'))" class="subtitle">
         （划线原价或普通售价 ＋ 已知运费）× {{ preview.multiplier }}。保留整数部分，尾价为 .99。运费未知时须人工核实。
@@ -162,6 +162,7 @@ function money(value: string | number | null | undefined) {
                 }}
                 <small v-if="v.legacy_offer" class="muted">旧报价未区分 FBA/FBM</small>
                 <small v-else-if="v.price_source === 'KEEPA_NEW'" :title="v.price_reason">Keepa · 新品最低价（含运费）</small>
+                <small v-else-if="v.price_source === 'WEB'" :title="v.price_reason">网页普通价 · 不加价</small>
                 <template v-else-if="v.price_source">
                   <small v-if="v.keepa?.review_reason" :title="v.price_reason">Keepa · Offers 复核（含运费）</small>
                   <small v-else-if="v.keepa">Keepa · 普通 Buy Box 含运费</small>

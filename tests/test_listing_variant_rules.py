@@ -203,7 +203,7 @@ def test_api_repairs_legacy_duplicate_selection_and_records_skill_provenance(var
     checked_colors = {r['platform_sku']: variant_value(r, 'color') for r in checked['rows']}
     for n, variant in enumerate(basis['items'][0]['variants']):
         sku = variant['platform_sku']
-        assert checked_colors[sku] == f'Brown ({10*(n+1)} x 20 x 30 in)'
+        assert checked_colors[sku] == f'Brown ({10*(n+1)})'
     assert not checked['variant_groups'][0]['errors']
     with catalog.connect() as db:
         events = db.execute("SELECT details_json FROM walmart_listing_events WHERE batch_id=? AND action='variant_group_rule'", (b['id'],)).fetchall()

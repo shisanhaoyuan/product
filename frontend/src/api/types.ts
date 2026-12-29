@@ -30,11 +30,13 @@ export interface FulfillmentPricing {
   fbm_price?: number | null;
   fbm_shipping?: number | null;
   selected_price?: number | null;
-  price_source?: 'FBM' | 'FBA' | 'KEEPA_NEW' | 'NONE';
+  price_source?: 'FBM' | 'FBA' | 'WEB' | 'KEEPA_NEW' | 'NONE';
   price_reason?: string;
 }
 export interface SourceCapture extends FulfillmentPricing {
   stock?: string;
+  stock_state?: 'in' | 'low' | 'out' | 'unknown';
+  availability?: string;
   wraith_test?: {
     status?: string;
     location_verified?: boolean;
@@ -332,6 +334,8 @@ export interface TemplateOptions {
   items: { listing_id: string; title: string; options: ReusableTemplate[] }[];
 }
 export interface PricePlan extends FulfillmentPricing {
+  stock_state?: SourceCapture['stock_state'];
+  availability?: string;
   legacy_offer?: boolean;
   price_basis?: string;
   capture_required?: boolean;

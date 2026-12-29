@@ -295,9 +295,11 @@ def legacy_label(value, attrs):
     return '*'.join(clean)
 
 
+DIMENSION_SERIES = re.compile(r'\d[^\d]*[x×✕]\s*\d', re.I)
+
+
 def dimension_colors(rows, content, shape, editable):
     """Keep the primary or locked label; resolve actual collisions with that child's size."""
-    from .listing_source_attributes import product_dimension, physical_measurement
     from .listing_variants import value_key, variant_value
     if not custom_field('color', shape):
         return {}
@@ -309,17 +311,13 @@ def dimension_colors(rows, content, shape, editable):
             return {}
         buckets.setdefault(value_key(color), []).append(row)
         attrs = content.get(sku, {}).get('attributes') or {}
-        size = product_dimension(attrs)
-        if not size:
-            measurements = [physical_measurement(attrs, 'assembledProduct' + field, ['in'])
-                            for field in ('Length', 'Width', 'Height')]
-            if all(measurements):
-                size = ' x '.join(f"{m['measure']:.2f}".rstrip('0').rstrip('.') for m in measurements) + ' in'
-        if not size:
-            options = {text_value(v) for k, v in attrs.items() if name(k) == 'size' and text_value(v)}
-            size = next(iter(options)) if len(options) == 1 else text_value(row['visible'].get('size'))
-            if size and re.fullmatch(r'(?:pack of )?\d+\s*[- ]?(?:packs?|pcs|pieces?)', size, re.I):
-                size = None
+        # Physical dimensions are handled together by duplicate_axis_suffixes.
+        # The legacy color-only fallback is for supplier size labels, not L x W x H.
+        options = {text_value(v) for k, v in attrs.items() if name(k) == 'size' and text_value(v)}
+        size = next(iter(options)) if len(options) == 1 else text_value(row['visible'].get('size'))
+        if size and (re.fullmatch(r'(?:pack of )?\d+\s*[- ]?(?:packs?|pcs|pieces?)', size, re.I)
+                     or DIMENSION_SERIES.search(size)):
+            size = None
         if suffix := size_suffix(size):
             sizes[sku] = suffix
     occupied, changes = set(buckets), {}
@@ -374,7 +372,8 @@ def distinguish_combinations(rows, axes, props, content, editable):
         for row in ordered:
             sku = row['platform_sku']
             attrs = content.get(sku, {}).get('attributes') or {}
-            options = {size_suffix(text_value(v)) for k, v in attrs.items() if name(k) == 'size'}
+            options = {size_suffix(text_value(v)) for k, v in attrs.items()
+                       if name(k) == 'size' and not DIMENSION_SERIES.search(text_value(v) or '')}
             count = pack_count(attrs)
             facts[sku] = {'size': next(iter(options)) if len(options) == 1 else None,
                           'quantity': quantity_suffix(attrs, count) if count else None}
@@ -593,7 +592,7 @@ def mapped_source(rows, content, allowed, props, *, preferences=None, suggest=No
     if primary_sku is None and rows:
         primary_sku = min(rows, key=lambda row: row.get('platform_sku', '') or '').get('platform_sku')
     for source in overflow if append_suffix else ():
-        if source != 'size':
+        if source != 'size' or any(DIMENSION_SERIES.search(v) for v in columns[source]['values'].values()):
             continue
         candidates = sorted((k for k in targets if custom_field(k, props[k]) and not (k == 'size' and measured)), key=lambda k: (name(k) != 'color', k))
         for target in candidates:

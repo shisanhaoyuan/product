@@ -367,7 +367,7 @@ function editCalculation(event: MouseEvent) {
         <details>
           <summary>分组规则与属性依据</summary>
           <p>
-            组编号：{{ group.group_id }}。优先匹配同名属性，再匹配类目允许的自定义字段。仅用单个 * 追加本 SKU 的尺寸或带单位的数量；仍重复时提示复核，不追加重量或编号。
+            组编号：{{ group.group_id }}。按整组属性组合查重，单列可以重复。组合重复时，按长、宽、高依次找出能区分子商品的一项，在变体颜色后只加该项的英寸数值，例如 Black (54)。仍重复时请复核真实规格。
           </p>
           <p>可单独勾选子变体校验和提交。未勾选的留在草稿，删除仅影响当前批次。</p>
           <p v-for="(rule, index) in group.rule_mappings" :key="index">
@@ -611,6 +611,7 @@ function editCalculation(event: MouseEvent) {
               @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
             />
             <span v-else>{{ member.stock ?? '—' }}</span>
+            <small v-if="member.price?.amazon" :title="member.price.availability">亚马逊：{{ member.price.stockLabel }}</small>
           </td>
           <td class="price-cell">
             <template v-if="member.price?.shippingIncluded">

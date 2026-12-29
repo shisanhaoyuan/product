@@ -90,10 +90,86 @@ def test_duplicate_manual_axis_gets_child_size_in_wire_but_product_color_is_pure
     assert not group['errors'] and group['axes']==['color']
     assert [r['visible']['color'] for r in rows]==['Red / White','Red / White','Black']
     labels=[variant_value(r,'color') for r in rows]
-    assert labels==['Red / White','Red / White*20 x 10 x 30 in','Black']
+    assert labels==['Red / White','Red / White (20)','Black']
     saved=copy.deepcopy(rows)
     assert not plan(rows,basis,schemas,apply=True)[0]['errors'] and rows==saved
     for row,label in zip(rows,labels):
         data=listing()|row
         entry,_=feed_item(data,schemas[PT],DEFAULT_VERSION,'')
         assert entry['Visible'][PT]['color']==label
+
+
+def beds(pairs, *, theme=True):
+    rows, basis, schemas = family([color for color, _, _ in pairs])
+    item = basis['items'][0]
+    item['source'] = 'Amazon_CA'
+    props = sections(schemas[PT], PT)['visible']['properties']
+    props['color'] = {'type': 'array', 'items': {'type': 'string'}, 'minItems': 1}
+    props['size'] = {'type': 'string', 'enum': ['Full', 'Queen', 'Twin']}
+    props['variantAttributeNames']['items']['enum'] = ['size', 'color']
+    for variant, (color, size, dimensions) in zip(item['variants'], pairs):
+        content = variant['content']
+        content['attributes'].update({'Size': size, 'Product Dimensions': dimensions})
+        if theme:
+            content['variant_evidence'] = dict(dimensions=['size', 'color'],
+                values={'size': size, 'color': color}, parent_asins=['B000000009'])
+    return rows, basis, schemas
+
+
+@pytest.mark.parametrize('theme', [True, False])
+def test_only_colliding_pairs_get_one_common_measurement_in_the_feed(theme):
+    rows, basis, schemas = beds([
+        ('Black', 'Full', '75 x 54 x 12 inches'),
+        ('Black', 'Queen', '80 x 60 x 10 inches'),
+        ('Blue', 'Full', '75 x 54 x 12 inches'),
+        ('Black', 'Full', '10"H x 75"L x 56.5"W'),
+        ('Black', 'Full', '75 x 55 x 12 inches'),
+    ], theme=theme)
+    group, = plan(rows, basis, schemas, apply=True)
+    assert not group['errors'] and set(group['axes']) == {'size', 'color'}
+    expected = ['Black (54)', 'Black', 'Blue', 'Black (56.5)', 'Black (55)']
+    for row, label in zip(rows, expected):
+        assert row['visible']['color'] == [label.split()[0]]
+        wire, _ = feed_item(listing() | row, schemas[PT], DEFAULT_VERSION, '')
+        visible = wire['Visible'][PT]
+        assert visible['color'] == [label] and visible['size'] == row['visible']['size']
+        assert visible['variantAttributeNames'] == group['axes']
+    saved = copy.deepcopy(rows)
+    assert not plan(rows, basis, schemas, apply=True)[0]['errors'] and rows == saved
+
+
+@pytest.mark.parametrize('theme', [True, False])
+def test_same_dimensions_and_packaging_do_not_hide_collisions_or_block_other_pairs(theme):
+    rows, basis, schemas = beds([
+        ('Black', 'Full', '75 x 54 x 12 inches'), ('Black', 'Full', '190.5 x 137.16 x 30.48 cm'),
+        ('Blue', 'Full', '75 x 54 x 12 inches'), ('Blue', 'Full', '75 x 54 x 16 inches'),
+        ('Black', 'Twin', ''), ('Black', 'Twin', ''),
+    ], theme=theme)
+    for n, variant in enumerate(basis['items'][0]['variants']):
+        variant['content']['attributes']['Package Dimensions'] = f'{90+n} x 10 x 20 inches'
+    group, = plan(rows, basis, schemas, apply=True)
+    assert {e['platform_sku'] for e in group['errors']} == {'SKU-0', 'SKU-1', 'SKU-4', 'SKU-5'}
+    assert [variant_value(r, 'color') for r in rows] == [
+        ['Black'], ['Black'], ['Blue (12)'], ['Blue (16)'], ['Black'], ['Black']]
+
+
+def test_manual_color_reserved_and_existing_label_collision_uses_next_dimension():
+    rows, basis, schemas = beds([
+        ('Black', 'Full', '75 x 54 x 12 inches'), ('Black', 'Full', '76 x 55 x 12 inches'),
+        ('Black (76)', 'Full', '80 x 60 x 12 inches')])
+    for row in rows:
+        row.update(variant_manual=True)
+        row['visible'].update(variantAttributeNames=['color', 'size'])
+    rows[0].update(variant_reviewed_fields=['color'], variant_values={'color': ['Black']})
+    group, = plan(rows, basis, schemas, apply=True)
+    assert not group['errors']
+    assert [variant_value(r, 'color') for r in rows] == [['Black'], ['Black (55)'], ['Black (76)']]
+
+
+def test_two_dimensions_and_individual_attributes_share_the_same_axis():
+    rows, basis, schemas = beds([('Black', 'Full', '54"W x 75"L'), ('Black', 'Full', '')])
+    basis['items'][0]['variants'][1]['content']['attributes'].update(
+        {'Item Width': {'measure': 139.7, 'unit': 'cm'}, 'Item Length': '75 in'})
+    group, = plan(rows, basis, schemas, apply=True)
+    assert not group['errors']
+    assert [variant_value(r, 'color') for r in rows] == [['Black (54)'], ['Black (55)']]

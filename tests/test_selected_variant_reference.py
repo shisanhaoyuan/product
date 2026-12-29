@@ -20,7 +20,7 @@ def test_old_plugin_reference_fragments_are_ignored(section, amount):
     main = '<span class="a-price"><span class="a-offscreen">$29.99</span></span>'
     result = amazon_source(page(reference(amount, section=section), main), ASIN)
     assert result['price'] == '29.99' and result.get('original_price') is None
-    assert result['basis_price'] is None  # no Ships from
+    assert result['basis_price'] == '29.99' and result['web_adjustment'] == 0
 
 
 @pytest.mark.parametrize('section', ['catalog-selected-variant-reference', 'catalog-main-reference'])
