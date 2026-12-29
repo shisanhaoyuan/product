@@ -472,7 +472,6 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
         resume_rows = resume_checkpoints(resume_report.get('rows', resume_report.get('report_rows', {})))
         recovered = recover_legacy_rows(db, prior, resume_report, resume_rows, stored, bound,
                                         source_digests, resources) if resume_report else 0
-        from .listing_title_generation import PREFERRED_LENGTH
         from .listing_generation import PARENT_DIMENSIONS, required_keys
         from .listing_source_attributes import blank_dimension
         from .walmart_listing_schema import sections
@@ -498,7 +497,7 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
                 continue
             title = (row['visible'].get('productName') or '').strip()
             prior_entry = prior_report.get('rows', {}).get(sku, {})
-            if not title or (len(title) > PREFERRED_LENGTH and prior_entry.get('title_warning')):
+            if not title or prior_entry.get('title_warning'):
                 retry_skus.add(sku)
             schema = schemas.get(row['product_type'])
             if schema and (prior_entry or sku in resume_rows):
@@ -544,6 +543,8 @@ def start_job(catalog, publisher, bid, actor_id=None, ai=None, schedule=True, so
                     continue
                 evidence_map=previous_fields.setdefault(sku,{})
                 for path,evidence in evidence_map.items():
+                    if path == 'visible.productName':
+                        continue  # manual_fields distinguishes edits from automatic brand cleanup.
                     parts=path.split('.',1)
                     before=old[sku]
                     b=before.get(parts[0]) if len(parts)==1 else before.get(parts[0],{}).get(parts[1])
@@ -1105,7 +1106,7 @@ def run_job(catalog, publisher, jid, ai):
                                             title_rewrite=title, parent_sources=parent_sources[lid])
                     copy_ready = not blockers and not any(i['path'] in ('visible.productName','visible.keyFeatures') for i in issues)
                     if title.needs_rewrite(updated['visible']):
-                        entry['title_warning'] = '标题正文与来源相同或仅被截短，已保留草稿，请核对后改写。'
+                        entry['title_warning'] = title.rewrite_warning()
                     warning = title.warning(updated['visible'])
                     if warning:
                         entry['brand_warning'] = warning

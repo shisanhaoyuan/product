@@ -13,6 +13,10 @@ class ListingAIError(ValueError):
     pass
 
 
+class AIRequestTooLarge(ListingAIError):
+    """Local size check failed before sending the request."""
+
+
 class AIHTTPError(ListingAIError):
     def __init__(self, status, retry_after=''):
         self.status = status
@@ -228,7 +232,7 @@ class ListingAIClient:
                     reasoning_effort='low')
         raw = json.dumps(body, ensure_ascii=False).encode()
         if len(raw) > (12*1024*1024 if pictures else 350000):
-            raise ListingAIError('单商品 AI 资料过大，请精简来源后重试')
+            raise AIRequestTooLarge('单商品 AI 资料过大，请精简来源后重试')
         usage = {}
         started, text, finished, done = time.monotonic(), '', False, False
         try:

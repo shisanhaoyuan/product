@@ -19,7 +19,7 @@ from .listing_titles import COPY_FIELDS, branded_title, source_title, source_bra
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v46-refill-dimensions'
+RULES_VERSION = 'listing-generation-v47-title-rewrite'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
 BLOCKED = re.compile(r'^manufacturer(?:_?name)?$|prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode|^count_?per_?pack$', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
@@ -310,6 +310,9 @@ def source_copy(key, schema, facts, brand):
     def clean(value):
         from .listing_copy_safety import copy_text
         value = copy_text(value)
+        if key == 'productName':
+            from .listing_title_generation import title_facts
+            value = title_facts(value)
         if old_brand and brand:
             # 将来源复制文案中的旧品牌替换为目标品牌原文。
             value = replace_brand(value, [old_brand], brand)
@@ -318,7 +321,13 @@ def source_copy(key, schema, facts, brand):
             r'\b(?:Amazon|ASIN|SKU|UPC|EAN|GTIN|manufacturer|warranty|shipping|delivery|discount|price|reviews)\b',v,re.I)))
     refs = ['content.copy']
     if key == 'productName':
-        value = source_title({'title':clean(original.get('title', '')),
+        primary = clean(original.get('title', ''))
+        if not primary:
+            for ref in ('detail.productName', 'detail.EnName'):
+                if isinstance(facts.get(ref), str) and (primary := clean(facts[ref])):
+                    refs.append(ref)
+                    break
+        value = source_title({'title':primary,
                               'subtitle':clean(original.get('subtitle', ''))},
                              brand,facts.get('source_brands',[]) + [old_brand])
     elif key == 'keyFeatures':

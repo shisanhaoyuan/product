@@ -232,7 +232,11 @@ def test_compact_variant_title_survives_long_supplier_copy(color, core, original
     assert audit['visible.productName']['kind'] == ('ai_composed' if mode == 'long_then_short' else 'user_rule')
 
 
-def test_completed_job_with_long_unrewritten_title_retries_on_next_fill(publishing, monkeypatch):
+@pytest.mark.parametrize('original', [
+    'Wood Dining Chair with Solid Wood Frame and Upholstered Seat for Kitchen and Dining Room',
+    'Dining Chair with Solid Wood Frame and Upholstered Seat',
+])
+def test_completed_job_with_unrewritten_title_retries_on_next_fill(publishing, monkeypatch, original):
     from catalog import listing_generation_jobs as jobs
     from test_walmart_publishing import ready
     client, catalog, _, _, batch, base, _ = publishing
@@ -242,18 +246,17 @@ def test_completed_job_with_long_unrewritten_title_retries_on_next_fill(publishi
     doc['rows'][0]['visible']['productName'] = ''
     client.patch(base, json={k:doc[k] for k in ('revision','version','rows')}).raise_for_status()
     original_facts = jobs.source_facts
-    def long_source(source, item, variant):
+    def chair_source(source, item, variant):
         facts = original_facts(source, item, variant)
         if variant['platform_sku'] == sku:
-            facts['content.copy'] = dict(facts['content.copy'], title=(
-                'Wood Dining Chair with Solid Wood Frame and Upholstered Seat for Kitchen and Dining Room'))
+            facts['content.copy'] = dict(facts['content.copy'], title=original)
         return facts
-    monkeypatch.setattr(jobs, 'source_facts', long_source)
+    monkeypatch.setattr(jobs, 'source_facts', chair_source)
     class Retry(CopyAI):
         allow_title = False
         def query(self, purpose, payload):
             result = super().query(purpose, payload)
-            if self.allow_title and payload.get('title_source', {}).get('title', '').startswith('Wood Dining'):
+            if self.allow_title and payload.get('title_source', {}).get('title') == original:
                 result['title'] = 'Upholstered Dining Chair with Solid Wood Frame'
             return result
     ai = Retry()
@@ -262,13 +265,92 @@ def test_completed_job_with_long_unrewritten_title_retries_on_next_fill(publishi
     first = start()
     jobs.run_job(catalog, publisher, first, ai)
     entry = client.get(base+'/generation').json()['job']['report']['rows'][sku]
-    assert entry['state'] == 'complete' and entry['title_warning']
+    assert entry['state'] == 'complete' and '未收到' in entry['title_warning']
     ai.allow_title = True
     second = start()
     assert second != first
     jobs.run_job(catalog, publisher, second, ai)
     assert client.get(base).json()['rows'][0]['visible']['productName'] == 'NewBrand Upholstered Dining Chair with Solid Wood Frame'
     assert start() == second
+
+
+MATTRESS = ('8 Inch Queen Nuit Cooling Memory Foam Mattress, Medium Feel Refreshing & Cooling Sleep, '
+            'Targeted Pressure Relief, Just-Right Medium Feel, CertiPUR-US & OEKO-TEX Certified Materials')
+WARRANTY_TITLE = ('Queen Mattress, 12 Inch Green Tea Cooling Gel Memory Foam, Mattress in a Box, '
+                  'CertiPUR-US Certified with Pressure Relief Cool Sleep, 10 Years Warranty, Queen Size')
+
+
+@pytest.mark.parametrize('original,expected', [
+    (MATTRESS, 'Queen 8 Inch Cooling Memory Foam Mattress'),
+    (MATTRESS.replace('8 Inch', '6 Inch'), 'Queen 6 Inch Cooling Memory Foam Mattress'),
+    (WARRANTY_TITLE, '12 Inch Queen Green Tea Cooling Gel Memory Foam Mattress'),
+    (MATTRESS.replace('8 Inch Queen Nuit', '12 Inch Twin Green Tea'),
+     'Twin 12 Inch Green Tea Cooling Memory Foam Mattress'),
+    ('Black Folding Chair', 'Folding Chair in Black'),
+    ('36 Inch Round Dining Table', 'Round Dining Table, 36 Inch'),
+    ('8 Inch Queen Memory Foam Mattress Topper', 'Queen Memory Foam Mattress Topper, 8 Inch'),
+    ('Folding Camping Cot for Adults with Mattress', 'Foldable Camping Cot for Adults with Mattress'),
+])
+@pytest.mark.parametrize('cleared', [False, True])
+def test_repeated_echo_reorders_verified_facts_without_a_color_clause(original, expected, cleared):
+    row, _ = complete_row()
+    row['visible'].update(brand='MYXCING', productName='' if cleared else 'MYXCING ' + original)
+    facts = {'content.copy': {'title': 'OldBrand ' + original}, 'source_brand': 'OldBrand'}
+
+    class Echo(CopyAI):
+        def query(self, purpose, payload):
+            response = super().query(purpose, payload)
+            source = payload['title_source']['title']
+            assert 'OldBrand' not in source and 'Warranty' not in source
+            response['title'] = source
+            return response
+
+    ai, audit = Echo(), {}
+    rewrite = TitleRewrite(row, facts, audit)
+    result, issues = fill_row(row, spec(), facts, ai, audit, title_rewrite=rewrite)
+    assert result['visible']['productName'] == 'MYXCING ' + expected
+    assert not issues and not rewrite.needs_rewrite(result['visible'])
+    assert len(ai.calls) == 2 and audit['visible.productName']['kind'] == 'user_rule'
+    assert fill_row(result, spec(), facts, ai, audit)[0] == result
+    assert len(ai.calls) == 2
+
+
+def test_warranty_is_not_a_required_quantity_or_a_source_for_extra_measurements():
+    row, _ = complete_row()
+    row['visible']['productName'] = 'NewBrand ' + WARRANTY_TITLE
+    title = TitleRewrite(row, {'content.copy': {'title': WARRANTY_TITLE}}, {})
+    for invalid in ('12 Inch Green Tea Cooling Gel Memory Foam Mattress',
+                    'Green 12 Inch Queen Tea Cooling Gel Memory Foam Mattress',
+                    '12 Inch Queen Green Tea Memory Foam Mattress, 10 Inch'):
+        title.result = {'product': invalid}
+        assert not title.accept(row['visible'], {}, {})
+    title.result = {'product': '12 Inches Queen Green Tea Cooling Gel Memory Foam Mattress'}
+    assert title.accept(row['visible'], {}, {})
+
+
+def test_accessory_cannot_be_rewritten_as_the_mattress():
+    row, _ = complete_row()
+    row['visible']['productName'] = ''
+    title = TitleRewrite(row, {'content.copy': {'title': '8 Inch Queen Memory Foam Mattress Topper'}}, {})
+    title.result = {'product': 'Queen 8 Inch Memory Foam Mattress'}
+    assert not title.accept(row['visible'], {}, {})
+
+
+def test_retry_explains_why_a_shortened_title_was_rejected():
+    row, _ = complete_row()
+    row['visible']['productName'] = ''
+    class Shorten(CopyAI):
+        def query(self, purpose, payload):
+            response = super().query(purpose, payload)
+            response['title'] = '8 Inch Queen Cooling Memory Foam Mattress'
+            if 'feedback' in payload:
+                assert 'Do not just shorten' in payload['feedback']
+                response['title'] = 'Queen Cooling Memory Foam Mattress, 8 Inch'
+            return response
+    audit = {}
+    result, _ = fill_row(row, spec(), {'content.copy': {'title': MATTRESS}}, Shorten(), audit)
+    assert result['visible']['productName'] == 'NewBrand Queen Cooling Memory Foam Mattress, 8 Inch'
+    assert audit['visible.productName']['kind'] == 'ai_composed'
 
 
 def test_compaction_keeps_real_count_and_dimensions_even_if_capacity_is_optional():
@@ -366,6 +448,106 @@ def test_unconfirmed_brand_is_warned_only_if_still_present():
     assert title.warning(row['visible'])
     row['visible']['keyFeatures'] = ['Wood']
     assert not title.warning(row['visible'])
+
+
+@pytest.mark.parametrize('ref', ['detail.productName', 'detail.EnName'])
+def test_blank_copy_can_use_verified_supplier_detail_title(ref):
+    row, _ = complete_row()
+    row['visible']['productName'] = ''
+    facts = {ref: 'OldBrand Folding Dining Chair', 'source_brand': 'OldBrand'}
+    audit = {}
+    result, issues = fill_row(row, spec(), facts, CopyAI(), audit)
+    assert not issues
+    assert result['visible']['productName'] == 'NewBrand Foldable Dining Chair'
+    assert audit['visible.productName']['refs'] == [ref]
+
+
+def test_price_edit_with_brand_cleanup_is_not_a_manual_title_edit(publishing):
+    from catalog.listing_copy_registry import manual_fields
+    from catalog.prelisting import encoded
+    from test_walmart_publishing import ready
+    client, catalog, _, _, batch, base, _ = publishing
+    doc = ready(publishing)
+    first, second = doc['rows']
+    first['visible']['productName'] = 'NewBrand NewBrand Folding Chair'
+    with catalog.connect() as db:
+        db.execute('UPDATE walmart_listing_documents SET rows_json=? WHERE batch_id=?',
+                   (encoded(doc['rows']), batch['id']))
+    first['orderable']['price'] = 123.45
+    second['visible']['productName'] = 'Custom Dining Chair'
+    result = client.patch(base, json={k:doc[k] for k in ('revision','version','rows')})
+    result.raise_for_status()
+    assert result.json()['rows'][0]['visible']['productName'] == 'NewBrand Folding Chair'
+    with catalog.connect() as db:
+        manual = manual_fields(db, batch['id'])
+    assert 'productName' not in manual[first['platform_sku']]
+    assert 'productName' in manual[second['platform_sku']]
+
+
+@pytest.mark.parametrize('limit,compact', [(100, False), (100, True), (75, False)])
+def test_prefer_compact_but_keep_valid_measured_candidate_within_schema(limit, compact):
+    row, _ = complete_row()
+    original = 'Dining Chair with Solid Wood Frame and Upholstered Cushion, 24 Inch, 2 Pack'
+    long = '24 Inch Upholstered Dining Chair with Solid Wood Frame and Cushion, 2 Pack'
+    short = '24 Inch Upholstered Dining Chair, 2 Pack'
+    row['visible']['productName'] = 'NewBrand ' + original
+    class Rewrite(CopyAI):
+        def query(self, purpose, payload):
+            response = super().query(purpose, payload)
+            response['title'] = (short if compact else original) if 'feedback' in payload else long
+            return response
+    audit = {}
+    rewrite = TitleRewrite(row, {'content.copy': {'title':original}}, audit)
+    definition = {'maxLength': limit}
+    rewrite.set_limits(definition)
+    rewrite.apply(Rewrite(), row['visible'], definition, audit)
+    expected = short if compact else long if limit == 100 else original
+    assert row['visible']['productName'] == 'NewBrand ' + expected
+    assert rewrite.needs_rewrite(row['visible']) == (limit == 75)
+
+
+@pytest.mark.parametrize('original,proposal,accepted', [
+    ('6 Pack Stackable Chairs', 'Stackable Chairs, Pack of 6', True),
+    ('6 Pack Stackable Chairs', 'Stackable Chairs, Pack of 8', False),
+    ('6 Pack Stackable Chairs', 'Pack of 6 Stackable Chairs', False),
+    ('Folding Chair with Padded Seat', 'Folding Chair with a Padded Seat', False),
+    ('Folding Chair with Cushion, Black', 'Black Cushion', False),
+    ('Dining Chair, Black for Patio Use', 'Black Dining Chair for the Patio', True),
+])
+def test_real_rewrite_keeps_product_and_count(original, proposal, accepted):
+    row, _ = complete_row()
+    row['visible']['productName'] = ''
+    rewrite = TitleRewrite(row, {'content.copy': {'title': original}}, {})
+    rewrite.result = dict(product=proposal)
+    assert bool(rewrite.accept(row['visible'], {}, {})) == accepted
+
+
+@pytest.mark.parametrize('size', ['Large', 'Small', '24 Inch'])
+def test_sibling_titles_distinguish_the_verified_size(size):
+    row, _ = complete_row()
+    row['visible']['productName'] = 'NewBrand Cotton Chair Cover'
+    facts = {'content.copy': {'title': 'Cotton Chair Cover'}, 'content.attributes': {'Size': size}}
+    rewrite = TitleRewrite(row, facts, {})
+    rewrite.result = dict(product='Chair Cover, Cotton')
+    assert not rewrite.accept(row['visible'], {}, {})
+    result, _ = fill_row(row, spec(), facts, CopyAI(), {})
+    assert result['visible']['productName'] == 'NewBrand ' + size + ' Cotton Chair Cover'
+
+
+def test_oversize_combined_payload_still_sends_one_small_title_request():
+    from catalog.listing_ai_client import AIRequestTooLarge
+    class Limited(Writer):
+        def query(self, purpose, payload):
+            if purpose == 'listing_copy':
+                raise AIRequestTooLarge()
+            assert purpose == 'listing_title' and 'facts' not in payload
+            return super().query(purpose, payload)
+    row, facts = complete_row()
+    row['visible']['keyFeatures'] = []
+    ai = Limited()
+    result, _ = fill_row(row, spec(), facts, ai, {})
+    assert len(ai.calls) == 1
+    assert result['visible']['productName'] == 'NewBrand Chair, Wood Frame, 24.5 Inch White'
 
 
 def test_saved_job_returns_nonblocking_sku_warning_even_in_compact_poll(publishing, monkeypatch):

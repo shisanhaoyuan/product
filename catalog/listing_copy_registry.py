@@ -192,10 +192,16 @@ def manual_fields(db, bid):
     for event in db.execute("SELECT details_json FROM walmart_listing_events WHERE batch_id=? AND action='edit' ORDER BY at,id", (bid,)):
         change = json.loads(event[0])
         before = {r['platform_sku']: r['visible'] for r in change.get('before', [])}
+        # A price-only edit can also normalize a legacy brand. Compare the
+        # operator's input, not the post-normalization title, for edit ownership.
+        raw_titles = {r['platform_sku']: r['before'] for r in change.get('rule_changes', [])
+                      if 'before' in r and 'platform_sku' in r}
         for row in change.get('after', []):
             sku = row['platform_sku']
             for field in FIELDS:
-                if row['visible'].get(field) != before.get(sku, {}).get(field):
+                value = row['visible'].get(field)
+                raw = raw_titles.get(sku, value) if field == 'productName' else value
+                if raw != before.get(sku, {}).get(field):
                     if field == 'productName' and not normalize(row['visible'].get(field), row['visible'].get('brand', '')):
                         locked[sku].discard(field)
                     else:
