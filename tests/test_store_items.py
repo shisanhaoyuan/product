@@ -53,7 +53,7 @@ class ItemsRemote(Remote):
             ca = r.headers['WM_MARKET'] == 'ca'
             return httpx.Response(200, json=dict(id='122', status='ACTIVE', rateModelType='TIERED_PRICING',
                 shippingMethods=[dict(shipMethod='STANDARD', status='ACTIVE', configurations=[
-                    dict(addressTypes=['STREET'], regions=[dict(regionCode='2001' if ca else 'C')],
+                    dict(addressTypes=['STREET'], regions=[dict(regionCode='2002' if ca else 'C')],
                          tieredShippingCharges=[dict(minLimit=0, maxLimit=-1,
                              shipCharge=dict(currency='CAD' if ca else 'USD', amount=self.shipping))])])]))
         if path == '/v3/token/detail':
@@ -80,8 +80,11 @@ class ItemsRemote(Remote):
             return httpx.Response(self.search_status, json=self.search_result)
         if path == '/v3/price':
             assert r.method == 'PUT'
-            assert json.loads(r.content)['sku'] == 'REMOTE-ONLY'
-            if not self.delay: self.price = json.loads(r.content)['pricing'][0]['currentPrice']['amount']
+            payload = json.loads(r.content)
+            amount = payload['pricing'][0]['currentPrice']['amount']
+            assert payload == {'sku': 'REMOTE-ONLY', 'pricing': [
+                {'currentPriceType': 'BASE', 'currentPrice': {'currency': 'USD', 'amount': amount}}]}
+            if not self.delay: self.price = amount
             if self.timeout: raise httpx.ReadTimeout('PRIVATE',request=r)
             return httpx.Response(200,json={'sku':'REMOTE-ONLY'})
         if path == '/v3/inventory':

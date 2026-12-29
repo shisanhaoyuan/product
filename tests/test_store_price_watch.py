@@ -216,7 +216,7 @@ def test_ca_deducts_seller_shipping_after_rounding_and_never_assumes_free(ca_off
         return c.get(api+'?refresh=true').json()['items'][0]['comparison']
 
     result = read()
-    assert result['postal_code'] == 'M5V 3L9'
+    assert 'postal_code' not in result
     assert (result['shipping'], result['total'], result['target_total']) == ('5.25', '36.24', '30.99')
     assert (result['suggested'], result['advice'], result['difference']) == ('25.74', 'down', '5.25')
     remote.shipping = 0
@@ -246,7 +246,15 @@ def test_shipping_regions_charges_and_threshold():
     local = rule(ny, 4.5)
     template = dict(rateModelType='PER_SHIPMENT_PRICING', status='ACTIVE',
                     shippingMethods=[dict(shipMethod='STANDARD', status='ACTIVE',
-                                          configurations=[rule(dict(stateCode='PA'), 1), local])])
+                                          configurations=[rule(dict(stateCode='PA'), 4.5), local])])
+    rules = template['shippingMethods'][0]['configurations']
+    assert schedule(template, config) == [[0, -1, 575]]
+    rules[0] = rule(dict(stateCode='PA'), 1)
+    with pytest.raises(ValueError, match='运费不一致'):
+        schedule(template, config)
+    rules[:] = [local]
+    local.pop('regions')
+    local.pop('addressTypes')
     assert schedule(template, config) == [[0, -1, 575]]
     local['perShippingCharge']['chargePerItem']['currency'] = 'CAD'
     with pytest.raises(ValueError):
@@ -254,7 +262,10 @@ def test_shipping_regions_charges_and_threshold():
     local['tieredShippingCharges'] = [dict(minLimit=30, maxLimit=-1, shipCharge=fee(0)),
                                      dict(minLimit=0, maxLimit=29.99, shipCharge=fee(3))]
     rates = schedule(template | dict(rateModelType='TIERED_PRICING'), config)
-    item = dict(shipping_rates=rates, shipping_postal='10001', price='29.99', currency='USD')
+    item = dict(shipping_rates=rates, price='29.99', currency='USD')
+    stale = {}
+    quote(item | dict(shipping_postal='10001'), config, stale)
+    assert 'shipping' not in stale and '刷新' in stale['shipping_error']
     info = {}
     quote(item, config, info)
     assert info['total'] == '32.99'
@@ -262,3 +273,39 @@ def test_shipping_regions_charges_and_threshold():
     assert 'suggested' not in info and '运费' in info['reason']
     quote(item | dict(price='30.00'), config, info)
     assert info['shipping'] == '0.00'
+
+
+def test_fixed_template_merges_identical_fees_without_a_collection_region():
+    from catalog.store_shipping import schedule, quote
+
+    def tier(low, high):
+        return dict(minLimit=low, maxLimit=high, shipCharge=dict(currency='CAD', amount=5.25))
+
+    rules = [dict(regions=[dict(regionCode='other')], tieredShippingCharges=[tier(0, -1)]),
+             dict(tieredShippingCharges=[tier(0, 10), tier(10.01, -1)])]
+    template = dict(status='ACTIVE', rateModelType='TIERED_PRICING', shippingMethods=[
+        dict(shipMethod='STANDARD', status='ACTIVE', configurations=rules),
+        dict(shipMethod='EXPEDITED', status='ACTIVE', configurations=[{}])])
+    config = dict(currency='CAD')
+    rates = schedule(template, config)
+    info = {}
+    quote(dict(shipping_rates=rates, currency='CAD'), config, info)
+    assert info == {'shipping': '5.25'}
+
+
+def test_economy_only_fixed_fee_and_no_express_substitution():
+    import pytest
+    from catalog.store_shipping import schedule
+
+    def method(code, amount):
+        return dict(shipMethod=code, status='ACTIVE', configurations=[dict(
+            perShippingCharge=dict(shippingAndHandling=dict(currency='USD', amount=amount)))])
+
+    methods = [method('ONE_DAY', 25)]
+    template = dict(status='ACTIVE', rateModelType='PER_SHIPMENT_PRICING', shippingMethods=methods)
+    with pytest.raises(ValueError, match='模板未提供'):
+        schedule(template, dict(currency='USD'))
+    methods.append(method('VALUE', 0))
+    assert schedule(template, dict(currency='USD')) == [[0, -1, 0]]
+    methods.append(method('STANDARD', 7))
+    assert schedule(template, dict(currency='USD')) == [[0, -1, 700]]

@@ -25,7 +25,6 @@ interface Item extends StoreItemImage {
     at?: string;
     shipping?: string;
     shipping_error?: string;
-    postal_code: string;
     total?: string;
     target_total?: string;
     suggested?: string;
@@ -618,11 +617,12 @@ onMounted(async () => {
             <td v-if="sort !== 'default'">{{ item.units }}</td>
             <td v-if="metric === 'returns' || metric === 'refunds'">{{ item.refunded ?? '未提供' }}</td>
             <td class="live-price"><strong>{{ item.currency }} {{ item.price ?? '未知' }}</strong></td>
-            <td class="live-price" :title="item.comparison.shipping_error || '店铺配送模板 · 单件标准配送，税前'">
-              <strong v-if="item.comparison.shipping != null">{{ item.currency }} {{ item.comparison.shipping }}</strong>
-              <strong v-else class="muted">待核实</strong>
+            <td class="live-price" :title="item.comparison.shipping_error || '沃尔玛店铺配送模板 · 单件买家运费'">
+              <strong v-if="item.comparison.shipping != null">
+                {{ item.currency }} {{ item.comparison.shipping }}{{ item.comparison.shipping === '0.00' ? '（包邮）' : '' }}
+              </strong>
+              <small v-else class="muted">{{ item.comparison.shipping_error || '运费待核实' }}</small>
               <div v-if="item.comparison.total">含运费总价 {{ item.comparison.total }}</div>
-              <small class="muted">{{ item.comparison.postal_code }} · 标准配送</small>
             </td>
             <td class="price-watch">
               <strong v-if="item.comparison.reason" class="muted">{{ item.comparison.reason }}</strong>

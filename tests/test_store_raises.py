@@ -51,6 +51,7 @@ def fixture(store, monkeypatch, n=4):
             else:
                 assert header["businessUnit"] == "WALMART_US" and header["locale"] == "en"
                 field = "Promo&Discount"
+            assert all(set(i) == {field} and set(i[field]) == {"sku", "price"} for i in payload["MPItem"])
             feeds.append({i[field]["sku"]: i[field]["price"] for i in payload["MPItem"]})
             if faults:
                 return httpx.Response(faults.pop(0), headers={"Retry-After": "680"})

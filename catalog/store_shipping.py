@@ -1,4 +1,4 @@
-"""Resolve one unit of seller-configured standard delivery at the collection postcode."""
+"""Resolve one unit of seller-configured standard delivery from the SKU's Walmart template."""
 import re
 import time
 from decimal import Decimal
@@ -12,29 +12,6 @@ def rows(value):
     return value if isinstance(value, list) else []
 
 
-def covers(region, postal):
-    if postal == 'M5V 3L9':
-        return str(region.get('regionCode')) == '2001'  # Greater Toronto street addresses
-    if postal != '10001' or region.get('regionCode') != 'C':
-        return False
-    # A missing subdivision means the parent region applies in full.
-    if not region.get('subRegions'):
-        return True
-    for sub in rows(region['subRegions']):
-        if obj(sub).get('subRegionCode') != 'NE':
-            continue
-        if not sub.get('states'):
-            return True
-        for state in rows(sub['states']):
-            if obj(state).get('stateCode') == 'NY' and (
-                not state.get('stateSubregions') or any(
-                    obj(area).get('stateSubregionCode') == 'NY1' for area in rows(state['stateSubregions'])
-                )
-            ):
-                return True
-    return False
-
-
 def cents(value):
     amount = number(value)
     if amount is None or amount > 99999999 or amount != amount.quantize(Decimal('.01')):
@@ -43,22 +20,34 @@ def cents(value):
 
 
 def schedule(template, config):
+    """A seller's standard rate must agree across regions; never pick a postcode."""
+    if template.get('status') != 'ACTIVE':
+        raise ValueError('店铺配送模板未启用')
+    active = [m for m in rows(template.get('shippingMethods')) if obj(m).get('status') == 'ACTIVE']
+    standard = [m for m in active if m.get('shipMethod') == 'STANDARD']
+    # Some sellers only enable economy delivery. Never substitute express for standard.
+    methods = standard or [m for m in active if m.get('shipMethod') == 'VALUE']
+    rates = None
+    for method in methods:
+        for rule in rows(method.get('configurations')):
+            if obj(rule).get('addressTypes') and 'STREET' not in rows(rule['addressTypes']):
+                continue
+            current = rule_rates(template.get('rateModelType'), obj(rule), config['currency'])
+            if rates is not None and rates != current:
+                raise ValueError('店铺配送规则运费不一致')
+            rates = current
+    if rates is None:
+        raise ValueError('模板未提供可用的标准或经济配送费')
+    return rates
+
+
+def rule_rates(model, rule, currency):
     def charge(field):
-        if obj(field).get('currency') != config['currency']:
+        if obj(field).get('currency') != currency:
             raise ValueError('配送金额缺失或币种不符')
         return cents(field.get('amount'))
 
-    matches = [
-        rule for method in rows(template.get('shippingMethods'))
-        if obj(method).get('shipMethod') == 'STANDARD' and method.get('status') == 'ACTIVE'
-        for rule in rows(method.get('configurations'))
-        if 'STREET' in rows(obj(rule).get('addressTypes'))
-        and any(covers(obj(region), config['postal_code']) for region in rows(rule.get('regions')))
-    ]
-    if template.get('status') != 'ACTIVE' or len(matches) != 1:
-        raise ValueError('未匹配唯一的标准配送规则')
-    rule = matches[0]
-    if template.get('rateModelType') == 'PER_SHIPMENT_PRICING':
+    if model == 'PER_SHIPMENT_PRICING':
         fee = obj(rule.get('perShippingCharge'))
         total = charge(fee.get('shippingAndHandling'))
         if 'chargePerWeight' in fee and charge(fee['chargePerWeight']):
@@ -66,7 +55,7 @@ def schedule(template, config):
         if 'chargePerItem' in fee:
             total += charge(fee['chargePerItem'])
         return [[0, -1, total]]
-    if template.get('rateModelType') != 'TIERED_PRICING':
+    if model != 'TIERED_PRICING':
         raise ValueError('未识别配送计费方式')
     tiers = []
     for tier in rows(rule.get('tieredShippingCharges')):
@@ -75,13 +64,19 @@ def schedule(template, config):
                       charge(tier.get('shipCharge'))])
     tiers.sort()
     start = 0
-    for low, high, _ in tiers:
+    merged = []
+    for low, high, fee in tiers:
         if start != low or (high != -1 and high < low):
             raise ValueError('配送价格区间异常')
+        # Equivalent fixed fees may be split into different price bands.
+        if merged and merged[-1][2] == fee:
+            merged[-1][1] = high
+        else:
+            merged.append([low, high, fee])
         start = high + 1 if high != -1 else None
     if start is not None:
         raise ValueError('配送价格区间不完整')
-    return tiers
+    return merged
 
 
 def template_rates(remote, key, config):
@@ -148,17 +143,20 @@ def attach_shipping(remote, items, progress=None):
                     break
                 rates = current
             else:
-                item.update(shipping_rates=rates, shipping_postal=config['postal_code'])
+                item['shipping_rates'] = rates
 
 
 def quote(item, config, info):
-    postal = info['postal_code'] = config['postal_code']
     rates = item.get('shipping_rates')
-    if not rates or item.get('shipping_postal') != postal:
+    # Pre-upgrade rankings may contain rates selected for just one postcode.
+    if not rates or 'shipping_postal' in item or item.get('shipping_error'):
         info['shipping_error'] = item.get('shipping_error') or '请刷新平台数据获取运费'
         return
     if item.get('currency') != config['currency']:
+        info['shipping_error'] = '平台币种与店铺不符'
         return
+    if len(rates) == 1 and rates[0][:2] == [0, -1]:
+        info['shipping'] = money(Decimal(rates[0][2])/100)
     try:
         price = cents(item.get('price'))
     except ValueError:

@@ -62,7 +62,7 @@ def candidates(db, sid, bound, items):
     }
     return sorted(
         (i["sku"], i["comparison"]["asin"], i["price"], i["comparison"]["suggested"],
-         i["comparison"]["shipping"], i["comparison"]["postal_code"])
+         i["comparison"]["shipping"])
         for i in items
         if i["comparison"]["advice"] == "up"
         and i["sku"] not in busy
@@ -127,7 +127,7 @@ def register(router, catalog):
         job, actor, created = uuid4().hex, operator_id(request), now()
         parts = (len(rows) + BATCH_SIZE - 1) // BATCH_SIZE
         changes, members = [], []
-        for index, (sku, asin, expected, target, shipping, postal) in enumerate(rows):
+        for index, (sku, asin, expected, target, shipping) in enumerate(rows):
             change = Change(
                 request_id=uuid4(),
                 partner=bound["partner_id"],
@@ -148,8 +148,7 @@ def register(router, catalog):
                     "",
                     actor,
                     created,
-                    json.dumps(dict(change.model_dump(mode="json"), shipping=shipping,
-                                    postal_code=postal)),
+                    json.dumps(dict(change.model_dump(mode="json"), shipping=shipping)),
                     "pending",
                     target,
                     "跟涨排队中",
@@ -332,7 +331,7 @@ def send(app, remote, job):
                 and info.get("asin") == row["asin"]
                 and info.get("advice") == "up"
                 and info.get("suggested") == row["target"]
-                and all(info.get(k) == original.get(k) for k in ("shipping", "postal_code"))
+                and info.get("shipping") == original.get("shipping")
                 and number(item["price"]) == number(row["expected"])
                 and item["lifecycle"].upper() != "RETIRED"
                 and (not job["stock"] or info["stock"] == job["stock"])
