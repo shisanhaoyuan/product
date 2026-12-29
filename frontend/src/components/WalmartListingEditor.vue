@@ -1302,6 +1302,17 @@ async function save() {
         changed.length < input.rows.length && input.rows.length === previous.size;
       const value = await publishingApi.save(props.bid, partial ? { ...input, partial, rows: changed } : input);
       if (!live || !doc.value) return;
+      if (value.row_order) {
+        // Merge into the snapshot that was sent, never into edits made while saving.
+        const rows = new Map(input.rows.map(row => [row.platform_sku, row]));
+        for (const row of value.rows) rows.set(row.platform_sku, row);
+        const order = value.row_order;
+        if (order.length !== input.rows.length || rows.size !== order.length ||
+            new Set(order).size !== order.length || order.some(sku => !rows.has(sku)))
+          throw new Error('保存后批次商品已变化，请刷新核对');
+        value.rows = order.map(sku => rows.get(sku)!);
+        delete value.row_order;
+      }
       assertTargetStockPreserved(input.rows, value.rows);
       if (serialized.value === before) install(value);
       else {
@@ -2752,7 +2763,7 @@ onBeforeUnmount(() => {
             </nav>
             <article v-for="a in doc.attempts" :key="a.id" class="listing-attempt">
               <div>
-                <strong>{{ a.feed_id ? '沃尔玛批次 ' + a.feed_id : '待确认提交 ' + a.id }}</strong>
+                <strong>{{ a.feed_id ? '沃尔玛批次 ' + a.feed_id : a.state === 'queued' ? '排队待提交' : '待确认提交 ' + a.id }}</strong>
                 <p>
                   {{ new Date(a.created_at).toLocaleString('zh-CN') }} · {{ a.skus.length }} 个 SKU
                   · 店铺 {{ doc.store.name }} · {{ doc.marketplace === 'CA' ? '加拿大站 · OAuth 授权' : 'Partner ' + a.partner_id }}

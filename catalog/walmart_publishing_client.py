@@ -6,7 +6,7 @@ import logging
 import re
 import uuid
 from contextlib import ExitStack, contextmanager
-from datetime import timezone
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
@@ -31,6 +31,39 @@ class PriceFeedRateLimited(WalmartError):
                 self.delay = max(self.delay, seconds)
             except (ValueError, TypeError, OverflowError):
                 pass
+
+
+class ListingRateLimited(WalmartError):
+    """Explicit rejection of a listing feed or a pre-submit session request."""
+    def __init__(self, headers):
+        from time import time
+        header = headers.get('Retry-After')
+        super().__init__(rate_limit_message(header))
+        self.until = 0
+        stamp = int(time())
+        for key in ('Retry-After', 'X-Next-Replenishment-Time', 'X-Next-Replenish-Time'):
+            value = (headers.get(key) or '').strip()
+            if not value or len(value) > 128:
+                continue
+            try:
+                if re.fullmatch(r'[0-9]{1,13}', value):
+                    target = int(value)
+                    if key == 'Retry-After':
+                        target += stamp
+                    elif target >= 10**12:
+                        target = (target + 999) // 1000
+                else:
+                    try:
+                        date = datetime.fromisoformat(value)
+                    except ValueError:
+                        date = parsedate_to_datetime(value)
+                    if date.tzinfo is None:
+                        continue
+                    target = int(date.timestamp()) + 1
+                if stamp < target <= stamp + 86400:
+                    self.until = max(self.until, target)
+            except (ValueError, TypeError, OverflowError, OSError):
+                continue
 
 
 class InventoryWriteRateLimited(WalmartError):
@@ -180,6 +213,9 @@ class WalmartPublishingClient:
                     if code == 429:
                         if feed_post and params.get('feedType') == 'PRICE_AND_PROMOTION':
                             raise PriceFeedRateLimited(response.headers.get('Retry-After'))
+                        if (feed_post and params.get('feedType') in ('MP_ITEM', 'MP_ITEM_INTL')
+                                or path in ('/v3/token', '/v3/token/detail', '/v3/settings/partnerprofile')):
+                            raise ListingRateLimited(response.headers)
                         message = rate_limit_message(response.headers.get('Retry-After'))
                         if method == 'PUT' and path == '/v3/inventory':
                             raise InventoryWriteRateLimited(message)

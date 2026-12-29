@@ -238,7 +238,7 @@ onBeforeUnmount(() => {
         :disabled="blocked"
         @click="open(index)"
       >
-        <ProductImage
+        <ProductImage thumbnail
           :listing-id="editing?.listingId.value"
           :src="url"
           :alt="'第 ' + (index + 1) + ' 张图片'"
@@ -322,7 +322,7 @@ onBeforeUnmount(() => {
               :aria-label="'预览第 ' + (index + 1) + ' 张图片'"
               @click="selected = index"
             >
-              <ProductImage
+              <ProductImage thumbnail
                 :listing-id="editing?.listingId.value"
                 :src="url"
                 image-class="variant-thumb"
@@ -422,7 +422,7 @@ onBeforeUnmount(() => {
                   type="checkbox"
                   :value="url"
                   :aria-label="'选择抓取图片 ' + (i + 1)"
-                  :disabled="busy" /><ProductImage
+                  :disabled="busy" /><ProductImage thumbnail
                   :listing-id="editing?.listingId.value"
                   :src="url"
                   image-class="variant-thumb"

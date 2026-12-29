@@ -386,8 +386,8 @@ export const publishingApi = {
     request<ListingDocument>(path(bid) + '/canada/specifications', body('POST', specifications)),
   /** 携带草稿版本保存人工修改后的行。PATCH 请求，返回 ListingDocument。 */
   save: (bid: string, doc: Pick<ListingDocument, 'revision' | 'version' | 'rows'> & { partial?: boolean; amazon_costs?: Record<string, AmazonCost> }) =>
-    request<ListingDocument>(
-      path(bid) + '?compact=true',
+    request<ListingDocument & { row_order?: string[] }>(
+      path(bid) + (doc.partial ? '?compact=true&row_delta=true' : '?compact=true'),
       body('PATCH', { revision: doc.revision, version: doc.version, rows: doc.rows, partial: doc.partial, amazon_costs: doc.amazon_costs }),
     ),
   saveDraftStock: (bid: string, revision: number, skus: string[], quantity: number) =>
@@ -408,7 +408,7 @@ export const publishingApi = {
     request<ListingSpec>(path(bid) + '/spec', { ...body('POST', row), signal }),
   /** 按草稿版本校验当前选择的 SKU，返回更新后的文档和逐行结论。POST 请求，返回 ListingDocument。 */
   validate: (bid: string, revision: number, skus?: string[], takeOverWaitingRepair = false, retryUnchanged = false) =>
-    request<ListingDocument>(path(bid) + '/validate', body('POST', { revision, ...(skus ? { skus } : {}),
+    request<ListingDocument>(path(bid) + '/validate?compact=true', body('POST', { revision, ...(skus ? { skus } : {}),
       ...(takeOverWaitingRepair ? { take_over_waiting_repair: true } : {}),
       ...(retryUnchanged ? { retry_unchanged: true } : {}) })),
   /** 按本次正式校验定位缺失库存，服务端按版本更新可编辑行。 */

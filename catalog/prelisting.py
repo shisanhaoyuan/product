@@ -1,6 +1,7 @@
 # 预上架先冻结所选来源及子变体，后续确认可核对版本。
 # 批次计划和平台的实际提交各有单独的记录。
 """Reviewable listing plans. No publisher or external side effects live here."""
+import gzip
 import hashlib
 import json
 import uuid
@@ -9,6 +10,7 @@ from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, BackgroundTasks
+from fastapi.responses import JSONResponse, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .catalog_access import catalog_actor, visibility, can_open
@@ -638,6 +640,15 @@ def batch_sku_checks(db, ids, postgres):
     return summaries
 
 
+def editor_response(payload, request):
+    response = JSONResponse(payload, headers={'Vary': 'Accept-Encoding'})
+    accepted = request.headers.get('accept-encoding', '').lower().split(',')
+    if len(response.body) >= 16384 and any(token.strip() == 'gzip' for token in accepted):
+        return Response(gzip.compress(response.body, compresslevel=4), media_type='application/json',
+                        headers={'Vary': 'Accept-Encoding', 'Content-Encoding': 'gzip'})
+    return response
+
+
 # 注册店铺维护、选择预览及批次创建、查询与管理端点。
 def prelisting_routes(catalog):
     from .database import lock_batches, resource_locks
@@ -746,7 +757,7 @@ def prelisting_routes(catalog):
                     if item['source'] in ('GigaB2B','GigaB2B_CA','Saleyee') else ('CAD' if item['source']=='Amazon_CA' else 'USD'),
                 variants=[dict(sku=v['sku'],asin=v.get('asin',''),price=v.get('price'),stock=v.get('stock'),
                     image=(v.get('images') or [fallback_image])[0],attributes=v.get('attributes',{})) for v in raw_variants]))
-        return dict(items=items,total=len(items))
+        return editor_response(dict(items=items,total=len(items)), request)
 
     # 在稳定读快照中生成价格和子项预览，供创建前核对。
     # HTTP 接口 POST /api/prelisting/preview。
@@ -755,7 +766,8 @@ def prelisting_routes(catalog):
     def preview(data: PlanInput, request: Request):
         with catalog.connect() as db:
             read_snapshot(db)
-            return build_preview(catalog, db, data, actor_id=catalog_actor(request))[0]
+            result = build_preview(catalog, db, data, actor_id=catalog_actor(request))[0]
+        return editor_response(result, request)
 
     # 查询当前商品范围可复用的刊登模板与版本。
     # HTTP 接口 POST /api/prelisting/templates。
@@ -982,13 +994,13 @@ def prelisting_routes(catalog):
 
     # 读取单个批次的设置、状态和冻结的商品资料。
     @router.get('/api/prelisting/batches/{bid}')
-    def detail(bid: str, summary: bool = False):
+    def detail(bid: str, request: Request, summary: bool = False):
         with catalog.connect() as db:
             result = batch(db, bid)
             if summary:
                 # Only the SKU rule is needed to decide whether the editor can open.
                 result['preview'] = {'sku_rule': result['preview'].get('sku_rule')}
-            return result
+        return editor_response(result, request)
 
     # 按目标批次执行指定状态操作，核对现有状态、来源和占用关系。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/action。

@@ -176,7 +176,7 @@ onBeforeUnmount(() => {
           <template v-for="item in data?.items ?? []" :key="item.spu_key">
             <tr>
               <td><span class="rank" :class="{ top: item.rank <= 3 }">{{ item.rank }}</span></td>
-              <td><div class="sales-product"><ProductImage :src="item.image" :listing-id="item.listing_id" /><div><strong>{{ item.title }}</strong><p>{{ item.source }} {{ item.asin }} <span v-if="!item.mapped" class="unmapped">待关联</span></p><a v-if="safeUrl(item.source_url)" :href="safeUrl(item.source_url)" target="_blank" rel="noopener noreferrer">查看原商品 ↗</a></div></div></td>
+              <td><div class="sales-product"><ProductImage thumbnail :src="item.image" :listing-id="item.listing_id" /><div><strong>{{ item.title }}</strong><p>{{ item.source }} {{ item.asin }} <span v-if="!item.mapped" class="unmapped">待关联</span></p><a v-if="safeUrl(item.source_url)" :href="safeUrl(item.source_url)" target="_blank" rel="noopener noreferrer">查看原商品 ↗</a></div></div></td>
               <td class="units">{{ number(item.units) }}</td><td>{{ item.store_count }}</td><td>{{ item.sku_count }}</td>
               <td><button class="btn" :aria-expanded="expanded === item.spu_key" @click="openDetail(item.spu_key)">{{ expanded === item.spu_key ? '收起' : '展开' }}</button></td>
             </tr>

@@ -205,7 +205,7 @@ function money(value: string | number | null | undefined) {
             {{ preview.brand }}，文案品牌仍需在执行前核对。
           </p>
           <div class="variant-image-grid preview-variant-images">
-            <ProductImage
+            <ProductImage thumbnail :listing-id="item.listing_id"
               role="button"
               tabindex="0"
               aria-label="查看商品信息详情"
@@ -227,7 +227,7 @@ function money(value: string | number | null | undefined) {
             }}
             lb
           </p>
-          <ProductImage
+          <ProductImage thumbnail :listing-id="item.listing_id"
             role="button"
             tabindex="0"
             aria-label="查看商品信息详情"

@@ -235,7 +235,7 @@ defineExpose({ selectVariant, selectedSku });
             :target="{ field: 'swatch_image', variant_sku: variant.sku }"
             :label="variant.sku + '色卡图片链接'"
             kind="images-url"
-            ><ProductImage
+            ><ProductImage thumbnail
               :listing-id="editing?.listingId.value"
               v-if="variant.swatch_image"
               :src="variant.swatch_image"
@@ -296,7 +296,7 @@ defineExpose({ selectVariant, selectedSku });
   <div id="variant-detail">
     <div v-if="selected" :key="selected.sku" class="variant-detail">
       <div class="variant-detail-head">
-        <ProductImage
+        <ProductImage thumbnail
           :listing-id="editing?.listingId.value"
           :src="selected.images[0]"
           image-class="table-thumb"
@@ -349,7 +349,7 @@ defineExpose({ selectVariant, selectedSku });
           :target="{ field: 'swatch_image', variant_sku: selected.sku }"
           label="子变体色卡图片链接"
           kind="images-url"
-          ><ProductImage
+          ><ProductImage thumbnail
             :listing-id="editing?.listingId.value"
             v-if="selected.swatch_image"
             :src="selected.swatch_image"

@@ -25,7 +25,7 @@ function importTime(value: string) {
         <StatusBadge :type="productStatus(product).type">{{
           productStatus(product).label
         }}</StatusBadge
-        ><ProductImage
+        ><ProductImage thumbnail
           :listing-id="product.id"
           :src="product.image"
           :fallbacks="product.image_fallbacks"

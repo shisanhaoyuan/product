@@ -514,7 +514,7 @@ onBeforeUnmount(() => {
                   :aria-label="'查看商品审核详情 ' + row.source_sku"
                   @click="open(row)"
                 >
-                  <ProductImage :src="row.image_url" :alt="row.title || row.source_sku" />
+                  <ProductImage thumbnail :src="row.image_url" :alt="row.title || row.source_sku" />
                 </button>
                 <div class="review-product-copy">
                   <strong>{{ row.title || row.source_sku }}</strong

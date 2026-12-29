@@ -106,7 +106,8 @@ def public_row(record):
         item['lag_time'] = result['lag_time']
     item['published_status'] = result.get('published_status', '')
     item['publication_checks'] = result.get('publication_checks', [])
-    item['status_label'] = LABELS[item['status']]
+    item['status_label'] = ('平台限流等待' if item['status'] == 'queued' and result.get('retry_at')
+                            else LABELS[item['status']])
     item['is_latest'] = item.pop('position') == 1
     item['can_refresh'] = bool(item['feed_id'] and item['binding_matches'])
     item['binding_matches'] = bool(item['binding_matches'])

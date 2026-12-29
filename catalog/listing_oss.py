@@ -10,6 +10,7 @@ import os
 import re
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
 import httpx
@@ -53,7 +54,8 @@ def initialize(db):
             priority BIGINT NOT NULL, touched BIGINT NOT NULL, next_at BIGINT NOT NULL DEFAULT 0,
             failures INTEGER NOT NULL DEFAULT 0, token TEXT NOT NULL DEFAULT '',
             sha TEXT NOT NULL DEFAULT '', bytes BIGINT NOT NULL DEFAULT 0,
-            mime TEXT NOT NULL DEFAULT '', PRIMARY KEY(bucket,digest))""",
+            mime TEXT NOT NULL DEFAULT '', full_verified INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY(bucket,digest))""",
         """CREATE TABLE IF NOT EXISTS listing_media_refs(
             bucket TEXT NOT NULL,digest TEXT NOT NULL,attempt_id TEXT NOT NULL,
             sku TEXT NOT NULL,created_at BIGINT NOT NULL,published_at BIGINT NOT NULL DEFAULT 0,
@@ -69,8 +71,12 @@ def initialize(db):
     # Old pending references have no role; only those use the legacy rank as a hint.
     if is_postgres(db):
         db.execute('ALTER TABLE listing_media_refs ADD COLUMN IF NOT EXISTS is_main INTEGER')
+        db.execute('ALTER TABLE listing_media_copies ADD COLUMN IF NOT EXISTS full_verified INTEGER NOT NULL DEFAULT 1')
     elif 'is_main' not in {r[1] for r in db.execute('PRAGMA table_info(listing_media_refs)')}:
         db.execute('ALTER TABLE listing_media_refs ADD COLUMN is_main INTEGER')
+    # All legacy ready copies passed a complete GET + SHA-256 check.
+    if not is_postgres(db) and 'full_verified' not in {r[1] for r in db.execute('PRAGMA table_info(listing_media_copies)')}:
+        db.execute('ALTER TABLE listing_media_copies ADD COLUMN full_verified INTEGER NOT NULL DEFAULT 1')
 
 
 def stage(db, items, attempt_id, position=0):
@@ -114,7 +120,8 @@ def stage_many(db, batches):
             (excluded.priority % 2,excluded.priority)
             THEN listing_media_copies.priority ELSE excluded.priority END,
         state=CASE WHEN listing_media_copies.state='failed' OR
-            (listing_media_copies.state='ready' AND listing_media_copies.touched<excluded.touched-86400)
+            (listing_media_copies.state='ready' AND (listing_media_copies.touched<excluded.touched-86400
+                OR (excluded.priority % 2=0 AND listing_media_copies.full_verified=0)))
             THEN 'pending' ELSE listing_media_copies.state END,
         failures=CASE WHEN listing_media_copies.state='failed' THEN 0 ELSE listing_media_copies.failures END,
         next_at=CASE WHEN listing_media_copies.state='failed' THEN 0 ELSE listing_media_copies.next_at END""",
@@ -131,7 +138,8 @@ def direct_payload(db, entry, payload):
     name = bucket()
     rows = db.execute("""SELECT r.sku,c.digest,c.mime FROM listing_media_refs r
         JOIN listing_media_copies c ON c.bucket=r.bucket AND c.digest=r.digest
-        WHERE r.attempt_id=? AND r.bucket=? AND c.state='ready'""", (entry['id'], name))
+        WHERE r.attempt_id=? AND r.bucket=? AND c.state='ready'
+        AND (r.is_main=0 OR c.full_verified=1)""", (entry['id'], name))
     origin = listing_media_origin().rstrip('/')
     links = {}
     for row in rows:
@@ -241,8 +249,8 @@ def endpoint(name):
     return f'{name}.oss-us-west-1.aliyuncs.com'
 
 
-@lru_cache(maxsize=1)
-def client():
+@lru_cache(maxsize=2)
+def client(accelerated=False):
     import alibabacloud_oss_v2 as oss
     from alibabacloud_credentials.client import Client
     from alibabacloud_credentials.models import Config
@@ -255,23 +263,51 @@ def client():
         c = provider.get_credential()
         return oss.Credentials(c.access_key_id, c.access_key_secret, c.security_token)
 
-    return oss.Client(oss.Config(region='us-west-1', endpoint='https://oss-us-west-1.aliyuncs.com',
+    host = 'oss-accelerate.aliyuncs.com' if accelerated else 'oss-us-west-1.aliyuncs.com'
+    return oss.Client(oss.Config(region='us-west-1', endpoint='https://' + host,
         credentials_provider=oss.credentials.CredentialsProviderFunc(credentials),
-        connect_timeout=5, readwrite_timeout=30, enabled_redirect=False, retry_max_attempts=1))
+        connect_timeout=5, readwrite_timeout=setting('CATALOG_LISTING_OSS_TIMEOUT', 30, maximum=60),
+        enabled_redirect=False, retry_max_attempts=1))
+
+
+BEIJING = timezone(timedelta(hours=8))
+
+
+def bandwidth(night=False):
+    day = setting('CATALOG_LISTING_OSS_MBPS', 3, maximum=9)
+    if not night:
+        return day
+    # An explicit all-day limit stays in effect unless both limits are configured.
+    default = day if 'CATALOG_LISTING_OSS_MBPS' in os.environ else 4
+    return setting('CATALOG_LISTING_OSS_NIGHT_MBPS', default, maximum=9)
 
 
 def transfer_workers():
-    # Keep at least 1 Mbps per slot, including low-bandwidth installations.
-    return min(setting('CATALOG_LISTING_OSS_WORKERS', 3, maximum=4),
-               setting('CATALOG_LISTING_OSS_MBPS', 6, maximum=9))
+    # Keep slot count stable across the day/night boundary and across processes.
+    return min(setting('CATALOG_LISTING_OSS_WORKERS', 2, maximum=4), bandwidth(), bandwidth(True))
 
 
-def upload(name, digest, data, mime):
+def upload_limit(hour):
+    start = setting('CATALOG_LISTING_OSS_DAY_START', 8, minimum=0, maximum=23)
+    end = setting('CATALOG_LISTING_OSS_DAY_END', 22, minimum=1, maximum=24)
+    night = start < end and not start <= hour < end
+    return bandwidth(night) * 1_000_000 // transfer_workers()
+
+
+def full_check(job):
+    if job['priority'] % 2 == 0 or job['failures']:
+        return True
+    percent = setting('CATALOG_LISTING_OSS_SAMPLE_PERCENT', 5, minimum=0, maximum=100)
+    return int(job['digest'][:8], 16) % 100 < percent
+
+
+def upload(name, digest, data, mime, *, verify=True):
     import alibabacloud_oss_v2 as oss
     endpoint(name)
     sha = hashlib.sha256(data).hexdigest()
-    limit = setting('CATALOG_LISTING_OSS_MBPS', 6, maximum=9) * 1_000_000 // transfer_workers()
-    client().put_object(oss.PutObjectRequest(bucket=name, key=key(digest, mime),
+    limit = upload_limit(datetime.now(BEIJING).hour)
+    uploader = client(True) if os.getenv('CATALOG_LISTING_OSS_ACCELERATE') == '1' else client()
+    uploader.put_object(oss.PutObjectRequest(bucket=name, key=key(digest, mime),
         body=data, content_type=mime, content_length=len(data), traffic_limit=limit,
         content_md5=base64.b64encode(hashlib.md5(data, usedforsecurity=False).digest()).decode(),
         cache_control='private, max-age=300'))
@@ -281,7 +317,10 @@ def upload(name, digest, data, mime):
         head = http.head(url)
         if head.status_code != 200 or head.headers.get('content-type','').split(';')[0] != mime:
             raise ValueError(f'刊登图片 HEAD 未通过: {head.status_code}')
-        verify_download(http, url, mime, sha, len(data))
+        if head.headers.get('content-length') != str(len(data)):
+            raise ValueError('刊登图片 HEAD 长度异常')
+        if verify:
+            verify_download(http, url, mime, sha, len(data))
     return sha
 
 
@@ -296,7 +335,7 @@ def verify_download(http, url, mime, sha, size):
             if total > size:
                 raise ValueError('刊登图片长度异常')
             actual.update(chunk)
-        if actual.hexdigest() != sha:
+        if total != size or actual.hexdigest() != sha:
             raise ValueError('刊登图片校验失败')
 
 
@@ -312,11 +351,15 @@ def claim(db, name, stamp):
     # Slot zero reuses the legacy bucket lease. ':' cannot occur in a bucket name.
     slots = [name] + [f'{name}:{i}' for i in range(1, transfer_workers())]
     busy = {r[0] for r in db.execute('SELECT bucket FROM listing_media_lease WHERE until_at>?', (stamp,))}
+    if name + ':cooldown' in busy:
+        return
     slot = next((s for s in slots if s not in busy), None)
     if not slot:
         return
     row = db.execute("""SELECT c.* FROM listing_media_copies c
         WHERE c.bucket=? AND c.next_at<=? AND
+        (?=0 OR c.state NOT IN ('pending','uploading')) AND
+        (?=0 OR c.state IN ('pending','uploading')) AND
         NOT EXISTS (SELECT 1 FROM listing_media_lease l WHERE l.token=c.token AND l.until_at>?) AND
         (c.state IN ('pending','uploading','deleting') OR
         (c.state IN ('ready','failed') AND c.touched<=? AND c.mime<>'' AND NOT EXISTS (
@@ -324,15 +367,18 @@ def claim(db, name, stamp):
             AND ((r.published_at=0 AND r.created_at>?) OR r.published_at>?))))
         ORDER BY CASE WHEN c.state IN ('pending','uploading') THEN 0 ELSE 1 END,
             c.priority % 2,c.priority,c.touched,c.digest LIMIT 1""",
-        (name,stamp,stamp,stamp-PUBLISHED_TTL,stamp-ABANDONED_TTL,stamp-PUBLISHED_TTL)).fetchone()
+        (name,stamp,int(name + ':upload' in busy),int(name + ':delete' in busy),
+         stamp,stamp-PUBLISHED_TTL,stamp-ABANDONED_TTL,stamp-PUBLISHED_TTL)).fetchone()
     if not row:
         return
-    token = uuid.uuid4().hex
     # Reconcile a crashed deletion as an upload if a new reference arrived.
     deleting = row['state'] in ('ready','failed','deleting') and row['touched'] <= stamp-PUBLISHED_TTL
     if deleting and db.execute("""SELECT 1 FROM listing_media_refs WHERE bucket=? AND digest=?
             AND ((published_at=0 AND created_at>?) OR published_at>?) LIMIT 1""",(name,row['digest'],stamp-ABANDONED_TTL,stamp-PUBLISHED_TTL)).fetchone():
         deleting = False
+    if name + (':delete' if deleting else ':upload') in busy:
+        return
+    token = uuid.uuid4().hex
     db.execute("""INSERT INTO listing_media_lease(bucket,token,until_at) VALUES(?,?,?)
         ON CONFLICT(bucket) DO UPDATE SET token=excluded.token,until_at=excluded.until_at""",
         (slot,token,stamp+180))
@@ -354,6 +400,38 @@ def original(catalog, storage, digest):
     return data, row['mime']
 
 
+def transfer_error(exc):
+    # Never serialize SDK messages: they may contain credentials or signed URLs.
+    inner = exc
+    for _ in range(5):
+        unwrap = getattr(inner, 'unwrap', None)
+        child = unwrap() if callable(unwrap) else getattr(inner, '__cause__', None)
+        if not isinstance(child, Exception) or child is inner:
+            break
+        inner = child
+
+    def safe(key):
+        value = str(getattr(inner, key, '') or '')
+        return value if re.fullmatch(r'[a-zA-Z0-9._-]{1,100}', value) else '-'
+
+    return dict(cause=type(inner).__name__, status=safe('status_code'), code=safe('code'),
+                request_id=safe('request_id'), ec=safe('ec'))
+
+
+def pause_transfers(db, name, deleting, error, stamp):
+    if error['code'] in ('UserDisable', 'AccountArrearage', 'InvalidAccessKeyId', 'NoSuchBucket'):
+        scope = ':cooldown'
+    elif error['status'] in ('401', '403', '429'):
+        scope = ':delete' if deleting else ':upload'
+    else:
+        return
+    # This bucket-wide deadline is shared by all processes. Reuse the existing
+    # lease table with a unique token so image cleanup cannot release it.
+    db.execute("""INSERT INTO listing_media_lease(bucket,token,until_at) VALUES(?,?,?)
+        ON CONFLICT(bucket) DO UPDATE SET until_at=excluded.until_at""",
+        (name + scope, uuid.uuid4().hex, stamp + 300))
+
+
 def tick(app):
     catalog = app.state.catalog
     name = bucket()
@@ -366,29 +444,39 @@ def tick(app):
     digest, token = job['digest'], job['token']
     mime = job['mime']
     succeeded = False
+    verify = full_check(job)
     try:
         if job['deleting']:
             remove(name, digest, mime)
         else:
             data, mime = original(catalog, app.state.image_storage, digest)
             body = compress(data, mime)
-            sha = upload(name, digest, body, mime)
+            sha = upload(name, digest, body, mime, verify=verify)
             LOG.info('Listing OSS verified: image=%s original=%d sent=%d', digest[:12], len(data), len(body))
         succeeded = True
     except Exception as exc:
         # Never include SDK exception text, URLs or response bodies.
-        LOG.warning('Listing OSS transfer: image=%s deleting=%s error=%s',
-                    digest[:12], job['deleting'], type(exc).__name__)
+        error = transfer_error(exc)
+        LOG.warning('Listing OSS transfer: image=%s deleting=%s error=%s cause=%s status=%s code=%s request_id=%s ec=%s',
+                    digest[:12], job['deleting'], type(exc).__name__, error['cause'], error['status'],
+                    error['code'], error['request_id'], error['ec'])
     with catalog.connect() as db:
         write_lock(db, 'listing-media')
         args = (name,digest,token)
         stamp = int(time.time())
         if not succeeded:
             failures = job['failures'] + 1
-            state = 'deleting' if job['deleting'] else ('pending' if failures < 3 else 'failed')
+            pause_transfers(db, name, job['deleting'], error, stamp)
+            delays = (10, 30, 300, 1800)
+            if job['deleting']:
+                state, delay = 'deleting', min(1800, 30 * 2**min(failures, 6))
+            elif failures <= len(delays):
+                state, delay = 'pending', delays[failures - 1]
+            else:
+                state, delay = 'failed', 0
             db.execute("""UPDATE listing_media_copies SET failures=?,state=?,next_at=?,mime=?,token=''
                 WHERE bucket=? AND digest=? AND token=?""",
-                (failures,state,stamp+min(600,5*2**min(failures,7)),mime,*args))
+                (failures,state,stamp+delay,mime,*args))
         elif job['deleting']:
             # A concurrent retry during deletion must queue a fresh upload.
             deleted = db.execute("""DELETE FROM listing_media_copies
@@ -399,9 +487,12 @@ def tick(app):
                 db.execute("""UPDATE listing_media_copies SET state='pending',next_at=0,token='',failures=0
                     WHERE bucket=? AND digest=? AND token=?""", args)
         else:
-            db.execute("""UPDATE listing_media_copies SET state='ready',sha=?,bytes=?,mime=?,
-                failures=0,token='',next_at=0 WHERE bucket=? AND digest=? AND token=?""",
-                (sha,len(body),mime,*args))
+            # A gallery image may have become a main image during this transfer.
+            db.execute("""UPDATE listing_media_copies SET
+                state=CASE WHEN priority % 2=0 AND ?=0 THEN 'pending' ELSE 'ready' END,
+                full_verified=?,sha=?,bytes=?,mime=?,failures=0,token='',next_at=0
+                WHERE bucket=? AND digest=? AND token=?""",
+                (int(verify),int(verify),sha,len(body),mime,*args))
         db.execute('DELETE FROM listing_media_lease WHERE token=?',(token,))
     return True
 

@@ -361,9 +361,9 @@ def image_routes(catalog, storage):
         return Response(content, media_type=mime, headers=headers)
 
     @router.get('/{lid}/images/cached')
-    def cached_product_image(lid: str, url: str, request: Request):
+    def cached_product_image(lid: str, url: str, request: Request, thumb: bool = False):
         from .image_cache import cache_product_image
-        response = asset(cache_product_image(catalog, lid, url), request)
+        response = asset(cache_product_image(catalog, lid, url), request, thumb)
         # A supplier URL is not content-addressed. Periodically recheck its
         # product association while repeat navigation uses the browser cache.
         response.headers['Cache-Control'] = 'private, max-age=86400'

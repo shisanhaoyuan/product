@@ -4,7 +4,7 @@ import json
 import logging
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from fastapi import HTTPException
@@ -17,7 +17,7 @@ from .prelisting import encoded, fingerprint
 from .walmart_accounts import now
 from .walmart_client import WalmartError
 from .walmart_markets import session
-from .walmart_publishing_client import SubmissionUnknown
+from .walmart_publishing_client import ListingRateLimited, SubmissionUnknown
 
 
 def small_feeds(rows, groups, headers, limit):
@@ -126,7 +126,7 @@ def positions(db, count):
 
 def enqueue(db, bid, bound, data, request_hash, chosen, groups, report, request):
     """原子冻结全部子批载荷、授权主体及 SKU 归属；请求幂等键指向首批。"""
-    chunks = list(small_feeds(chosen, groups, report['feed_headers'], setting('CATALOG_WALMART_FEED_SIZE', 5, maximum=100)))
+    chunks = list(small_feeds(chosen, groups, report['feed_headers'], setting('CATALOG_WALMART_FEED_SIZE', 30, maximum=100)))
     actor = getattr(request.state, 'user', {}).get('id')
     attempts, queue, claims, media, events = [], [], [], [], []
     at = now()
@@ -290,6 +290,9 @@ def deliver(app, entry, remote=None):
     feed_id = ''
     result_status = 'rejected'
     state = 'rejected'
+    interval = setting('CATALOG_WALMART_FEED_INTERVAL', 400, minimum=0, maximum=3600)
+    previous = json.loads(entry['results_json'])
+    retry = {}
     try:
         with catalog.connect() as db:
             authorized(db, app, actor)
@@ -297,6 +300,12 @@ def deliver(app, entry, remote=None):
             store, bound = binding(db, entry['store_id'], entry['partner_id'])
             if not store['active'] or bound['revision'] != entry['binding_revision']:
                 raise HTTPException(409, '排队期间店铺绑定已变化，请核对后重新提交')
+            if any(result.get('throttle_count') for result in previous.values()):
+                owned = {r[0] for r in db.execute(
+                    'SELECT platform_sku FROM walmart_listing_claims WHERE store_id=? AND attempt_id=?',
+                    (entry['store_id'], aid))}
+                if owned != previous.keys():
+                    raise HTTPException(409, '限流等待期间已有其他提交，已停止本小批重试')
             rows = json.loads(entry['rows_json'])
             payload = json.loads(entry['payload_json'])
             check_legacy_prices(db, bid, rows, payload)
@@ -310,6 +319,21 @@ def deliver(app, entry, remote=None):
             feed_id = client.submit(payload, aid)
         state = result_status = 'processing'
         message = '沃尔玛已接收，等待逐项处理'
+    except ListingRateLimited as exc:
+        # Only an explicit 429 can put the same frozen attempt back into FIFO.
+        # Other stores continue; the database deadline survives worker restarts.
+        count = max((r.get('throttle_count', 0) for r in previous.values()), default=0) + 1
+        stamp = int(time.time())
+        interval = max(interval, exc.until - stamp, min(3600, 400 * 2**min(count - 1, 4)))
+        limit = setting('CATALOG_WALMART_FEED_RETRIES', 4, minimum=0, maximum=10)
+        if count <= limit:
+            state = result_status = 'queued'
+            retry = dict(throttle_count=count, retry_at=stamp + interval)
+            local = datetime.fromtimestamp(stamp + interval, timezone(timedelta(hours=8)))
+            message = (f'沃尔玛限流（HTTP 429），北京时间 {local:%m-%d %H:%M:%S} 后自动重试'
+                       f'（{count}/{limit}），无需重复提交')
+        else:
+            message = f'沃尔玛持续限流（HTTP 429），已停止自动重试（{limit} 次），请稍后核对'
     except SubmissionUnknown as exc:
         state = result_status = 'unknown'
         message = str(exc)
@@ -320,20 +344,20 @@ def deliver(app, entry, remote=None):
         state = result_status = 'unknown'
         message = '提交中断，请核对原批次后关联平台编号'
     request = SimpleNamespace(state=SimpleNamespace(user={'id': actor}))
-    outcomes = {sku: dict(status=result_status, message=message, errors=[]) for sku in json.loads(entry['results_json'])}
+    outcomes = {sku: dict(status=result_status, message=message, errors=[], **retry) for sku in previous}
     with catalog.connect() as db:
         queue_catalog_lock(db)
         if is_postgres(db):
             write_lock(db, store_scope(entry['store_id']))
-        interval = setting('CATALOG_WALMART_FEED_INTERVAL', 90, minimum=0, maximum=3600)
-        db.execute('UPDATE walmart_submit_queue SET blocked_until=? WHERE attempt_id=?',
-                   (int(time.time()) + interval, aid))
         updated = db.execute("""UPDATE walmart_listing_attempts SET state=?,feed_id=?,results_json=?,message=?,updated_at=?
             WHERE id=? AND state='sending' AND feed_id=''""", (state, feed_id, encoded(outcomes), message, now(), aid))
         if updated.rowcount:
+            db.execute('UPDATE walmart_submit_queue SET blocked_until=? WHERE attempt_id=?',
+                       (retry.get('retry_at', int(time.time()) + interval), aid))
             if feed_id:
                 poll(db, aid, actor)
-            event(db, bid, request, 'submit_' + state, dict(attempt_id=aid, feed_id=feed_id))
+            event(db, bid, request, 'submit_rate_limited' if retry else 'submit_' + state,
+                  dict(attempt_id=aid, feed_id=feed_id, **retry))
 
 
 def tick(app):

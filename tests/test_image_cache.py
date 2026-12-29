@@ -20,6 +20,11 @@ def test_display_caches_owned_image_and_reuses_without_cdn(local, monkeypatch):
     assert client.get(path, params={'url': url}, headers={
         'If-None-Match': response.headers['etag']}).status_code == 304
     assert client.get(path, params={'url': url}).content == response.content
+    thumb = client.get(path, params={'url': url, 'thumb': True})
+    assert thumb.headers['content-type'] == 'image/webp'
+    assert thumb.headers['etag'] != response.headers['etag']
+    assert client.get(path, params={'url': url, 'thumb': True},
+                      headers={'If-None-Match':thumb.headers['etag']}).status_code == 304
     assert calls == [url]
     cover = client.get('/api/products', params={'identifiers': 'parent-9'}).json()['items'][0]
     assert cover['image'].startswith('/api/products/images/assets/')

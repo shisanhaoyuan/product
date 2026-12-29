@@ -26,7 +26,7 @@ from .walmart_markets import session as market_session
 from .listing_ai_client import ListingAIClient, ListingAISettings, ListingAIError, public_channels, public_configuration, client_for_report
 from .listing_generation import (RULES_VERSION, source_facts, choose_type, fill_row, parent_dimension_sources,
                                  validate_generated, summarize_generation_issues)
-from .prelisting import PROCESSED_GENERATION_STATES, encoded, fingerprint
+from .prelisting import PROCESSED_GENERATION_STATES, editor_response, encoded, fingerprint
 from .walmart_accounts import now
 from datetime import datetime,timezone
 from .listing_prerequisites import resource_digest, apply_prerequisites, validation_current
@@ -1372,7 +1372,7 @@ def generation_routes(catalog, publisher):
             'job', [audience(request), bid, detail_sku], load_job,
             scopes=['progress', 'progress:' + bid, 'checks'],
             accept=lambda j: j['state'] in ('queued', 'running'))
-        return dict(job=job, **public_configuration())
+        return editor_response(dict(job=job, **public_configuration()), request)
 
     # 为指定批次和操作人创建或恢复生成，返回可轮询的任务状态。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/generation。

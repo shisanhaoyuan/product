@@ -9,10 +9,8 @@ export function imageDisplayCandidates(url: string, listingId?: string, thumbnai
       url,
     )
   ) {
-    return [
-      `/api/products/${encodeURIComponent(listingId)}/images/cached?url=${encodeURIComponent(url)}`,
-      url,
-    ];
+    const cached = `/api/products/${encodeURIComponent(listingId)}/images/cached?url=${encodeURIComponent(url)}`;
+    return thumbnail ? [cached + '&thumb=true', cached, url] : [cached, url];
   }
   return [url];
 }

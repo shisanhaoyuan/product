@@ -89,7 +89,12 @@ def test_scopes_filters_and_no_silent_truncation(local):
     client,catalog=local
     catalog.ingest(ImportBundle(namespace='test',label='pages',listings=[product(i) for i in range(3,31)]))
     settings=inputs(client)
-    preview=client.post('/api/prelisting/preview',json=settings).json()
+    response = client.post('/api/prelisting/preview',json=settings,headers={'Accept-Encoding':'gzip'})
+    plain = client.post('/api/prelisting/preview',json=settings,headers={'Accept-Encoding':'identity'})
+    assert response.headers['content-encoding'] == 'gzip'
+    assert int(response.headers['content-length']) < len(plain.content)
+    preview=response.json()
+    assert preview['items'] == plain.json()['items']
     assert preview['total'] == 31  # Cross-page selection, not just 24 on first page.
     filtered=client.post('/api/prelisting/preview',json=settings | {'filters':{'q':'parent-2'}}).json()
     assert filtered['total'] == client.get('/api/products?q=parent-2').json()['total'] == 11

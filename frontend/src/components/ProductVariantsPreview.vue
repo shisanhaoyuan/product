@@ -35,7 +35,7 @@ const variants = computed(() =>
       <ul class="variant-preview-list">
         <li v-for="variant in variants" :key="variant.sku" class="variant-preview-item">
           <div class="variant-preview-image">
-            <ProductImage
+            <ProductImage thumbnail
               :listing-id="product.id"
               :src="variant.images[0]"
               :fallbacks="variant.images.slice(1)"

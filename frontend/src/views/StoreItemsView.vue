@@ -585,7 +585,7 @@ onMounted(async () => {
                 class="offer-thumbnail"
                 :aria-label="'查看商品图片：' + (item.name || item.sku)"
               >
-                <ProductImage :src="item.image" :alt="item.name || item.sku" />
+                <ProductImage thumbnail :src="item.image" :alt="item.name || item.sku" />
               </a>
               <div v-else class="offer-thumbnail">
                 <ProductImage

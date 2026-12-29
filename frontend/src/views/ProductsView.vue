@@ -951,7 +951,7 @@ onBeforeUnmount(() => {
                 </td>
                 <td>
                   <RouterLink class="table-product" :to="detailPath(product.id)"
-                    ><ProductImage
+                    ><ProductImage thumbnail
                       :listing-id="product.id"
                       :src="product.image"
                       :fallbacks="product.image_fallbacks"

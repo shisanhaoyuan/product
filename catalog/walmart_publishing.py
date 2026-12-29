@@ -6,7 +6,6 @@ The transaction commits a 'sending' record BEFORE the external POST. A crash or
 ambiguous response is never treated as a failed request that can be resent.
 """
 import copy
-import gzip
 import hashlib
 import hmac
 import json
@@ -32,7 +31,7 @@ from .blacklist import active_entries, matches
 from .credential_vault import VaultError
 from .database import write_lock, is_postgres, read_snapshot, retry_transaction
 from .object_storage import StorageError
-from .prelisting import build_preview, encoded, fingerprint, preview_identities, stored_plan
+from .prelisting import editor_response, build_preview, encoded, fingerprint, preview_identities, stored_plan
 from .projection import category
 from .walmart_accounts import account, now, store
 from .walmart_client import WalmartError
@@ -1452,14 +1451,6 @@ def publishing_routes(catalog):
                             response.headers.get('Content-Encoding', 'identity'), response.headers['Server-Timing'])
         return response
 
-    def editor_response(payload, request):
-        response = JSONResponse(payload, headers={'Vary': 'Accept-Encoding'})
-        accepted = request.headers.get('accept-encoding', '').lower().split(',')
-        if len(response.body) >= 16384 and any(token.strip() == 'gzip' for token in accepted):
-            return Response(gzip.compress(response.body, compresslevel=4), media_type='application/json',
-                            headers={'Vary': 'Accept-Encoding', 'Content-Encoding': 'gzip'})
-        return response
-
     # 为符合条件的当前草稿行分配真实商品编码，返回更新的草稿。
     # HTTP 接口 POST /api/prelisting/batches/{bid}/walmart/identifiers/allocate。
     # 请求体按 Revision 校验，字段包括 revision。
@@ -1479,7 +1470,7 @@ def publishing_routes(catalog):
     # 请求体按 Save 校验，字段包括 revision、version、rows。
     # 显式错误：409 加拿大资料版本须与已导入官方规格一致，请在当前批次重新导入规格；422 美国站须使用正式的 5.0 商品规格版本；409 不能修改 SKU、店铺及商品对应关系，或增删批次商品。
     @router.patch('')
-    def save(bid: str, data: Save, request: Request, compact: bool = False):
+    def save(bid: str, data: Save, request: Request, compact: bool = False, row_delta: bool = False):
         started = time.monotonic()
         doc, rows, edited_revision, latest, affected, changed_skus, store_id = persist_edit(bid, data, request)
         written = time.monotonic()
@@ -1496,6 +1487,12 @@ def publishing_routes(catalog):
             raise HTTPException(409,'本次保存已处理，但批次资料随后被更新，请刷新后继续编辑')
         if compact:
             compact_editor_document(saved)
+        if compact and row_delta and data.partial and data.version == doc['version']:
+            # Include server-normalized siblings, even when only one row was edited.
+            # The exact baseline revision was checked by persist_edit.
+            included = affected | changed_skus | {row.platform_sku for row in data.rows}
+            saved['row_order'] = [r['platform_sku'] for r in saved['rows']]
+            saved['rows'] = [r for r in saved['rows'] if r['platform_sku'] in included]
         response = editor_response(saved, request)
         finished = time.monotonic()
         response.headers['Server-Timing'] = (
@@ -1922,7 +1919,7 @@ def publishing_routes(catalog):
     # 请求体按 ValidationSelection 校验，字段包括 revision、skus。
     # 使用当前绑定和规格进行校验，按批次保存并返回最新文档。该调用不会向平台创建 feed。
     @router.post('/validate')
-    def validate(bid: str,data: ValidationSelection,request: Request):
+    def validate(bid: str,data: ValidationSelection,request: Request, compact: bool = False):
         try:
             bound,session=context(request,bid)
             with session as remote:
@@ -1930,7 +1927,10 @@ def publishing_routes(catalog):
                                          take_over_waiting_repair=data.take_over_waiting_repair, retry_unchanged=data.retry_unchanged)
             with catalog.connect() as db:
                 event(db,bid,request,'validate',{'valid_count':report['valid_count'],'revision':data.revision,'skus':data.skus,'retry_unchanged':data.retry_unchanged})
-                return public_document(db,bid,retry_validation_id=report['id'] if data.retry_unchanged else None)
+                saved = public_document(db,bid,retry_validation_id=report['id'] if data.retry_unchanged else None)
+            if compact:
+                compact_editor_document(saved)
+            return editor_response(saved, request)
         except (WalmartError,VaultError) as exc:
             raise HTTPException(400,str(exc)) from None
 

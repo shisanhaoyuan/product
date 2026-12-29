@@ -122,7 +122,7 @@ onBeforeUnmount(() => controller.abort());
               </td>
               <td class="photo-cell">
                 <a v-if="safeUrl(line.image)" :href="safeUrl(line.image)" target="_blank" rel="noopener noreferrer" :aria-label="'查看商品图片：' + line.sku">
-                  <ProductImage :src="line.image" :alt="line.name || line.sku" />
+                  <ProductImage thumbnail :src="line.image" :alt="line.name || line.sku" />
                 </a><span v-else class="muted">暂无图片</span>
               </td>
               <td>

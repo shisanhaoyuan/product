@@ -15,6 +15,8 @@ it('displays imported images through the bound server cache before the original 
     '/api/products/listing/images/cached?url=' + encodeURIComponent(url),
     url,
   ]);
+  const cached = '/api/products/listing/images/cached?url=' + encodeURIComponent(url);
+  expect(imageDisplayCandidates(url, 'listing', true)).toEqual([cached + '&thumb=true', cached, url]);
   expect(imageDisplayCandidates(url)).toEqual([url]);
   for (const safe of [
     '/api/products/images/assets/' + 'a'.repeat(64),

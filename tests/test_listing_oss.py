@@ -54,7 +54,8 @@ def test_private_preparation_and_store_queue(staged,monkeypatch,stores):
     assert sent['state']=='queued' and not remote.posts
     assert c.get(path).status_code==200
     contents=[]
-    def upload(name,digest,data,mime):
+    def upload(name,digest,data,mime, *, verify):
+        assert verify
         contents.append(data)
         assert not relay.tick(c.app)
         return hashlib.sha256(data).hexdigest()
@@ -104,7 +105,7 @@ def test_us_retry_after_store_pilot_uses_oss_without_changing_original(staged, m
         'retry_unchanged':True, 'take_over_waiting_repair':True}).json()
     retry = send(env, checked, skus=[sku], retry_attempt_id=original['id'])
     assert retry['state'] == 'queued' and len(remote.posts) == 1
-    monkeypatch.setattr(relay, 'upload', lambda n,d,b,m: hashlib.sha256(b).hexdigest())
+    monkeypatch.setattr(relay, 'upload', lambda n,d,b,m,**kwargs: hashlib.sha256(b).hexdigest())
     assert relay.tick(c.app)
     listing_submit_queue.tick(c.app)
     direct = 'https://' + relay.endpoint(relay.bucket()) + urlsplit(url).path
@@ -117,7 +118,7 @@ def test_us_retry_after_store_pilot_uses_oss_without_changing_original(staged, m
 def test_shared_and_delayed_cleaning(staged,monkeypatch):
     env,doc,item,sku,url=staged
     c,catalog,*_=env
-    monkeypatch.setattr(relay,'upload',lambda n,d,b,m:hashlib.sha256(b).hexdigest())
+    monkeypatch.setattr(relay,'upload',lambda n,d,b,m,**kwargs:hashlib.sha256(b).hexdigest())
     deleted=[]
     monkeypatch.setattr(relay,'remove',lambda *a:deleted.append(a))
     assert not relay.tick(c.app)
@@ -147,15 +148,15 @@ def test_failed_transfer_falls_back_without_duplicate_submission(staged,monkeypa
     env,doc,item,sku,url=staged
     c,catalog,*_,remote=env
     send(env,doc,skus=[sku])
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise TimeoutError()
     monkeypatch.setattr(relay,'upload',fail)
-    for i in range(3):
+    for i in range(5):
         with catalog.connect() as db:
             db.execute('UPDATE listing_media_copies SET next_at=0')
         assert relay.tick(c.app)
         listing_submit_queue.tick(c.app)
-        assert len(remote.posts)==int(i==2)
+        assert len(remote.posts)==int(i==4)
     assert url.encode() in remote.posts[0].content
     assert queue(c)['items'][0]['media_note']=='提交主图：国内原站'
     assert c.get(urlsplit(url).path,follow_redirects=False).status_code==200
@@ -216,7 +217,7 @@ def test_disabled_and_unauthorized_copies_never_enter_feed(staged,monkeypatch):
 def test_cleanup_after_abandoned_attempt_and_concurrent_retry(staged,monkeypatch):
     env,doc,item,sku,url=staged
     c,catalog,*_=env
-    monkeypatch.setattr(relay,'upload',lambda n,d,b,m:hashlib.sha256(b).hexdigest())
+    monkeypatch.setattr(relay,'upload',lambda n,d,b,m,**kwargs:hashlib.sha256(b).hexdigest())
     with catalog.connect() as db:
         relay.stage(db,[item],'abandoned')
     assert relay.tick(c.app)
@@ -244,7 +245,7 @@ def test_ca_localization_main_image_priority_and_partial_fallback(staged,monkeyp
         'description':url}}
     with catalog.connect() as db:
         relay.stage(db,[ca],'ca')
-    monkeypatch.setattr(relay,'upload',lambda n,d,b,m:hashlib.sha256(b).hexdigest())
+    monkeypatch.setattr(relay,'upload',lambda n,d,b,m,**kwargs:hashlib.sha256(b).hexdigest())
     assert relay.tick(c.app)
     with catalog.connect() as db:
         assert relay.direct_payload(db,{'id':'ca','store_id':store},{'MPItem':[ca]})
@@ -270,6 +271,7 @@ def image_url(index):
 
 
 def test_forty_heroes_before_galleries_across_eight_feeds(staged, monkeypatch):
+    monkeypatch.setenv('CATALOG_WALMART_FEED_SIZE', '5')
     env, _, _, _, _ = staged
     c, catalog, _, _, batch, *_ = env
     from catalog.walmart_publishing import binding
@@ -287,7 +289,8 @@ def test_forty_heroes_before_galleries_across_eight_feeds(staged, monkeypatch):
         assert db.execute('SELECT count(*) FROM walmart_submit_queue').fetchone()[0] == 8
     uploaded = []
     monkeypatch.setattr(relay, 'original', lambda *args: (b'jpeg', 'image/jpeg'))
-    def upload(name, digest, body, mime):
+    def upload(name, digest, body, mime, *, verify):
+        assert verify
         uploaded.append(int(digest, 16))
         return hashlib.sha256(body).hexdigest()
     monkeypatch.setattr(relay, 'upload', upload)
@@ -311,7 +314,7 @@ def test_same_day_verified_copy_reused_without_reupload(staged, monkeypatch):
     c, catalog, *_, remote = env
     with catalog.connect() as db:
         relay.stage(db, [item], 'previous')
-    monkeypatch.setattr(relay, 'upload', lambda n,d,b,m: hashlib.sha256(b).hexdigest())
+    monkeypatch.setattr(relay, 'upload', lambda n,d,b,m,**kwargs: hashlib.sha256(b).hexdigest())
     assert relay.tick(c.app)
     with catalog.connect() as db:
         db.execute('UPDATE listing_media_copies SET touched=?', (int(time.time()) - 5*3600,))
@@ -358,7 +361,7 @@ def test_retry_gets_bounded_main_grace_after_store_cooldown(staged, monkeypatch,
     assert len(remote.posts) == 1
     assert queue(c, status='queued', history=True)['items'][0]['media_note'] == 'OSS 图片已就绪 0/1'
     if recovers:
-        monkeypatch.setattr(relay, 'upload', lambda n,d,b,m: hashlib.sha256(b).hexdigest())
+        monkeypatch.setattr(relay, 'upload', lambda n,d,b,m,**kwargs: hashlib.sha256(b).hexdigest())
         assert relay.tick(c.app)
     else:
         with catalog.connect() as db:
@@ -371,3 +374,105 @@ def test_retry_gets_bounded_main_grace_after_store_cooldown(staged, monkeypatch,
     rows = {r['attempt_id']:r['media_note'] for r in queue(c, history=True)['items']}
     assert rows[original['id']] == '提交主图：国内原站'
     assert rows[retry['id']] == ('提交主图：北美 OSS' if recovers else '提交主图：国内原站')
+
+
+@pytest.mark.parametrize('promote_in_flight', [False, True])
+def test_gallery_promoted_to_hero_requires_verified_get(staged, monkeypatch, promote_in_flight):
+    env, _, _, _, url = staged
+    client, catalog, _, _, batch, *_ = env
+    monkeypatch.setenv('CATALOG_LISTING_OSS_SAMPLE_PERCENT', '0')
+    gallery = {'Orderable': {'sku': 'a', 'productSecondaryImageURL': [url]}}
+    hero = {'Orderable': {'sku': 'b', 'mainImageUrl': url}}
+    entry = {'id': 'hero', 'store_id': batch['preview']['store']['id']}
+    calls = []
+
+    def promote():
+        with catalog.connect() as db:
+            relay.stage(db, [hero], 'hero')
+
+    def upload(name, digest, body, mime, *, verify):
+        calls.append(verify)
+        if not verify and promote_in_flight:
+            promote()
+        return hashlib.sha256(body).hexdigest()
+
+    monkeypatch.setattr(relay, 'upload', upload)
+    with catalog.connect() as db:
+        relay.stage(db, [gallery], 'first')
+    assert relay.tick(client.app)
+    if not promote_in_flight:
+        promote()
+    with catalog.connect() as db:
+        assert not relay.direct_payload(db, entry, {'MPItem': [hero]})
+    assert relay.tick(client.app)
+    with catalog.connect() as db:
+        assert relay.direct_payload(db, entry, {'MPItem': [hero]})
+    assert calls == [False, True]
+
+
+def test_bucket_pause_survives_worker_restart_and_logs_only_safe_fields(staged, monkeypatch, caplog):
+    env, _, item, _, _ = staged
+    client, catalog, *_ = env
+    class Forbidden(Exception):
+        status_code = 403
+        request_id = 'example-request'
+        code = 'AccessDenied'
+
+    class Wrapper(Exception):
+        def unwrap(self):
+            return Forbidden('secret credential')
+
+    def denied(*args, **kwargs):
+        raise Wrapper('secret credential')
+
+    monkeypatch.setattr(relay, 'upload', denied)
+    with catalog.connect() as db:
+        relay.stage(db, [item], 'first', 1)
+        relay.stage(db, [{'Orderable': {'sku': 'second', 'mainImageUrl': image_url(42)}}], 'second', 2)
+    assert relay.tick(client.app)
+    assert 'code=AccessDenied' in caplog.text and 'secret credential' not in caplog.text
+    with catalog.connect() as db:
+        assert relay.claim(db, relay.bucket(), int(time.time()) + 20) is None
+        assert relay.claim(db, relay.bucket(), int(time.time()) + 301)
+
+
+def test_oss_upload_day_night_limits_and_existing_explicit_cap(monkeypatch):
+    for key in ('DAY_START', 'DAY_END', 'MBPS', 'NIGHT_MBPS', 'WORKERS'):
+        monkeypatch.delenv('CATALOG_LISTING_OSS_' + key, raising=False)
+    assert relay.transfer_workers() == 2
+    assert relay.upload_limit(8) == relay.upload_limit(21) == 1500000
+    assert relay.upload_limit(22) == relay.upload_limit(7) == 2000000
+    monkeypatch.setenv('CATALOG_LISTING_OSS_MBPS', '1')
+    assert relay.transfer_workers() == 1
+    assert relay.upload_limit(23) == 1000000
+
+
+def test_accelerated_put_uses_regular_public_read_and_checks_size(staged, monkeypatch):
+    pytest.importorskip('alibabacloud_oss_v2')
+    monkeypatch.setenv('CATALOG_LISTING_OSS_ACCELERATE', '1')
+    name = relay.bucket()
+    digest = 'a' * 64
+    requests = []
+    body = b'example-picture'
+    length = len(body)
+    def put(request):
+        assert request.bucket == name and request.content_length == len(body) and request.content_md5
+        requests.append('PUT')
+    def client(accelerated=False):
+        assert accelerated
+        return SimpleNamespace(put_object=put)
+    def response(request):
+        assert request.url.host == relay.endpoint(name)
+        requests.append(request.method)
+        return httpx.Response(200, headers={'Content-Type': 'image/jpeg', 'Content-Length': str(length)},
+                              content=body if request.method == 'GET' else b'')
+    real = httpx.Client
+    monkeypatch.setattr(relay, 'client', client)
+    monkeypatch.setattr(httpx, 'Client', lambda **kw: real(transport=httpx.MockTransport(response), **kw))
+    relay.upload(name, digest, body, 'image/jpeg', verify=False)
+    assert requests == ['PUT', 'HEAD']
+    relay.upload(name, digest, body, 'image/jpeg')
+    assert requests[-3:] == ['PUT', 'HEAD', 'GET']
+    length += 1
+    with pytest.raises(ValueError, match='长度'):
+        relay.upload(name, digest, body, 'image/jpeg', verify=False)

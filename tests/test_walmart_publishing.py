@@ -237,6 +237,24 @@ def test_compact_editor_defers_only_source_evidence_and_preserves_edits(publishi
     assert client.get(base).json()['rows'][-1]['orderable']['price'] == 123.45
 
 
+@pytest.mark.parametrize('warehouse', [tuple(f'W{i}' for i in range(1, 101))], indirect=True)
+def test_partial_editor_save_delta_matches_full_read(publishing):
+    client, _, _, _, _, base, _ = publishing
+    doc = client.get(base + '?compact=true').json()
+    row = doc['rows'][0]
+    row['orderable']['price'] = 177.99
+    response = client.patch(base + '?compact=true&row_delta=true', json={
+        'revision': doc['revision'], 'version': doc['version'], 'partial': True, 'rows':[row]})
+    assert response.status_code == 200, response.text
+    update = response.json()
+    assert len(update['rows']) < len(doc['rows'])
+    rows = {r['platform_sku']: r for r in doc['rows'] + update['rows']}
+    update['rows'] = [rows[sku] for sku in update.pop('row_order')]
+    full = client.get(base + '?compact=true')
+    assert update == full.json()
+    assert int(response.headers['content-length']) < int(full.headers['content-length'])
+
+
 def test_existing_editor_and_stock_skip_full_preparation(publishing, monkeypatch):
     client, catalog, _, _, batch, base, remote = publishing
     before = ready(publishing)
@@ -588,18 +606,60 @@ def test_submission_rejection_is_retryable_and_never_exposes_secrets(publishing)
     assert len(remote.posts)==2
 
 
-def test_feed_rate_limit_returns_rejection_receipt_with_wait_time(publishing):
-    """平台 429 时保存拒绝回执与等待时间，审核页可读到同一条记录。"""
-    client, _, _, _, _, _, remote = publishing
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_feed_rate_limit_waits_and_reuses_one_attempt(publishing, monkeypatch, exhausted):
+    from catalog import listing_submit_queue
+    client, catalog, _, _, _, _, remote = publishing
+    monkeypatch.setenv('CATALOG_WALMART_FEED_RETRIES', '1')
     draft = ready(publishing)
     sku = draft['rows'][0]['platform_sku']
     remote.fail = '429'
     attempt = send(publishing, draft, skus=[sku])
     row = client.get('/api/walmart-review', params={'q': sku}).json()['items'][0]
-    assert attempt['state'] == row['status'] == 'rejected'
+    assert attempt['state'] == row['status'] == 'queued'
+    assert row['status_label'] == '平台限流等待' and not row['can_retry']
     assert row['attempt_id'] == attempt['id'] and row['message'] == attempt['message']
-    assert 'HTTP 429' in row['message'] and '60 秒' in row['message']
+    assert 'HTTP 429' in row['message'] and SECRET not in row['message']
     assert not row['feed_id'] and not row['can_refresh'] and len(remote.posts) == 1
+    listing_submit_queue.tick(client.app)
+    assert len(remote.posts) == 1
+    with catalog.connect() as db:
+        assert db.execute("SELECT blocked_until FROM walmart_submit_queue").fetchone()[0] == attempt['results'][sku]['retry_at']
+        db.execute("UPDATE walmart_submit_queue SET blocked_until=0")
+    if not exhausted:
+        remote.fail = ''
+    listing_submit_queue.tick(client.app)
+    listing_submit_queue.tick(client.app)
+    assert len(remote.posts) == 2
+    with catalog.connect() as db:
+        records = db.execute("SELECT id, state, feed_id FROM walmart_listing_attempts").fetchall()
+        assert len(records) == 1 and records[0]['id'] == attempt['id']
+        assert records[0]['state'] == ('rejected' if exhausted else 'processing')
+        assert bool(records[0]['feed_id']) != exhausted
+
+
+def test_listing_retry_does_not_send_when_sku_is_no_longer_owned(publishing):
+    from catalog import listing_submit_queue
+    client, catalog, _, _, _, _, remote = publishing
+    draft = ready(publishing)
+    remote.fail = '429'
+    attempt = send(publishing, draft)
+    with catalog.connect() as db:
+        db.execute("UPDATE walmart_submit_queue SET blocked_until=0")
+        db.execute("DELETE FROM walmart_listing_claims WHERE platform_sku=?", (attempt['skus'][0],))
+    remote.fail = ''
+    listing_submit_queue.tick(client.app)
+    assert len(remote.posts) == 1
+    with catalog.connect() as db:
+        assert db.execute('SELECT state FROM walmart_listing_attempts').fetchone()[0] == 'rejected'
+
+
+def test_listing_retry_respects_platform_deadline():
+    from catalog.walmart_publishing_client import ListingRateLimited
+    from time import time
+    target = int(time()) + 1234
+    exc = ListingRateLimited(httpx.Headers({'Retry-After':'60','x-next-replenishment-time':str(target * 1000)}))
+    assert exc.until == target
 
 
 # 归属或 SKU 不符及结果不完整时都不能写库存。
