@@ -1148,6 +1148,8 @@ def run_job(catalog, publisher, jid, ai):
                                     else:
                                         updated['visible'].pop(field, None)
                                     provenance.pop(path)
+                            if key not in incomplete:
+                                copy_registry.review_saved(audit, updated['visible'], past)
                         audit.update(attempts=attempts, snapshot=copy_registry.snapshot_hash(updated), identity=key)
                         entry['copy_audit'] = audit
                         if not title.needs_rewrite(updated['visible']):

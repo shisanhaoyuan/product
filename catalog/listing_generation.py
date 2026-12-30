@@ -19,7 +19,7 @@ from .listing_titles import COPY_FIELDS, branded_title, source_title, source_bra
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
 from .listing_skill_defaults import has_default, skill_default, fixed_origin, enforce_origin
 
-RULES_VERSION = 'listing-generation-v47-title-rewrite'
+RULES_VERSION = 'listing-generation-v48-title-review'
 RULES = Path(__file__).with_name('listing_generation_rules.md').read_text()
 BLOCKED = re.compile(r'^manufacturer(?:_?name)?$|prop.?65|warranty|certif|nrtl|chemical|origin|warning|exempt|gtin|upc|ean|model|partnumber|taxcode|^count_?per_?pack$', re.I)
 PROTECTED = {'variantGroupId','variantAttributeNames','isPrimaryVariant','swatchImages','sku','productIdentifiers','inventory','price','msrp','SkuUpdate','ProductIdUpdate','fulfillmentCenterID'}
@@ -878,7 +878,7 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
         and empty((facts.get('content.copy') or {}).get('description'))
         and empty(facts.get('detail.description')))
     spec = sections(schema, row['product_type'])
-    from .listing_title_generation import TitleRewrite
+    from .listing_title_generation import TitleRewrite, title_dimensions
     title_rewrite = title_rewrite or TitleRewrite(row, facts, provenance)
     title_rewrite.set_limits(spec['visible'].get('properties', {}).get('productName', {}))
     from .listing_copy_generation import copy_origins, fill_missing_copy
@@ -1101,7 +1101,7 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
         if (record.get('manual_locked') or record.get('kind') == 'manual' or not value
                 or (record.get('kind') != 'ai_composed' and reviewed_original['visible'].get(field) == value)):
             continue
-        updated = inch_copy(value)
+        updated = title_dimensions(value) if field == 'productName' else inch_copy(value)
         shape = spec['visible'].get('properties', {}).get(field)
         if updated != value and shape and precise_validator(shape).is_valid(updated):
             row['visible'][field] = updated

@@ -8,12 +8,16 @@ from .listing_copy_generation import copy_errors, measurements, supported_measur
 from .listing_copy_registry import FIELDS, POLICY, THRESHOLD, conflicts, normalize, title_similarity
 from .listing_copy_safety import PROMOTION, copy_text, unsafe_copy
 from .listing_generation import inch_copy
-from .listing_title_generation import (COLORS, CONNECTORS, PACK_OF, STYLE, alternatives, required_title_tokens,
-                                       keeps_product, keeps_variant, title_facts, title_limit, title_noise, tokens,
+from .listing_title_generation import (COLORS, CONNECTORS, PACK_OF, STYLE, alternatives, keeps_product,
+                                       keeps_variant, measurements as title_measures, required_title_tokens,
+                                       title_dimensions, title_facts, title_limit, title_noise, tokens,
                                        unchanged_title)
 from .listing_titles import branded_title, replace_brand, title_body
 from .listing_variant_rules import name, text_value
 from .walmart_listing_schema import precise_validator, sections
+
+
+TITLE_REFS = ('content.copy.title', 'detail.productName', 'detail.EnName', 'content.copy.subtitle')
 
 
 def source_lines(facts, brands, codes):
@@ -26,10 +30,10 @@ def source_lines(facts, brands, codes):
                 add(f'{ref}.{n}', part)
             return
         value = copy_text(text_value(value))
-        if ref in ('content.copy.title', 'content.copy.subtitle', 'detail.productName', 'detail.EnName'):
+        if ref in TITLE_REFS:
             value = title_facts(value)
         if value and not PROMOTION.search(value) and not FORBIDDEN.search(value):
-            clean = inch_copy(title_body(value, brands))
+            clean = title_body(value, brands)
             for code in codes:
                 # Do not strip pure numeric SKU values from legitimate measurements.
                 if code and not code.isdigit():
@@ -50,6 +54,14 @@ def source_lines(facts, brands, codes):
                     add(root + '.' + label, value)
     for field in ('productName', 'description', 'characteristics', 'mainColor', 'mainMaterial', 'EnName'):
         add('detail.' + field, facts.get('detail.' + field))
+    title = next((lines[k] for k in TITLE_REFS if k in lines), '')
+    for ref, line in lines.items():
+        if ref in TITLE_REFS:
+            lines[ref] = title_dimensions(line, title)
+        elif ref.startswith(('content.attributes.', 'detail.attributes.')) and name(ref.split('.')[2]) == 'size':
+            lines[ref] = title_dimensions(line, title + ' ' + lines.get('content.copy.subtitle', ''))
+        else:
+            lines[ref] = inch_copy(line)
     return lines
 
 
@@ -81,23 +93,28 @@ def checked_text(action, lines, brands, *, title=False):
     if (not isinstance(raw, str) or not raw.strip() or unsafe_copy(raw) or FORBIDDEN.search(raw)
             or PROMOTION.search(raw) or re.search(r'[<>{}$™®\r\n]|&#?\w+;|\bB0[A-Z0-9]{8}\b', raw, re.I)):
         raise ListingAIError('文案含无效文字、编码或营销内容')
-    value = inch_copy(' '.join(raw.split()))
+    value = ' '.join(raw.split())
     if title:
-        value = title_body(value, brands)
+        value = title_dimensions(title_body(value, brands))
         if not value or title_noise(value):
             raise ListingAIError('标题只填写单行商品名称')
-    elif replace_brand(value, brands, '') != value:
-        raise ListingAIError('请返回无品牌正文，品牌由系统添加')
+    else:
+        value = inch_copy(value)
+        if replace_brand(value, brands, '') != value:
+            raise ListingAIError('请返回无品牌正文，品牌由系统添加')
     evidence = {r: lines[r] for r in refs}
     words = tokens(value)
     support = tokens(' '.join(evidence.values()))
-    if title:
-        support.update(alternatives(support).values())
     measured = PACK_OF.sub(r'\1 pack', value) if title else value
     measured_evidence = {k: PACK_OF.sub(r'\1 pack', v) for k, v in evidence.items()} if title else evidence
+    supported = supported_measurements(measured_evidence)
+    if title:
+        support.update(alternatives(support).values())
+        if any(unit == 'in' for _, unit in supported):
+            support.update(('inch', 'inches'))
     if (not any(w.isalpha() for w in (words & support) - CONNECTORS)
             or any(w[0].isdigit() and w not in support for w in words)
-            or set(measurements(measured)) - supported_measurements(measured_evidence)
+            or set(measurements(measured)) - supported
             or (words & COLORS) - support):
         raise ListingAIError('文案中的数字、单位、配色或商品词缺少对应来源')
     # Allow grammar changes, not new product claims. Short words such as UV and
@@ -131,14 +148,22 @@ def validate(proposal, row, fields, lines, brands, props, count, past):
                 raise ListingAIError('标题仅替换品牌、标点或截短，请根据本 SKU 的真实特点重新组织标题')
             if not keeps_product(body, original, row['product_type']):
                 raise ListingAIError('标题缺少来源商品核心词')
-            required = required_title_tokens(original + ' ' + subtitle)
+            source = original + ' ' + subtitle
+            required = required_title_tokens(source)
+            measures = title_measures(source)
             for ref, line in lines.items():
-                if ref.startswith(('content.attributes.', 'detail.attributes.')) and name(ref.split('.')[2]) in (
-                        'color', 'size', 'packcount', 'countperpack'):
+                if not ref.startswith(('content.attributes.', 'detail.attributes.')):
+                    continue
+                attr = name(ref.split('.')[2])
+                if attr == 'size':
+                    measures |= title_measures(line)
+                    required |= tokens(line) - CONNECTORS - {'inch', 'inches'}
+                elif attr in ('color', 'packcount', 'countperpack'):
                     required |= tokens(line) - CONNECTORS
-            if (required - words or set(measurements(PACK_OF.sub(r'\1 pack', original + ' ' + subtitle)))
+            if (required - words or measures - title_measures(body)
+                    or set(measurements(PACK_OF.sub(r'\1 pack', source)))
                     - set(measurements(PACK_OF.sub(r'\1 pack', body)))
-                    or not keeps_variant(body, original + ' ' + subtitle)):
+                    or not keeps_variant(body, source)):
                 raise ListingAIError('标题缺少本 SKU 的颜色、尺寸、件数或单位')
             value = branded_title(body, brand, brands)
             if (len(brand + ' ' + body) > title_limit(props[field]) or not value.startswith(brand + ' ')
@@ -223,7 +248,8 @@ def differentiate(row, schema, facts, ai, brands, provenance, past, *, budget=2)
                 audit['reason'] = '改写未降低相似度，已保留原标题'
                 return audit
         except ListingAIError as exc:
-            audit['reason'] = str(exc)
+            # Feedback describes a discarded proposal, not the saved SKU.
+            audit['proposal_error'] = str(exc)
             payload = dict(payload, feedback=str(exc), rejected={k:proposal.get(k) for k in fields}
                            if isinstance(proposal, dict) and proposal.get('source_sku') == row['source_sku'] else {})
             continue

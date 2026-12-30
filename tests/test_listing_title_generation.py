@@ -534,6 +534,49 @@ def test_sibling_titles_distinguish_the_verified_size(size):
     assert result['visible']['productName'] == 'NewBrand ' + size + ' Cotton Chair Cover'
 
 
+def test_desk_fallback_moves_verified_dimensions_without_duplicating_metric_size():
+    row, _ = complete_row()
+    original = 'Mission 55 x 60 Inch L-Shape Home Office Computer Desk, Oak 140 x 152 cm, Reversible Desktop Design'
+    row['visible']['productName'] = 'NewBrand ' + original
+    row['product_type'] = 'Desks'
+    facts = {'content.copy': {'title': original}, 'content.attributes': {'Size': '55-Inch L-Shaped', 'Color': 'Oak'}}
+    rewrite = TitleRewrite(row, facts, {})
+    assert rewrite.needs_rewrite(row['visible'])
+    rewrite.local_rewrite(row['visible'], {}, {})
+    assert row['visible']['productName'] == 'NewBrand Oak Mission L-Shape Home Office Computer Desk, 55 x 60 Inch'
+    assert not rewrite.needs_rewrite(row['visible'])
+    assert facts['content.copy']['title'] == original
+
+
+@pytest.mark.parametrize('body', ['Oak Desk, 60 Inch', 'Oak Desk, 60 x 55 Inch', 'Oak Desk, 55 x 60 lb',
+                                  'Desk, 55 x 60 Inch', 'Oak Desk, 55.12 x 59.84 Inch'])
+def test_dual_units_do_not_hide_wrong_or_missing_title_facts(body):
+    row, _ = complete_row()
+    row['visible']['productName'] = ''
+    facts = {'content.copy': {'title': '55 x 60 Inch Desk (140 × 152 cm), Oak'}, 'content.attributes': {'Color': 'Oak'}}
+    rewrite = TitleRewrite(row, facts, {})
+    assert rewrite.source['title'] == '55 x 60 Inch Desk, Oak'
+    rewrite.result = dict(product=body)
+    assert not rewrite.accept(row['visible'], {}, {})
+
+
+def test_different_sizes_and_extra_precision_are_not_discarded():
+    from catalog.listing_title_generation import title_dimensions
+    assert title_dimensions('55 x 60 Inch Desk, 140 x 150 cm') == '55 x 60 Inch Desk, 55.12 x 59.06 in'
+    assert title_dimensions('55 x 60 Inch Desk, 140.0 x 152.0 cm') == '55 x 60 Inch Desk, 55.12 x 59.84 in'
+    assert title_dimensions('55 x 60 Inch Desk, 55.12 x 59.84 Inch') == '55 x 60 Inch Desk, 55.12 x 59.84 Inch'
+
+
+def test_split_title_response_keeps_one_dimension_even_across_fields():
+    row, _ = complete_row()
+    row['visible']['productName'] = ''
+    facts = {'content.copy': {'title': '55 x 60 Inch Desk (140 × 152 cm), Oak'}}
+    rewrite = TitleRewrite(row, facts, {})
+    rewrite.result = dict(product='Oak Desk, 55 x 60 Inch', variant='140 x 152 cm')
+    assert rewrite.accept(row['visible'], {}, {})
+    assert row['visible']['productName'] == 'NewBrand Oak Desk, 55 x 60 Inch'
+
+
 def test_oversize_combined_payload_still_sends_one_small_title_request():
     from catalog.listing_ai_client import AIRequestTooLarge
     class Limited(Writer):

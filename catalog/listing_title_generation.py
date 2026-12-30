@@ -1,5 +1,6 @@
 """SKU-local title rewriting with one bounded correction for rejected proposals."""
 import re
+from decimal import Decimal, ROUND_HALF_UP
 
 from .listing_ai_client import AIRequestTooLarge, ListingAIError
 from .listing_content import FORBIDDEN, key, text
@@ -14,6 +15,9 @@ PREFERRED_LENGTH = 75
 CONNECTORS = set('with and for of in on to by a an the x'.split())
 COLORS = set('black white blue green red gray grey beige pink purple yellow brown silver gold orange ivory navy'.split())
 MEASUREMENT = re.compile(r'(\d+(?:\.\d+)?)\s*[-‐‑]?\s*(["″]|(?:inch(?:es)?|in|cm|mm|ft|oz|lbs?|packs?|pcs?|pieces?|count)\b)', re.I)
+DIMENSIONS = re.compile(
+    r'(?<![\w./+‐‑-])(\d{1,6}(?:\.\d{1,6})?(?:\s*[x×]\s*\d{1,6}(?:\.\d{1,6})?){1,2})'
+    r'\s*[-‐‑]?\s*(["″]|(?:inch(?:es)?|in|cm|mm)\b)(?![²³/])', re.I)
 WARRANTY = re.compile(
     r'\b(?:with\s+)?(?:limited\s+)?(?:\d+\s*[-‐‑]?\s*(?:years?|yrs?|months?|days?)|lifetime)'
     r'\s+(?:limited\s+)?warrant(?:y|ies)\b', re.I)
@@ -61,13 +65,56 @@ def title_noise(value):
 
 
 def tokens(value):
+    value = re.sub(r'\b([lu])[- ]shaped\b', r'\1-shape', value, flags=re.I)
     return set(re.findall(r'\d+(?:\.\d+)?|[^\W\d_]+', value.casefold()))
+
+
+def axes(match):
+    return tuple(re.split(r'\s*[x×]\s*', match[1].lower()))
+
+
+def title_dimensions(value, reference='', *, same_title=False):
+    """Prefer a stated inch group over its rounded metric equivalent, before inch_copy."""
+    from .listing_generation import inch_copy
+    if not re.search(r'(?:cm|mm)\b', value, re.I):
+        return inch_copy(value)
+    def inches(line):
+        return {axes(m): m[0] for m in DIMENSIONS.finditer(line) if m[2].lower() not in ('cm', 'mm')}
+    local = inches(value)
+    known = {**inches(reference), **local}
+
+    def replace(match):
+        unit = match[2].lower()
+        if unit not in ('cm', 'mm'):
+            return match[0]
+        scale = Decimal('2.54' if unit == 'cm' else '25.4')
+        metric = tuple(map(Decimal, axes(match)))
+        matches = [group for group in known if len(group) == len(metric) and all(
+            (Decimal(n) * scale).quantize(m, rounding=ROUND_HALF_UP) == m for n, m in zip(group, metric))]
+        if len(matches) != 1:
+            return match[0]
+        # A separate Size evidence line must remain usable as a citation.
+        return '' if same_title or matches[0] in local else known[matches[0]]
+
+    cleaned = DIMENSIONS.sub(replace, value)
+    if cleaned != value:
+        cleaned = re.sub(r'\(\s*\)|\[\s*\]', '', cleaned)
+        cleaned = re.sub(r'\s+([,;])', r'\1', cleaned)
+        cleaned = re.sub(r'([,;])(?:\s*[,;])+', r'\1', cleaned)
+        cleaned = ' '.join(cleaned.split()).strip(' ,;|/')
+    return inch_copy(cleaned)
 
 
 def measurements(value):
     value = PACK_OF.sub(r'\1 pack', value)
-    return {(number, 'in' if unit in ('"', '″', 'inch', 'inches') else unit.rstrip('s'))
-            for number, unit in MEASUREMENT.findall(value.casefold())}
+    result = {(number, 'in' if unit in ('"', '″', 'inch', 'inches') else unit.rstrip('s'))
+              for number, unit in MEASUREMENT.findall(value.casefold())}
+    for match in DIMENSIONS.finditer(value):
+        if match[2].lower() not in ('cm', 'mm'):
+            group = axes(match)
+            result.update((n, 'in') for n in group)
+            result.add(('x'.join(group), 'in'))
+    return result
 
 
 def keeps_product(body, primary, product_type):
@@ -133,6 +180,16 @@ def variant_titles(primary, attrs):
                 yield phrase
     if size_suffix(size) and not (tokens(size) - CONNECTORS) & tokens(lead) and len(size.split()) <= 4:
         yield f'{size} {lead}' + (f', {color}' if color and not tokens(color) & tokens(lead) else '')
+    # Move a complete dimension group, retaining a separate finish such as Oak.
+    group = DIMENSIONS.search(lead)
+    if group and not re.search(r'\d', lead[:group.start()] + lead[group.end():]):
+        core = (lead[:group.start()].strip() + ' ' + lead[group.end():].strip()).strip()
+        if core and core.split()[-1].casefold() not in CONNECTORS:
+            if color and not tokens(color) <= tokens(core):
+                core = f'{color} {core}'
+            elif not color and len(clauses) > 1 and len(clauses[1].split()) <= 2:
+                core += ', ' + clauses[1]
+            yield f'{core}, {group[0]}'
     # Keep compound dimensions (24 x 36 Inch) and fractions intact. Move only
     # a standalone leading measure followed by a complete product phrase.
     measure = MEASUREMENT.match(lead)
@@ -165,11 +222,10 @@ def required_title_tokens(text):
 
 def unchanged_title(candidate, primary, subtitle='', brands=()):
     """Ignore branding, typography and unit normalization when checking for a rewrite."""
-    from .listing_generation import inch_copy
     if not primary or not candidate:
         return False
     def clean(value):
-        cleaned = inch_copy(PROMOTION.sub('', title_body(copy_text(value), brands)))
+        cleaned = title_dimensions(PROMOTION.sub('', title_body(copy_text(value), brands)))
         cleaned = PACK_OF.sub(r'\1 pack', cleaned)
         cleaned = re.sub(r'\b(?:a|an|the)\s+', '', cleaned, flags=re.I)
         cleaned = cleaned.replace('&', ' and ')
@@ -240,7 +296,9 @@ class TitleRewrite:
         if not title:
             return
         def clean(value):
-            return title_facts(inch_copy(PROMOTION.sub('', title_body(value, self.excluded)).strip()))
+            return title_facts(PROMOTION.sub('', title_body(value, self.excluded)).strip())
+        title = title_dimensions(clean(title))[:1000]
+        subtitle = title_dimensions(clean(subtitle), title)[:500]
         self.attr_ref = 'content.attributes' if facts.get('content.attributes') else 'detail.attributes'
         attrs = facts.get(self.attr_ref) or {}
         selected = {}
@@ -251,9 +309,10 @@ class TitleRewrite:
                     field = 'size'
                 if field in ('color', 'size', 'material', 'style', 'packcount', 'numberofitems', 'countperpack'):
                     value = clean(copy_text(color_text(raw) if field == 'color' else text_value(raw)))
+                    value = title_dimensions(value, title + ' ' + subtitle) if field == 'size' else inch_copy(value)
                     if value and len(value) <= 100:
                         selected[field] = value
-        self.source = dict(title=clean(title)[:1000], subtitle=clean(subtitle)[:500], attributes=selected,
+        self.source = dict(title=title, subtitle=subtitle, attributes=selected,
                            product_type=row['product_type'], max_characters=MAX_TITLE_CHARACTERS-len(self.target)-1)
         wording = self.source['title'] + ' ' + self.source['subtitle']
         # A catalog placeholder like "Chair W2" has no second fact to rearrange.
@@ -388,8 +447,9 @@ class TitleRewrite:
         if any(unsafe_copy(p) or FORBIDDEN.search(p) or PROMOTION.search(p) or
                re.search(r'[<>{}$\r\n]|&#?\w+;', p) for p in parts):
             return reject('format')
-        from .listing_generation import inch_copy
-        phrases = [inch_copy(title_body(p, self.excluded)) for p in parts]
+        cleaned_parts = [title_body(p, self.excluded) for p in parts]
+        combined = ', '.join(cleaned_parts)
+        phrases = [title_dimensions(p, combined, same_title=True) for p in cleaned_parts]
         if not phrases[0]:
             return reject('missing')
         primary = self.source['title']

@@ -130,6 +130,52 @@ def test_history_retry_cannot_replace_compact_title_with_long_supplier_list():
     assert row['visible']['productName'] == 'NewBrand Record Player Stand with Adjustable Guitar Stand, Red'
 
 
+@pytest.mark.parametrize('size', ['140 x 152 cm', '55-Inch L-Shaped', '55 x 60 Inches'])
+def test_history_rewrite_keeps_one_verified_dimension_group(size):
+    row, facts = pair()
+    original = 'Mission 55 x 60 Inch L-Shape Home Office Computer Desk, Oak 140 x 152 cm, Reversible Desktop Design'
+    facts['content.copy']['title'] = original
+    facts['content.attributes'] = {'Color': 'Oak', 'Size': size}
+    row['visible']['productName'] = 'NewBrand ' + original
+    past = {(registry.signature(row['visible'])[0], ())}
+    body = 'Oak L-Shape Computer Desk for Home Office, 55 x 60 Inch'
+    class Desk(AI):
+        def query(self, purpose, payload):
+            assert '59.84' not in str(payload['evidence'])
+            return dict(source_sku=payload['source_sku'], productName=dict(text=body, refs=['content.copy.title']))
+    audit = differentiate(row, spec(), facts, Desk(), ['NewBrand'], {}, past)
+    assert audit['status'] == 'rewritten' and audit['attempts'] == 1, audit
+    assert row['visible']['productName'] == 'NewBrand ' + body
+
+
+def test_failed_proposal_is_not_a_saved_title_error():
+    row, facts = pair()
+    past = {registry.signature(row['visible'])}
+    class MissingColor(Writer):
+        def query(self, purpose, payload):
+            proposal = super().query(purpose, payload)
+            proposal['productName']['text'] = '24 Inch Oak Dining Chair'
+            return proposal
+    audit = differentiate(row, spec(), facts, MissingColor(), ['NewBrand'], {}, past)
+    assert '标题缺少' in audit['proposal_error']
+    row['visible']['productName'] = 'NewBrand 24 Inch Dining Chair, Red Oak'
+    registry.review_saved(audit, row['visible'], past)
+    audit.update(identity='id', snapshot=registry.snapshot_hash(row))
+    mapping = {row['platform_sku']: (row['listing_id'], row['source_sku'], 'id')}
+    errors = []
+    registry.readback(row, mapping, {'copy_audit': audit}, errors)
+    assert errors == [{'path': 'visible.keyFeatures', 'message': '文案待复核：卖点整组重复，仅调整顺序无效'}]
+    legacy = dict(status='review', reason=audit['proposal_error'], identity='id', snapshot=audit['snapshot'])
+    entry = dict(copy_audit=legacy, state='review')
+    assert not registry.recheck_saved([row], {row['platform_sku']: entry}, mapping, {'id': past}, preserve=True)
+    resumed_errors = []
+    registry.readback(row, mapping, entry, resumed_errors)
+    assert resumed_errors == errors
+    row['visible']['keyFeatures'] = ['Other verified features.']
+    registry.review_saved(audit, row['visible'], past)
+    assert audit['status'] == 'checked'
+
+
 def test_near_title_does_not_interfere_with_exact_feature_rewrite():
     row, facts = pair()
     title, group = registry.signature(row['visible'])

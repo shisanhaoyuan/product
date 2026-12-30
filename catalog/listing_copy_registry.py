@@ -177,6 +177,13 @@ def recheck_saved(rows, entries, mapping, past, incomplete=(), *, preserve=False
         update_warning(entry, row['visible'], past[key])
         problems = conflicts(row['visible'], past[key])
         if preserve:
+            audit = entry.get('copy_audit')
+            if (audit and audit.get('status') == 'review' and key not in incomplete
+                    and audit.get('identity') == key and audit.get('snapshot') == snapshot_hash(row)):
+                # Older checkpoints may still contain feedback for an unused proposal.
+                # readback will report the current field-specific conflicts once.
+                review_saved(audit, row['visible'], past[key])
+                continue
             if key in incomplete:
                 problems.setdefault('productName', '历史商品身份不完整，需复核文案')
             if problems:
@@ -214,14 +221,23 @@ def snapshot_hash(row):
                         *(row['visible'].get(f) for f in ('brand', *FIELDS))])
 
 
+def review_saved(audit, visible, past):
+    """Recheck the actual draft after restoring any previously saved fields."""
+    problems = conflicts(visible, past)
+    audit.update(fields=list(problems), field_reasons=problems,
+                 status='review' if problems else 'checked',
+                 reason='；'.join(problems.values()) or '已保留原文案，历史比对通过')
+
+
 def readback(row, mapping, entry, errors):
     audit = entry['copy_audit']
     if (not row or snapshot_hash(row) != audit['snapshot']
             or mapping.get(row['platform_sku']) != (row['listing_id'], row['source_sku'], audit['identity'])):
-        audit.update(status='review', reason='保存后回读的商品身份、标题或卖点与生成记录不一致')
+        audit.update(status='review', field_reasons={}, reason='保存后回读的商品身份、标题或卖点与生成记录不一致')
     if audit['status'] == 'review':
         for field in audit.get('fields') or FIELDS:
-            errors.append(dict(path='visible.' + field, message='文案待复核：' + audit['reason']))
+            reason = audit.get('field_reasons', {}).get(field, audit['reason'])
+            errors.append(dict(path='visible.' + field, message='文案待复核：' + reason))
 
 
 class ConcurrentCopy(Exception):
