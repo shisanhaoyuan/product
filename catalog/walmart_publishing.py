@@ -23,6 +23,8 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .listing_content import normalize as normalize_content
+from .listing_numbers import normalize_numbers
+from .listing_prices import suggested_msrp
 from .listing_submit_queue import poll_lock
 from .product_store_history import histories
 from . import platform_sku, listing_oss
@@ -841,8 +843,8 @@ def normalize_titles(db, rows, basis, latest, version=None, *, schemas=None, sou
         old_content=copy.deepcopy(row['visible'])
         old_orderable=copy.deepcopy(row['orderable'])
         from .listing_prices import fill_msrp
-        fill_msrp(row['orderable'])
         origin_audit={}
+        spec = {}
         if version:
             pt = row['product_type']
             if pt not in schemas:
@@ -854,6 +856,10 @@ def normalize_titles(db, rows, basis, latest, version=None, *, schemas=None, sou
                 spec = sections(schema, pt)
                 enforce_origin(row, spec, origin_audit)
                 fill_manufacturer(row, spec, [*brands, basis['brand']], origin_audit)
+        for section in ('visible', 'orderable'):
+            normalize_numbers(row[section], spec.get(section, {}).get('properties', {}))
+        normalize_numbers(row.get('extra', {}), spec)
+        fill_msrp(row['orderable'])
         previous=row['visible'].get('productName','')
         normalize_copy_brand(row['visible'],basis['brand'],brands)
         normalize_content(row['visible'])
@@ -1548,6 +1554,13 @@ def publishing_routes(catalog):
                     r.pop('ca_lag_days',None)
                 if latest.get(r['platform_sku'],{}).get('status','unsubmitted') not in DRAFT_EDITABLE and r!=old_map[r['platform_sku']]:
                     raise HTTPException(409,'已发布的商品不能通过预上架草稿修改')
+                # A legacy invalid count must not block edits to other fields or siblings.
+                previous = old_map[r['platform_sku']]
+                for section in ('visible', 'orderable', 'extra'):
+                    delta = {k: v for k, v in r[section].items() if previous.get(section, {}).get(k) != v}
+                    invalid = normalize_numbers(delta, {})
+                    if invalid:
+                        raise HTTPException(422, f"{r['platform_sku']}：{invalid[0]} 必须为非负整数")
                 if any(k in r['orderable'] for k in ('sku','productIdentifiers','inventory','SkuUpdate','ProductIdUpdate')) or any(k in r['extra'] for k in ('Visible','Orderable')):
                     raise HTTPException(422,'店铺 SKU 和商品编码只能通过专用字段设置')
             if data.amazon_costs:
@@ -1734,7 +1747,7 @@ def publishing_routes(catalog):
                 except ValueError as exc:
                     raise HTTPException(422,'计入运费并乘倍率后的售价无效：'+str(exc)) from None
                 row['orderable']['price']=float(price)
-                row['orderable']['msrp'] = float(price * 2)
+                row['orderable']['msrp'] = float(suggested_msrp(price))
                 audit=dict(original_price=str(data.original_price),shipping_fee=shipping,multiplier=str(multiplier),method='manual_original')
             key=review_key(basis,item,variant,row)
             if not key:

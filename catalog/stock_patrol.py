@@ -1,13 +1,17 @@
 """Stock-only patrol. One observation per Amazon market and child ASIN, shared across offers."""
+import io
 import json
 import logging
 import re
+import zipfile
+from pathlib import Path
 from time import time
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .amazon_markets import location_matches, market_config, product_path_matches
@@ -239,6 +243,22 @@ def check_access(request: Request):
 
 def routes(catalog, session, stores):
     router = APIRouter(prefix='/stock-patrol', dependencies=[Depends(check_access)])
+
+    @router.get('/helper.zip')
+    def stock_helper():
+        root = Path(__file__).resolve().parent.parent / 'browser-helper'
+        files = ['stock/manifest.json', 'stock/popup.html', 'stock/stock-worker.js', 'stock/waiting.html',
+                 'worker.js', 'popup.js', 'bridge.js', 'location-state.js', 'offers.js',
+                 'checkpoint.js', 'amazon.js']
+        if not all((root / name).is_file() for name in files):
+            raise HTTPException(503, '库存巡检助手文件缺失，请检查部署')
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
+            for name in files:
+                archive.write(root / name, Path(name).name)
+        return Response(output.getvalue(), media_type='application/zip',
+                        headers={'Content-Disposition': 'attachment; filename="jiwu-stock-patrol.zip"',
+                                 'Cache-Control': 'no-store'})
 
     @router.get('/{market}')
     def overview(market: Market):

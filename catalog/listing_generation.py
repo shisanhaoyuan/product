@@ -4,9 +4,7 @@
 import copy
 import json
 import re
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from fractions import Fraction
-from math import gcd, lcm
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from jsonschema import Draft7Validator
@@ -14,6 +12,7 @@ from referencing import Registry
 from referencing.exceptions import NoSuchResource, Unresolvable
 
 from .listing_ai_client import ListingAIError
+from .listing_numbers import WEIGHT_FIELDS, count_field, normalize_numbers, number_step, numeric_value, rounded_number
 from .listing_source_attributes import length_unit
 from .listing_titles import COPY_FIELDS, branded_title, source_title, source_brands, normalize_copy_brand, brand_errors, replace_brand
 from .walmart_listing_schema import plain, sections, feed_item, schema_errors, identifier_errors, precise_validator
@@ -83,7 +82,7 @@ def ranked_action(action, definition, facts):
         if not isinstance(candidate,dict):
             continue
         confidence=candidate.get('confidence');refs=candidate.get('refs',[])
-        if (candidate_value(definition,candidate.get('value')) is None
+        if (candidate_value(definition, candidate.get('value'), str(action.get('field', '')).split('.')[-1]) is None
                 or type(confidence) not in (int,float) or not 0<confidence<=1
                 or candidate.get('kind') not in ('source','estimate')
                 or not isinstance(candidate.get('reason'),str) or not candidate['reason'].strip()
@@ -440,11 +439,7 @@ def converted(value, unit, target, weight=False, step=None):
         n = Decimal(str(value)) * factors[str(unit).strip().lower()] / factors[target]
         if not n.is_finite() or n <= 0:
             return None
-        if step:
-            precision = Decimal(str(step))
-            n = (n / precision).quantize(Decimal('1'), rounding=ROUND_HALF_UP) * precision
-        else:
-            n = n.quantize(Decimal('.0001'))
+        n = rounded_number(n, step or '.01', positive=True)
         return float(n) if n > 0 else None
     except (InvalidOperation, KeyError, ValueError):
         return None
@@ -462,7 +457,7 @@ def inch_value(schema, value):
     if not inch or (value['unit'] == inch and precise_validator(schema).is_valid(value)):
         return value
     measure = props.get('measure', {})
-    step = measure.get('multipleOf') or (1 if measure.get('type') == 'integer' else None)
+    step = number_step(measure)
     number = converted(value['measure'], value['unit'], inch, step=step)
     if number is None:
         return value
@@ -500,7 +495,7 @@ def inch_copy(value):
 
 
 # 将候选值按字段定义规范化并验证，失败时不给上游一个伪有效值。
-def candidate_value(schema, value):
+def candidate_value(schema, value, key=''):
     if value is None:
         return None
     if schema.get('type') == 'array' and isinstance(value, str):
@@ -509,6 +504,10 @@ def candidate_value(schema, value):
         matches = [v for v in schema['enum'] if norm(v) == norm(value)]
         value = matches[0] if len(matches) == 1 else value
     value = inch_value(schema, value)
+    try:
+        value = numeric_value(key, value, schema)
+    except ValueError:
+        return None
     return value if precise_validator(schema).is_valid(value) else None
 
 
@@ -584,7 +583,6 @@ def mapped_value(key, schema, facts):
 
 
 DEFAULT_WEIGHT_LB = 22
-WEIGHT_FIELDS = ('ShippingWeight', 'assembledProductWeight', 'productWeight', 'itemWeight')
 PARENT_DIMENSIONS = ('assembledProductLength', 'assembledProductWidth', 'assembledProductHeight')
 ACTUAL_MEASUREMENTS = {
     **dict.fromkeys(WEIGHT_FIELDS, 'assembledWeight'),
@@ -608,7 +606,7 @@ def actual_measurement(key, schema, facts):
         target = length_unit(unit_label)
     if unit_label is None:
         return None, []
-    step = shape.get('multipleOf') or (1 if shape.get('type') == 'integer' and not weight else None)
+    step = number_step(shape)
 
     def validated(amount):
         return candidate_value(schema, {'measure': amount, 'unit': unit_label} if obj else amount)
@@ -633,24 +631,9 @@ def actual_measurement(key, schema, facts):
 
 def shared_actual_weight(spec, facts):
     """Round once to an increment accepted by all supported weight fields."""
-    steps = []
-    for section in ('orderable', 'visible'):
-        props = spec[section].get('properties', {})
-        for key in WEIGHT_FIELDS:
-            if key not in props:
-                continue
-            shape = props[key]
-            if shape.get('type') == 'object':
-                shape = shape.get('properties', {}).get('measure', {})
-            if shape.get('type') == 'integer':
-                steps.append(Fraction(1))
-            if shape.get('multipleOf'):
-                steps.append(Fraction(str(shape['multipleOf'])))
-    common = {'type': 'number'}
-    if steps:
-        numerator = lcm(*(v.numerator for v in steps))
-        denominator = gcd(*(v.denominator for v in steps))
-        common['multipleOf'] = float(Fraction(numerator, denominator))
+    shapes = [shape for section in ('orderable', 'visible')
+              for key, shape in spec[section].get('properties', {}).items() if key in WEIGHT_FIELDS]
+    common = {'type': 'number', 'multipleOf': number_step(*shapes)}
     return actual_measurement('ShippingWeight', common, facts)
 
 
@@ -1002,7 +985,9 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
                     if BLOCKED.search(key):
                         problems.append(dict(path=field,message='缺少该字段的明确来源或证明，不能估算'))
                     else:
-                        missing[field] = props[key]
+                        shape = props[key]
+                        missing[field] = (dict(shape, type='integer') if count_field(key)
+                                          and shape.get('type') == 'number' else shape)
         # Later passes handle newly activated conditional fields. Do not ask the
         # same model the same unresolved question three times in a single run.
         missing = {path: definition for path,definition in missing.items() if path not in attempted}
@@ -1038,7 +1023,7 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
                 seen.add(field)
                 section, key = field.split('.', 1)
                 action=ranked_action(action,missing[field],facts)
-                value = candidate_value(missing[field], action.get('value'))
+                value = candidate_value(missing[field], action.get('value'), key)
                 refs = action.get('refs', [])
                 confidence = action.get('confidence')
                 kind = action.get('kind')
@@ -1136,6 +1121,16 @@ def fill_row(row, schema, facts, ai, provenance, *, family_tax=None, title_rewri
             provenance['visible.'+field]=dict(kind='user_rule',value=row['visible'].get(field),
                 previous_value=before_brand.get(field),refs=[],reason='强制品牌一致性：移除来源品牌残留，统一目标店铺品牌')
     problems.extend(brand_errors(row['visible'],row['visible'].get('brand',''),brands))
+    normalize_numbers(row.get('extra', {}), spec)
+    for section in ('visible', 'orderable'):
+        values = row[section]
+        invalid = normalize_numbers(values, spec[section].get('properties', {}))
+        for key in invalid:
+            path = section + '.' + key
+            if empty(reviewed_original[section].get(key)):
+                values.pop(key)
+                provenance.pop(path, None)
+            problems.append(dict(path=path, message='件数或包装数量必须为整数，请核对商品资料'))
     return row, problems + copy_problems
 
 

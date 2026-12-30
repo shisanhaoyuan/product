@@ -1,5 +1,8 @@
 """Dedicated inventory terminals keep their session, not team-wide access."""
+import io
+import json
 import time
+import zipfile
 
 from catalog.auth import AuthStore, COOKIE, PATROL_ROLE, SESSION_SECONDS, digest
 from test_auth import PASSWORD, login, team
@@ -17,7 +20,16 @@ def test_persistent_patrol_is_scoped_across_restart_and_revocable(team):
     assert 'Max-Age=31536000' in response.headers['set-cookie']
     assert 'Max-Age=31536000' in ca.get('/api/auth/me').headers['set-cookie']
     assert ca.post('/api/store-items/stock-patrol/CA/sync').status_code == 200
-    assert us.get('/api/products/images/helper.zip').status_code == 200
+    assert us.get('/api/products/images/helper.zip').status_code == 403
+    package = us.get('/api/store-items/stock-patrol/helper.zip')
+    assert package.status_code == 200
+    assert member.get('/api/store-items/stock-patrol/helper.zip').status_code == 403
+    with zipfile.ZipFile(io.BytesIO(package.content)) as archive:
+        manifest = json.loads(archive.read('manifest.json'))
+        assert manifest['background']['service_worker'] == 'stock-worker.js'
+        assert set(manifest['content_scripts'][0]['js']) <= set(archive.namelist())
+        assert {'worker.js', 'stock-worker.js', 'bridge.js', 'popup.js', 'popup.html', 'waiting.html'} <= set(archive.namelist())
+        assert not {'gallery.js', 'product.js'} & set(archive.namelist())
     assert ca.post('/api/store-items/stock-patrol/CA/claim').json() == []
     assert us.post('/api/store-items/stock-patrol/US/result', json={'failure':'cancel'}).status_code == 422
     assert us.post('/api/store-items/stock-patrol/US/claim', headers={'X-CSRF-Token':''}).status_code == 403

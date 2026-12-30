@@ -1,7 +1,16 @@
+import stockManifest from '../../../browser-helper/stock/manifest.json';
 import { compatibleCollectorPlugin, collectorPluginUpgrade } from './collectorPlugin';
 
 export type BrowserPage = { asin: string; source_url: string; html: string };
-const channel = 'catalog-capture-v1';
+
+export const stockPluginVersion = stockManifest.version;
+export const stockPluginDownload = '/api/store-items/stock-patrol/helper.zip';
+const stockChannel = 'catalog-stock-v1';
+const stockUpgrade = '请单独安装或更新库存巡检助手 ' + stockPluginVersion + '，连接当前商品库并刷新页面。无需更换入库插件。';
+function supportsStock(data: { version?: string; modes?: unknown; stockWindows?: boolean }) {
+  return data.version === stockPluginVersion && data.stockWindows === true &&
+    Array.isArray(data.modes) && data.modes.includes('stock');
+}
 /** Amazon 页实际报告的阶段，既用于等待期间的进度，也用于超时后定位最后一步。 */
 const sourceStages: Record<string, string> = {
   variant: '当前页面与目标子变体不一致',
@@ -13,6 +22,43 @@ const sourceStages: Record<string, string> = {
 
 type Attention = (reason: string, reveal: () => void, stageText?: string) => void;
 export type StockPage = { asin: string; source_url: string; postal: string; availability: string };
+// Open the site's window before syncing, even when no ASIN is due yet.
+export function openStockWindow(marketplace: 'US' | 'CA', signal: AbortSignal): Promise<void> {
+  const channel = stockChannel;
+  return new Promise((resolve, reject) => {
+    const requestId = crypto.randomUUID();
+    let opening = false;
+    const send = (action: string) =>
+      window.postMessage({ channel, action, requestId, marketplace, mode: 'stock' }, location.origin);
+    const retry = setTimeout(() => { if (!opening) send('probe'); }, 1800);
+    const timeout = setTimeout(() => finish(stockUpgrade), 10000);
+    function finish(error?: string) {
+      clearTimeout(retry);
+      clearTimeout(timeout);
+      window.removeEventListener('message', receive);
+      signal.removeEventListener('abort', abort);
+      if (error) reject(new Error(error));
+      else resolve();
+    }
+    function abort() { finish('已取消打开巡检窗口'); }
+    function receive(event: MessageEvent) {
+      const data = event.data;
+      if (event.source !== window || event.origin !== location.origin ||
+          data?.channel !== channel || data.requestId !== requestId || data.action !== 'reply') return;
+      if (data.error) return finish(String(data.error));
+      if (data.ready && !opening) {
+        if (!supportsStock(data)) return finish(stockUpgrade);
+        opening = true;
+        send('stock-window');
+      } else if (opening && data.windowReady === true) finish();
+    }
+    window.addEventListener('message', receive);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    else send('probe');
+  });
+}
+
 export function captureInBrowser(
   asin: string, signal: AbortSignal, mode: 'stock', foreground: false, onAttention: Attention,
   marketplace: 'US' | 'CA',
@@ -30,6 +76,7 @@ export function captureInBrowser(
   marketplace: 'US' | 'CA' = 'US',
   followVariant = false,
 ): Promise<BrowserPage | StockPage> {
+  const channel = mode === 'stock' ? stockChannel : 'catalog-capture-v1';
   return new Promise((resolve, reject) => {
     const requestId = crypto.randomUUID();
     let started = false;
@@ -47,7 +94,7 @@ export function captureInBrowser(
     const retryProbe = mode === 'import' || mode === 'stock' ? window.setTimeout(() => send('probe'), 1800) : undefined;
     const probeTimer = window.setTimeout(
       () =>
-        finish(new Error('未收到集物采集插件响应，请检查插件是否已安装并已连接当前商品库网站。')),
+        finish(new Error(mode === 'stock' ? stockUpgrade : '未收到集物采集插件响应，请检查插件是否已安装并已连接当前商品库网站。')),
       mode === 'import' || mode === 'stock' ? 10000 : 1800,
     );
     const expiry = window.setTimeout(
@@ -101,8 +148,8 @@ export function captureInBrowser(
         return;
       }
       if (data.ready && !started) {
-        if (!compatibleCollectorPlugin(data, mode)) {
-          finish(new Error(collectorPluginUpgrade));
+        if (mode === 'stock' ? !supportsStock(data) : !compatibleCollectorPlugin(data, mode)) {
+          finish(new Error(mode === 'stock' ? stockUpgrade : collectorPluginUpgrade));
           return;
         }
         started = true;

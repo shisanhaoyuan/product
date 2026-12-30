@@ -18,6 +18,9 @@ const emit = defineEmits<{ 'update:modelValue': [value: unknown] }>();
 const label = computed(() => attributeLabel(props.name, props.labels, props.schema.title));
 const missing = computed(() => props.required && requiredValueMissing(props.modelValue, props.schema));
 const titleField = computed(() => props.name === 'productName' || /(?:^|\.)productName(?:\.|$)/.test(props.path));
+const wholeCount = computed(() => props.schema.type === 'integer' ||
+  /^(?:piececount|numberofpieces|numberofitems|itemcount|countperpack|multipackquantity|packquantity|itempackagequantity|packagequantity|unitsperpack|itemsperpack|piecesperpack|numberofpacks|quantity|stock|inventoryquantity|unitcount|packcount|numberofunits|count)$/.test(props.name.replaceAll('_', '').toLowerCase()));
+const step = computed(() => wholeCount.value ? 1 : Math.max(0.01, props.schema.multipleOf || 0));
 const textLimit = computed(() => titleField.value ? Math.min(200, props.schema.maxLength ?? 200) : props.schema.maxLength);
 const object = computed(() =>
   props.modelValue && typeof props.modelValue === 'object' && !Array.isArray(props.modelValue)
@@ -57,7 +60,14 @@ function nested(key: string, value: unknown) {
   emit('update:modelValue', Object.keys(next).length ? next : undefined);
 }
 function scalar(e: Event) {
-  const value = (e.target as HTMLInputElement).value;
+  const input = e.target as HTMLInputElement;
+  const value = input.value;
+  input.setCustomValidity('');
+  if (wholeCount.value && value !== '' && !Number.isSafeInteger(Number(value))) {
+    input.setCustomValidity('此字段只能填写整数');
+    input.reportValidity();
+    return;
+  }
   if (value === '') emit('update:modelValue', undefined);
   else if (props.schema.type === 'boolean') emit('update:modelValue', value === 'true');
   else if (['number', 'integer'].includes(props.schema.type || ''))
@@ -168,7 +178,7 @@ function parseJson() {
               v-else
               :value="String(value)"
               :type="['number', 'integer'].includes(schema.items?.type || '') ? 'number' : 'text'"
-              :step="schema.items?.type === 'integer' ? 1 : 'any'"
+              :step="schema.items?.type === 'integer' || wholeCount ? 1 : Math.max(0.01, schema.items?.multipleOf || 0)"
               :disabled="disabled"
               :aria-label="`${label} ${index + 1}`"
               @input="row(index, ($event.target as HTMLInputElement).value)"
@@ -276,7 +286,7 @@ function parseJson() {
               ? 'date'
               : 'text'
         "
-        :step="schema.type === 'integer' ? 1 : schema.multipleOf || 'any'"
+        :step="step"
         :min="schema.minimum"
         :max="schema.maximum"
         :maxlength="textLimit"
@@ -284,6 +294,7 @@ function parseJson() {
         :aria-label="label"
         @input="scalar"
       />
+      <small v-if="!wholeCount && !['price', 'msrp'].includes(name) && (schema.type === 'number' || schema.items?.type === 'number')" class="muted">保存时四舍五入，最多保留两位小数</small>
       <small v-if="titleField && schema.type !== 'object'" class="muted">
         {{ Array.from(String(modelValue ?? '')).length }} / {{ textLimit }} 个字符（含品牌、空格和标点）
       </small>

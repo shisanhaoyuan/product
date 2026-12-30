@@ -3,23 +3,36 @@ import { runInNewContext } from 'node:vm';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-async function setup() {
+async function setup(stock = false) {
   const store = {}, sent = [], opened = [], focused = [], closed = [];
-  const urls = new Map();
+  const urls = new Map(), tabWindows = new Map(), windows = new Map();
   let receive, removed;
-  const manifest = JSON.parse(await readFile(new URL('./manifest.json', import.meta.url), 'utf8'));
+  const manifest = JSON.parse(await readFile(new URL(stock ? './stock/manifest.json' : './manifest.json', import.meta.url), 'utf8'));
   const chrome = {
-    runtime: { getManifest: () => manifest, onMessage: { addListener: fn => receive = fn } },
+    runtime: { getManifest: () => manifest, getURL: path => 'chrome-extension://test/' + path, onMessage: { addListener: fn => receive = fn } },
     permissions: { contains: async () => true },
     storage: { session: {
       get: async key => key === null ? { ...store } : { [key]: store[key] },
       set: async value => Object.assign(store, value), remove: async key => { delete store[key]; },
     } },
+    windows: {
+      create: async ({ url, focused }) => {
+        const id = 100 + windows.size;
+        const first = await chrome.tabs.create({ url, active: true, windowId: id });
+        windows.set(id, { id, focused });
+        return { id, tabs: [first] };
+      },
+      get: async id => {
+        if (!windows.has(id)) throw new Error('closed');
+        return { id, tabs: [...tabWindows].filter(([, win]) => win === id).map(([id]) => ({ id })) };
+      },
+      update: async (id, opts) => Object.assign(windows.get(id), opts),
+    },
     tabs: {
       // 读取绑定标签页最终地址，用于核对站内变体重定向。
-      get: async id => ({url: urls.get(id)}),
+      get: async id => ({url: urls.get(id), windowId: tabWindows.get(id)}),
       // 记录新建标签页的参数并返回可关联的标签 ID。
-      create: async options => { const id = 22 + opened.length; opened.push(options); urls.set(id, options.url); return { id }; }, /* 记录切前台或修改的标签页及选项。 */ update: async (id,options) => { focused.push({id,...options}); if (options.url) urls.set(id, options.url); },
+      create: async options => { const id = 22 + opened.length; opened.push(options); urls.set(id, options.url); tabWindows.set(id, options.windowId); return { id }; }, /* 记录切前台或修改的标签页及选项。 */ update: async (id,options) => { focused.push({id,...options}); if (options.url) urls.set(id, options.url); return chrome.tabs.get(id); },
       // 记录关闭的标签 ID。
       remove: async tab => { closed.push(tab); },
       sendMessage: async (tab, data) => sent.push({ tab, data }),
@@ -27,12 +40,15 @@ async function setup() {
     },
     alarms: { create: () => {}, onAlarm: { addListener: () => {} } },
   };
-  runInNewContext(await readFile(new URL('./worker.js', import.meta.url), 'utf8'), { chrome, URL, Date });
+  const shared = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const context = { chrome, URL, Date };
+  context.importScripts = name => { assert.equal(name, 'worker.js'); runInNewContext(shared, context); };
+  runInNewContext(stock ? await readFile(new URL('./stock/stock-worker.js', import.meta.url), 'utf8') : shared, context);
   // 向模拟扩展投递带来源标签和频道的请求并等待回执。
   const send = (data, tab = 11, url = 'https://catalog.test/', documentId = 'document:' + tab + ':' + url) => new Promise(/* 把模拟消息传给真实注册的监听器并等待其异步答复。 */ resolve => receive({
-    channel: 'catalog-capture-v1', requestId: Object.values(store).find(job => job.amazon === tab && job.requestId)?.requestId, ...data,
+    channel: stock ? 'catalog-stock-v1' : 'catalog-capture-v1', requestId: Object.values(store).find(job => job.amazon === tab && job.requestId)?.requestId, ...data,
   }, { tab: { id: tab }, url, frameId: 0, documentId }, resolve));
-  return { store, sent, send, removed, opened, focused, closed, urls };
+  return { store, sent, send, removed, opened, focused, closed, urls, windows, tabWindows };
 }
 
 test('only the bound Amazon tab and ASIN may complete a pending job', async () => {
@@ -246,13 +262,13 @@ test('cancellation and errors keep the old tab available for the next capture', 
 });
 
 test('stock tabs keep separate verification and submit only market-bound inventory evidence', async () => {
-  const b = await setup();
+  const b = await setup(true);
   const stock = { action: 'start', marketplace: 'CA', mode: 'stock' };
   const url = 'https://www.amazon.ca/dp/B0BBM7QJPH';
   await b.send({ ...stock, asin: 'B0BBM7QJPH', requestId: 'one' });
   await b.send({ ...stock, asin: 'B012345678', requestId: 'two' });
   assert.equal(b.opened.length, 2);
-  assert.equal(b.opened[0].active, false);
+  assert.equal(b.windows.get(b.opened[0].windowId).focused, false);
   assert.equal((await b.send({ action:'task' }, 22, url)).mode, 'stock');
   assert.equal((await b.send({ action:'task' }, 23, 'https://www.amazon.ca/dp/B012345678')).requestId, 'two');
   const page = { action:'page', asin:'B0BBM7QJPH', html:'unrelated', availability:'Only 4 left in stock' };
@@ -264,4 +280,56 @@ test('stock tabs keep separate verification and submit only market-bound invento
   assert.equal('html' in b.sent[0].data, false);
   assert.equal('price' in b.sent[0].data, false);
   assert.equal(Object.values(b.store).some(j => j.requestId === 'two'), true);
+});
+
+test('US and CA share a controller but each reuse exactly four dedicated slots', async () => {
+  const b = await setup(true);
+  const sites = ['US', 'CA'];
+  const command = (marketplace, n) => ({ action: 'start', mode: 'stock', marketplace,
+    asin: 'B01234567' + n, requestId: marketplace + n });
+  await Promise.all(sites.map(marketplace => b.send({ mode: 'stock', marketplace, action: 'stock-window' })));
+  assert.equal(b.windows.size, 2);
+  const started = await Promise.all([0,1,2,3].flatMap(n => sites.map(m => b.send(command(m,n)))));
+  assert.ok(started.every(r => r.started));
+  assert.equal(b.opened.length, 8);
+  for (const site of sites) {
+    const win = b.store['stock-window:' + site];
+    const slots = [...b.tabWindows].filter(([, id]) => id === win);
+    assert.equal(slots.length, 4);
+    for (const [tab] of slots) assert.equal(new URL(b.urls.get(tab)).hostname,
+      site === 'US' ? 'www.amazon.com' : 'www.amazon.ca');
+    assert.match((await b.send(command(site,4))).error, /四个/);
+  }
+  await b.send({ ...command('US',0), action:'reveal' });
+  assert.equal(b.windows.get(b.store['stock-window:US']).focused, true);
+  assert.equal(b.windows.get(b.store['stock-window:CA']).focused, false);
+  await b.send({ ...command('US',0), action:'cancel' });
+  const unrelated = await b.send({ action:'start', asin:'B000000001', requestId:'normal', mode:'source' });
+  assert.equal(unrelated.started, undefined);
+  assert.equal(b.opened.length, 8);
+  assert.equal((await b.send(command('US',5))).started, true);
+  assert.equal(b.opened.length, 8);
+  assert.equal(Object.values(b.store).filter(j => j.mode === 'stock' && j.marketplace === 'CA').length, 4);
+});
+
+test('a pause during window creation frees the slot before a restart', async () => {
+  const b = await setup(true);
+  const task = { mode:'stock', marketplace:'US', asin:'B000000001', requestId:'first', action:'start' };
+  await Promise.all([b.send(task), b.send({ ...task, action:'cancel' })]);
+  assert.equal(Object.keys(b.store).filter(k => k.startsWith('capture:')).length, 0);
+  assert.equal((await b.send({ ...task, requestId:'next' })).started, true);
+  assert.equal(b.opened.length, 1);
+});
+
+test('the collector and patrol extensions only serve their own channels and modes', async () => {
+  const ops = await setup(), patrol = await setup(true);
+  const collect = { action:'probe', mode:'import', channel:'catalog-capture-v1' };
+  const stock = { action:'probe', mode:'stock', channel:'catalog-stock-v1', marketplace:'US' };
+  assert.deepEqual([...(await ops.send(collect)).modes], ['images', 'source', 'import']);
+  assert.deepEqual([...(await patrol.send(stock)).modes], ['stock']);
+  assert.equal((await ops.send(stock)).ready, undefined);
+  assert.equal((await patrol.send(collect)).ready, undefined);
+  assert.equal((await ops.send({ ...stock, channel:collect.channel })).ready, undefined);
+  assert.equal((await patrol.send({ ...collect, channel:stock.channel })).ready, undefined);
+  assert.equal(ops.windows.size, 0);
 });

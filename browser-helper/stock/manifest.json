@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "集物 · 库存巡检助手",
+  "version": "1.0.0",
+  "description": "库存巡检专用：美国、加拿大独立开窗，只核对库存，不参与商品入库和调价。",
+  "permissions": [
+    "storage",
+    "scripting",
+    "activeTab",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://www.amazon.com/*",
+    "https://www.amazon.ca/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "stock-worker.js"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.amazon.com/*",
+        "https://www.amazon.ca/*"
+      ],
+      "js": [
+        "location-state.js",
+        "offers.js",
+        "checkpoint.js",
+        "amazon.js"
+      ]
+    }
+  ]
+}

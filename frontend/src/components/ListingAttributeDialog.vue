@@ -39,6 +39,11 @@ const draft = ref(source.value === undefined ? undefined : JSON.parse(JSON.strin
 function apply() {
   if (props.readonly || changed.value) return;
   if (dialog.value?.querySelector('[data-invalid-json="true"]')) return;
+  const invalid = Array.from(dialog.value?.querySelectorAll('input') || []).find(input => input.validity.customError);
+  if (invalid) {
+    invalid.reportValidity();
+    return;
+  }
   emit('apply', Array.isArray(draft.value) && !draft.value.length ? undefined : draft.value);
 }
 onMounted(() => dialog.value?.showModal());

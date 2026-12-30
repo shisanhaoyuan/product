@@ -75,7 +75,7 @@ def test_schema_mapping_units_and_conditionals():
     facts={'detail.assembledHeight':'82.55','detail.assembledLengthUnit':'cm','detail.assembledWeight':10,'detail.assembledWeightUnit':'kg','content.copy':{'title':'Chair'}}
     result,issues=fill_row(row,schema,facts,ai,audit)
     assert result['visible']['assembledProductHeight']=={'measure':32.5,'unit':'in'}
-    assert result['orderable']['ShippingWeight']==22.0462
+    assert result['orderable']['ShippingWeight']==22.05
     assert not issues
     assert result['visible']['isProp65WarningRequired']=='No'
     assert audit['visible.isProp65WarningRequired']['kind']=='user_rule'

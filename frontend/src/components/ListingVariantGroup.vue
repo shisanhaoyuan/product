@@ -778,7 +778,7 @@ function editCalculation(event: MouseEvent) {
         >点击单元格空白处即可编辑或查看该行资料。点击 SKU 切换商品。</template
       >
       <template v-if="prices?.[activeSku]?.amazon"
-        >修改亚马逊价格后，按（商品价 ＋ 固定加价或运费）× 倍率取整加 0.99，建议零售价同步为上架价的两倍。Keepa 含运费价不重复加运费。</template
+        >修改亚马逊价格后，按（商品价 ＋ 固定加价或运费）× 倍率取整加 0.99，建议零售价按上架价 × 2 取整后加 0.99。Keepa 含运费价不重复加运费。</template
       >
       上架价和目标库存随草稿保存。
     </p>

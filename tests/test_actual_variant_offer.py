@@ -245,7 +245,7 @@ def test_fill_record_stand_depth_width_and_height_from_current_source(source):
                 'content.attributes' if source == 'attributes' else 'content.copy.description']
 
 
-@pytest.mark.parametrize('market,expected', [('US', 35.27), ('CA', 35.274)])
+@pytest.mark.parametrize('market,expected', [('US', 35.27), ('CA', 35.27)])
 def test_actual_weight_uses_same_pounds_in_draft_and_feed(market, expected):
     if market == 'CA':
         from catalog.walmart_canada import official_bundle
@@ -489,3 +489,73 @@ def test_source_theme_conflict_never_remaps_axes(caplog):
     group, = plan(rows, basis, schemas, apply=True)
     assert not group['axes']
     assert any('不同的 Variation Theme' in e['message'] for e in group['errors'])
+
+
+def test_legacy_draft_numeric_policy_rounds_feed_without_altering_original():
+    from test_walmart_publishing import PT as pt, spec
+    from test_listing_generation import listing
+    from catalog.walmart_listing_schema import DEFAULT_VERSION, schema_errors
+    row = listing()
+    schema = spec()
+    props = sections(schema, pt)['visible']['properties']
+    props.update(pieceCount={'type': 'number'}, multipackQuantity={'type': 'number'},
+                 netContent={'type': 'object'}, itemWidth=measure('in'))
+    row['visible'].update(pieceCount=3.0, multipackQuantity=2.5, itemWidth=measure_value(1.2345, 'in'),
+                          netContent={'productNetContentMeasure': 2.555, 'productNetContentUnit': 'oz'},
+                          ratings=[1.23495, -1.235, 0, True], modelNumber='0012.3456')
+    row['extra']['Other'] = {'details': [{'capacity': 8.77777}]}
+    row['orderable']['ShippingWeight'] = 1.005
+    payload, _ = feed_item(row, schema, DEFAULT_VERSION, '', stock=0)
+    visible = payload['Visible'][pt]
+    assert payload['Orderable']['ShippingWeight'] == 1.01
+    assert payload['Orderable']['inventory'][0]['quantity'] == 0
+    assert type(visible['pieceCount']) is int and visible['pieceCount'] == 3
+    assert visible['itemWidth']['measure'] == 1.23
+    assert visible['netContent']['productNetContentMeasure'] == 2.56
+    assert visible['ratings'] == [1.23, -1.24, 0, True] and visible['ratings'][-1] is True
+    assert visible['modelNumber'] == '0012.3456'
+    assert payload['Other']['details'] == [{'capacity': 8.78}]
+    assert row['visible']['itemWidth']['measure'] == 1.2345
+    assert row['extra']['Other']['details'][0]['capacity'] == 8.77777
+    assert row['orderable']['ShippingWeight'] == 1.005
+    errors = schema_errors(schema, payload, DEFAULT_VERSION)
+    assert any(e['path'].endswith('.multipackQuantity') and '整数' in e['message'] for e in errors)
+
+
+def test_round_weight_once_and_keep_fractions_out_of_generated_piece_counts():
+    from catalog.listing_generation import mapped_value, fill_row
+    from test_walmart_publishing import PT as pt, spec
+    from test_listing_generation import listing, AI
+    for raw, expected in [('1.23495 lb', 1.23), ('1 g', 0.01), ('1.005 lb', 1.01)]:
+        amount, _ = mapped_value('ShippingWeight', {'type':'number', 'multipleOf':0.0001},
+                                 {'content.attributes':{'Item Weight':raw}})
+        assert amount == expected
+    schema = spec()
+    visible = sections(schema, pt)['visible']
+    visible['properties']['pieceCount'] = {'type':'number'}
+    visible['required'].append('pieceCount')
+    row, _ = fill_row(listing(), schema, {'content.attributes':{'pieceCount':'2.5'}}, AI(), {})
+    assert 'pieceCount' not in row['visible']
+
+
+def test_dimension_conversion_and_ai_nested_attributes_round_before_schema_validation():
+    from catalog.listing_generation import mapped_value, candidate_value
+    from catalog.listing_optional_attributes import converted_attribute
+    shape = measure('in')
+    shape['properties']['measure']['multipleOf'] = .001
+    for raw, expected in [(1.23495, 1.23), (1.235, 1.24)]:
+        result, _ = mapped_value('assembledProductWidth', shape, {
+            'detail.assembledWidth':raw, 'detail.assembledLengthUnit':'in'})
+        assert result == {'measure':expected, 'unit':'in'}
+    shape['properties']['measure']['multipleOf'] = .01
+    value = [{'measure': 2.555, 'unit': 'in'}, {'measure': 1.23495, 'unit': 'cm'}]
+    assert candidate_value({'type':'array','items':shape}, value) == [
+        {'measure': 2.56, 'unit':'in'}, {'measure': 0.49, 'unit':'in'}]
+    assert value[0]['measure'] == 2.555
+    assert converted_attribute('seatDepth', '12.555 in', shape) == {'measure':12.56, 'unit':'in'}
+    assert converted_attribute('capacity', '5.5555', {'type':'number', 'multipleOf':.01}) == 5.56
+    assert mapped_value('capacity', {'type':'number', 'multipleOf':.01},
+                        {'content.attributes': {'capacity':'0.065'}})[0] == .07
+    assert candidate_value({'type':'number'}, 2.0001, 'pieceCount') is None
+    assert candidate_value({'type':'object'}, {'productNetContentMeasure': 2.0001,
+                           'productNetContentUnit':'Each'}, 'netContent') is None

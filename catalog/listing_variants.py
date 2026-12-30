@@ -187,6 +187,13 @@ def source_value(content, axis, shape):
                 pass
         elif shape.get('type') == 'array':
             value = [value]
+    # Validate scalar inputs at listing precision. Measures must be converted first.
+    if isinstance(value, float):
+        from .listing_numbers import numeric_value
+        try:
+            value = numeric_value(axis, value, shape)
+        except ValueError:
+            return None
     if valid_attribute(shape, value):
         return value
     return adapt(value, shape) if isinstance(value, str) else None

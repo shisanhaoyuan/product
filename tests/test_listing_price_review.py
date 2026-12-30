@@ -124,7 +124,7 @@ def test_manual_original_calculates_and_confirms_only_current_sku(amazon):
     assert response.status_code==200,response.text
     result=response.json();row=result['rows'][0]
     assert row['orderable']['price']==87.99  # fixture multiplier 1.2, dollar part + .99
-    assert row['orderable']['msrp']==175.98
+    assert row['orderable']['msrp']==175.99
     assert result['rows'][1]==before_other and result['basis']==basis
     review=result['source_price_reviews'][sku]
     assert review['original_price']=='72.89' and review['multiplier']=='1.2'
@@ -161,7 +161,7 @@ def test_manual_original_resyncs_custom_msrp_and_checks_revision(amazon):
     assert c.post(base+'/verify-source-price',json=payload | {'platform_sku':'other-store'}).status_code==404
     result=c.post(base+'/verify-source-price',json=payload).json()
     assert result['rows'][0]['orderable']['price']==84.99
-    assert result['rows'][0]['orderable']['msrp']==169.98
+    assert result['rows'][0]['orderable']['msrp']==169.99
 
 
 def test_inline_costs_use_batch_multiplier_persist_and_leave_evidence_untouched(amazon):
@@ -179,7 +179,7 @@ def test_inline_costs_use_batch_multiplier_persist_and_leave_evidence_untouched(
     assert result.status_code==200,result.text
     saved=c.get(base).json()
     assert saved['rows'][0]['orderable']['price']==90.99
-    assert saved['rows'][0]['orderable']['msrp']==181.98
+    assert saved['rows'][0]['orderable']['msrp']==181.99
     assert saved['basis']==doc['basis'] and saved['rows'][1]==second
     assert saved['source_price_reviews'][sku]['shipping_fee']=='2.11'
     assert not saved['validation']['current']

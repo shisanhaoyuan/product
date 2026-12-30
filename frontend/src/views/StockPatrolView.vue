@@ -4,7 +4,7 @@ import { Activity, Boxes, Gauge, RefreshCw, Play, Pause } from '@lucide/vue';
 import { useAuth } from '../composables/useAuth';
 import { request } from '../api/client';
 import { stockPath, syncList, useStockPatrol, type Market } from '../composables/useStockPatrol';
-import { collectorPluginDownload, collectorPluginVersion } from '../utils/collectorPlugin';
+import { stockPluginDownload, stockPluginVersion } from '../utils/browserCapture';
 import { errorMessage } from '../utils/display';
 
 const { auth } = useAuth();
@@ -39,11 +39,11 @@ type Status = {
     evidence: string;
   }[];
 };
-const { active, parallel, work, message, warning, start, stop } = useStockPatrol();
+const patrols = useStockPatrol();
 const markets: Market[] = ['US', 'CA'];
-const market = ref<Market>(
-  active.value ?? (localStorage.getItem('stock-market') === 'CA' ? 'CA' : 'US'),
-);
+const market = ref<Market>(localStorage.getItem('stock-market') === 'CA' ? 'CA' : 'US');
+const patrol = computed(() => patrols[market.value]);
+const active = computed(() => patrol.value.active);
 const busy = ref(false);
 const error = ref('');
 const data = ref<Status>();
@@ -81,12 +81,13 @@ let timer: ReturnType<typeof setTimeout>;
 let disposed = false;
 async function refresh(force = false) {
   if (busy.value || disposed) return;
+  const site = market.value;
   clearTimeout(timer);
   busy.value = true;
   error.value = '';
   try {
-    if (force) await syncList(market.value, true);
-    data.value = await request<Status>(stockPath(market.value));
+    if (force) await syncList(site, true);
+    data.value = await request<Status>(stockPath(site));
   } catch (e) {
     error.value = errorMessage(e);
   } finally {
@@ -125,7 +126,9 @@ onUnmounted(() => {
       </p>
     </div>
     <div class="actions">
-      <RouterLink v-if="auth.user?.catalog_admin" class="btn" to="/integrations">数据接入</RouterLink>
+      <RouterLink v-if="auth.user?.catalog_admin" class="btn" to="/integrations"
+        >数据接入</RouterLink
+      >
       <button class="btn" :disabled="busy" @click="refresh()">
         <RefreshCw :size="14" />刷新统计
       </button>
@@ -138,34 +141,35 @@ onUnmounted(() => {
           v-for="m in markets"
           :key="m"
           :aria-pressed="market === m"
-          :disabled="busy || !!active"
+          :disabled="busy"
           @click="market = m"
         >
           {{ m === 'US' ? '美国 US' : '加拿大 CA' }}
+          <span v-if="patrols[m].active" class="in">
+            · 运行中 {{ patrols[m].work.length }}/{{ patrols[m].parallel }}</span
+          >
+          <span v-else-if="patrols[m].warning" class="low"> · 请检查</span>
         </button>
       </div>
       <span
         >配送邮编 <b>{{ market === 'CA' ? 'M5V 3L9' : '10001' }}</b></span
       >
       <div class="row tasks">
-        <a :href="collectorPluginDownload" download>下载插件 {{ collectorPluginVersion }}</a>
+        <a :href="stockPluginDownload" download>下载库存巡检助手 {{ stockPluginVersion }}</a>
         <label
           >并发
-          <select v-model.number="parallel" :disabled="!!active">
+          <select v-model.number="patrol.parallel" :disabled="!!active">
             <option v-for="n in 4" :key="n" :value="n">{{ n }}</option>
           </select></label
         >
         <button class="btn" :disabled="busy || !!syncing" @click="refresh(true)">
           {{ syncing ? '同步中…' : '同步店铺清单' }}
         </button>
-        <button v-if="active" class="btn" @click="stop"><Pause :size="14" />暂停本机</button>
-        <button
-          v-else
-          class="btn primary"
-          :disabled="!data || busy"
-          @click="start(market)"
-        >
-          <Play :size="14" />开始巡检
+        <button v-if="active" class="btn" @click="patrol.stop()">
+          <Pause :size="14" />暂停 {{ market }} 巡检
+        </button>
+        <button v-else class="btn primary" :disabled="!data || busy" @click="patrol.start()">
+          <Play :size="14" />开始 {{ market }} 巡检
         </button>
       </div>
     </div>
@@ -174,15 +178,29 @@ onUnmounted(() => {
         >{{ data?.sync?.message || '启动时自动读取已绑定店铺的已发布商品'
         }}<template v-if="data?.sync?.finished"> · {{ clock(data.sync.finished) }}</template></span
       >
-      <span><template v-if="auth.user?.role === 'stock_patrol'">巡检专用账号 · 长期登录。</template>请保持商品库标签页打开，美加站请用独立浏览器。</span>
+      <span
+        ><template v-if="auth.user?.role === 'stock_patrol'">巡检专用账号 · 长期登录。</template
+        >保持本页打开，可切换站点分别启动。每站一个窗口，最多 4 页。</span
+      >
     </div>
+    <details class="hint">
+      <summary>首次安装巡检助手</summary>
+      解压到独立文件夹，在浏览器扩展管理中启用开发者模式，选择“加载已解压的扩展程序”。
+      回到本页，点击“集物 ·
+      库存巡检助手”中的“连接当前商品库网站”，授权后刷新。请勿覆盖商品采集助手。
+    </details>
   </section>
-  <p v-if="error || warning" class="notice" role="alert">{{ error || warning }}</p>
-  <template v-for="w in work" :key="w.asin">
-    <p v-if="w.hint" class="notice">
-      {{ w.asin }} · 等待{{ w.hint }}
-      <button class="btn small" @click="w.reveal?.()">打开网页处理</button>
+  <p v-if="error" class="notice" role="alert">{{ error }}</p>
+  <template v-for="site in markets" :key="site">
+    <p v-if="patrols[site].warning" class="notice" role="alert">
+      {{ site }} · {{ patrols[site].warning }}
     </p>
+    <template v-for="w in patrols[site].work" :key="w.asin">
+      <p v-if="w.hint" class="notice">
+        {{ site }} · {{ w.asin }} · 等待{{ w.hint }}
+        <button class="btn small" @click="w.reveal?.()">打开网页处理</button>
+      </p>
+    </template>
   </template>
   <template v-if="data">
     <div class="overview">
@@ -220,7 +238,9 @@ onUnmounted(() => {
       <section class="card">
         <div class="row">
           <h2><Activity :size="17" />近 1 小时已核实</h2>
-          <span class="state" :class="{ active: active }">本机 · {{ message || '未运行' }}</span>
+          <span class="state" :class="{ active: active }"
+            >本机 · {{ patrol.message || '未运行' }}</span
+          >
         </div>
         <div class="value">{{ fmt(data.today.speed) }} <small>次</small></div>
         <div class="row">

@@ -47,7 +47,7 @@ import ProductImage from './ProductImage.vue';
 import ListingProductDetails from './ListingProductDetails.vue';
 import ListingCardSource from './ListingCardSource.vue';
 import { listingCardSource } from '../utils/listingCardSource';
-import { amazonSellingPrice, listingVariantPrices, missingKeepaSkus, priceOnlyGroup } from '../utils/listingVariantPrices';
+import { amazonSellingPrice, listingVariantPrices, missingKeepaSkus, priceOnlyGroup, suggestedMsrp } from '../utils/listingVariantPrices';
 import { assertTargetStockPreserved } from '../utils/listingStock';
 import ProductStoreHistory from './ProductStoreHistory.vue';
 import ListingVariantDialog, { type VariantEditorField } from './ListingVariantDialog.vue';
@@ -572,7 +572,7 @@ function changeCost(sku: string, key: keyof AmazonCost, value: string) {
   const calculated = amazonSellingPrice(cost, doc.value.basis.multiplier);
   if (calculated != null) {
     row.orderable.price = calculated;
-    row.orderable.msrp = Math.round(calculated * 100) * 2 / 100;
+    row.orderable.msrp = suggestedMsrp(calculated);
   } else restoreSelling(row);
 }
 function restoreSelling(row: ListingRow) {

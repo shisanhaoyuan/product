@@ -2,6 +2,7 @@
 import json
 from decimal import Decimal, InvalidOperation
 
+from .listing_prices import suggested_msrp
 from .prelisting import fingerprint
 
 ACTION = 'verify_source_price'
@@ -76,7 +77,7 @@ def apply_costs(basis, rows, previous, latest, costs):
             raise HTTPException(422, f'{sku} 计算售价无效：{exc}') from None
         orderable = row['orderable']
         orderable['price'] = float(price)
-        orderable['msrp'] = float(price * 2)
+        orderable['msrp'] = float(suggested_msrp(price))
         yield dict(key=review_key(basis,item,variant,row), platform_sku=sku, source_sku=row['source_sku'],
                    store_id=basis['store']['id'], price=orderable['price'], method='manual_cost',
                    original_price=str(cost.original_price), shipping_fee=str(cost.shipping_fee),

@@ -1,11 +1,13 @@
 (() => {
   if (globalThis.catalogCaptureBridge) return;
   globalThis.catalogCaptureBridge = true;
-  const channel = 'catalog-capture-v1';
+  const stockOnly = chrome.runtime.getManifest().background.service_worker === 'stock-worker.js';
+  const channel = stockOnly ? 'catalog-stock-v1' : 'catalog-capture-v1';
   window.addEventListener('message', async (event) => {
     if (event.source !== window || event.origin !== location.origin || event.data?.channel !== channel) return;
     const data = event.data;
-    if (!['probe', 'start', 'cancel', 'reveal'].includes(data.action)) return;
+    if (stockOnly !== (data.mode === 'stock')) return;
+    if (!['probe', 'start', 'cancel', 'reveal', 'stock-window'].includes(data.action)) return;
     try {
       const result = await chrome.runtime.sendMessage({ ...data, channel });
       window.postMessage({ ...result, channel, action: 'reply', requestId: data.requestId }, location.origin);

@@ -933,6 +933,26 @@ def test_invalid_manual_stock_is_rejected(publishing,quantity):
     assert c.patch(base,json={k:doc[k] for k in ('revision','version','rows')}).status_code==422
 
 
+def test_partial_draft_rejects_new_fractional_counts_without_changing_other_rows(publishing):
+    client, _, _, _, _, base, _ = publishing
+    doc = ready(publishing)
+    first, other = doc['rows']
+    data = dict(revision=doc['revision'], version=doc['version'], partial=True, rows=[first])
+    first['visible']['pieceCount'] = 2.5
+    response = client.patch(base, json=data)
+    assert response.status_code == 422 and 'pieceCount' in response.text
+    first['visible']['pieceCount'] = 2
+    first['visible']['assembledProductHeight'] = {'measure': 12.345, 'unit':'in'}
+    first['orderable'].update(price=19.999, msrp=39.9999)
+    response = client.patch(base, json=data)
+    assert response.status_code == 200, response.text
+    saved = client.get(base).json()['rows']
+    assert saved[0]['visible']['pieceCount'] == 2 and saved[1] == other
+    assert saved[0]['visible']['assembledProductHeight']['measure'] == 12.35
+    assert saved[0]['orderable']['price'] == 19.99
+    assert saved[0]['orderable']['msrp'] == 39.99
+
+
 def test_manual_stock_can_override_source_zero_without_masking_identity_or_price_errors():
     from catalog.walmart_publishing import source_issues
     item=dict(source='Amazon',errors=['child：库存缺失或不符合 0 / 10 规则，执行前需核验'],observed_at=datetime.now(timezone.utc).isoformat())

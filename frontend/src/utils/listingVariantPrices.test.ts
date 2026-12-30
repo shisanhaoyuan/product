@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import type { ListingDocument } from '../api/publishing';
-import { listingVariantPrices, missingKeepaSkus } from './listingVariantPrices';
+import { amazonSellingPrice, listingVariantPrices, missingKeepaSkus, suggestedMsrp } from './listingVariantPrices';
 
 it('finds missing Amazon costs even when every selling price is filled, without re-querying known costs', () => {
   const variants = [
@@ -24,4 +24,11 @@ it('finds missing Amazon costs even when every selling price is filled, without 
   expect(missingKeepaSkus(doc)).toEqual(['missing']);
   const prices = listingVariantPrices(doc, { missing: { original_price: '40', shipping_fee: '0' } });
   expect(missingKeepaSkus(doc, prices)).toEqual([]);
+});
+
+it('keeps both automatic prices at .99 without carrying a dollar', () => {
+  const price = amazonSellingPrice({ original_price: '18.18', shipping_fee: '0' }, '1.1');
+  expect(price).toBe(19.99);
+  expect(suggestedMsrp(price!)).toBe(39.99);
+  expect(suggestedMsrp(87.99)).toBe(175.99);
 });

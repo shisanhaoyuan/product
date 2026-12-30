@@ -2,12 +2,17 @@
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 
 
+def ending_99(value: Decimal) -> Decimal:
+    """Keep the dollar part before assigning the automatic price ending."""
+    return value.to_integral_value(rounding=ROUND_FLOOR) + Decimal('0.99')
+
+
 def suggested_msrp(price):
     try:
         value = Decimal(str(price))
         if not value.is_finite() or value <= 0:
             return None
-        return (value * 2).to_integral_value(rounding=ROUND_FLOOR) + Decimal('0.99')
+        return ending_99(value * 2)
     except (InvalidOperation, ValueError, TypeError):
         return None
 

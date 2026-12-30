@@ -14,6 +14,7 @@ from referencing import Registry
 from referencing.exceptions import NoSuchResource
 
 from .credential_vault import read_key
+from .listing_numbers import normalize_numbers
 from .prelisting import fingerprint
 from .walmart_client import WalmartError
 
@@ -302,12 +303,17 @@ def feed_item(row, schema, version, origin, *, exemption=False, stock=None, db=N
         orderable.pop('productIdentifiers', None)
     else:
         orderable['productIdentifiers'] = {'productIdType': identity['type'], 'productId': identity['value']}
-    supported = sections(schema, row['product_type'])['orderable']['properties']
+    shapes = sections(schema, row['product_type'])
+    supported = shapes['orderable']['properties']
+    normalize_numbers(orderable, supported)
+    normalize_numbers(visible, shapes['visible'].get('properties', {}))
     if 'inventory' in supported and stock is not None:
         orderable['inventory'] = [{'quantity':stock,'fulfillmentCenterID':row['fulfillment_center_id']}]
     if 'specProductType' in supported:
         orderable['specProductType'] = row['product_type']
-    result = dict(Orderable=orderable, Visible={row['product_type']: visible}, **copy.deepcopy(row['extra']))
+    extra = copy.deepcopy(row['extra'])
+    normalize_numbers(extra, shapes)
+    result = dict(Orderable=orderable, Visible={row['product_type']: visible}, **extra)
     if exemption:
         # Only this one requirement is relaxed AFTER the exact store/PT/brand approval was checked.
         schema = copy.deepcopy(schema)
@@ -414,6 +420,9 @@ def schema_errors(schema, item, version, *, validators=None):
     except Exception:
         return [dict(path='', message='官方规格含无法解析的约束，不能确认资料完整；请重新获取规格并联系维护人员')]
     visible = next(iter(checked_item['Visible'].values()))
+    for label, fields in (('Orderable', checked_item['Orderable']), ('Visible.' + next(iter(item['Visible'])), visible)):
+        for key in normalize_numbers(dict(fields), {}):
+            errors.append(dict(path=f'MPItem.0.{label}.{key}', message=LABELS.get(key, key) + '必须为整数'))
     content = {**checked_item['Orderable'], **visible} if '_ca' in schema else visible
     for key in ('productName', 'shortDescription'):
         value = content.get(key)

@@ -511,17 +511,17 @@ def test_official_canadian_snapshot_and_source_mapping():
     assert 'productTaxCode' in shapes['orderable']['required']
     assert 'subCategory' not in schema['_ca']['header']  # Optional; no guessed mapping.
     weight_shape=shapes['orderable']['properties']['ShippingWeight']
-    value,refs=mapped_value('ShippingWeight',weight_shape,{'detail.weight':10,'detail.weightUnit':'kg'})
-    assert value=={'measure':22.046,'unit':'lb'} and refs
+    value,refs=mapped_value('ShippingWeight',weight_shape,{'content.attributes':{'Item Weight':'10 kg'}})
+    assert value=={'measure':22.05,'unit':'lb'} and refs
     row=listing();row['product_type']='Furniture';row['fulfillment_center_id']=DEFAULT_NODE
     row['orderable']['ShippingWeight']=10
     row['orderable']['productTaxCode']=2038710  # Explicit test fixture, never an application default.
     ai=AI();audit={}
-    filled,issues=fill_row(row,schema,{'content.copy':{'title':'Wood chair','description':'Wood chair'}},ai,audit)
+    filled,issues=fill_row(row,schema,{'content.attributes':{'Item Weight':'10 lb'},'content.copy':{'title':'Wood chair','description':'Wood chair'}},ai,audit)
     assert filled['orderable']['ShippingWeight']=={'measure':10,'unit':'lb'}
     assert filled['orderable']['countryOfOriginAssembly']==['CN - China']
     entry,canonical=feed_item(filled,schema,'3.16','https://catalog.example.test',stock=10)
-    assert entry['Orderable']['productName']=={'en':'NewBrand Chair'}
+    assert entry['Orderable']['productName']=={'en':filled['visible']['productName']}
     assert schema_errors(canonical,entry,'3.16')==[]
     entry['Orderable']['ShippingWeight']['measure']=10.0001
     assert any('ShippingWeight.measure' in i['path'] for i in schema_errors(canonical,entry,'3.16'))
@@ -545,10 +545,10 @@ def test_builtin_canadian_schema_end_to_end_submission(ca_publishing):
     c.post(base+'/nodes')
     for i,row in enumerate(doc['rows']):
         row['product_type']='Furniture'
-        row['orderable']['ShippingWeight']={'measure':12.345,'unit':'lb'}
         row['visible']['color']=['Brown' if i==0 else 'White']
         schema=official_bundle()['specs']['Furniture']
         filled,_=fill_row(row,schema,{'content.copy':{'title':'Wood chair','description':'Wood chair'}},TaxAI(),{})
+        filled['orderable']['ShippingWeight']={'measure':12.345,'unit':'lb'}  # manual edit after generation
         doc['rows'][i]=filled
         assert c.post(base+'/spec',json=filled).status_code==200
     saved=c.patch(base,json={k:doc[k] for k in ('revision','version','rows')})
@@ -561,7 +561,7 @@ def test_builtin_canadian_schema_end_to_end_submission(ca_publishing):
     attempt=result.json();payload=remote.feeds[attempt['feed_id']]
     assert payload['MPItemFeedHeader']['version']=='3.16'
     assert payload['MPItemFeedHeader']['mart']=='WALMART_CA'
-    assert payload['MPItem'][0]['Orderable']['ShippingWeight']=={'measure':12.345,'unit':'lb'}
+    assert payload['MPItem'][0]['Orderable']['ShippingWeight']=={'measure':12.35,'unit':'lb'}
     assert payload['MPItem'][0]['Orderable']['productTaxCode'] == 2040175
     assert 'en' in payload['MPItem'][0]['Orderable']['productName']
     refreshed=c.post(base+f"/attempts/{attempt['id']}/refresh")

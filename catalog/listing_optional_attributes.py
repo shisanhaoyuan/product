@@ -114,9 +114,18 @@ def fabric_content(raw):
 
 def converted_attribute(key, raw, shape):
     from .listing_generation import inch_copy, inch_value
+    from .listing_numbers import numeric_value
+
+    def checked(value):
+        try:
+            value = numeric_value(key, value, shape)
+        except ValueError:
+            return None
+        return value if valid_attribute(shape, value) else None
+
     if key == 'fabricContent' and isinstance(shape.get('items'), dict) and shape['items'].get('type') == 'object':
         value = fabric_content(raw)
-        return value if value and valid_attribute(shape, value) else None
+        return checked(value) if value else None
     if shape.get('type') == 'array':
         if not isinstance(shape.get('items'), dict):
             return None
@@ -140,8 +149,7 @@ def converted_attribute(key, raw, shape):
     if isinstance(raw, dict):
         if set(raw) != {'measure', 'unit'} or not raw.keys() <= props.keys():
             return None
-        value = inch_value(shape, raw)
-        return value if valid_attribute(shape, value) else None
+        return checked(inch_value(shape, raw))
     if not isinstance(raw, (str, int, float, bool)):
         return None
     text = ' '.join(str(raw).split())
@@ -152,7 +160,7 @@ def converted_attribute(key, raw, shape):
             return None
         number = Decimal(text)
         value = int(number) if number == int(number) else float(number)
-        return value if Decimal(str(value)) == number and valid_attribute(shape, value) else None
+        return checked(value) if Decimal(str(value)) == number else None
     if shape.get('type') == 'boolean':
         return {'yes': True, 'true': True, 'no': False, 'false': False}.get(text.casefold())
     if isinstance(raw, bool):
@@ -392,7 +400,7 @@ def enrich_attributes(row, spec, facts, ai, audit, index):
             continue
         if action['kind'] == 'estimate' and not re.search(r'style|theme|recommended|occasion|room|usage', key, re.I):
             continue
-        value = candidate_value(shape, action.get('value'))
+        value = candidate_value(shape, action.get('value'), key)
         if (empty(value) or unsafe_copy(value) or PROMOTION.search(str(value)) or FORBIDDEN.search(str(value))
                 or semantic_patch_error(path, value, facts, estimated=action['kind'] == 'estimate')):
             continue

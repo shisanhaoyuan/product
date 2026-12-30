@@ -37,6 +37,11 @@ export function listingVariantPrices(doc: ListingDocument, edits: Record<string,
   }));
 }
 
+// 与后端 suggested_msrp 一致：取两倍售价的整数部分，再加 0.99。
+export function suggestedMsrp(price: number) {
+  return Math.floor(price * 2) + 0.99;
+}
+
 // 与后端 Decimal 一致，用整数分和十进制倍率计算，避免浮点误差少算一元。
 export function amazonSellingPrice(cost: AmazonCost, multiplier: string) {
   const cents = (value: string) => {

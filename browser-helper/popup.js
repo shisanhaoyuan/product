@@ -1,6 +1,6 @@
 const manifest = chrome.runtime.getManifest();
 document.querySelector('h3').textContent = manifest.name;
-document.querySelector('#version').textContent = `当前插件版本 ${manifest.version}，四个采集入口共用此插件。`;
+document.querySelector('#version').textContent = `当前插件版本 ${manifest.version}。`;
 document.querySelector('#enable').addEventListener('click', async () => {
   const status = document.querySelector('#status');
   try {
@@ -16,6 +16,6 @@ document.querySelector('#enable').addEventListener('click', async () => {
     await chrome.scripting.unregisterContentScripts({ ids: [id] }).catch(() => {});
     await chrome.scripting.registerContentScripts([{ id, matches, js: ['bridge.js'], persistAcrossSessions: true }]);
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['bridge.js'] });
-    status.textContent = '已连接，可返回商品库继续抓取。';
+    status.textContent = '已连接，请返回商品库继续操作。';
   } catch (e) { status.textContent = e.message; }
 });

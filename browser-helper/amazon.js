@@ -3,7 +3,11 @@
 (/* 初始化此标签页的采集观察器，人工操作期间保留任务归属。 */ () => {
   // 已识别的复选框页面使用共用流程；其他验证保留人工处理。
   let checkpointStep, checkpointDenied = false, checkpointReleased = false, requestId;
-  const send = message => chrome.runtime.sendMessage({ channel: 'catalog-capture-v1', requestId, ...message });
+  const stockOnly = chrome.runtime.getManifest?.().background?.service_worker === 'stock-worker.js';
+  const channel = stockOnly ? 'catalog-stock-v1' : 'catalog-capture-v1';
+  const locationHelp = stockOnly ? 'jiwu-stock-location-help' : 'jiwu-location-help';
+  const variantHelp = stockOnly ? 'jiwu-stock-variant-help' : 'jiwu-variant-help';
+  const send = message => chrome.runtime.sendMessage({ channel, requestId, ...message });
   let running = false, misses = 0, imageWait = 0, imageStable = 0, lastGallery = '';
   const locationState = globalThis.jiwuLocationState();
   /** 判断候选元素在本页是否可见，为采集状态的判断提供依据。 */
@@ -26,8 +30,8 @@
   /** 结束本轮页面监听及定时工作，避免任务完成后继续报告旧状态。 */
   function stop() {
     clearInterval(timer);
-    document.getElementById('jiwu-location-help')?.remove();
-    document.getElementById('jiwu-variant-help')?.remove();
+    document.getElementById(locationHelp)?.remove();
+    document.getElementById(variantHelp)?.remove();
   }
   const timer = setInterval(/* 前一轮观察结束后再读取任务，避免定时回调重叠。 */ async () => {
     if (running) return;
@@ -80,10 +84,10 @@
         await report(task, observed ? 'variant' : 'identity', false, observed);
         if (task.foreground && observed && !task.followVariant) {
           // 员工主动打开的采集页可以直接切换子变体，后续仍由同一个任务核对并回传。
-          let notice = document.getElementById('jiwu-variant-help');
+          let notice = document.getElementById(variantHelp);
           if (!notice) {
             notice = document.createElement('div');
-            notice.id = 'jiwu-variant-help';
+            notice.id = variantHelp;
             notice.style.cssText = 'position:fixed;bottom:18px;left:18px;right:18px;z-index:2147483647;padding:14px;background:#fff5de;color:#482f08;border:1px solid #ba913e;font:16px/1.5 sans-serif';
             document.body.append(notice);
           }
@@ -97,7 +101,7 @@
         }
         return;
       }
-      document.getElementById('jiwu-variant-help')?.remove();
+      document.getElementById(variantHelp)?.remove();
       identityWaitSince = undefined;
       if (document.querySelector('form[action*="validateCaptcha"], input#captchacharacters')) return;
       const asinInput = document.createElement('input');
@@ -110,16 +114,16 @@
         if (locationStatus === 'invalid') {
           await report(task, 'location', true);
           sourceSnippet = undefined;
-          if (!document.getElementById('jiwu-location-help')) {
+          if (!document.getElementById(locationHelp)) {
             const banner = document.createElement('div');
-            banner.id = 'jiwu-location-help';
+            banner.id = locationHelp;
             banner.textContent = `集物采集已暂停：请点击 Amazon 左上角配送地址，设置${task.marketplace === 'CA' ? '加拿大邮编 M5V 3L9' : '美国邮编 10001'}并确认。完成后自动继续；本浏览器会保留地区设置，请勿使用无痕模式。`;
             banner.style.cssText = 'position:fixed;bottom:20px;left:20px;right:20px;z-index:2147483647;padding:18px;background:#e8f1fc;color:#172d48;border:2px solid #709ac7;border-radius:12px;font:16px/1.6 sans-serif;box-shadow:0 4px 20px #0003';
             document.body.append(banner);
           }
           return;
         }
-        document.getElementById('jiwu-location-help')?.remove();
+        document.getElementById(locationHelp)?.remove();
         if (task.mode === 'stock') {
           // 同一校验、同一普通购买区。只交付库存文字和已核验的邮编。
           sourceSnippet ??= globalThis.jiwuOfferReader('stock');

@@ -5,7 +5,8 @@ from .amazon_markets import source_market, market_config, location_matches
 from .source_prices import FULFILLMENT_QUOTE_KEYS, homepage_quote, valid_price, web_adjustment
 import json
 import re
-from decimal import ROUND_FLOOR, Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation
+from .listing_prices import ending_99
 
 PRICE_RULE = 'amazon_captured_original_v2'
 ORDINARY_PRICE_RULE = 'amazon_regular_no_reference_v2'
@@ -46,7 +47,7 @@ def display_legacy_offers(item):
 # 将来源计价基数乘倍率，向下取整后加 0.99 作为自动售价。
 def selling_price(basis, multiplier):
     """Automatic Amazon prices keep the multiplied dollar part and end in .99."""
-    return (basis * multiplier).to_integral_value(rounding=ROUND_FLOOR) + Decimal('.99')
+    return ending_99(basis * multiplier)
 
 
 def web_cost(facts):

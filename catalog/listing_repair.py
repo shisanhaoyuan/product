@@ -106,7 +106,7 @@ def repair_row(row,schema,issues,facts,ai,audit,round_number, *, parent_sources=
             raise ListingAIError('修复计划包含越权或重复字段，整轮未采用')
         seen.add(path)
         action=ranked_action(action,fields[path],facts)
-        value=candidate_value(fields[path],action.get('value'))
+        value=candidate_value(fields[path], action.get('value'), path.split('.')[-1])
         if empty(value) or not valid_evidence(action,facts):
             rejected.append(dict(path=path,message='修复值或依据未通过校验'))
             continue

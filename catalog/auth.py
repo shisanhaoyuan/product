@@ -22,7 +22,7 @@ def patrol_access(method, path):
     if method == 'POST':
         return path in {'/api/auth/logout', '/api/auth/password'} or bool(re.fullmatch(
             r'/api/store-items/stock-patrol/(US|CA)/(sync|claim|result)', path))
-    return method == 'GET' and (path == '/api/products/images/helper.zip' or bool(re.fullmatch(
+    return method == 'GET' and (path == '/api/store-items/stock-patrol/helper.zip' or bool(re.fullmatch(
         r'/api/store-items/stock-patrol/(US|CA)', path)))
 
 
