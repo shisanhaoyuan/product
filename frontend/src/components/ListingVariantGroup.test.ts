@@ -79,6 +79,30 @@ const props = {
 };
 
 describe('variant review table', () => {
+  it('marks only complete duplicate combinations, even with a sibling hidden by a filter', async () => {
+    const data = structuredClone(rows);
+    const axes = ['color', 'size'];
+    const render = (matching?: Set<string>) => renderToString(createSSRApp(ListingVariantGroup, {
+      ...props, rows: data, group: { ...group, axes, allowed_axes: axes }, matching,
+    }));
+    const marked = (html: string) => (html.match(/<td[^>]*variant-edit-cell[^>]*>/g) || [])
+      .filter(cell => cell.includes('missing-cell'));
+    data[1].variant_values = { color: '  RED ' };
+    expect(marked(await render())).toHaveLength(0);
+    data[1].visible.size = 'Small';
+    const duplicate = await render();
+    expect(marked(duplicate)).toHaveLength(4);
+    const filtered = await render(new Set(['red']));
+    expect(marked(filtered)).toHaveLength(2);
+    expect(filtered).toContain('与 blue 组合重复');
+    data[1].visible.size = '';
+    const incomplete = await render();
+    expect(marked(incomplete)).toHaveLength(1);
+    expect(incomplete).not.toContain('组合重复');
+    data[1].visible.size = 'Large';
+    expect(marked(await render())).toHaveLength(0);
+  });
+
   it('keeps the same group selection across siblings and hides the empty loading menu', async () => {
     const data = structuredClone(rows);
     data[1].visible.variantAttributeNames = ['finish'];

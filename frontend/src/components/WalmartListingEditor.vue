@@ -142,6 +142,7 @@ function showValidationFailure() {
 const selected = ref<string[]>([]),
   confirmDialog = ref<HTMLDialogElement>();
 const optionalQuery = ref('');
+const sharedOpen = ref(false);
 
 const zoomDialog = ref<HTMLDialogElement>();
 const zoomUrl = ref('');
@@ -519,7 +520,7 @@ const sharedAttributes = computed(() => {
   }).sort((a, b) => +b.field.flagged - +a.field.flagged || +!!b.cell.text - +!!a.cell.text ||
     +b.field.recommended - +a.field.recommended);
 });
-watch(() => current.value?.listing_id, () => { optionalQuery.value = ''; });
+watch(() => current.value?.listing_id, () => { optionalQuery.value = ''; sharedOpen.value = false; });
 const attributeEditor = ref<{ sku: string; path: string; variant?: boolean }>();
 const attributeRow = computed(() => doc.value?.rows.find(row => row.platform_sku === attributeEditor.value?.sku));
 const attributeField = computed(() => {
@@ -550,7 +551,50 @@ function applyAttribute(value: unknown) {
 }
 const variantPrices = computed(() => doc.value ? listingVariantPrices(doc.value, costEdits.value) : {});
 // 问题侧栏与完整表单共用组级编辑和逐行版本保存逻辑。
+// Compare errors against their saved field, so editing one SKU never hides a sibling's error.
+const savedRows = computed(() => {
+  const rows: ListingRow[] = saved.value ? JSON.parse(saved.value).rows : [];
+  return new Map(rows.map(row => [row.platform_sku, row]));
+});
+const sheetIssues = computed(() => {
+  const draft = doc.value;
+  const bySku = new Map<string, Map<string, string>>();
+  if (!draft) return bySku;
+  const group = displayedVariantGroup.value;
+  const family = new Set(group.skus);
+  const axes = displayedAxes(group, draft.rows, activeSku.value);
+  function value(row: ListingRow, section: string, key: string) {
+    if (section === 'visible' && axes.includes(key) && Object.hasOwn(row.variant_values || {}, key))
+      return row.variant_values?.[key];
+    if (section === 'visible' || section === 'orderable' || section === 'extra') return row[section][key];
+    return row[section as keyof ListingRow];
+  }
+  for (const row of draft.rows) {
+    const sku = row.platform_sku;
+    if (!family.has(sku)) continue;
+    const report = draft.validation.revision === draft.revision ? draft.validation.rows?.[sku] : undefined;
+    const generated = !generationStale.value && !report?.valid ? generation.value?.report.rows[sku] : undefined;
+    const problems = [...(generated?.issues || []), ...(report?.errors || [])];
+    for (const issue of problems.filter(item => item.code !== 'variant_group')
+      .flatMap(item => item.details?.length ? item.details : [item])) {
+      if (!issue.path) continue;
+      const [section, key] = listingIssuePath(issue.path, draft.marketplace).split(/[.\[]/);
+      if (dirty.value) {
+        const savedRow = savedRows.value.get(sku);
+        if (!savedRow || savedRow.product_type !== row.product_type ||
+            JSON.stringify(value(savedRow, section, key)) !== JSON.stringify(value(row, section, key))) continue;
+      }
+      const fields = bySku.get(sku) ?? new Map<string, string>();
+      fields.set([section, key].filter(Boolean).join('.').toLowerCase(), issue.message);
+      bySku.set(sku, fields);
+    }
+  }
+  return bySku;
+});
+const sharedErrorCount = computed(() => sharedAttributes.value.filter(({ field }) =>
+  sheetIssues.value.get(activeSku.value)?.has(field.path.toLowerCase())).length);
 const groupEditorProps = computed(() => ({
+  fieldErrors: sheetIssues.value,
   rows: doc.value!.rows, activeSku: activeSku.value, specs: specs.value, asins: asins.value,
   labels: doc.value!.labels, disabled: busy.value || generating.value || allocatingCodes.value || !!draftConflict.value || !canEdit.value,
   axesLoading: !!current.value?.product_type && (loadingSpec.value === current.value.product_type ||
@@ -1697,6 +1741,7 @@ async function reconcile(a: Attempt) {
 }
 async function goSection(section: string) {
   tab.value = section === 'results' ? section : 'basic';
+  if (section === 'optional') sharedOpen.value = true;
   await nextTick();
   const target = section === 'results' ? '.listing-results' : '#listing-' + section;
   root.value?.querySelector(target)?.scrollIntoView({ block: 'start' });
@@ -2692,14 +2737,17 @@ onBeforeUnmount(() => {
           <section v-if="tab === 'basic' && (optionalQuery || sharedAttributes.length)"
             id="listing-optional" class="listing-form-section shared-attributes" aria-label="商品选填属性">
             <header>
-              <strong>选填属性</strong>
-              <small v-if="displayedVariantGroup.skus.length > 1">同组相同的属性只显示一次，差异见子商品表右侧</small>
-              <input v-model="optionalQuery" type="search" placeholder="搜索名称或属性值" aria-label="搜索选填属性" />
+              <button type="button" class="shared-toggle" :aria-expanded="sharedOpen" @click="sharedOpen = !sharedOpen; optionalQuery = ''">
+                {{ sharedOpen ? '收起选填项' : '查看选填项' }}（{{ sharedAttributes.length }}）
+                <span v-if="sharedErrorCount" class="seller-risk-label">{{ sharedErrorCount }} 项异常</span>
+              </button>
+              <small v-if="displayedVariantGroup.skus.length > 1">同组共用属性，差异项可在子商品表中展开</small>
+              <input v-if="sharedOpen" v-model="optionalQuery" type="search" placeholder="搜索名称或属性值" aria-label="搜索选填属性" />
             </header>
-            <div class="shared-values">
+            <div v-if="sharedOpen" class="shared-values">
               <button v-for="{ field, cell } in sharedAttributes" type="button" :key="field.path"
                 :data-attribute="field.path" :title="cell.text ? field.label + ' · ' + cell.text : field.label"
-                :class="{ flagged: field.flagged }" aria-haspopup="dialog"
+                :class="{ flagged: field.flagged, invalid: sheetIssues.get(activeSku)?.has(field.path.toLowerCase()) }" aria-haspopup="dialog"
                 @click="attributeEditor = { sku: activeSku, path: field.path }">
                 <span>{{ field.label }}</span>
                 <b v-if="cell.text">{{ cell.text }}</b>

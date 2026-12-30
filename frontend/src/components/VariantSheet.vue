@@ -3,8 +3,9 @@ import { nextTick, ref } from 'vue';
 
 defineProps<{
   count: number; single?: boolean; catalog?: boolean; differences?: boolean;
-  optional?: boolean; expandable?: boolean;
+  optionalCount?: number; optionalOpen?: boolean; optionalErrors?: number; expandable?: boolean;
 }>();
+const emit = defineEmits<{ toggleOptional: [] }>();
 const wide = ref(false);
 const sheet = ref<HTMLDivElement>();
 async function toggleSize() {
@@ -13,6 +14,17 @@ async function toggleSize() {
   sheet.value?.scrollIntoView({ block: 'start', inline: 'nearest' });
 }
 const viewport = ref<HTMLDivElement>();
+
+let previousLeft = 0;
+async function toggleOptional() {
+  const left = viewport.value?.scrollLeft ?? 0;
+  emit('toggleOptional');
+  await nextTick();
+  if (viewport.value?.querySelector('th[data-section="optional"]')) {
+    previousLeft = left;
+    moveTo('optional');
+  } else if (viewport.value) viewport.value.scrollLeft = previousLeft;
+}
 
 // Start each section just beyond the pinned identity columns, without changing rows.
 function moveTo(section: string) {
@@ -34,11 +46,16 @@ function moveTo(section: string) {
       <nav :aria-label="single ? '商品列定位' : '子商品列定位'">
         <button type="button" @click="moveTo('variants')">规格与图片</button>
         <button type="button" @click="moveTo('prices')">价格与库存</button>
-        <button v-if="differences" type="button" @click="moveTo('diff')">其他差异</button>
-        <button type="button" @click="moveTo('codes')">商品编码</button>
-        <button type="button" @click="moveTo('copy')">标题与卖点</button>
         <button v-if="!catalog" type="button" @click="moveTo('cost')">来源核价</button>
-        <button v-if="optional" type="button" @click="moveTo('optional')">选填差异</button>
+        <button v-if="differences" type="button" @click="moveTo('diff')">其他差异</button>
+        <button v-if="catalog" type="button" @click="moveTo('codes')">商品编码</button>
+        <button type="button" @click="moveTo('copy')">标题与卖点</button>
+        <button v-if="optionalCount" type="button" :aria-expanded="!!optionalOpen" class="optional-toggle"
+          @click="toggleOptional">
+          {{ optionalOpen ? '收起选填项' : '查看选填项' }}（{{ optionalCount }}）
+          <span v-if="optionalErrors">{{ optionalErrors }} 列异常</span>
+        </button>
+        <button v-if="!catalog" type="button" @click="moveTo('codes')">商品编码</button>
       </nav>
       <slot name="actions" />
       <button v-if="expandable" type="button" class="btn small sheet-expand" :aria-pressed="wide" @click="toggleSize">
@@ -75,6 +92,8 @@ function moveTo(section: string) {
   font-size: 13px;
 }
 .variant-sheet { scroll-margin-top: calc(var(--header-height) + 50px); }
+.listing-workspace .sheet-grid .sheet-sku { padding: 6px; }
+.listing-workspace .sheet-grid :is(th, td):not(.sheet-number, .sheet-sku, .sheet-images) { padding-inline: 7px; }
 .listing-workspace:has(.sheet-wide) { grid-template-columns: minmax(0, 1fr); }
 .listing-workspace:has(.sheet-wide) > .listing-sku-sidebar { display: none; }
 .sheet-wide .sheet-viewport { max-height: 74vh; }
@@ -109,6 +128,15 @@ function moveTo(section: string) {
   font: inherit;
   cursor: pointer;
 }
+.sheet-tools nav .optional-toggle {
+  border: 1px solid #d6e1ec;
+  border-radius: 5px;
+  background: #f5f9fd;
+  color: #305e87;
+}
+.optional-toggle::after { content: '▾'; margin-left: 3px; }
+.optional-toggle[aria-expanded="true"]::after { content: '▴'; }
+.optional-toggle span { color: #bb252e; font-weight: 600; }
 .sheet-tools nav button[aria-pressed="true"],
 .sheet-tools nav button:hover,
 .sheet-tools nav button:focus-visible {

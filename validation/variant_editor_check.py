@@ -137,7 +137,6 @@ def main():
                 output.mkdir(parents=True, exist_ok=True)
                 menu = table.locator('.axis-menu')
                 expect(menu).to_be_visible()
-                assert len(spec_requests) == 1
                 expect(table.locator('tr.active input.variant-select')).not_to_be_checked()
                 page.mouse.move(0, 0)
                 expect(table.locator('tr.active td.sheet-sku')).to_have_css('background-color', 'rgb(255, 255, 255)')
@@ -147,7 +146,6 @@ def main():
                 expect(page.locator('.listing-tabs .required-tag')).to_be_visible()
                 expect(page.locator('.listing-gaps')).to_contain_text('售价')
                 table.locator('tbody tr').first.locator('.sheet-sku button.sheet-link').click()
-                print('Expired axis menu recovered once, first row neutral, required badge navigated to missing SKU.', flush=True)
                 button = table.locator('th[data-section="prices"] .keepa-fill')
                 expect(button).to_be_visible()
                 expect(button).to_have_text('Keepa 补价 · 2 SKU')
@@ -161,6 +159,11 @@ def main():
                 expect(button).to_have_text('Keepa 补价 · 0 SKU')
                 expect(button).to_be_disabled()
                 page.reload()
+                # The initial category repair may itself refresh the menu. Reload without
+                # another repair to exercise the expired-spec fallback in that case.
+                expect(menu).to_be_visible()
+                assert len(spec_requests) == 1, spec_requests
+                print('Expired axis menu recovered once, first row neutral, required badge navigated to missing SKU.', flush=True)
                 expect(button).to_be_visible()
                 expect(button).to_be_disabled()
                 expect(table.locator('.source-cost input').nth(4)).to_have_value('44.00')
@@ -196,10 +199,13 @@ def main():
                 tools.click()
                 expect(stock_form).to_be_visible()
                 tools.click()
-                for width in (1600, 1180, 390):
+                for width in (1920, 1600, 1180, 390):
                     page.set_viewport_size({'width': width, 'height': 960})
                     page.screenshot(path=str(output / f'editor-{width}.png'))
                     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), width
+                    if width >= 1180:
+                        assert page.locator('.listing-workspace').bounding_box()['width'] >= width - 20
+                        assert page.locator('.listing-sku-sidebar').bounding_box()['width'] <= 198
                 page.set_viewport_size({'width': 1600, 'height': 1000})
                 navigation = page.get_by_role('navigation', name='刊登资料分组')
                 navigation.get_by_text('处理结果').click()
@@ -210,13 +216,22 @@ def main():
                 expect(page.locator('#listing-basic')).to_be_in_viewport()
                 expect(table.locator('thead')).to_contain_text('颜色')
                 expect(table.locator('thead')).not_to_contain_text('饰面')
-                expect(table.locator('thead')).to_contain_text('尺寸')
+                expect(table.locator('th.optional-column')).to_have_count(0)
+                expect(table.locator('thead')).not_to_contain_text('商品资料')
+                links = child.locator('.sheet-sku .sku-links')
+                expect(links.locator('.listing-sku-detail-link')).to_have_count(1)
+                expect(links.locator('.card-source')).to_have_count(1)
+                links_x = links.bounding_box()['x']
                 expect(table.locator('thead')).to_contain_text('平台 SKU / ASIN')
                 pinned = table.locator('th.sheet-sku')
                 before = pinned.bounding_box()['x']
                 table.get_by_role('button', name='标题与卖点').click()
                 assert table.locator('.sheet-viewport').evaluate('(el) => el.scrollLeft > 0')
                 assert abs(pinned.bounding_box()['x'] - before) < 1
+                assert abs(links.bounding_box()['x'] - links_x) < 1
+                table.get_by_role('button', name='商品编码', exact=True).click()
+                expect(child.locator('td.sheet-code-type + td.sheet-code:last-child')).to_be_in_viewport()
+                assert abs(links.bounding_box()['x'] - links_x) < 1
                 table.get_by_role('button', name='规格与图片').click()
                 expect(page.locator('.listing-sku-sidebar')).not_to_contain_text(first['source_sku'])
                 cards = page.locator('.listing-sku-card')
@@ -225,8 +240,13 @@ def main():
                 expect(cards).not_to_contain_text(second['platform_sku'])
                 expect(cards.locator('input[type=checkbox]')).to_have_count(1)
                 sizes = table.locator('td[data-attribute="visible.size"]')
+                expect(sizes).to_have_count(0)
+                expect(page.locator('.shared-values')).to_have_count(0)
+                table.get_by_role('button', name='查看选填项').click()
                 expect(sizes.first).to_have_text('')
                 expect(sizes.nth(1)).to_contain_text('18 in')
+                table.get_by_role('button', name='收起选填项').click()
+                expect(sizes).to_have_count(0)
                 navigation.get_by_text('选填属性').click()
                 shared = page.locator('.shared-attributes')
                 expect(shared).to_be_in_viewport()
@@ -236,18 +256,20 @@ def main():
                 expect(shared.get_by_text('加州 65 号警告内容（')).to_have_count(1)
                 expect(shared.get_by_text('尺寸（Size）', exact=True)).to_have_count(0)
                 shared.get_by_label('搜索选填属性').fill('finish')
-                expect(shared.get_by_role('button')).to_have_count(1)
-                shared.get_by_role('button').click(position=corner)
+                expect(shared.locator('.shared-values button')).to_have_count(1)
+                shared.locator('.shared-values button').click(position=corner)
                 expect(page.locator('.attribute-dialog')).to_contain_text(first['platform_sku'])
                 expect(page.locator('.attribute-dialog')).to_contain_text('饰面（Finish）')
                 page.keyboard.press('Escape')
                 shared.get_by_label('搜索选填属性').clear()
                 table.get_by_role('button', name='放大表格').click()
                 expect(page.locator('.listing-sku-sidebar')).to_be_hidden()
-                table.get_by_role('button', name='选填差异', exact=True).click()
+                table.get_by_role('button', name='查看选填项').click()
                 expect(table.locator('th.optional-start')).to_have_css('border-left-width', '3px')
                 expect(table.locator('td.optional-start')).to_have_count(6)
-                expect(table.locator('.optional-column ~ :not(.optional-column)')).to_have_count(0)
+                expect(table.locator('th.optional-column + th[data-section="codes"] + th:last-child')).to_have_text('商品编码')
+                expect(table.locator('td.optional-column + td.sheet-code-type + td.sheet-code:last-child')).to_have_count(6)
+                expect(child.locator('.sheet-title + td [data-field="keyFeatures"]')).to_have_count(1)
                 expect(table).not_to_contain_text('选填缺')
                 expect(table.locator('td.optional-column.missing-cell, .optional-missing-cell')).to_have_count(0)
                 page.screenshot(path=str(output / 'optional-comparison.png'))
@@ -308,6 +330,16 @@ def main():
                 assert not repaired['variant_groups'][0]['errors'], repaired['variant_groups'][0]['errors']
                 detail.fill('Child editor Brown')
                 expect(table_first).to_have_value('Child editor Brown')
+                table_first.fill('  BLUE  ')
+                marked = table.locator('td.variant-edit-cell.missing-cell')
+                expect(marked).to_have_count(2)
+                expect(marked.first).to_contain_text(second['platform_sku'])
+                expect(marked.last).to_contain_text(first['platform_sku'])
+                expect(marked.first).to_have_css('background-color', 'rgb(255, 230, 230)')
+                table.locator('.sheet-viewport').evaluate("el => { el.scrollTo(0,0); el.scrollIntoView({block:'center'}) }")
+                page.screenshot(path=str(output / 'duplicate-color.png'))
+                table_first.fill('Child editor Brown')
+                expect(marked).to_have_count(0)
                 # The group color is a variant override; keep the base product color.
                 click_padding(table.locator('td.variant-edit-cell').first)
                 expect(attribute.locator('input')).to_have_value('Child editor Brown')
@@ -326,7 +358,7 @@ def main():
                         pending_stock.append((route, route.fetch()))
                     else:
                         route.fallback()
-                page.route(origin + base, hold_save)
+                page.route(origin + base + '?compact=*', hold_save)
                 stock.fill('12')
                 stock.press('Tab')
                 for _ in range(100):
@@ -335,7 +367,7 @@ def main():
                     page.wait_for_timeout(50)
                 (route, response), = pending_stock
                 assert response.ok
-                page.unroute(origin + base, hold_save)
+                page.unroute(origin + base + '?compact=*', hold_save)
                 stock.fill('')
                 page.keyboard.type('37')
                 route.fulfill(response=response)
@@ -536,11 +568,12 @@ def main():
                 condition('缺价格').check()
                 expect(table.locator('tbody tr')).to_have_count(3)
                 bulk.click()
-                expect(dialog.get_by_role('button', name='应用到 5 个 SKU')).to_be_visible()
+                # Both unknown and unpublished allow draft edits, including hidden rows.
+                expect(apply_all).to_be_visible()
                 dialog.get_by_text('取消', exact=True).click()
                 expect(table.locator('.variant-match')).to_have_count(3)
                 expect(cards).to_contain_text('筛选命中 3 / 6')
-                expect(table.locator('th.optional-column').filter(has_text='尺寸')).not_to_contain_text('整组缺')
+                expect(table.locator('th.optional-column')).to_have_count(0)
                 page.get_by_label('全选当前筛选商品进行校验').check()
                 expect(selected_review).to_contain_text('选中（3）')
                 table.get_by_role('button', name='对照整组').click()
@@ -548,9 +581,10 @@ def main():
                 expect(choices.first).to_be_disabled()
                 expect(table.locator('input.variant-select:checked')).to_have_count(3)
                 table.get_by_role('button', name='只看命中').click()
+                shared.get_by_role('button', name='查看选填项').click()
                 shared.evaluate("el => el.scrollIntoView({block:'start'})")
                 page.evaluate('window.scrollBy(0,-125)')
-                assert shared.get_by_role('button').first.bounding_box()['height'] < 56
+                assert shared.locator('.shared-values button').first.bounding_box()['height'] < 56
                 page.screenshot(path=str(output / 'multi-filter.png'))
                 condition('缺主图').uncheck()
                 expect(selected_review).to_contain_text('选中（2）')
@@ -571,6 +605,7 @@ def main():
                 page.get_by_role('button', name='清空筛选').click()
                 expect(table.locator('tbody tr')).to_have_count(6)
                 expect(condition('同组选填缺失（提醒）')).to_have_count(0)
+                table.get_by_role('button', name='查看选填项').click()
                 expect(sizes).to_have_count(6)
                 # Reproduce a submitted primary with legacy modelNumber axes and
                 # one failed child. Exercise the real draft save and reload.

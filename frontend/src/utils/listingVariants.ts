@@ -1,4 +1,5 @@
-import type { ListingVariantGroup, ListingRow } from '../api/publishing';
+import { requiredValueMissing } from './listingPreparation';
+import type { JsonSchema, ListingVariantGroup, ListingRow } from '../api/publishing';
 
 export function axisTargets(group: ListingVariantGroup, editable: string[]) {
   const permitted = group.axis_editable_skus ?? (group.locked ? [] : group.skus);
@@ -97,4 +98,81 @@ export function reviewVariantValue(
   } else if (value === undefined || value === '') delete row.visible[key];
   else row.visible[key] = value;
   return true;
+}
+
+// Match the family comparison in listing_variants.value_key, not the translated display text.
+function axisIdentity(value: unknown): string {
+  if (Array.isArray(value)) return JSON.stringify(value.map(axisIdentity).sort());
+  if (value && typeof value === 'object') {
+    const fields = value as Record<string, unknown>;
+    return JSON.stringify(Object.keys(fields).sort().map(k => [k, axisIdentity(fields[k])]));
+  }
+  return String(value).trim().replace(/\s+/g, ' ').toLowerCase().replaceAll('ß', 'ss').replaceAll('ς', 'σ');
+}
+
+function axisProblem(value: unknown, schema?: JsonSchema): string {
+  if (requiredValueMissing(value, schema)) return '规格未填完整';
+  const type = Array.isArray(value) ? 'array' : typeof value;
+  if (schema?.type && (schema.type === 'integer' ? 'number' : schema.type) !== type) return '规格格式不符';
+  if (schema?.enum && !schema.enum.some(option => option === value)) return '不在类目可选值内';
+  if (Array.isArray(value)) {
+    if (value.length < (schema?.minItems ?? 0) || value.length > (schema?.maxItems ?? Infinity)) return '选项数量不符';
+    for (const item of value) {
+      const error = axisProblem(item, schema?.items);
+      if (error) return error;
+    }
+  } else if (typeof value === 'string') {
+    const key = value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    if (/^(?:na|unknown|none|null|undefined|未采集|未知|待核验|请选择|请输入|select|pleaseselect|notapplicable|notavailable)?$/.test(key))
+      return '请填写有效规格';
+    const length = Array.from(value).length;
+    if (length < (schema?.minLength ?? 0) || length > (schema?.maxLength ?? Infinity)) return '规格长度不符';
+  } else if (typeof value === 'number') {
+    if (schema?.type === 'integer' && !Number.isInteger(value)) return '请填写整数';
+    if (!Number.isFinite(value) || value < (schema?.minimum ?? -Infinity) || value > (schema?.maximum ?? Infinity))
+      return '数值超出范围';
+  }
+  return '';
+}
+
+// Use every member, including filtered siblings and historical values. Never edit the draft.
+export function variantFeedback(
+  members: ListingVariantGroup['members'],
+  axes: string[],
+  schema: (sku: string, key: string) => JsonSchema | undefined,
+  reported: (sku: string, key: string) => string,
+) {
+  const errors = new Map<string, Map<string, string>>();
+  const duplicates = new Set<string>();
+  const groups = new Map<string, string[]>();
+  if (!axes.length) return { errors, duplicates };
+  for (const member of members) {
+    const sku = member.platform_sku;
+    const fields = new Map<string, string>();
+    const values: string[] = [];
+    for (const key of axes) {
+      const value = member.values[key];
+      const message = axisProblem(value, schema(sku, key)) || reported(sku, key);
+      if (message) fields.set(key, message);
+      values.push(axisIdentity(value));
+    }
+    if (fields.size) {
+      if (member.in_batch) errors.set(sku, fields);
+      continue;
+    }
+    const signature = JSON.stringify(values);
+    const siblings = groups.get(signature) ?? [];
+    siblings.push(sku);
+    groups.set(signature, siblings);
+  }
+  for (const skus of groups.values()) {
+    if (skus.length < 2) continue;
+    for (const sku of skus) {
+      duplicates.add(sku);
+      const other = skus[0] === sku ? skus[1] : skus[0];
+      const message = '与 ' + other + (skus.length > 2 ? ' 等' : '') + ' 组合重复';
+      errors.set(sku, new Map(axes.map(key => [key, message])));
+    }
+  }
+  return { errors, duplicates };
 }
