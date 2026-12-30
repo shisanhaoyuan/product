@@ -51,6 +51,15 @@ const emit = defineEmits<{
 const rowsBySku = computed(() => new Map(props.rows.map((row) => [row.platform_sku, row])));
 const targets = computed(() => axisTargets(props.group, props.editableSkus));
 const axes = computed(() => displayedAxes(props.group, props.rows, props.activeSku));
+const groupedErrors = computed(() => {
+  const messages = new Map<string, Set<string>>();
+  for (const { message, platform_sku } of props.group.errors) {
+    const skus = messages.get(message) ?? new Set<string>();
+    if (platform_sku) skus.add(platform_sku);
+    messages.set(message, skus);
+  }
+  return Array.from(messages, ([message, skus]) => ({ message, skus: [...skus] }));
+});
 function missingField(sku: string, path: string, fallback: boolean) {
   return props.requiredGaps?.get(sku)?.some(entry => entry.path === path) ?? fallback;
 }
@@ -367,7 +376,7 @@ function editCalculation(event: MouseEvent) {
         <details>
           <summary>分组规则与属性依据</summary>
           <p>
-            组编号：{{ group.group_id }}。按整组属性组合查重，单列可以重复。组合重复时，按长、宽、高依次找出能区分子商品的一项，在变体颜色后只加该项的英寸数值，例如 Black (54)。仍重复时请复核真实规格。
+            组编号：{{ group.group_id }}。按整组属性组合查重，单列可以重复。地毯按配色、尺寸和款式区分，如 30 x 48 in (Runner)。其他重复组合优先在变体颜色后加一项能区分商品的实测英寸数值，例如 Black (54)。
           </p>
           <p>可单独勾选子变体校验和提交。未勾选的留在草稿，删除仅影响当前批次。</p>
           <p v-for="(rule, index) in group.rule_mappings" :key="index">
@@ -379,8 +388,14 @@ function editCalculation(event: MouseEvent) {
         </details>
       </div>
       <p v-for="warning in group.warnings || []" :key="warning" class="muted">{{ warning }}</p>
-      <div class="group-errors" v-if="group.errors.length">
-        <p v-for="(issue, index) in group.errors" :key="index">{{ issue.message }}</p>
+      <div class="group-errors" v-if="groupedErrors.length">
+        <div v-for="issue in groupedErrors" :key="issue.message">
+          <p>{{ issue.message }}</p>
+          <details v-if="issue.skus.length">
+            <summary>查看涉及的 {{ issue.skus.length }} 个 SKU</summary>
+            <p>{{ issue.skus.map(sku => asins[sku] ? asins[sku] + ' · ' + sku : sku).join('，') }}</p>
+          </details>
+        </div>
       </div>
     </template>
     <VariantSheet
@@ -857,6 +872,16 @@ function editCalculation(event: MouseEvent) {
   padding: 5px 12px;
   margin-top: 10px;
   background: #fff3ee;
+}
+.group-errors summary {
+  cursor: pointer;
+  margin-bottom: 6px;
+}
+.group-errors details p {
+  max-height: 10em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
 }
 .sheet-note,
 .field-notice {

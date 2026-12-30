@@ -50,6 +50,7 @@ export interface ListingRow {
 }
 /** 定位刊登或校验问题的字段路径及原因。 */
 export interface Issue {
+  platform_sku?: string;
   path: string;
   message: string;
   code?: string;

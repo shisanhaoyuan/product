@@ -163,6 +163,91 @@ def size_text(value):
     return inch_copy(text_value(value))
 
 
+# A selected rug Size carries both measurements and the cut. A single length
+# cannot distinguish, for example, a runner and a rectangle of the same size.
+_FOOT = r"""(\d{1,3})\s*(?:['′’]|ft\.?|feet)(?:\s*(\d{1,2})\s*(?:"|″|”|''|in(?:ches)?))?"""
+_RUG_SIZE = re.compile(
+    rf'{_FOOT}(?:\s*[x×✕]\s*{_FOOT})?\s*\((Runner|Rectangular|Round|Square|Oval)\)', re.I)
+
+
+def rug_size(value):
+    match = _RUG_SIZE.fullmatch(text_value(value) or '')
+    if not match:
+        return None
+    first, inches, second, extra, cut = match.groups()
+    if not second and cut.lower() != 'round':
+        return None
+    lengths = []
+    for feet, remainder in ((first, inches), (second, extra)):
+        if feet is None:
+            continue
+        if not int(feet) or int(remainder or 0) >= 12:
+            return None
+        lengths.append(str(int(feet) * 12 + int(remainder or 0)))
+    return ' x '.join(lengths) + ' in (' + cut.title() + ')'
+
+
+def rug_axes(rows, content, allowed, props, *, fixed_axes=None):
+    """Map the selected Amazon colour and rug cut, including Finish-only categories."""
+    from .listing_variants import valid_attribute
+    def selected(own, key):
+        evidence = (own.get('variant_evidence') or {}).get('values') or {}
+        for source in (evidence, own.get('attributes') or {}):
+            if not isinstance(source, dict):
+                continue
+            values = {text_value(v) for k, v in source.items() if name(k) == key and usable_axis_value(v)}
+            if values:
+                return values.pop() if len(values) == 1 else None
+
+    colors, sizes = {}, {}
+    for row in rows:
+        sku = row['platform_sku']
+        own = content.get(sku, {})
+        colors[sku] = selected(own, 'color')
+        sizes[sku] = rug_size(selected(own, 'size'))
+    if not any(sizes.values()) or not any(colors.values()):
+        return None
+    # Never turn an actual product finish into a colour label.
+    for base in ('color', 'finish'):
+        if base not in allowed or (fixed_axes is not None and base not in fixed_axes):
+            continue
+        if base == 'finish' and (not custom_field(base, props[base]) or any(
+                name(k) == 'finish' and usable_axis_value(v)
+                for sku in colors for k, v in (content.get(sku, {}).get('attributes') or {}).items())):
+            continue
+        mapped = {sku: color_value(v, props[base]) if base == 'color' else adapt(v, props[base])
+                  for sku, v in colors.items() if v}
+        if not any(mapped.values()):
+            continue
+        for size in ('size', 'sizeDescriptor'):
+            if fixed_axes is not None and set(fixed_axes) != {base, size}:
+                continue
+            if size not in allowed or not valid_attribute(props['variantAttributeNames'], [base, size]):
+                continue
+            labels = {sku: adapt(v, props[size]) for sku, v in sizes.items() if v}
+            if all(labels.values()) and all(mapped.values()):
+                return {base: mapped, size: labels}
+        if fixed_axes is not None and fixed_axes != [base]:
+            continue
+        if not custom_field(base, props[base]) or not valid_attribute(props['variantAttributeNames'], [base]):
+            continue
+        combined = {}
+        for sku, color in colors.items():
+            if not color or not sizes[sku]:
+                continue
+            size = sizes[sku]
+            compact = size.replace(' x ', 'x').replace(' in (', 'in ').rstrip(')')
+            for label in (f'{color} * {size}', f'{color} * {compact}',
+                          f'{color}*{compact.replace(" Rectangular", " Rect")}'):
+                value = adapt(label, props[base])
+                if value is not None:
+                    combined[sku] = value
+                    break
+        if combined:
+            return {base: combined}
+    return None
+
+
 def separate_shape_size(values, props):
     """Keep the distinct part of a compound Shape when this SKU already has Size."""
     from .listing_variants import valid_attribute, value_key
@@ -288,6 +373,8 @@ WEIGHT = re.compile(r'\b(?:weight|lbs?|pounds?|kg|kilograms?|ounces?|oz|grams?)\
 
 def size_suffix(value):
     """A supplier's Size can be a weight, a variant code or a mixed label."""
+    if normalized := rug_size(value):
+        return normalized
     if value and WEIGHT.search(value):
         # Some suppliers export both fields together, e.g. "24 Inch / 55 lbs".
         # Only separate an unambiguous trailing mass; do not guess from product prose.

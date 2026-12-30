@@ -568,7 +568,38 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                 warnings.append(warning + '；按现有来源档案和已采集的差异属性分组')
                 if apply:
                     logging.getLogger(__name__).warning('Amazon variation fallback listing=%s: %s', lid, warning)
-        if amazon and not missing_theme:
+        rug = None
+        if (amazon and apply and not errors and not historical and not locked
+                and (not exact_values or theme == ('color',))
+                and (missing_theme or theme and set(theme) <= {'color', 'size'})):
+            from .listing_variant_rules import rug_axes
+            rug = rug_axes(current, content, allowed, props, fixed_axes=axes if manual else None)
+        if rug:
+            if not manual:
+                axes = list(rug)
+            mappings = []
+            proposed_by_sku = {r['platform_sku']: r for r in current}
+            for key, values in rug.items():
+                applied = {}
+                for row in current:
+                    sku = row['platform_sku']
+                    row['visible']['variantAttributeNames'] = list(axes)
+                    if key in row.get('variant_reviewed_fields', []):
+                        continue
+                    if sku in values:
+                        set_variant_value(row, key, values[sku])
+                        applied[sku] = values[sku]
+                    elif key == 'color':
+                        # Mark only the variant label missing, preserving the product colour.
+                        set_variant_value(row, key, '')
+                    else:
+                        # A previous automatic Finish may contain just the colour.
+                        # Do not let this bare label masquerade as a unique size.
+                        row['visible'].pop(key, None)
+                suffix_mappings.append(dict(source='Colour Name / Size', target=key, method='amazon_rug_size',
+                    reason='按本 SKU 配色和地毯规格区分，英尺换算为英寸，保留款式',
+                    source_values={}, values=applied))
+        elif amazon and not missing_theme:
             mappings = []
             proposals = current
             if warning == '亚马逊子商品返回不同的 Variation Theme':

@@ -158,6 +158,100 @@ def test_fill_removes_only_matching_size_and_preserves_reviewed_shape():
         assert filled['visible']['shape'] == '2 INCH (King)'
 
 
+def rugs(pairs, axes, *, theme=True):
+    rows, basis, schemas = family([c for c, _ in pairs])
+    item = basis['items'][0]
+    item['source'] = 'Amazon_CA'
+    props = sections(schemas[PT], PT)['visible']['properties']
+    props.update(finish={'type': 'string', 'maxLength': 50}, size={'type': 'string'},
+                 sizeDescriptor={'type': 'string'})
+    props['variantAttributeNames']['items']['enum'] = axes
+    for row, variant, (color, size) in zip(rows, item['variants'], pairs):
+        row['visible'].update(variantAttributeNames=['finish'], finish=color)
+        content = variant['content']
+        content['attributes'] = {'Colour Name': color, 'Size': size}
+        if theme:
+            content['variant_evidence'] = dict(dimensions=['color_name', 'size_name'],
+                values={'color': color, 'size': size})
+    return rows, basis, schemas
+
+
+@pytest.mark.parametrize('theme', [True, False])
+def test_rug_finish_only_reopens_and_submits_each_selected_size_and_cut(theme):
+    # Same number of children as the reported batch, synthetic combinations.
+    colors = ['Beige/Navy/Blue/Orange/Colorful', 'Pink', 'Teal', 'Black/Neutral']
+    sizes = ["2'6\" x 4' (Runner)", "4' (Round)", "4' x 4' (Square)"] + [
+        f"3' x {n}' ({cut})" for n in range(5, 29) for cut in ('Rectangular', 'Runner')]
+    pairs = [(c, s) for c in colors for s in sizes]
+    rows, basis, schemas = rugs(pairs, ['finish'], theme=theme)
+    rows.reverse()
+    group, = plan(rows, basis, schemas, apply=True)
+    assert not group['errors'] and group['axes'] == ['finish']
+    labels = {}
+    for row in rows:
+        wire, _ = feed_item(listing() | row, schemas[PT], DEFAULT_VERSION, '')
+        labels[row['platform_sku']] = wire['Visible'][PT]['finish']
+    assert len(set(labels.values())) == 204
+    assert labels['SKU-0'] == colors[0] + ' * 30x48in Runner'
+    assert '48 in (Round)' in labels['SKU-1']
+    assert '48x48in Square' in labels['SKU-2']
+    snapshot = copy.deepcopy(rows)
+    assert not plan(rows, basis, schemas)[0]['errors']
+    assert not plan(rows, basis, schemas, apply=True)[0]['errors'] and rows == snapshot
+
+
+@pytest.mark.parametrize('size_axis', ['size', 'sizeDescriptor'])
+def test_rugs_use_available_size_and_do_not_hide_genuine_duplicates(size_axis):
+    pairs = [('Teal', "2'6\" x 10' (Runner)"), ('Teal', "2'6'' x 10' (Rectangular)"),
+             ('Teal', "2′6″ × 10′ (Runner)"), ('Pink', "2'6\" x 10' (Runner)")]
+    rows, basis, schemas = rugs(pairs, ['finish', size_axis])
+    group, = plan(rows, basis, schemas, apply=True)
+    assert group['axes'] == ['finish', size_axis]
+    assert {e['platform_sku'] for e in group['errors']} == {'SKU-0', 'SKU-2'}
+    assert rows[1]['visible'][size_axis] == '30 x 120 in (Rectangular)'
+    assert [r['visible']['finish'] for r in rows] == [c for c, _ in pairs]
+
+
+def test_rug_preserves_reviewed_finish_and_does_not_use_packaging_or_identifiers():
+    rows, basis, schemas = rugs([('Pink', "4' (Round)"), ('Pink', "5' (Round)"), ('Pink', '')], ['finish'])
+    basis['items'][0]['variants'][2]['content']['attributes']['Package Dimensions'] = '12 x 10 x 8 inch'
+    group, = plan(rows, basis, schemas, apply=True)
+    assert {e['platform_sku'] for e in group['errors']} == {'SKU-2'}
+    assert not rows[2]['visible'].get('finish')
+    rows[0].update(variant_manual=True, variant_reviewed_fields=['finish'])
+    rows[0]['visible']['finish'] = 'Operator finish'
+    rows[1]['visible']['finish'] = 'Pink'
+    plan(rows, basis, schemas, apply=True)
+    assert rows[0]['visible']['finish'] == 'Operator finish'
+    assert rows[1]['visible']['finish'] == 'Pink * 60 in (Round)'
+
+
+def test_rug_only_color_axis_preserves_base_color_and_misses_only_the_incomplete_child():
+    rows, basis, schemas = rugs([('Pink', "4' (Round)"), ('Pink', "4' x 4' (Square)"), ('Pink', '')], ['color'])
+    for variant in basis['items'][0]['variants']:
+        variant['content']['variant_evidence']['dimensions'] = ['color']
+    group, = plan(rows, basis, schemas, apply=True)
+    assert group['axes'] == ['color']
+    assert {e['platform_sku'] for e in group['errors']} == {'SKU-2'}
+    assert [r['visible']['color'] for r in rows] == ['Pink'] * 3
+    assert [variant_value(r, 'color') for r in rows] == ['Pink * 48 in (Round)', 'Pink * 48 x 48 in (Square)', '']
+    assert {e['platform_sku'] for e in plan(rows, basis, schemas)[0]['errors']} == {'SKU-2'}
+
+
+def test_rug_does_not_overwrite_a_real_finish_or_a_submitted_label():
+    pairs = [('Teal', "4' (Round)"), ('Teal', "5' (Round)")]
+    rows, basis, schemas = rugs(pairs, ['finish'])
+    for row, variant in zip(rows, basis['items'][0]['variants']):
+        variant['content']['attributes']['Finish'] = 'Matte'
+        row['visible']['finish'] = 'Matte'
+    plan(rows, basis, schemas, apply=True)
+    assert all(r['visible']['finish'] == 'Matte' for r in rows)
+    rows, basis, schemas = rugs(pairs, ['finish'])
+    before = copy.deepcopy(rows[0])
+    plan(rows, basis, schemas, apply=True, latest={'SKU-0': {'status': 'published'}})
+    assert rows[0] == before
+
+
 def beds(pairs, *, theme=True):
     rows, basis, schemas = family([color for color, _, _ in pairs])
     item = basis['items'][0]
