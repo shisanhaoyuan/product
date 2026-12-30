@@ -65,20 +65,38 @@ globalThis.jiwuOfferReader = function (mode) {
       return false;
     }
     if (mode === 'stock') {
+      const elapsed = Date.now() - started;
       const selected = controlled || panel;
       const owner = selected?.closest('#desktop_buybox, #buybox, #buybox_feature_div, #mobile_buybox');
-      const nodes = [...document.querySelectorAll(stockSelector)].filter(node =>
-        !unconfirmed && visible(node) && !excluded(node) &&
-        !node.closest('[id*="usedBuyBox" i], [id*="subscribe" i], [id*="prime" i]') &&
+      const eligible = node => !unconfirmed && visible(node) && !excluded(node) &&
+        !node.closest('[id*="usedBuyBox" i], [id*="subscribe" i], [id*="prime" i], [aria-hidden="true"], .a-offscreen, [id^="sp_detail"], [id^="similarities"]') &&
         (!selected || selected.contains(node) || (owner?.contains(node) &&
-          !node.closest('#buyBoxAccordion, [id^="newAccordionRow"], .a-accordion-row, [role="tabpanel"]'))));
-      const messages = [...new Set(nodes.filter(n => !nodes.some(other => other !== n && n.contains(other)))
-        .map(n => n.innerText.trim()).filter(Boolean))];
-      const text = messages.length === 1 && messages[0].length <= 300 ? messages[0] : '';
-      quoteStable = text === quoteSignature ? quoteStable + 1 : 0;
-      quoteSignature = text;
-      if (document.readyState === 'complete' && text && quoteStable >= 1) return { availability: text };
-      return Date.now() - started >= 30000 ? { availability: '' } : null;
+          !node.closest('#buyBoxAccordion, [id^="newAccordionRow"], .a-accordion-row, [role="tabpanel"]')));
+      const clean = node => (node.innerText || '').replace(/[\u200b-\u200d\ufeff]/g, '').replace(/\s+/g, ' ').trim();
+      const nodes = [...document.querySelectorAll(stockSelector + ', #availabilityInsideBuyBox, #availability-string')].filter(eligible);
+      // A color class alone is not stock evidence. Only accept standalone stock phrases
+      // in the main purchase area, never suggestion cards or other variants.
+      if (!nodes.some(clean) && !unconfirmed) {
+        for (const n of document.querySelectorAll(':is(#desktop_qualifiedBuyBox,#qualifiedBuybox,#buybox,#mobile_buybox) :is(.a-color-success,.a-color-price,[data-feature-name="availability"])')) {
+          if (eligible(n) && /^(?:in stock|currently unavailable|out of stock|(?:only )?\d+ (?:left in stock|in stock)(?:[ (–-].*)?)[.!]?$/i.test(clean(n))) nodes.push(n);
+        }
+      }
+      const candidates = nodes.filter(clean);
+      const messages = candidates.filter(n => !candidates.some(other => other !== n && n.contains(other))).map(clean);
+      const distinct = new Map(messages.map(t => [t.toLowerCase().replace(/[.!。]+$/, '').trim(), t]));
+      // A count qualified by "in stock" is more precise than an adjacent generic label.
+      if ([...distinct.keys()].some(t => /^(?:only )?\d+ (?:left in stock|in stock)\b|^in stock\s*:\s*\d+\b/.test(t)))
+        distinct.delete('in stock');
+      const text = distinct.size === 1 ? [...distinct.values()][0] : '';
+      const ready = document.readyState !== 'loading' && text && text.length <= 300;
+      quoteStable = ready && text === quoteSignature ? quoteStable + 1 : 0;
+      quoteSignature = ready ? text : '';
+      // Images, video and ads can keep the load event pending after a stable buy box.
+      if (ready && quoteStable >= 1) return { availability: text };
+      if (elapsed < 30000 || (ready && elapsed < 36000)) return null;
+      const reason = unconfirmed ? 'unconfirmed' : distinct.size > 1 ? 'conflict' :
+        text ? 'unstable' : 'missing';
+      return { availability: '', reason };
     }
     /** 复制指定报价节点的内容以供解析，避免破坏页面原结构。 */
     function clone(node) {

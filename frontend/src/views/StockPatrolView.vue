@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Activity, Boxes, Gauge, RefreshCw, Play, Pause } from '@lucide/vue';
+import StockMonitor from '../components/StockMonitor.vue';
+import { refreshMonitor } from '../composables/useStockMonitor';
 import { useAuth } from '../composables/useAuth';
 import { request } from '../api/client';
 import { stockPath, syncList, useStockPatrol, type Market } from '../composables/useStockPatrol';
@@ -93,7 +95,7 @@ async function refresh(force = false) {
   } finally {
     busy.value = false;
     if (!disposed && !document.hidden)
-      timer = setTimeout(() => refresh(), syncing.value ? 5000 : active.value ? 10000 : 30000);
+      timer = setTimeout(() => refresh(), syncing.value ? 5000 : active.value ? 10000 : 20000);
   }
 }
 function visible() {
@@ -129,11 +131,19 @@ onUnmounted(() => {
       <RouterLink v-if="auth.user?.catalog_admin" class="btn" to="/integrations"
         >数据接入</RouterLink
       >
-      <button class="btn" :disabled="busy" @click="refresh()">
+      <button
+        class="btn"
+        :disabled="busy"
+        @click="
+          refreshMonitor();
+          refresh();
+        "
+      >
         <RefreshCw :size="14" />刷新统计
       </button>
     </div>
   </div>
+  <StockMonitor />
   <section class="card controls">
     <div class="row">
       <div class="switch" aria-label="巡检站点">
@@ -146,7 +156,7 @@ onUnmounted(() => {
         >
           {{ m === 'US' ? '美国 US' : '加拿大 CA' }}
           <span v-if="patrols[m].active" class="in">
-            · 运行中 {{ patrols[m].work.length }}/{{ patrols[m].parallel }}</span
+            · 本机 {{ patrols[m].work.length }}/{{ patrols[m].parallel }}</span
           >
           <span v-else-if="patrols[m].warning" class="low"> · 请检查</span>
         </button>
@@ -238,14 +248,12 @@ onUnmounted(() => {
       <section class="card">
         <div class="row">
           <h2><Activity :size="17" />近 1 小时已核实</h2>
-          <span class="state" :class="{ active: active }"
-            >本机 · {{ patrol.message || '未运行' }}</span
-          >
+          <span v-if="active" class="state active">本机 · {{ patrol.message }}</span>
         </div>
         <div class="value">{{ fmt(data.today.speed) }} <small>次</small></div>
         <div class="row">
           <span
-            >站点执行中 <b>{{ data.totals.running }}</b></span
+            >已领取未归还 <b>{{ data.totals.running }}</b></span
           ><span
             >待复核 <b>{{ fmt(data.totals.issues) }}</b></span
           >
@@ -360,7 +368,7 @@ onUnmounted(() => {
                   >{{ r.asin }} ↗</a
                 >
               </td>
-              <td>{{ r.issue || r.evidence }}</td>
+              <td>{{ [r.issue, r.evidence].filter(Boolean).join(' · ') }}</td>
               <td data-label="状态" :class="r.state">{{ labels[r.state] }}</td>
               <td data-label="变化">{{ changes[r.change_kind] }}</td>
             </tr>

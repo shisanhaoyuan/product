@@ -132,7 +132,11 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
           requestId: data.requestId, expires: Date.now() + 600000 } });
         if (idle || stockOnly) {
           try { await chrome.tabs.update(tab.id, { url, ...(active ? { active: true } : {}) }); }
-          catch { await chrome.storage.session.remove(key); throw new Error('原采集标签页已关闭，请重新开始采集。'); }
+          catch {
+            await chrome.storage.session.remove(key);
+            if (stockOnly) return { itemFailure: true, error: '巡检标签页已关闭' };
+            throw new Error('原采集标签页已关闭，请重新开始采集。');
+          }
         }
         return { started: true };
       });
@@ -177,11 +181,11 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
           if (current.origin === origin && new RegExp(`^/(?:(?:[^/]+/)?dp|gp/product)/${observed}(?:/ref=[^/]*)?/?$`).test(current.pathname))
             replacementAsin = observed;
         }
-        await finish(key, job, { replacementAsin, itemFailure: ['identity','missing_product','size'].includes(data.reason), error: job.asin + '：' + (messages[data.reason] || '商品页采集失败') + (observed ? '，页面显示 ' + observed : '') });
+        await finish(key, job, { replacementAsin, itemFailure: job.mode === 'stock' || ['identity','missing_product','size'].includes(data.reason), error: job.asin + '：' + (messages[data.reason] || '商品页采集失败') + (observed ? '，页面显示 ' + observed : '') });
         return { accepted: true };
       }
       if (data.action === 'stage') {
-        if (job.mode === 'source') await chrome.tabs.sendMessage(job.owner,
+        if (job.mode === 'source' || job.mode === 'stock') await chrome.tabs.sendMessage(job.owner,
           { channel, requestId: job.requestId, stage: data.reason, observed }).catch(() => {});
         return { accepted: true };
       }
@@ -204,7 +208,9 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
         if (typeof data.availability !== 'string' || data.availability.length > 300 ||
             data.postal !== (job.marketplace === 'CA' ? 'M5V 3L9' : '10001')) return { rejected: 'reader' };
         await finish(key, job, { asin: job.asin, source_url: origin + url.pathname,
-          availability: data.availability, postal: data.postal });
+          availability: data.availability, postal: data.postal,
+          ...(!data.availability && ['missing', 'conflict', 'unstable', 'unconfirmed'].includes(data.reason)
+            ? { reason: data.reason } : {}) });
         if (job.revealed) await chrome.tabs.update(job.owner, { active: true }).catch(() => {});
         return { accepted: true };
       }
@@ -224,7 +230,7 @@ chrome.tabs.onRemoved.addListener(/* 页面关闭后按绑定标签查找受影�
   for (const [key, job] of Object.entries(jobs)) {
     if (!key.startsWith('capture:')) continue;
     if (job.owner === id) { await chrome.storage.session.remove(key); await retainTab(job); }
-    else if (job.amazon === id) await finish(key, job, { error: '验证页面已关闭，本次抓取已取消。' }, false);
+    else if (job.amazon === id) await finish(key, job, job.mode === 'stock' ? { itemFailure: true, error: '巡检标签页已关闭' } : { error: '验证页面已关闭，本次抓取已取消。' }, false);
   }
 });
 chrome.alarms.create('capture-expiry', { periodInMinutes: 1 });

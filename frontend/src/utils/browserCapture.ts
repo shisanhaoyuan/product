@@ -21,7 +21,7 @@ const sourceStages: Record<string, string> = {
 };
 
 type Attention = (reason: string, reveal: () => void, stageText?: string) => void;
-export type StockPage = { asin: string; source_url: string; postal: string; availability: string };
+export type StockPage = { asin: string; source_url: string; postal: string; availability: string; reason?: string };
 // Open the site's window before syncing, even when no ASIN is due yet.
 export function openStockWindow(marketplace: 'US' | 'CA', signal: AbortSignal): Promise<void> {
   const channel = stockChannel;
@@ -126,6 +126,10 @@ export function captureInBrowser(
       )
         return;
       if (data.expired === true) { expired(); return; }
+      if (mode === 'stock' && ['identity', 'postal', 'variant', 'offer', 'verification'].includes(data.stage)) {
+        onAttention?.(data.stage, () => send('reveal'), '巡检中');
+        return;
+      }
       if (mode === 'source' && Object.hasOwn(sourceStages, data.stage)) {
         lastStage = sourceStages[data.stage]!;
         if (data.stage === 'variant' && /^[A-Z0-9]{10}$/.test(data.observed)) lastStage += `（页面 ${data.observed}）`;
@@ -159,7 +163,7 @@ export function captureInBrowser(
       } else if (mode === 'stock') {
         if (data.action === 'result' && data.asin === asin && typeof data.source_url === 'string' &&
           typeof data.availability === 'string' && typeof data.postal === 'string') {
-          finish(undefined, { asin, source_url: data.source_url, postal: data.postal, availability: data.availability });
+          finish(undefined, { asin, source_url: data.source_url, postal: data.postal, availability: data.availability, reason: data.reason });
         }
       } else if (
         data.action === 'result' &&

@@ -19,7 +19,7 @@
     const signature = stage + observed + manual;
     if (lastStage === signature) return;
     lastStage = signature;
-    if (manual || task.mode === 'source')
+    if (manual || task.mode === 'source' || task.mode === 'stock')
       await send({ action: manual ? 'attention' : 'stage', reason: stage, observed });
   }
   /** 让已绑定的商品库页面收到具体失败原因，然后结束这次监听。 */
@@ -128,8 +128,8 @@
           // 同一校验、同一普通购买区。只交付库存文字和已核验的邮编。
           sourceSnippet ??= globalThis.jiwuOfferReader('stock');
           const stock = sourceSnippet();
-          if (!stock) return;
-          const result = await send({ action: 'page', asin, availability: stock.availability,
+          if (!stock) { await report(task, 'offer'); return; }
+          const result = await send({ action: 'page', asin, availability: stock.availability, reason: stock.reason,
             postal: task.marketplace === 'CA' ? 'M5V 3L9' : '10001' });
           if (result?.accepted) stop();
           else if (result?.rejected) await fail(result.rejected);

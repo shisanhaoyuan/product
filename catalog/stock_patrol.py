@@ -45,6 +45,13 @@ def initialize(db):
         id TEXT PRIMARY KEY, market TEXT NOT NULL, asin TEXT NOT NULL, at BIGINT NOT NULL,
         state TEXT NOT NULL, evidence TEXT NOT NULL, change_kind TEXT NOT NULL, issue TEXT NOT NULL)""")
     db.execute('CREATE INDEX IF NOT EXISTS stock_history_time ON amazon_stock_history(market,at)')
+    db.execute("""CREATE TABLE IF NOT EXISTS amazon_stock_runners(
+        market TEXT NOT NULL, actor INTEGER NOT NULL, run_id TEXT NOT NULL,
+        seq INTEGER NOT NULL, seen BIGINT NOT NULL, phase TEXT NOT NULL, detail TEXT NOT NULL,
+        busy INTEGER NOT NULL, slots INTEGER NOT NULL, completed INTEGER NOT NULL,
+        progress BIGINT NOT NULL, asin TEXT NOT NULL, PRIMARY KEY(market,actor,run_id))""")
+    db.execute('CREATE INDEX IF NOT EXISTS stock_runner_seen ON amazon_stock_runners(market,seen)')
+    db.execute('CREATE INDEX IF NOT EXISTS stock_leases ON amazon_stock_checks(market,until_at)')
     db.execute("""CREATE TABLE IF NOT EXISTS amazon_stock_sync(
         market TEXT PRIMARY KEY, job TEXT NOT NULL, started BIGINT NOT NULL, updated BIGINT NOT NULL,
         finished BIGINT NOT NULL, message TEXT NOT NULL)""")
@@ -126,6 +133,68 @@ def refresh_stores(catalog, session, request, market, stores, job):
                    (int(time()), int(time()), message, market, job))
 
 
+class Heartbeat(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    run_id: str = Field(pattern='^[0-9a-f]{32}$')
+    seq: int = Field(ge=1, le=2147483647)
+    phase: Literal['starting', 'syncing', 'running', 'idle', 'verification', 'location',
+                   'retry', 'paused', 'failed']
+    detail: Literal['', 'identity', 'postal', 'offer', 'variant', 'verification',
+                    'helper', 'window', 'request', 'report', 'closed'] = ''
+    busy: int = Field(ge=0, le=4)
+    slots: int = Field(ge=1, le=4)
+    completed: int = Field(ge=0, le=2147483647)
+    asin: str = Field(default='', pattern='^([A-Z0-9]{10})?$')
+
+
+def heartbeat(db, market, actor, data, now):
+    if data.busy > data.slots:
+        raise HTTPException(422, '执行数超过并发数')
+    if data.seq == 1:
+        db.execute('DELETE FROM amazon_stock_runners WHERE seen<?', (now-7*DAY,))
+    # Out-of-order requests must not revive a stopped run, even across workers.
+    db.execute("""INSERT INTO amazon_stock_runners
+        (market,actor,run_id,seq,seen,phase,detail,busy,slots,completed,progress,asin)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(market,actor,run_id) DO UPDATE SET
+          seq=excluded.seq,seen=excluded.seen,phase=excluded.phase,detail=excluded.detail,
+          busy=excluded.busy,slots=excluded.slots,completed=excluded.completed,asin=excluded.asin,
+          progress=CASE WHEN amazon_stock_runners.busy=0 OR excluded.busy=0
+            OR excluded.completed>amazon_stock_runners.completed THEN excluded.seen
+            ELSE amazon_stock_runners.progress END
+        WHERE excluded.seq>amazon_stock_runners.seq AND amazon_stock_runners.phase NOT IN ('paused','failed')""",
+               (market, actor, data.run_id, data.seq, now, data.phase, data.detail, data.busy,
+                data.slots, data.completed, now, data.asin))
+    return {'now': now}
+
+
+def monitor(db, now):
+    sites = {}
+    for market in ('US', 'CA'):
+        last = db.execute('SELECT at FROM amazon_stock_history WHERE market=? ORDER BY at DESC LIMIT 1',
+                          (market,)).fetchone()
+        rows = db.execute("""SELECT phase,detail,seen,busy,slots,progress,asin FROM amazon_stock_runners
+            WHERE market=? AND seen>=? ORDER BY seen DESC""", (market, now-7*DAY)).fetchall()
+        live = [r for r in rows if now-r['seen'] < 150 and r['phase'] not in ('paused', 'failed')]
+        runners = []
+        for r in live or rows[:1]:
+            item = dict(r)
+            if r['phase'] not in ('paused', 'failed'):
+                if now-r['seen'] >= 150:
+                    item['phase'] = 'offline'
+                elif r['busy'] and now-r['progress'] >= 180 and r['phase'] == 'running':
+                    item['phase'] = 'stalled'
+            runners.append(item)
+        pending = 0
+        if not live:
+            pending = db.execute('SELECT COUNT(*) FROM amazon_stock_checks WHERE market=? AND until_at>?',
+                                 (market, now)).fetchone()[0]
+        # A new run must not erase the reason the previous run ended.
+        previous = next((dict(r) for r in rows if r['phase'] in ('failed', 'paused')), None) if live else None
+        sites[market] = dict(last=last[0] if last else 0, runners=runners, pending=pending, previous=previous)
+    return dict(now=now, sites=sites)
+
+
 class Receipt(BaseModel):
     model_config = ConfigDict(extra='forbid')
     asin: str = Field(pattern='^[A-Z0-9]{10}$')
@@ -133,7 +202,8 @@ class Receipt(BaseModel):
     source_url: str = Field(default='', max_length=512)
     postal: str = Field(default='', max_length=32)
     availability: str = Field(default='', max_length=300)
-    failure: Literal['', 'page', 'timeout', 'cancel'] = ''
+    reason: Literal['', 'missing', 'unstable', 'conflict', 'unconfirmed'] = ''
+    failure: Literal['', 'page', 'timeout', 'cancel', 'closed'] = ''
 
 
 def claim(db, market, actor, count, now):
@@ -157,7 +227,7 @@ def claim(db, market, actor, count, now):
 def finish(db, market, actor, data, now):
     config = market_config(market)
     state, evidence = 'unknown', ''
-    issue = {'page': '商品页未核实', 'timeout': '页面读取超时'}.get(data.failure, '')
+    issue = {'page': '商品页未核实', 'timeout': '页面读取超时', 'closed': '巡检标签页已关闭'}.get(data.failure, '')
     if not data.failure:
         try:
             url = urlsplit(data.source_url)
@@ -170,7 +240,9 @@ def finish(db, market, actor, data, now):
         evidence = ' '.join(data.availability.split())
         state = availability_state(evidence)
         if state == 'unknown':
-            issue = '未识别到明确库存'
+            issue = {'missing': '购买区未显示可读取的库存文字', 'unstable': '库存文字未稳定',
+                     'conflict': '购买区库存提示不一致', 'unconfirmed': '普通购买选项未确认'}.get(
+                         data.reason, '未识别到明确库存')
     resource_locks(db, [f'stock:{market}:{data.asin}'])
     row = db.execute(f"""SELECT c.state FROM amazon_stock_checks c WHERE c.market=? AND c.asin=?
         AND c.lease=? AND c.actor=? AND c.until_at>? AND {ACTIVE}""",
@@ -259,6 +331,16 @@ def routes(catalog, session, stores):
         return Response(output.getvalue(), media_type='application/zip',
                         headers={'Content-Disposition': 'attachment; filename="jiwu-stock-patrol.zip"',
                                  'Cache-Control': 'no-store'})
+
+    @router.get('/monitor')
+    def live_status():
+        with catalog.connect() as db:
+            return monitor(db, int(time()))
+
+    @router.post('/{market}/heartbeat')
+    def update_runner(market: Market, request: Request, data: Heartbeat):
+        with catalog.connect() as db:
+            return heartbeat(db, market, request.state.user['id'], data, int(time()))
 
     @router.get('/{market}')
     def overview(market: Market):

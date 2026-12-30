@@ -133,3 +133,50 @@ def test_recent_volume_is_a_statistic_not_a_claim_limit(patrol):
     assert client.post(US+'/result', json=receipt(task, 'In Stock')).status_code == 200
     assert client.get(US).json()['today']['speed'] == 1201
     assert client.post(US+'/claim').json()[0]['asin'] != task['asin']
+
+
+def test_patrol_monitor_is_cross_account_scoped_and_ordered(patrol):
+    admin, _, _, now, _ = patrol
+    admin.app.state.auth.create_user('station', PASSWORD, 'stock_patrol', temporary=False)
+    station, _ = login(admin.app, 'station')
+    viewer, _ = login(admin.app, 'viewer')
+    url = US+'/heartbeat'
+    pulse = dict(run_id='f'*32, seq=1, phase='running', slots=4, busy=4, completed=0)
+    assert viewer.post(url, json=pulse).status_code == viewer.get(API+'monitor').status_code == 403
+    assert station.post(url, headers={'X-CSRF-Token':''}, json=pulse).status_code == 403
+    assert station.post(url, json=dict(pulse, slots=3)).status_code == 422
+    assert station.post(url, json=pulse).status_code == 200
+    assert station.post(API+'CA/heartbeat', json=dict(pulse, phase='verification', asin=ASIN)).status_code == 200
+    assert station.get(API+'monitor').status_code == 200
+
+    def phase(site='US'):
+        return admin.get(API+'monitor').json()['sites'][site]['runners'][0]['phase']
+
+    assert phase() == 'running' and phase('CA') == 'verification'
+    now[0] += 150
+    assert phase() == 'offline'
+    now[0] += 31
+    station.post(url, json=dict(pulse, seq=2))
+    assert phase() == 'stalled'
+    station.post(url, json=dict(pulse, seq=3, completed=1))
+    assert phase() == 'running'
+    station.post(url, json=dict(pulse, seq=5, phase='idle', busy=0))
+    station.post(url, json=dict(pulse, seq=4))
+    assert phase() == 'idle'
+    station.post(url, json=dict(pulse, seq=6, phase='paused', busy=0))
+    station.post(url, json=dict(pulse, seq=7))
+    assert phase() == 'paused'
+    station.post(url, json=dict(pulse, run_id='a'*32))
+    assert phase() == 'running' and phase('CA') == 'offline'
+    assert admin.get(API+'monitor').json()['sites']['US']['previous']['phase'] == 'paused'
+
+
+def test_unknown_diagnostic_and_independent_tab_close(patrol):
+    client, _, _, now, _ = patrol
+    client.post(US+'/sync')
+    a,b = client.post(US+'/claim?count=2').json()
+    assert client.get(API+'monitor').json()['sites']['US']['pending'] == 2
+    assert client.post(US+'/result',json=dict(**a, failure='closed')).json()['state']=='unknown'
+    assert client.post(US+'/result',json=dict(receipt(b,''),reason='conflict')).json()['state']=='unknown'
+    assert {r['issue'] for r in client.get(US).json()['recent']} == {'巡检标签页已关闭','购买区库存提示不一致'}
+    assert client.get(API+'monitor').json()['sites']['US']['last'] == now[0]
