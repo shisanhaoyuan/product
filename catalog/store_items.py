@@ -74,6 +74,8 @@ from . import sku_operations
 
 
 def initialize(db):
+    from .stock_patrol import initialize as initialize_stock
+    initialize_stock(db)
     from .store_price_watch import platform_field
     db.execute("CREATE INDEX IF NOT EXISTS listing_sku ON listings(sku)")
     db.execute("CREATE INDEX IF NOT EXISTS variant_sku ON variants(sku)")
@@ -452,6 +454,9 @@ def store_item_routes(catalog):
             return [dict(r) for r in db.execute(
                 "SELECT s.id,s.name,a.partner_id,a.marketplace FROM listing_stores s JOIN walmart_accounts a ON a.store_id=s.id "
                 "WHERE s.active=1 AND a.status='verified' AND a.marketplace IN ('US','CA') AND a.encrypted_credentials<>'' ORDER BY s.name")]
+
+    from .stock_patrol import routes as stock_routes
+    router.include_router(stock_routes(catalog, session, stores))
 
     @router.get('/price-settings')
     def settings(request: Request):

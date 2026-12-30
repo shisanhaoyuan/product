@@ -313,7 +313,8 @@ def ranking(catalog, session, request, background, sid, metric, direction, page,
             total = db.execute(f'SELECT COUNT(*) FROM walmart_store_rank_items WHERE {where}', args).fetchone()[0]
         if advice and not stock:
             asins = {i['comparison']['asin'] for i in items if i['comparison'].get('asin')}
-            add_stock(items, stock_events(db, asins, market_config(bound['marketplace']), catalog_actor(request)))
+            config, actor = market_config(bound['marketplace']), catalog_actor(request)
+            add_stock(db, items, stock_events(db, asins, config, actor), sid, config, actor)
         attach_images(db, items, sid, bound['partner_id'])
         return dict(state='ready', as_of=snapshot['as_of'], items=items, total=total,
                     multiplier=factor, raise_plan=plan, snapshot=snapshot['job'],

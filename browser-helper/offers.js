@@ -1,5 +1,5 @@
 // 插件与后台浏览器共用：只在当前商品 Buy Box 内切换到普通购买。
-globalThis.jiwuOfferReader = function () {
+globalThis.jiwuOfferReader = function (mode) {
   // display:contents / zero-height wrappers can have visible descendants.
   /** 在报价区域内判断候选节点是否可见。 */
   const visible = node => node && !node.hidden && getComputedStyle(node).display !== 'none' &&
@@ -63,6 +63,22 @@ globalThis.jiwuOfferReader = function () {
         if (p.hidden || style.display === 'none' || style.visibility === 'hidden') return true;
       }
       return false;
+    }
+    if (mode === 'stock') {
+      const selected = controlled || panel;
+      const owner = selected?.closest('#desktop_buybox, #buybox, #buybox_feature_div, #mobile_buybox');
+      const nodes = [...document.querySelectorAll(stockSelector)].filter(node =>
+        !unconfirmed && visible(node) && !excluded(node) &&
+        !node.closest('[id*="usedBuyBox" i], [id*="subscribe" i], [id*="prime" i]') &&
+        (!selected || selected.contains(node) || (owner?.contains(node) &&
+          !node.closest('#buyBoxAccordion, [id^="newAccordionRow"], .a-accordion-row, [role="tabpanel"]'))));
+      const messages = [...new Set(nodes.filter(n => !nodes.some(other => other !== n && n.contains(other)))
+        .map(n => n.innerText.trim()).filter(Boolean))];
+      const text = messages.length === 1 && messages[0].length <= 300 ? messages[0] : '';
+      quoteStable = text === quoteSignature ? quoteStable + 1 : 0;
+      quoteSignature = text;
+      if (document.readyState === 'complete' && text && quoteStable >= 1) return { availability: text };
+      return Date.now() - started >= 30000 ? { availability: '' } : null;
     }
     /** 复制指定报价节点的内容以供解析，避免破坏页面原结构。 */
     function clone(node) {

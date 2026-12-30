@@ -13,7 +13,7 @@ export function compatibleCollectorPlugin(
     backgroundSource?: unknown;
     currentProductImages?: unknown;
   },
-  mode: 'images' | 'source' | 'import',
+  mode: 'images' | 'source' | 'import' | 'stock',
 ) {
   if (typeof data.version !== 'string' || !/^\d+(\.\d+){2,3}$/.test(data.version)) return false;
   const actual = data.version.split('.').map(Number);

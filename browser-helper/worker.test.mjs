@@ -244,3 +244,24 @@ test('cancellation and errors keep the old tab available for the next capture', 
   assert.equal(b.opened.length, 1);
   assert.deepEqual(b.closed, []);
 });
+
+test('stock tabs keep separate verification and submit only market-bound inventory evidence', async () => {
+  const b = await setup();
+  const stock = { action: 'start', marketplace: 'CA', mode: 'stock' };
+  const url = 'https://www.amazon.ca/dp/B0BBM7QJPH';
+  await b.send({ ...stock, asin: 'B0BBM7QJPH', requestId: 'one' });
+  await b.send({ ...stock, asin: 'B012345678', requestId: 'two' });
+  assert.equal(b.opened.length, 2);
+  assert.equal(b.opened[0].active, false);
+  assert.equal((await b.send({ action:'task' }, 22, url)).mode, 'stock');
+  assert.equal((await b.send({ action:'task' }, 23, 'https://www.amazon.ca/dp/B012345678')).requestId, 'two');
+  const page = { action:'page', asin:'B0BBM7QJPH', html:'unrelated', availability:'Only 4 left in stock' };
+  assert.equal((await b.send({ ...page, postal:'10001' }, 22, url)).rejected, 'reader');
+  await b.send({ ...page, postal:'M5V 3L9' }, 22, url);
+  assert.equal(b.sent.length, 1);
+  assert.equal(b.sent[0].data.requestId, 'one');
+  assert.equal(b.sent[0].data.availability, page.availability);
+  assert.equal('html' in b.sent[0].data, false);
+  assert.equal('price' in b.sent[0].data, false);
+  assert.equal(Object.values(b.store).some(j => j.requestId === 'two'), true);
+});

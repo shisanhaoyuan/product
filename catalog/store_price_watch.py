@@ -2,6 +2,7 @@
 import json
 from collections import defaultdict, OrderedDict
 from threading import Lock
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from .amazon_markets import market_config, product_url
@@ -10,6 +11,7 @@ from .blacklist import seller_key
 from .catalog_access import catalog_actor, visibility
 from .database import is_postgres, stored_jsonb
 from .giga_presentation import money
+from .listing_stock import web_inventory
 from .store_shipping import quote, recommend
 from .source_prices import later_than, valid_price
 
@@ -167,19 +169,50 @@ def stock_events(db, asins, config, actor):
         state = 'unknown'
         if (facts.get('asin', asin) == asin and facts.get('currency') in (None, '', config['currency'])
                 and facts.get('status') not in ('verification_required', 'browser_required')):
-            state = 'out' if facts.get('unavailable') is True else 'in' if facts.get('in_stock') is True else 'unknown'
+            state = web_inventory(facts, asin, config['marketplace']).get('stock_state')
+            if not state:
+                state = 'out' if facts.get('unavailable') is True else 'in' if facts.get('in_stock') is True else 'unknown'
         if stocks[asin].setdefault(at, state) != state:
             stocks[asin][at] = 'unknown'
     return stocks
 
 
-def add_stock(items, stocks):
+def verified_origins(db, asins, source, actor):
+    """Only catalogued children (or genuinely standalone products) visible to this actor."""
+    scope, args = visibility(actor, 'l')
+    return {r[0] for r in db.execute(f"""WITH wanted(asin) AS ({values_sql(db)})
+        SELECT v.asin FROM variants v JOIN listings l ON l.id=v.listing_id
+        JOIN products p ON p.id=l.product_id WHERE p.source=? AND {scope} AND v.asin IN (SELECT asin FROM wanted)
+        UNION SELECT p.asin FROM products p JOIN listings l ON p.id=l.product_id
+        WHERE p.source=? AND {scope} AND p.asin IN (SELECT asin FROM wanted)
+        AND NOT EXISTS(SELECT 1 FROM variants v WHERE v.listing_id=l.id)""",
+         (json.dumps(sorted(asins)), source, *args, source, *args))}
+
+
+def add_stock(db, items, stocks, sid, config, actor):
+    # Only this store's verified links can consume a shared observation.
+    from .stock_patrol import LINKS
+    patrol = {}
+    if items:
+        rows = db.execute(f"""SELECT l.sku,c.asin,c.checked,c.state,c.previous_at,c.previous_state
+            FROM {LINKS} JOIN amazon_stock_checks c ON c.market=l.market AND c.asin=l.asin
+            WHERE l.store_id=? AND l.market=? AND c.checked>0 AND l.sku IN ({values_sql(db)})""",
+                          (sid, config['marketplace'], json.dumps([i['sku'] for i in items])))
+        patrol = {(r['sku'],r['asin']): r for r in rows}
+    visible = verified_origins(db, {asin for _, asin in patrol}, config['source'], actor) if patrol else set()
     for item in items:
         info = item['comparison']
         asin = info.get('asin')
-        events = list(stocks.get(asin, {}).items())
+        merged = dict(stocks.get(asin, {}))
+        row = patrol.get((item['sku'], asin))
+        if row and asin in visible:
+            for stamp, state in [(row['checked'], row['state']), (row['previous_at'], row['previous_state'])]:
+                if stamp:
+                    merged[datetime.fromtimestamp(stamp, timezone.utc).isoformat()] = state
+        events = sorted(merged.items(), reverse=True)[:2]
         if events:
             info.update(stock_at=events[0][0], current_stock=events[0][1])
+            events = [(stamp, 'out' if state == 'low' else state) for stamp, state in events]
         if len(events) == 2 and all(state != 'unknown' for _, state in events):
             info['stock'] = ('same' if events[0][1] == events[1][1] else
                              'lost' if events[0][1] == 'out' else 'restored')
@@ -223,5 +256,5 @@ def compare(db, request, sid, partner, market, items, *, include_stock=True):
             continue
         recommend(item, info, target)
     if include_stock:
-        add_stock(items, stocks)
+        add_stock(db, items, stocks, sid, config, actor)
     return value

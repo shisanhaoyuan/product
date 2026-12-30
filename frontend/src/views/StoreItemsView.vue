@@ -30,7 +30,7 @@ interface Item extends StoreItemImage {
     suggested?: string;
     difference?: string;
     stock: 'lost' | 'restored' | 'same' | 'unknown';
-    current_stock?: 'in' | 'out' | 'unknown';
+    current_stock?: 'in' | 'low' | 'out' | 'unknown';
     stock_at?: string;
   };
   amazon_url?: string;
@@ -140,7 +140,7 @@ const sort = ref('default');
 const advice = ref('');
 const stock = ref('');
 const recommendations = { up: '售价偏低，建议上调', down: '售价偏高，建议下调', same: '价格一致' };
-const changes = { lost: '有货 → 缺货', restored: '缺货 → 有货', same: '库存状态未变', unknown: '变化未知' };
+const changes = { lost: '转为不可售', restored: '恢复可售', same: '库存状态未变', unknown: '变化未知' };
 const metric = computed(() => sort.value.split('-')[0]!);
 const rankProgress = ref('');
 let listRequest: AbortController | undefined;
@@ -515,7 +515,7 @@ onMounted(async () => {
         <option value="unmatched">SKU 未匹配或冲突</option>
       </select>
     </label>
-    <label>亚马逊货源
+    <label>货源库存变化
       <select v-model="stock" :disabled="busy && !rankProgress" @change="load(true)">
         <option value="">全部变化</option>
         <option v-for="(label, key) in changes" :key="key" :value="key">{{ label }}</option>
@@ -646,7 +646,7 @@ onMounted(async () => {
             <td class="price-watch">
               <strong :class="item.comparison.stock">{{ changes[item.comparison.stock] }}</strong>
               <div v-if="item.comparison.stock_at" class="muted" :title="new Date(item.comparison.stock_at).toLocaleString('zh-CN')">
-                最近：{{ item.comparison.current_stock === 'in' ? '有货' : item.comparison.current_stock === 'out' ? '缺货' : '未知' }}
+                最近：{{ item.comparison.current_stock === 'in' ? '有货' : item.comparison.current_stock === 'low' ? '不足 5 件' : item.comparison.current_stock === 'out' ? '缺货' : '未知' }}
               </div>
             </td>
             <td>

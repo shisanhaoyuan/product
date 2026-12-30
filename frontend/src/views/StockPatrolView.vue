@@ -1,0 +1,430 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { Activity, Boxes, Gauge, RefreshCw, Play, Pause } from '@lucide/vue';
+import { request } from '../api/client';
+import { stockPath, syncList, useStockPatrol, type Market } from '../composables/useStockPatrol';
+import { collectorPluginDownload, collectorPluginVersion } from '../utils/collectorPlugin';
+import { errorMessage } from '../utils/display';
+
+const labels = { in: '有货', low: '不足 5 件', out: '缺货', unknown: '待复核' };
+const changes = { lost: '转为不可售', restored: '恢复可售', same: '未变化', unknown: '—' };
+type Status = {
+  market: Market;
+  now: number;
+  skus: number;
+  stores: number;
+  sync: { finished: number; updated: number; message: string } | null;
+  totals: Record<
+    | 'total'
+    | 'covered'
+    | 'running'
+    | 'issues'
+    | 'available'
+    | 'low'
+    | 'unavailable'
+    | 'pending'
+    | 'priority',
+    number
+  >;
+  today: Record<'lost' | 'restored' | 'success' | 'speed', number>;
+  trend: { start: number; success: number; unknown: number }[];
+  recent: {
+    asin: string;
+    at: number;
+    state: keyof typeof labels;
+    change_kind: keyof typeof changes;
+    issue: string;
+    evidence: string;
+  }[];
+};
+const { active, parallel, work, message, warning, start, stop } = useStockPatrol();
+const markets: Market[] = ['US', 'CA'];
+const market = ref<Market>(
+  active.value ?? (localStorage.getItem('stock-market') === 'CA' ? 'CA' : 'US'),
+);
+const busy = ref(false);
+const error = ref('');
+const data = ref<Status>();
+const syncing = computed(
+  () =>
+    data.value?.sync && !data.value.sync.finished && data.value.now - data.value.sync.updated < 600,
+);
+const fmt = (n: number) => n.toLocaleString('zh-CN');
+const clock = (t: number) =>
+  new Date(t * 1000).toLocaleString('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    hour12: false,
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+const hour = (t: number) => clock(t).slice(-8, -3);
+const coverage = computed(() =>
+  data.value?.totals.total ? (100 * data.value.totals.covered) / data.value.totals.total : 0,
+);
+const maximum = computed(() =>
+  Math.max(1, ...(data.value?.trend.map((t) => t.success + t.unknown) ?? [])),
+);
+const hover = ref<number>();
+const selected = computed(() => data.value?.trend[hover.value ?? 23]);
+const filter = ref('');
+const recent = computed(() =>
+  data.value?.recent.filter(
+    (r) => !filter.value || r.state === filter.value || r.change_kind === filter.value,
+  ),
+);
+let timer: ReturnType<typeof setTimeout>;
+let disposed = false;
+async function refresh(force = false) {
+  if (busy.value || disposed) return;
+  clearTimeout(timer);
+  busy.value = true;
+  error.value = '';
+  try {
+    if (force) await syncList(market.value, true);
+    data.value = await request<Status>(stockPath(market.value));
+  } catch (e) {
+    error.value = errorMessage(e);
+  } finally {
+    busy.value = false;
+    if (!disposed && !document.hidden)
+      timer = setTimeout(() => refresh(), syncing.value ? 5000 : active.value ? 10000 : 30000);
+  }
+}
+function visible() {
+  clearTimeout(timer);
+  if (!document.hidden) void refresh();
+}
+watch(market, (v) => {
+  localStorage.setItem('stock-market', v);
+  data.value = undefined;
+  filter.value = '';
+  void refresh();
+});
+watch(active, () => void refresh());
+onMounted(() => {
+  void refresh();
+  document.addEventListener('visibilitychange', visible);
+});
+onUnmounted(() => {
+  disposed = true;
+  clearTimeout(timer);
+  document.removeEventListener('visibilitychange', visible);
+});
+</script>
+<template>
+  <div class="page-heading">
+    <div>
+      <h1>亚马逊库存巡检</h1>
+      <p class="subtitle">
+        同站点子 ASIN 只查一次，优先巡检 Keepa 已查商品。仅同步货源状态，不改沃尔玛库存。
+      </p>
+    </div>
+    <div class="actions">
+      <RouterLink class="btn" to="/integrations">数据接入</RouterLink>
+      <button class="btn" :disabled="busy" @click="refresh()">
+        <RefreshCw :size="14" />刷新统计
+      </button>
+    </div>
+  </div>
+  <section class="card controls">
+    <div class="row">
+      <div class="switch" aria-label="巡检站点">
+        <button
+          v-for="m in markets"
+          :key="m"
+          :aria-pressed="market === m"
+          :disabled="busy || !!active"
+          @click="market = m"
+        >
+          {{ m === 'US' ? '美国 US' : '加拿大 CA' }}
+        </button>
+      </div>
+      <span
+        >配送邮编 <b>{{ market === 'CA' ? 'M5V 3L9' : '10001' }}</b></span
+      >
+      <div class="row tasks">
+        <a :href="collectorPluginDownload" download>下载插件 {{ collectorPluginVersion }}</a>
+        <label
+          >并发
+          <select v-model.number="parallel" :disabled="!!active">
+            <option v-for="n in 4" :key="n" :value="n">{{ n }}</option>
+          </select></label
+        >
+        <button class="btn" :disabled="busy || !!syncing" @click="refresh(true)">
+          {{ syncing ? '同步中…' : '同步店铺清单' }}
+        </button>
+        <button v-if="active" class="btn" @click="stop"><Pause :size="14" />暂停本机</button>
+        <button
+          v-else
+          class="btn primary"
+          :disabled="!data || busy"
+          @click="start(market)"
+        >
+          <Play :size="14" />开始巡检
+        </button>
+      </div>
+    </div>
+    <div class="row hint">
+      <span
+        >{{ data?.sync?.message || '启动时自动读取已绑定店铺的已发布商品'
+        }}<template v-if="data?.sync?.finished"> · {{ clock(data.sync.finished) }}</template></span
+      >
+      <span>请保持当前商品库标签页打开，可切换系统内页面。美加站请用独立浏览器。</span>
+    </div>
+  </section>
+  <p v-if="error || warning" class="notice" role="alert">{{ error || warning }}</p>
+  <template v-for="w in work" :key="w.asin">
+    <p v-if="w.hint" class="notice">
+      {{ w.asin }} · 等待{{ w.hint }}
+      <button class="btn small" @click="w.reveal?.()">打开网页处理</button>
+    </p>
+  </template>
+  <template v-if="data">
+    <div class="overview">
+      <section class="card account">
+        <div class="row">
+          <h2><Boxes :size="17" />巡检范围</h2>
+          <span>{{ data.market }} · {{ fmt(data.stores) }} 家店铺</span>
+        </div>
+        <div class="value">{{ fmt(data.totals.total) }} <small>个独立 ASIN</small></div>
+        <div class="row">
+          <span
+            >关联 <b>{{ fmt(data.skus) }}</b> 个 SKU</span
+          ><span
+            >每轮减少 <b>{{ fmt(data.skus - data.totals.total) }}</b> 次重复访问</span
+          >
+        </div>
+      </section>
+      <section class="card">
+        <div class="row">
+          <h2><Gauge :size="17" />近 24 小时核实率</h2>
+          <span>{{ fmt(data.totals.covered) }} / {{ fmt(data.totals.total) }}</span>
+        </div>
+        <div class="value">
+          {{ data.totals.total ? coverage.toFixed(1) + '%' : '—'
+          }}<progress :value="coverage" max="100" aria-label="核实率" />
+        </div>
+        <div class="row">
+          <span
+            >到期待查 <b>{{ fmt(data.totals.pending) }}</b></span
+          ><span
+            >其中 Keepa 优先 <b>{{ fmt(data.totals.priority) }}</b></span
+          >
+        </div>
+      </section>
+      <section class="card">
+        <div class="row">
+          <h2><Activity :size="17" />近 1 小时已核实</h2>
+          <span class="state" :class="{ active: active }">本机 · {{ message || '未运行' }}</span>
+        </div>
+        <div class="value">{{ fmt(data.today.speed) }} <small>次</small></div>
+        <div class="row">
+          <span
+            >站点执行中 <b>{{ data.totals.running }}</b></span
+          ><span
+            >待复核 <b>{{ fmt(data.totals.issues) }}</b></span
+          >
+        </div>
+      </section>
+    </div>
+    <div class="details">
+      <section class="card">
+        <div class="row">
+          <h2>巡检趋势</h2>
+          <span>近 24 个小时段 · 北京时间</span>
+        </div>
+        <div v-if="selected" class="legend">
+          <span>{{ hour(selected.start) }} – {{ hour(selected.start + 3600) }}</span>
+          <span
+            ><i class="manual-bar"></i>已核实 <b>{{ fmt(selected.success) }}</b></span
+          >
+          <span
+            ><i class="auto-bar"></i>未核实 <b>{{ fmt(selected.unknown) }}</b></span
+          >
+        </div>
+        <div class="plot" @mouseleave="hover = undefined">
+          <button
+            v-for="(t, i) in data.trend"
+            :key="t.start"
+            :class="{ selected: i === (hover ?? 23) }"
+            :aria-label="hour(t.start) + ' 核实 ' + t.success + '，未核实 ' + t.unknown"
+            @mouseenter="hover = i"
+            @focus="hover = i"
+            @blur="hover = undefined"
+            @click="hover = i"
+          >
+            <span class="manual-bar" :style="{ height: (100 * t.success) / maximum + '%' }"></span>
+            <span class="auto-bar" :style="{ height: (100 * t.unknown) / maximum + '%' }"></span>
+          </button>
+        </div>
+        <div class="row axis">
+          <span v-for="i in [0, 6, 12, 18]" :key="i">{{ hour(data.trend[i].start) }}</span
+          ><span>现在</span>
+        </div>
+      </section>
+      <section class="card">
+        <div class="row">
+          <h2>今日核实</h2>
+          <span>北京时间</span>
+        </div>
+        <div class="value">{{ fmt(data.today.success) }} <small>次</small></div>
+        <dl>
+          <dt>转为不可售</dt>
+          <dd class="out">{{ fmt(data.today.lost) }}</dd>
+          <dt>恢复可售</dt>
+          <dd class="in">{{ fmt(data.today.restored) }}</dd>
+        </dl>
+        <RouterLink class="jump" to="/store-items">查看店铺商品 →</RouterLink>
+      </section>
+      <section class="card">
+        <div class="row">
+          <h2>最近有效库存</h2>
+          <span>按 ASIN</span>
+        </div>
+        <dl class="distribution">
+          <dt>有货</dt>
+          <dd class="in">{{ fmt(data.totals.available) }}</dd>
+          <dt>不足 5 件</dt>
+          <dd class="low">{{ fmt(data.totals.low) }}</dd>
+          <dt>缺货 / 暂不可售</dt>
+          <dd class="out">{{ fmt(data.totals.unavailable) }}</dd>
+          <dt>尚未核实</dt>
+          <dd>
+            {{
+              fmt(
+                data.totals.total -
+                  data.totals.available -
+                  data.totals.low -
+                  data.totals.unavailable,
+              )
+            }}
+          </dd>
+        </dl>
+      </section>
+    </div>
+    <section class="card">
+      <div class="row">
+        <h2>最近 30 条巡检记录</h2>
+        <select v-model="filter" aria-label="筛选最近记录">
+          <option value="">全部记录</option>
+          <option value="lost">转为不可售</option>
+          <option value="restored">恢复可售</option>
+          <option v-for="(name, k) in labels" :key="k" :value="k">{{ name }}</option>
+        </select>
+      </div>
+      <div class="section-body">
+        <p class="subtitle">剩余不足 5 件按不可售处理。未核实保留上次有效库存，15 分钟后复查。</p>
+        <table v-if="recent?.length">
+          <thead>
+            <tr>
+              <th>时间（北京）</th>
+              <th>子 ASIN</th>
+              <th>库存原文 / 原因</th>
+              <th>状态</th>
+              <th>变化</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(r, i) in recent" :key="i">
+              <td>{{ clock(r.at) }}</td>
+              <td>
+                <a
+                  :href="'https://www.amazon.' + (market === 'US' ? 'com' : 'ca') + '/dp/' + r.asin"
+                  target="_blank"
+                  rel="noopener"
+                  >{{ r.asin }} ↗</a
+                >
+              </td>
+              <td>{{ r.issue || r.evidence }}</td>
+              <td data-label="状态" :class="r.state">{{ labels[r.state] }}</td>
+              <td data-label="变化">{{ changes[r.change_kind] }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-else class="empty">{{ filter ? '最近 30 条中没有匹配记录' : '暂无巡检记录' }}</p>
+      </div>
+    </section>
+  </template>
+</template>
+<style scoped src="./patrol.css"></style>
+<style scoped>
+.controls {
+  margin-bottom: 16px;
+  padding: 15px 20px;
+}
+.switch {
+  display: flex;
+  padding: 3px;
+  background: #edf3f9;
+  border-radius: 10px;
+}
+.switch button {
+  background: transparent;
+  border: 0;
+  padding: 8px 14px;
+  color: #627790;
+  cursor: pointer;
+  border-radius: 8px;
+  font-weight: 600;
+}
+.switch button[aria-pressed='true'] {
+  background: white;
+  color: #205d9a;
+  box-shadow: 0 1px 4px #1d39531c;
+}
+.switch button:disabled {
+  cursor: default;
+}
+.tasks {
+  margin-left: auto;
+}
+.hint {
+  margin-top: 12px;
+  line-height: 1.6;
+}
+select {
+  border: 1px solid #dae3ee;
+  background: white;
+  color: #294561;
+  border-radius: 8px;
+  padding: 7px;
+  font-size: 13px;
+}
+a {
+  color: #2267aa;
+}
+.jump {
+  display: inline-block;
+  margin-top: 24px;
+}
+.in {
+  color: #08786c;
+}
+.out {
+  color: #bb4646;
+}
+.low {
+  color: #996612;
+}
+.distribution {
+  margin-top: 26px;
+  gap: 18px;
+}
+.auto-bar {
+  background: #eaa858;
+}
+@media (max-width: 840px) {
+  .tasks {
+    margin: 0;
+  }
+  .controls {
+    padding: 14px;
+  }
+  .switch {
+    flex-wrap: wrap;
+  }
+}
+</style>

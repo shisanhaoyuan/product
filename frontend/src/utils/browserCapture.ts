@@ -11,15 +11,25 @@ const sourceStages: Record<string, string> = {
   gallery: '正在整理商品详情与图片',
 };
 
+type Attention = (reason: string, reveal: () => void, stageText?: string) => void;
+export type StockPage = { asin: string; source_url: string; postal: string; availability: string };
+export function captureInBrowser(
+  asin: string, signal: AbortSignal, mode: 'stock', foreground: false, onAttention: Attention,
+  marketplace: 'US' | 'CA',
+): Promise<StockPage>;
+export function captureInBrowser(
+  asin: string, signal: AbortSignal, mode?: 'images' | 'source' | 'import', foreground?: boolean,
+  onAttention?: Attention, marketplace?: 'US' | 'CA', followVariant?: boolean,
+): Promise<BrowserPage>;
 export function captureInBrowser(
   asin: string,
   signal: AbortSignal,
-  mode: 'images' | 'source' | 'import' = 'images',
+  mode: 'images' | 'source' | 'import' | 'stock' = 'images',
   foreground = false,
   onAttention?: /* 需要人工处理时通知界面原因并交付展示页面动作。 */ (reason: string, reveal: /* 将员工正在等待的采集页切到可见位置。 */ () => void, stageText?: string) => void,
   marketplace: 'US' | 'CA' = 'US',
   followVariant = false,
-): Promise<BrowserPage> {
+): Promise<BrowserPage | StockPage> {
   return new Promise((resolve, reject) => {
     const requestId = crypto.randomUUID();
     let started = false;
@@ -34,18 +44,18 @@ export function captureInBrowser(
       );
     // A background tab or a waking extension can miss the first handshake.
     // Only repeat discovery. The same request can start collection once.
-    const retryProbe = mode === 'import' ? window.setTimeout(() => send('probe'), 1800) : undefined;
+    const retryProbe = mode === 'import' || mode === 'stock' ? window.setTimeout(() => send('probe'), 1800) : undefined;
     const probeTimer = window.setTimeout(
       () =>
         finish(new Error('未收到集物采集插件响应，请检查插件是否已安装并已连接当前商品库网站。')),
-      mode === 'import' ? 10000 : 1800,
+      mode === 'import' || mode === 'stock' ? 10000 : 1800,
     );
     const expiry = window.setTimeout(
       // 达到人工处理期限后结束本次等待。
       expired,
       600000,
     );
-    function finish(error?: Error, page?: BrowserPage) {
+    function finish(error?: Error, page?: BrowserPage | StockPage) {
       clearTimeout(retryProbe);
       clearTimeout(probeTimer);
       clearTimeout(expiry);
@@ -99,6 +109,11 @@ export function captureInBrowser(
         clearTimeout(retryProbe);
         clearTimeout(probeTimer);
         send('start');
+      } else if (mode === 'stock') {
+        if (data.action === 'result' && data.asin === asin && typeof data.source_url === 'string' &&
+          typeof data.availability === 'string' && typeof data.postal === 'string') {
+          finish(undefined, { asin, source_url: data.source_url, postal: data.postal, availability: data.availability });
+        }
       } else if (
         data.action === 'result' &&
         data.asin === asin &&

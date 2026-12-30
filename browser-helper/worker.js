@@ -56,8 +56,8 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
       const permitted = await chrome.permissions.contains({ origins: [origin + '/*'] });
       if (!permitted) throw new Error('请先通过助手连接商品库网站。');
       if (data.action === 'probe') return { ready: true, version: chrome.runtime.getManifest().version,
-        modes: ['images', 'source', 'import'], backgroundSource: true, currentProductImages: true };
-      const key = jobKey(sender.tab.id);
+        modes: ['images', 'source', 'import', 'stock'], backgroundSource: true, currentProductImages: true };
+      const key = data.mode === 'stock' ? jobKey(sender.tab.id) + ':stock:' + data.requestId : jobKey(sender.tab.id);
       const old = (await chrome.storage.session.get(key))[key];
       if (data.action === 'reveal' && old?.requestId === data.requestId) {
         await chrome.tabs.update(old.amazon, { active: true });
@@ -77,18 +77,24 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
           typeof data.requestId !== 'string' || data.requestId.length > 100) throw new Error('无效抓取请求');
       if (data.marketplace && !['US','CA'].includes(data.marketplace)) throw new Error('无效采集站点');
       const starting = startGate.then(async () => {
+        if (data.mode === 'stock') {
+          const stockJobs = Object.entries(await chrome.storage.session.get(null))
+            .filter(([k, j]) => k.startsWith('capture:') && j.mode === 'stock' && j.expires > Date.now());
+          if (stockJobs.length >= 4 || stockJobs.some(([, j]) => j.marketplace !== data.marketplace))
+            throw new Error('本浏览器已有其他站点或四个库存任务，请使用独立浏览器。');
+        }
         const previous = (await chrome.storage.session.get(key))[key];
         if (previous) await finish(key, previous, { error: '上一次抓取已被新的请求取消。' });
         const marketplace = data.marketplace || 'US';
         const host = marketplace === 'CA' ? 'www.amazon.ca' : 'www.amazon.com';
         const url = `https://${host}/dp/${data.asin}?th=1&psc=1`;
-        const active = !['source', 'import'].includes(data.mode) || data.foreground === true;
+        const active = !['source', 'import', 'stock'].includes(data.mode) || data.foreground === true;
         const idle = await availableTab(marketplace);
         const tab = idle ? { id: idle.amazon } : await chrome.tabs.create({ url, active });
         await chrome.storage.session.set({ [key]: { owner: sender.tab.id, amazon: tab.id,
           asin: data.asin, marketplace, previousDocumentId: idle?.documentId,
           followVariant: data.mode === 'source' && data.followVariant === true,
-          revealed: active, mode: ['source', 'import'].includes(data.mode) ? data.mode : 'images',
+          revealed: active, mode: ['source', 'import', 'stock'].includes(data.mode) ? data.mode : 'images',
           requestId: data.requestId, expires: Date.now() + 600000 } });
         if (idle) {
           try { await chrome.tabs.update(tab.id, { url, ...(active ? { active: true } : {}) }); }
@@ -148,10 +154,10 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
         return { accepted: true };
       }
       if (data.action === 'attention') {
-        if (job.mode === 'import' || job.mode === 'source') {
+        if (['import', 'source', 'stock'].includes(job.mode)) {
           await chrome.tabs.sendMessage(job.owner, { channel, requestId: job.requestId, attention: data.reason || 'verification' }).catch(/* 标签页操作失败时继续释放任务资源。 */ () => {});
           // Only an invalid/missing ZIP may automatically reveal an import tab.
-          if (job.mode === 'import' && data.reason !== 'location') return { accepted: true };
+          if (job.mode !== 'source' && data.reason !== 'location') return { accepted: true };
         }
         if (!job.revealed) {
           await chrome.storage.session.set({ [key]: { ...job, revealed: true } });
@@ -159,9 +165,18 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
         }
         return { accepted: true };
       }
-      if (data.asin !== job.asin || typeof data.html !== 'string' || data.html.length > 6 * 1024 * 1024) break;
+      if (data.asin !== job.asin) break;
       const url = new URL(sender.url);
       if (!new RegExp(`^/(?:(?:[^/]+/)?dp|gp/product)/${job.asin}(?:/ref=[^/]*)?/?$`).test(url.pathname)) return { rejected: 'identity' };
+      if (job.mode === 'stock') {
+        if (typeof data.availability !== 'string' || data.availability.length > 300 ||
+            data.postal !== (job.marketplace === 'CA' ? 'M5V 3L9' : '10001')) return { rejected: 'reader' };
+        await finish(key, job, { asin: job.asin, source_url: origin + url.pathname,
+          availability: data.availability, postal: data.postal });
+        if (job.revealed) await chrome.tabs.update(job.owner, { active: true }).catch(() => {});
+        return { accepted: true };
+      }
+      if (typeof data.html !== 'string' || data.html.length > 6 * 1024 * 1024) break;
       await finish(key, job, { html: data.html, source_url: sender.url, asin: job.asin });
       if (job.revealed || !['source', 'import'].includes(job.mode))
         await chrome.tabs.update(job.owner, { active: true }).catch(/* 忽略已不存在的标签页。 */ () => {});

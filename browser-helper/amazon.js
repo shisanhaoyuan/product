@@ -102,7 +102,7 @@
       if (document.querySelector('form[action*="validateCaptcha"], input#captchacharacters')) return;
       const asinInput = document.createElement('input');
       asinInput.id = 'ASIN'; asinInput.setAttribute('value', asin);
-      if (task.mode === 'source' || task.mode === 'import') {
+      if (['source', 'import', 'stock'].includes(task.mode)) {
         const delivery = [...document.querySelectorAll('#glow-ingress-line2, #contextualIngressPtLabel_deliveryShortLine')]
           .filter(visible).map(/* 读取配送摘要的文本。 */ node => node.textContent).join(' ');
         const locationStatus = locationState(delivery, document.readyState === 'complete', Date.now(), task.marketplace);
@@ -120,6 +120,17 @@
           return;
         }
         document.getElementById('jiwu-location-help')?.remove();
+        if (task.mode === 'stock') {
+          // 同一校验、同一普通购买区。只交付库存文字和已核验的邮编。
+          sourceSnippet ??= globalThis.jiwuOfferReader('stock');
+          const stock = sourceSnippet();
+          if (!stock) return;
+          const result = await send({ action: 'page', asin, availability: stock.availability,
+            postal: task.marketplace === 'CA' ? 'M5V 3L9' : '10001' });
+          if (result?.accepted) stop();
+          else if (result?.rejected) await fail(result.rejected);
+          return;
+        }
         // 邮编核对后才启动报价等待。读取器自行等待异步报价，促销倒计时变化不应阻止回传。
         sourceSnippet ??= globalThis.jiwuOfferReader();
         const snippet = sourceSnippet();

@@ -4,7 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const observer = await readFile(new URL('./amazon.js', import.meta.url), 'utf8');
-for (const mode of ['import', 'source', 'images']) {
+for (const mode of ['import', 'source', 'images', 'stock']) {
   test(mode + ' waits for a checkpoint before the form loads and resumes on the original product', async () => {
     const asin = 'B012345678';
     const location = { pathname: '/checkpoint/continue' };
@@ -25,9 +25,9 @@ for (const mode of ['import', 'source', 'images']) {
         return { accepted: true };
       } } },
       location, document,
-      setInterval: callback => { tick = callback; }, clearInterval() {}, setTimeout() {},
+      setInterval: callback => { tick = callback; }, clearInterval() { tick = undefined; }, setTimeout() {},
       jiwuLocationState: () => () => 'valid',
-      jiwuOfferReader: () => () => '<span>offer</span>',
+      jiwuOfferReader: () => () => mode === 'stock' ? { availability: 'In Stock' } : '<span>offer</span>',
       jiwuImageGallery: () => ({ signature: 'gallery', html: '<img>' }),
       jiwuProductDetails: () => '',
     });
@@ -35,12 +35,12 @@ for (const mode of ['import', 'source', 'images']) {
     await tick();
     assert.deepEqual(messages.map(m => [m.action, m.reason]), [['checkpoint', undefined], ['checkpoint-release', undefined], ['attention', 'verification']]);
     location.pathname = '/dp/' + asin;
-    for (let poll = 0; poll < 3; poll++) await tick();
+    for (let poll = 0; tick && poll < 3; poll++) await tick();
     assert.deepEqual(messages.filter(m => m.action === 'page').map(m => m.asin), [asin]);
   });
 }
 
-for (const mode of ['import', 'source', 'images']) {
+for (const mode of ['import', 'source', 'images', 'stock']) {
   test(mode + ' runs checkpoint handler and resumes original capture without manual attention', async () => {
     const asin = 'B012345678', messages = [];
     const location = { pathname: '/checkpoint/continue' };
@@ -56,9 +56,9 @@ for (const mode of ['import', 'source', 'images']) {
         messages.push(message);
         return message.action === 'checkpoint' ? { allowed: true } : { accepted: true };
       } } }, location, document,
-      setInterval: callback => { tick = callback; }, clearInterval() {}, setTimeout() {},
+      setInterval: callback => { tick = callback; }, clearInterval() { tick = undefined; }, setTimeout() {},
       jiwuCheckpointHandler: () => () => { calls++; return { state: 'waiting' }; },
-      jiwuLocationState: () => () => 'valid', jiwuOfferReader: () => () => '<span>offer</span>',
+      jiwuLocationState: () => () => 'valid', jiwuOfferReader: () => () => mode === 'stock' ? { availability: 'In Stock' } : '<span>offer</span>',
       jiwuImageGallery: () => ({ signature: 'gallery', html: '<img>' }), jiwuProductDetails: () => '',
     });
     await tick(); await tick();
@@ -67,7 +67,7 @@ for (const mode of ['import', 'source', 'images']) {
     assert.equal(messages.some(m => m.action === 'attention' || m.action === 'page'), false);
     cancelled = true; await tick(); assert.equal(calls, 2);
     cancelled = false; location.pathname = '/dp/' + asin;
-    for (let poll = 0; poll < 3; poll++) await tick();
+    for (let poll = 0; tick && poll < 3; poll++) await tick();
     assert.deepEqual(messages.filter(m => m.action === 'page').map(m => m.asin), [asin]);
   });
 }
