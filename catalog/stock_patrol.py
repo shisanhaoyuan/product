@@ -212,8 +212,8 @@ def status(db, market, now):
         COUNT(*) FILTER (WHERE c.due<=? AND c.until_at<=? AND c.issue='' AND {PRIOR}) AS priority
         FROM amazon_stock_checks c WHERE c.market=? AND {ACTIVE}""",
                          (now-DAY, now, now, now, now, now, market)).fetchone()
-    links = db.execute(f"SELECT COUNT(*),COUNT(DISTINCT l.store_id) FROM {LINKS} WHERE l.market=?",
-                       (market,)).fetchone()
+    links = db.execute(f"""SELECT COUNT(*) AS skus, COUNT(DISTINCT l.store_id) AS stores
+        FROM {LINKS} WHERE l.market=?""", (market,)).fetchone()
     trend = {t: dict(start=t, success=0, unknown=0) for t in range(start, start+DAY, 3600)}
     for row in db.execute("""SELECT at/3600 AS hr, COUNT(*) FILTER (WHERE issue='') AS success,
             COUNT(*) FILTER (WHERE issue<>'') AS unknown FROM amazon_stock_history
@@ -228,7 +228,7 @@ def status(db, market, now):
     recent = [dict(r) for r in db.execute("""SELECT asin,at,state,evidence,change_kind,issue
         FROM amazon_stock_history WHERE market=? ORDER BY at DESC,id DESC LIMIT 30""", (market,))]
     return dict(market=market, now=now, sync=dict(sync) if sync else None, totals=dict(summary),
-                skus=links[0], stores=links[1], today=dict(changes), trend=list(trend.values()), recent=recent)
+                skus=links['skus'], stores=links['stores'], today=dict(changes), trend=list(trend.values()), recent=recent)
 
 
 def check_access(request: Request):
