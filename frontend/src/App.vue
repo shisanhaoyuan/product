@@ -19,6 +19,7 @@ async function logout() {
   }
 }
 const route = useRoute();
+const patrolOnly = computed(() => auth.user?.role === 'stock_patrol');
 const loginPage = computed(() => route.path === '/login');
 const { stats } = useCatalog();
 const fatalError = ref('');
@@ -77,12 +78,12 @@ onErrorCaptured((error) => {
 <template>
   <header v-if="!loginPage && route.matched.length" class="site-header" :class="{ 'listing-header': route.path.startsWith('/prelisting/') }">
     <div class="header-inner">
-      <RouterLink class="logo" to="/products" title="集物 · 商品库"
+      <RouterLink class="logo" :to="patrolOnly ? '/stock-patrol' : '/products'" title="集物 · 商品库"
         ><span class="logo-symbol"><AppIcon name="Layers" /></span
         ><span>集物<span class="logo-sub">Product library</span></span></RouterLink
       >
       <nav
-        v-if="auth.ready && (!auth.enabled || (auth.user && !auth.user.must_change_password))"
+        v-if="!patrolOnly && auth.ready && (!auth.enabled || (auth.user && !auth.user.must_change_password))"
         class="top-nav"
         aria-label="主导航"
       >
@@ -107,14 +108,15 @@ onErrorCaptured((error) => {
         </RouterLink>
       </nav>
       <div class="header-status">
-        <KeepaQuota v-if="auth.ready && (!auth.enabled || (auth.user && !auth.user.must_change_password))" />
+        <KeepaQuota v-if="!patrolOnly && auth.ready && (!auth.enabled || (auth.user && !auth.user.must_change_password))" />
         <template v-if="auth.enabled && auth.user">
           <RouterLink
-            v-if="!auth.user.must_change_password"
+            v-if="!patrolOnly && !auth.user.must_change_password"
             class="detail-link"
             to="/users"
             >团队</RouterLink
           >
+          <RouterLink v-if="patrolOnly && !auth.user.must_change_password" class="detail-link" to="/stock-patrol">库存巡检</RouterLink>
           <RouterLink class="detail-link" to="/account">{{ auth.user.username }}</RouterLink>
           <button class="btn small" @click="logout">退出</button>
         </template>

@@ -14,6 +14,10 @@ interface Store {
   partner_id: string;
   marketplace: 'US' | 'CA';
 }
+const stockLabels = { in: '有货', low: '不足 5 件', out: '缺货', unknown: '未知' };
+const stockTime = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+});
 interface Item extends StoreItemImage {
   comparison: {
     advice: 'up' | 'down' | 'same' | 'unmatched' | 'unknown';
@@ -30,10 +34,13 @@ interface Item extends StoreItemImage {
     suggested?: string;
     difference?: string;
     stock: 'lost' | 'restored' | 'same' | 'unknown';
-    current_stock?: 'in' | 'low' | 'out' | 'unknown';
+    current_stock?: keyof typeof stockLabels;
+    previous_stock?: keyof typeof stockLabels;
     stock_at?: string;
   };
   amazon_url?: string;
+  walmart_url?: string;
+  walmart_search?: string;
   units?: number;
   refunded?: number | null;
   name: string;
@@ -140,7 +147,7 @@ const sort = ref('default');
 const advice = ref('');
 const stock = ref('');
 const recommendations = { up: '售价偏低，建议上调', down: '售价偏高，建议下调', same: '价格一致' };
-const changes = { lost: '转为不可售', restored: '恢复可售', same: '库存状态未变', unknown: '变化未知' };
+const changes = { lost: '转为不可售', restored: '恢复可售', same: '可售状态未变', unknown: '变化未知' };
 const metric = computed(() => sort.value.split('-')[0]!);
 const rankProgress = ref('');
 let listRequest: AbortController | undefined;
@@ -565,10 +572,10 @@ onMounted(async () => {
             <th>商品 / SKU</th>
             <th v-if="sort !== 'default'">{{ metric === 'sales' ? '销量（件）' : '申请退货（件）' }}</th>
             <th v-if="metric === 'returns' || metric === 'refunds'">已退款（件）</th>
+            <th>库存变化</th>
             <th>沃尔玛售价</th>
             <th>沃尔玛运费</th>
             <th>调价建议 / {{ currency }}</th>
-            <th>亚马逊货源</th>
             <th>平台状态</th>
             <th>操作</th>
           </tr>
@@ -606,16 +613,36 @@ onMounted(async () => {
               <strong>{{ item.name || '平台未返回名称' }}</strong
               ><code>{{ item.sku }}</code
               ><small v-if="item.gtin">GTIN {{ item.gtin }}</small>
-              <a
-                v-if="safeUrl(item.amazon_url)"
-                class="amazon-link"
-                :href="safeUrl(item.amazon_url)"
-                target="_blank"
-                rel="noopener noreferrer"
-              >亚马逊原商品<template v-if="item.comparison.asin"> · {{ item.comparison.asin }}</template> ↗</a>
+              <div class="product-links">
+                <a
+                  v-if="safeUrl(item.walmart_url || item.walmart_search)"
+                  :href="safeUrl(item.walmart_url || item.walmart_search)"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >{{ item.walmart_url ? '沃尔玛商品' : '沃尔玛按 GTIN 搜索' }} ↗</a>
+                <span v-else class="muted">暂无沃尔玛商品链接</span>
+                <a
+                  v-if="safeUrl(item.amazon_url)"
+                  :href="safeUrl(item.amazon_url)"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >亚马逊原商品<template v-if="item.comparison.asin"> · {{ item.comparison.asin }}</template> ↗</a>
+              </div>
             </td>
             <td v-if="sort !== 'default'">{{ item.units }}</td>
             <td v-if="metric === 'returns' || metric === 'refunds'">{{ item.refunded ?? '未提供' }}</td>
+            <td class="live-price stock-change">
+              <strong class="stock-badge" :class="item.comparison.stock">{{ changes[item.comparison.stock] }}</strong>
+              <span v-if="item.comparison.current_stock" class="stock-detail">
+                <template v-if="item.comparison.previous_stock && item.comparison.previous_stock !== item.comparison.current_stock">
+                  {{ stockLabels[item.comparison.previous_stock] }} →
+                </template>
+                {{ stockLabels[item.comparison.current_stock] }}
+              </span>
+              <span v-else>{{ item.comparison.asin ? '暂无库存记录' : '未匹配商品' }}</span>
+              <time v-if="item.comparison.stock_at && Number.isFinite(Date.parse(item.comparison.stock_at))"
+                :datetime="item.comparison.stock_at" title="最近一次货源库存记录">{{ stockTime.format(Date.parse(item.comparison.stock_at)) }}</time>
+            </td>
             <td class="live-price"><strong>{{ item.currency }} {{ item.price ?? '未知' }}</strong></td>
             <td class="live-price" :title="item.comparison.shipping_error || '沃尔玛店铺配送模板 · 单件买家运费'">
               <strong v-if="item.comparison.shipping != null">
@@ -642,12 +669,6 @@ onMounted(async () => {
                   <template v-if="item.comparison.at"> · 入库 {{ new Date(item.comparison.at).toLocaleString('zh-CN') }}</template>
                 </small>
               </template>
-            </td>
-            <td class="price-watch">
-              <strong :class="item.comparison.stock">{{ changes[item.comparison.stock] }}</strong>
-              <div v-if="item.comparison.stock_at" class="muted" :title="new Date(item.comparison.stock_at).toLocaleString('zh-CN')">
-                最近：{{ item.comparison.current_stock === 'in' ? '有货' : item.comparison.current_stock === 'low' ? '不足 5 件' : item.comparison.current_stock === 'out' ? '缺货' : '未知' }}
-              </div>
             </td>
             <td>
               <span class="live-status" :class="{ retired: item.lifecycle === 'RETIRED' }">{{
@@ -874,15 +895,29 @@ onMounted(async () => {
 .live-product small {
   color: var(--muted);
 }
-.amazon-link {
+.stock-change span,
+.stock-change time {
+  display: block;
+  color: var(--muted);
+}
+.stock-change .stock-detail { color: #354c6c; }
+.stock-badge.lost { color: #ac3025; }
+.stock-badge.restored { color: #096448; }
+.stock-badge.unknown { color: var(--muted); }
+.product-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 18px;
+}
+.product-links a[href] {
   display: inline-block;
   color: #155ea8;
   font-weight: 600;
   text-decoration: underline;
   text-underline-offset: 3px;
 }
-.amazon-link:hover,
-.amazon-link:focus-visible {
+.product-links a[href]:hover,
+.product-links a[href]:focus-visible {
   color: #0a4078;
 }
 .price-watch {
@@ -890,9 +925,9 @@ onMounted(async () => {
   line-height: 1.8;
   font-variant-numeric: tabular-nums;
 }
-.price-watch .up, .price-watch .lost { color: #b33525; }
+.price-watch .up { color: #b33525; }
 .price-watch .down { color: #155ea8; }
-.price-watch .restored, .price-watch .same { color: #127052; }
+.price-watch .same { color: #127052; }
 .price-watch .unknown { color: var(--muted); }
 .price-watch strong.muted { display: block; max-width: 22em; white-space: normal; }
 .live-price {

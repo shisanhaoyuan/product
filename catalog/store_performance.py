@@ -235,7 +235,7 @@ def ranking(catalog, session, request, background, sid, metric, direction, page,
             advice='', stock='', warm=False):
     """同店同指标复用一次完整快照，先全店排序再分页，允许查询零销量商品。"""
     from .walmart_publishing import binding
-    from .store_items import attach_images
+    from .store_items import attach_images, attach_walmart_links
 
     column = 'refunded' if metric == 'refunds' else 'units'
     metric = 'returns' if metric == 'refunds' else metric
@@ -316,6 +316,7 @@ def ranking(catalog, session, request, background, sid, metric, direction, page,
             config, actor = market_config(bound['marketplace']), catalog_actor(request)
             add_stock(db, items, stock_events(db, asins, config, actor), sid, config, actor)
         attach_images(db, items, sid, bound['partner_id'])
+        attach_walmart_links(items, bound['marketplace'])
         return dict(state='ready', as_of=snapshot['as_of'], items=items, total=total,
                     multiplier=factor, raise_plan=plan, snapshot=snapshot['job'],
                     cursor=str(page+1) if page*50 < total else '', partner=bound['partner_id'],

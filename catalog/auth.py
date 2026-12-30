@@ -10,9 +10,25 @@ from pydantic import BaseModel, Field
 from .database import INTEGRITY_ERRORS, write_lock, insert_id
 
 COOKIE = 'catalog_session'
-ROLES = {'admin', 'editor', 'viewer'}
 SESSION_SECONDS = 12 * 60 * 60
 ITERATIONS = 600_000
+PATROL_ROLE = 'stock_patrol'
+ROLES = {'admin', 'editor', 'viewer', PATROL_ROLE}
+# Browser persistence is renewed on startup and during the hourly shop sync check.
+PATROL_COOKIE_SECONDS = 365 * 86400
+
+
+def patrol_access(method, path):
+    if method == 'POST':
+        return path in {'/api/auth/logout', '/api/auth/password'} or bool(re.fullmatch(
+            r'/api/store-items/stock-patrol/(US|CA)/(sync|claim|result)', path))
+    return method == 'GET' and (path == '/api/products/images/helper.zip' or bool(re.fullmatch(
+        r'/api/store-items/stock-patrol/(US|CA)', path)))
+
+
+def session_cookie(response, token, secure, persistent):
+    response.set_cookie(COOKIE, token, max_age=PATROL_COOKIE_SECONDS if persistent else SESSION_SECONDS,
+                        httponly=True, secure=secure, samesite='strict', path='/')
 
 
 def password_hash(password):
@@ -36,7 +52,8 @@ def digest(value):
 
 
 def public_user(row):
-    return {k: row[k] for k in ('id', 'username', 'active', 'must_change_password')} | {'role': 'admin', 'catalog_admin': bool(row['catalog_admin'])}
+    return {k: row[k] for k in ('id', 'username', 'active', 'must_change_password')} | {
+        'role': row['role'], 'catalog_admin': bool(row['catalog_admin'])}
 
 
 class AuthStore:
@@ -46,7 +63,7 @@ class AuthStore:
         if catalog.postgres:
             with catalog.connect() as db:
                 write_lock(db, 'auth')
-                db.execute("UPDATE users SET role='admin' WHERE role<>'admin'")
+                db.execute("UPDATE users SET role='admin' WHERE role NOT IN ('admin',?)", (PATROL_ROLE,))
             return  # Versioned PostgreSQL schema is initialized by Catalog.
         with catalog.connect() as db:
             db.executescript('''
@@ -68,7 +85,7 @@ class AuthStore:
             ''')
             if 'catalog_admin' not in {row['name'] for row in db.execute('PRAGMA table_info(users)')}:
                 db.execute('ALTER TABLE users ADD COLUMN catalog_admin INTEGER NOT NULL DEFAULT 0')
-            db.execute("UPDATE users SET role='admin' WHERE role<>'admin'")
+            db.execute("UPDATE users SET role='admin' WHERE role NOT IN ('admin',?)", (PATROL_ROLE,))
 
     def audit(self, db, actor, action, target=''):
         db.execute('INSERT INTO audit_events(at,actor_id,action,target) VALUES(?,?,?,?)',
@@ -80,14 +97,19 @@ class AuthStore:
         username = username.strip().lower()
         if not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{2,63}', username):
             raise ValueError('账号须为 3–64 位小写英文字母、数字、点、横线或下划线')
-        role = 'admin'
+        role = PATROL_ROLE if role == PATROL_ROLE else 'admin'
+        if role == PATROL_ROLE and catalog_admin:
+            raise ValueError('巡检专用账号不能兼任商品库管理员')
         hashed = password_hash(password)
         try:
             with self.catalog.connect() as db:
                 write_lock(db, 'auth')
+                if role == PATROL_ROLE and actor is not None:
+                    self.require_catalog_admin(db, actor)
                 user_id = insert_id(db, 'INSERT INTO users(username,password_hash,role,must_change_password,catalog_admin) VALUES(?,?,?,?,?)',
                                     (username, hashed, role, int(temporary), int(catalog_admin)))
-                self.audit(db, actor, 'catalog_admin.create' if catalog_admin else 'user.create', username)
+                action = 'catalog_admin.create' if catalog_admin else 'user.create'
+                self.audit(db, actor, 'stock_patrol.create' if role == PATROL_ROLE else action, username)
                 return public_user(db.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone())
         except INTEGRITY_ERRORS as exc:
             raise ValueError('账号已经存在') from exc
@@ -118,8 +140,11 @@ class AuthStore:
             current = db.execute('SELECT * FROM users WHERE id=?', (row['id'],)).fetchone()
             if not current['active'] or current['password_hash'] != row['password_hash']:
                 raise HTTPException(401, '账号或密码错误')
-            db.execute('DELETE FROM sessions WHERE expires_at <= ?', (now,))
-            db.execute('INSERT INTO sessions VALUES(?,?,?,?)', (digest(token), row['id'], csrf, now + SESSION_SECONDS))
+            # Zero is non-expiring only for a dedicated patrol account with a permanent password.
+            persistent = current['role'] == PATROL_ROLE and not current['must_change_password']
+            db.execute('DELETE FROM sessions WHERE expires_at <> 0 AND expires_at <= ?', (now,))
+            db.execute('INSERT INTO sessions VALUES(?,?,?,?)',
+                       (digest(token), row['id'], csrf, 0 if persistent else now + SESSION_SECONDS))
             db.execute('DELETE FROM auth_attempts WHERE key=?', (keys[0][0],))
             self.audit(db, row['id'], 'login')
         return token, csrf, public_user(current)
@@ -129,11 +154,18 @@ class AuthStore:
             return None
         with self.catalog.connect() as db:
             row = db.execute('''SELECT users.*, sessions.csrf_token FROM sessions JOIN users ON users.id=sessions.user_id
-                WHERE token_hash=? AND expires_at>? AND active=1''', (digest(token), int(time.time()))).fetchone()
+                WHERE token_hash=? AND active=1 AND (expires_at>? OR
+                    (expires_at=0 AND role=? AND must_change_password=0))''',
+                             (digest(token), int(time.time()), PATROL_ROLE)).fetchone()
         return dict(row) if row else None
 
+    @staticmethod
+    def require_catalog_admin(db, actor):
+        if not db.execute('SELECT 1 FROM users WHERE id=? AND catalog_admin=1 AND active=1',
+                          (actor,)).fetchone():
+            raise HTTPException(403, '仅商品库管理员可维护巡检专用账号')
+
     def update_user(self, user_id, role, active, actor):
-        role = 'admin'
         with self.catalog.connect() as db:
             write_lock(db, 'auth')
             row = db.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
@@ -141,7 +173,13 @@ class AuthStore:
                 raise HTTPException(404, '账号不存在')
             if row['catalog_admin']:
                 raise HTTPException(403, '不能在团队页面修改商品库管理员状态')
-            if row['active'] and not active and db.execute('SELECT COUNT(*) FROM users WHERE active=1').fetchone()[0] <= 1:
+            if row['role'] == PATROL_ROLE:
+                self.require_catalog_admin(db, actor)
+            if (row['role'] == PATROL_ROLE) != (role == PATROL_ROLE):
+                raise HTTPException(403, '不能在巡检专用账号与普通账号之间转换')
+            role = row['role']
+            if (role != PATROL_ROLE and row['active'] and not active and db.execute(
+                    'SELECT COUNT(*) FROM users WHERE active=1 AND role<>?', (PATROL_ROLE,)).fetchone()[0] <= 1):
                 raise HTTPException(409, '必须保留至少一个启用账号')
             db.execute('UPDATE users SET role=?,active=? WHERE id=?', (role, int(active), user_id))
             db.execute('DELETE FROM sessions WHERE user_id=?', (user_id,))
@@ -183,11 +221,11 @@ class LoginInput(BaseModel):
 
 
 class NewUser(LoginInput):
-    role: Literal['admin', 'editor', 'viewer'] = 'viewer'
+    role: Literal['admin', 'editor', 'viewer', 'stock_patrol'] = 'viewer'
 
 
 class UpdateUser(BaseModel):
-    role: Literal['admin', 'editor', 'viewer']
+    role: Literal['admin', 'editor', 'viewer', 'stock_patrol']
     active: bool
 
 
@@ -206,10 +244,13 @@ def auth_routes(store, secure_cookie):
     router = APIRouter()
 
     @router.get('/api/auth/me')
-    def me(request: Request):
+    def me(request: Request, response: Response):
         if not store:
             return {'enabled': False, 'user': None, 'csrf': ''}
-        user = store.session(request.cookies.get(COOKIE))
+        token = request.cookies.get(COOKIE)
+        user = store.session(token)
+        if user and user['role'] == PATROL_ROLE and not user['must_change_password']:
+            session_cookie(response, token, secure_cookie, True)
         return {'enabled': True, 'user': public_user(user) if user else None, 'csrf': user['csrf_token'] if user else ''}
 
     @router.post('/api/auth/login')
@@ -219,7 +260,7 @@ def auth_routes(store, secure_cookie):
         token, csrf, user = store.login(data.username, data.password, request.client.host if request.client else 'unknown')
         with store.catalog.connect() as db:
             db.execute('DELETE FROM sessions WHERE token_hash=?', (digest(request.cookies.get(COOKIE, '')),))
-        response.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, httponly=True, secure=secure_cookie, samesite='strict', path='/')
+        session_cookie(response, token, secure_cookie, user['role'] == PATROL_ROLE and not user['must_change_password'])
         return {'enabled': True, 'user': user, 'csrf': csrf}
 
     @router.post('/api/auth/logout')

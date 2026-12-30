@@ -212,6 +212,8 @@ def add_stock(db, items, stocks, sid, config, actor):
         events = sorted(merged.items(), reverse=True)[:2]
         if events:
             info.update(stock_at=events[0][0], current_stock=events[0][1])
+            if len(events) == 2:
+                info['previous_stock'] = events[1][1]
             events = [(stamp, 'out' if state == 'low' else state) for stamp, state in events]
         if len(events) == 2 and all(state != 'unknown' for _, state in events):
             info['stock'] = ('same' if events[0][1] == events[1][1] else

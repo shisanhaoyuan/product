@@ -243,16 +243,19 @@ def test_submitted_image_requires_same_store_partner_and_sku(tmp_path, settings,
     def row(sku=sku):
         return dict(sku=sku,image='',image_source='')
     with env[1].connect() as db:
+        db.execute('''UPDATE walmart_listing_attempts SET results_json=? WHERE id=(
+            SELECT attempt_id FROM walmart_listing_claims WHERE store_id=? AND platform_sku=?)''',
+            (json.dumps({sku: {'item_id':'123456'}}), sid, sku))
         for store, partner, item in ((sid,'other',row()), (sid+999,'100009',row()), (sid,'100009',row('OTHER'))):
             attach_images(db,[item],store,partner)
-            assert item['image'] == ''
+            assert item['image'] == '' and not item.get('item_id')
         item = row()
         attach_images(db,[item],sid,'100009')
         assert item['image'] == doc['rows'][0]['visible']['mainImageUrl']
-        assert item['image_source'] == 'submitted'
-        item.update(image='https://example.com/remote.jpg',image_source='walmart')
+        assert item['image_source'] == 'submitted' and item['item_id'] == '123456'
+        item.update(image='https://example.com/remote.jpg',image_source='walmart',item_id='987654')
         attach_images(db,[item],sid,'100009')
-        assert item['image'] == 'https://example.com/remote.jpg'
+        assert item['image'] == 'https://example.com/remote.jpg' and item['item_id'] == '987654'
 
 
 def image_request(c, sid, bound, **params):
@@ -536,3 +539,25 @@ def test_us_catalog_reports_failure_without_replaying_sent_cursor(offers, failur
     assert '读取店铺商品列表' in response.json()['detail'] and reason in response.text
     assert 'private diagnostic' not in response.text
     assert attempts == ['scroll'] * count
+
+
+@pytest.mark.parametrize('fixture,market,base', [
+    ('offers', 'US', 'https://www.walmart.com/ip/'),
+    ('ca_offers', 'CA', 'https://www.walmart.ca/en/ip/'),
+])
+def test_store_item_detail_links(request, fixture, market, base):
+    client, remote, sid, _ = request.getfixturevalue(fixture)
+    original = remote.item()
+    remote.item = lambda: original | {'itemId': 123456789,
+                                      'itemPageUrl': base+'shelf/123456789?tracking=removed'}
+    def read():
+        return client.get(f'/api/store-items/{sid}?refresh=true').json()['items'][0]
+    assert read()['walmart_url'] == base+'shelf/123456789'
+    other = 'www.walmart.com' if market == 'CA' else 'www.walmart.ca'
+    remote.item = lambda: original | {'itemId': '123456789', 'itemPageUrl': f'https://{other}/ip/123456789'}
+    assert read()['walmart_url'] == base+'123456789'
+    remote.item = lambda: original | {'itemPageURL':'https://www.walmart.com.example.org/ip/999'}
+    search = read()
+    assert 'walmart_url' not in search
+    assert search['walmart_search'] == base.split('/ip/')[0]+'/search?q='+original['gtin']
+    assert not remote.writes

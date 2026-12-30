@@ -264,10 +264,11 @@ def attach_submitted_details(db, by_sku, store_id, partner, markets, identities)
     if not claims:
         return
     attempts = ','.join('?' for _ in claims)
-    records = db.execute(f"""SELECT a.id,a.rows_json,d.basis_json FROM walmart_listing_attempts a
+    records = db.execute(f"""SELECT a.id,a.rows_json,a.results_json,d.basis_json FROM walmart_listing_attempts a
             LEFT JOIN live_listing_documents d ON d.batch_id=a.batch_id WHERE a.id IN ({attempts})""", tuple(claims))
     for record in records:
         submitted = {r['platform_sku']: r for r in json.loads(record['rows_json']) if r['platform_sku'] in claims[record['id']]}
+        results = json.loads(record['results_json'] or '{}')
         basis = json.loads(record['basis_json'] or '{}')
         variants = {(p['listing_id'], v['platform_sku'], v['sku']): (p, v)
                     for p in basis.get('items', []) for v in p['variants'] if v.get('platform_sku') in submitted}
@@ -281,6 +282,9 @@ def attach_submitted_details(db, by_sku, store_id, partner, markets, identities)
             if market and re.fullmatch('[A-Z0-9]{10}', asin):
                 identities[sku] = (market, asin)
             for item in by_sku[sku]:
+                # Only the current claim from this store and partner can supply a missing Walmart ID.
+                if not item.get('item_id') and not item.get('item_page'):
+                    item['item_id'] = str((results.get(sku) or {}).get('item_id') or '')
                 if not item.get('image') and (submitted_image or source_image):
                     item.update(image=submitted_image or source_image, image_source='submitted' if submitted_image else 'source')
 
@@ -304,6 +308,38 @@ def attach_source_images(db, missing):
                 del missing[(variant['source'], variant['asin'])]
 
 
+def attach_walmart_links(items, market):
+    """只为当前一页生成站点匹配的链接；GTIN 搜索不是商品详情。"""
+    host, prefix = ('walmart.ca', '/en/ip/') if market == 'CA' else ('walmart.com', '/ip/')
+    base = 'https://www.' + host
+    for item in items:
+        item_id = str(item.get('item_id') or '').strip()
+        page = urlsplit(item.get('item_page') or '')
+        if page.netloc in {host, 'www.' + host} and (
+                not item_id or page.path.rstrip('/').split('/')[-1] == item_id):
+            item['walmart_url'] = base + page.path
+        elif re.fullmatch(r'[1-9][0-9]{0,19}', item_id):
+            item['walmart_url'] = base + prefix + item_id
+        elif normalized_gtin(item.get('gtin')):
+            item['walmart_search'] = base + ('/en' if market == 'CA' else '') + '/search?q=' + str(item['gtin']).strip()
+
+
+def walmart_page(row):
+    """保留平台返回的商品路径，不将跟踪参数或任意外部网址传给前端。"""
+    for key in ('itemPageUrl', 'itemPageURL', 'productPageUrl', 'productUrl', 'itemUrl'):
+        value = row.get(key)
+        if not isinstance(value, str):
+            continue
+        try:
+            url = urlsplit(value.strip())
+        except ValueError:
+            continue
+        if (url.scheme == 'https' and url.netloc in {'www.walmart.com', 'walmart.com', 'www.walmart.ca', 'walmart.ca'}
+                and re.fullmatch(r'/(?:en/|fr/)?ip/(?:[^/\\]+/)?[a-zA-Z0-9]+/?', url.path)):
+            return f'https://{url.netloc}{url.path}'
+    return ''
+
+
 # 将平台单商品记录整理为页面所需的价格、状态和身份。
 def item_info(row):
     if not isinstance(row, dict) or not isinstance(row.get('sku'), str) or not row['sku']:
@@ -312,7 +348,8 @@ def item_info(row):
     value = number(price.get('amount')) if isinstance(price, dict) else None
     image = primary_image(row)
     return dict(image=image, image_source='walmart' if image else '', sku=row['sku'], name=row.get('productName') or '', gtin=row.get('gtin') or '',
-                item_id=str(row.get('itemId') or ''),
+                item_id=str(row.get('itemId') or row.get('itemid') or ''),
+                item_page=walmart_page(row),
                 lifecycle=row.get('lifecycleStatus') or '', published=row.get('publishedStatus') or '',
                 price=str(value) if value is not None else None,
                 currency=price.get('currency') if isinstance(price, dict) else '')
@@ -547,6 +584,7 @@ def store_item_routes(catalog):
         with catalog.connect() as db:
             read_snapshot(db)
             result['multiplier'] = compare(db, request, sid, result['partner'], result['marketplace'], result['items'])
+        attach_walmart_links(result['items'], result['marketplace'])
         return result
 
     @router.get('/{sid}/quality')

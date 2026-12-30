@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Activity, Boxes, Gauge, RefreshCw, Play, Pause } from '@lucide/vue';
+import { useAuth } from '../composables/useAuth';
 import { request } from '../api/client';
 import { stockPath, syncList, useStockPatrol, type Market } from '../composables/useStockPatrol';
 import { collectorPluginDownload, collectorPluginVersion } from '../utils/collectorPlugin';
 import { errorMessage } from '../utils/display';
 
+const { auth } = useAuth();
 const labels = { in: '有货', low: '不足 5 件', out: '缺货', unknown: '待复核' };
 const changes = { lost: '转为不可售', restored: '恢复可售', same: '未变化', unknown: '—' };
 type Status = {
@@ -123,7 +125,7 @@ onUnmounted(() => {
       </p>
     </div>
     <div class="actions">
-      <RouterLink class="btn" to="/integrations">数据接入</RouterLink>
+      <RouterLink v-if="auth.user?.catalog_admin" class="btn" to="/integrations">数据接入</RouterLink>
       <button class="btn" :disabled="busy" @click="refresh()">
         <RefreshCw :size="14" />刷新统计
       </button>
@@ -172,7 +174,7 @@ onUnmounted(() => {
         >{{ data?.sync?.message || '启动时自动读取已绑定店铺的已发布商品'
         }}<template v-if="data?.sync?.finished"> · {{ clock(data.sync.finished) }}</template></span
       >
-      <span>请保持当前商品库标签页打开，可切换系统内页面。美加站请用独立浏览器。</span>
+      <span><template v-if="auth.user?.role === 'stock_patrol'">巡检专用账号 · 长期登录。</template>请保持商品库标签页打开，美加站请用独立浏览器。</span>
     </div>
   </section>
   <p v-if="error || warning" class="notice" role="alert">{{ error || warning }}</p>

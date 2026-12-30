@@ -11,6 +11,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from pydantic import BaseModel, ConfigDict, Field
 
 from .amazon_markets import location_matches, market_config, product_path_matches
+from .auth import PATROL_ROLE
 from .database import is_postgres, resource_locks
 from .listing_stock import availability_state
 from .store_performance import store_catalog
@@ -230,13 +231,14 @@ def status(db, market, now):
                 skus=links[0], stores=links[1], today=dict(changes), trend=list(trend.values()), recent=recent)
 
 
-def admin(request: Request):
-    if not (getattr(request.state, 'user', None) or {}).get('catalog_admin'):
-        raise HTTPException(403, '仅商品库管理员可管理库存巡检')
+def check_access(request: Request):
+    user = getattr(request.state, 'user', None) or {}
+    if not user.get('catalog_admin') and user.get('role') != PATROL_ROLE:
+        raise HTTPException(403, '仅商品库管理员或巡检专用账号可使用库存巡检')
 
 
 def routes(catalog, session, stores):
-    router = APIRouter(prefix='/stock-patrol', dependencies=[Depends(admin)])
+    router = APIRouter(prefix='/stock-patrol', dependencies=[Depends(check_access)])
 
     @router.get('/{market}')
     def overview(market: Market):

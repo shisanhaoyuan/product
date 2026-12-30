@@ -86,7 +86,12 @@ def test_patrol_isolation_and_cross_store_filter(patrol):
     for sid, sku in zip(stores,[SKU,'OTHER']):
         url = f'/api/store-items/{sid}/ranking?metric=catalog&stock=lost'
         assert client.get(url).json()['state']=='loading'
-        assert {r['sku'] for r in client.get(url).json()['items']} == {sku}
+        item, = client.get(url).json()['items']
+        comparison = item['comparison']
+        assert item['sku'] == sku
+        assert comparison['previous_stock'] == 'in' and comparison['current_stock'] == 'low'
+        assert comparison['stock'] == 'lost' and comparison['stock_at']
+        assert client.get(url.replace('stock=lost', 'stock=restored')).json()['total'] == 0
     with catalog.connect() as db:
         assert not db.execute('SELECT 1 FROM source_captures').fetchone()
         assert db.execute("SELECT outcome FROM keepa_checks WHERE asin=?",(ASIN,)).fetchone()[0]=='no_quote'

@@ -19,6 +19,8 @@ def main():
     migrate=sub.add_parser('migrate-sqlite');migrate.add_argument('source',type=Path)
     sub.add_parser('storage-check',help='检查独立图片存储写入、回读及内容摘要；保留小型探针对象')
     admin=sub.add_parser('create-admin',help='新建独立商品库管理员（密码不回显）');admin.add_argument('username')
+    patrol=sub.add_parser('create-patrol',help='新建库存巡检专用账号（长期登录，密码不回显）')
+    patrol.add_argument('username', nargs='?', default='patrol')
     reset=sub.add_parser('reset-password',help='服务器恢复账号密码并撤销所有会话');reset.add_argument('username')
     args=parser.parse_args()
     if args.env_file:
@@ -48,13 +50,18 @@ def main():
         from .catalog_access import shared_file
         result=Catalog(args.db).ingest(shared_file(ImportBundle.model_validate_json(args.file.read_text())))
         print(json.dumps(result,ensure_ascii=False))
-    elif args.command in {'create-admin','reset-password'}:
+    elif args.command in {'create-admin','create-patrol','reset-password'}:
         from getpass import getpass
         from .auth import AuthStore
         password=getpass('新密码（至少 12 位）：')
         if password!=getpass('再次输入密码：'):parser.error('两次密码不一致')
         try:
             auth=AuthStore(Catalog(args.db))
+            if args.command=='create-patrol':
+                from .auth import PATROL_ROLE
+                user=auth.create_user(args.username,password,PATROL_ROLE,temporary=False)
+                print('库存巡检专用账号已创建：',user['username'])
+                return
             if args.command=='create-admin':
                 auth.create_user(args.username,password,'admin',temporary=False,catalog_admin=True)
             else:

@@ -17,6 +17,7 @@ const newPassword = ref('');
 const showNewPassword = ref(false);
 const showCreatePassword = ref(false);
 const notice = ref('');
+const patrolOnly = ref(false);
 
 /** 打开或关闭所选成员的密码编辑区，同时清空上一次输入。 */
 function editPassword(user: User | null) {
@@ -75,9 +76,11 @@ async function create() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         username: username.value,
+        role: patrolOnly.value ? 'stock_patrol' : 'viewer',
         password: password.value,
       }),
     });
+    patrolOnly.value = false;
     username.value = '';
     password.value = '';
     showCreatePassword.value = false;
@@ -135,12 +138,12 @@ async function update(user: User, nextRole: string, active: boolean) {
             <template v-for="user in users" :key="user.id">
             <tr>
               <td>{{ user.username }}</td>
-              <td>{{ user.catalog_admin ? '商品库管理员' : '团队成员' }}</td>
+              <td>{{ user.role === 'stock_patrol' ? '库存巡检 · 长期登录' : user.catalog_admin ? '商品库管理员' : '团队成员' }}</td>
               <td>{{ user.active ? '启用' : '禁用' }}</td>
               <td>
                 <button
                   class="btn small"
-                  :disabled="busy || user.id === auth.user?.id || !!user.catalog_admin"
+                  :disabled="busy || user.id === auth.user?.id || !!user.catalog_admin || (user.role === 'stock_patrol' && !auth.user?.catalog_admin)"
                   @click="update(user, user.role, !user.active)"
                 >
                   {{ user.active ? '禁用' : '启用' }}
@@ -176,6 +179,13 @@ async function update(user: User, nextRole: string, active: boolean) {
     <section class="section">
       <div class="section-head"><h2>添加成员</h2></div>
       <form class="account-form" @submit.prevent="create">
+        <label v-if="auth.user?.catalog_admin">账号用途
+          <select v-model="patrolOnly" class="text-input" :disabled="busy">
+            <option :value="false">普通团队成员</option>
+            <option :value="true">库存巡检专用</option>
+          </select>
+        </label>
+        <p v-if="patrolOnly" class="subtitle">仅可巡检库存。首次改密后长期登录，退出、禁用或重置密码后失效。</p>
         <label
           >账号<input
             v-model="username"

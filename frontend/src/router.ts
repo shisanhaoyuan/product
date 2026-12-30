@@ -59,6 +59,8 @@ router.beforeEach(async (to) => {
   if (!auth.enabled) return ['/login', '/account', '/users', '/order-sync', '/keepa-patrol', '/stock-patrol'].includes(to.path) ? '/products' : true;
   if (!auth.user) return to.path === '/login' ? true : '/login';
   if (auth.user.must_change_password && to.path !== '/account') return '/account';
+  if (auth.user.role === 'stock_patrol')
+    return ['/stock-patrol', '/account'].includes(to.path) ? true : '/stock-patrol';
   if (['/order-sync', '/keepa-patrol', '/stock-patrol'].includes(to.path) && !auth.user.catalog_admin) return '/integrations';
   if (to.path === '/login') return '/products';
   return true;

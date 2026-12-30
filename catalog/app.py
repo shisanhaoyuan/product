@@ -20,7 +20,7 @@ from typing import Literal
 from .db import Catalog
 from .catalog_access import catalog_actor, check_product, shared_file
 from .models import ImportBundle
-from .auth import AuthStore, COOKIE, auth_routes
+from .auth import AuthStore, COOKIE, PATROL_ROLE, auth_routes, patrol_access, session_cookie
 from .blacklist import blacklist_routes
 from .prelisting import prelisting_routes
 from .editing import editing_routes
@@ -176,6 +176,8 @@ def create_app(database=None):
             if not user:
                 return Response('请先登录',status_code=401,headers={'Cache-Control':'no-store'})
             request.state.user=user
+            if user['role'] == PATROL_ROLE and not patrol_access(request.method, path):
+                return Response('巡检专用账号仅可使用库存巡检', status_code=403)
             if user['must_change_password'] and path not in {'/api/auth/password','/api/auth/logout'}:
                 return Response('首次登录请先修改密码',status_code=403)
             if writing and not secrets.compare_digest(request.headers.get('x-csrf-token',''),user['csrf_token']):
@@ -198,6 +200,9 @@ def create_app(database=None):
             except ValueError:
                 return Response('无效 Content-Length',status_code=400)
         result=await call_next(request)
+        if (result.status_code == 200 and path.endswith('/sync') and request.method == 'POST'
+                and (getattr(request.state, 'user', None) or {}).get('role') == PATROL_ROLE):
+            session_cookie(result, request.cookies[COOKIE], secure_cookie, True)
         cacheable_image = (request.method == 'GET' and result.status_code in (200, 304)
                            and getattr(request.state, 'cacheable_product_image', False))
         cacheable_listing_image = public_listing_image and result.status_code in (200, 304)

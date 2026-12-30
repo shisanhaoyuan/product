@@ -120,6 +120,8 @@ def test_catalog_filter_across_pages_and_web_stock(ranking_store):
     capture(12,True)
     page = client.get(api+'?metric=catalog&stock=restored&advice=up').json()
     assert page['total']==1
+    assert page['items'][0]['comparison']['previous_stock'] == 'out'
+    assert page['items'][0]['comparison']['current_stock'] == 'in'
     assert page['items'][0]['comparison']['cost']=='22.80'
     assert page['items'][0]['comparison']['suggested']=='25.99'
     # Re-evaluate the same cached ranking when this operator changes the store multiplier.
@@ -130,6 +132,10 @@ def test_catalog_filter_across_pages_and_web_stock(ranking_store):
     down = client.get(api+'?metric=catalog&stock=restored&advice=down').json()
     assert down['total'] == 1 and down['items'][0]['comparison']['suggested'] == '23.99'
     assert client.get(api+'?metric=catalog&advice=unmatched').json()['total']==50
+    capture(13, True)
+    unchanged = client.get(api+'?metric=catalog&stock=same').json()
+    assert [i['sku'] for i in unchanged['items']] == ['MY999']
+    assert client.get(api+'?metric=catalog&stock=unknown').json()['total'] == 50
     assert not calls
 
 

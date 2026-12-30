@@ -3,7 +3,7 @@ import { reactive, readonly } from 'vue';
 export interface User {
   id: number;
   username: string;
-  role: 'admin' | 'editor' | 'viewer';
+  role: 'admin' | 'editor' | 'viewer' | 'stock_patrol';
   catalog_admin?: boolean;
   active: number;
   must_change_password: number;
