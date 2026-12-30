@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { captureInBrowser } from './browserCapture';
+import { captureInBrowser, stockPluginVersion } from './browserCapture';
 import { collectorPluginVersion } from './collectorPlugin';
 const capabilities = {
   version: collectorPluginVersion,
@@ -208,14 +208,92 @@ it('reports an unresponsive import connection after the bounded retry', async ()
 });
 
 // 超时保留目标与实际子商品，插件清理任务与前端定时器到期给出一致的提示。
-it.each(['extension', 'timer'])('reports the last observed variant on %s expiry', async source => {
+it.each(['extension', 'timer'])(
+  'reports the last observed variant on %s expiry',
+  async (source) => {
+    const b = browser();
+    const result = expect(
+      captureInBrowser('B0H4GLVB5T', new AbortController().signal, 'source'),
+    ).rejects.toThrow(/B0H4GLVB5T.*超时.*B0CDKN9FH1/);
+    b.deliver({ action: 'reply', ready: true });
+    b.deliver({ action: 'result', stage: 'variant', observed: 'B0CDKN9FH1' });
+    if (source === 'extension') b.deliver({ action: 'result', expired: true });
+    else await vi.advanceTimersByTimeAsync(600000);
+    await result;
+    expect(b.listeners.size).toBe(0);
+  },
+);
+
+it.each([
+  [{ stage: 'verification' }, 'verification_timeout'],
+  [{ attention: 'location' }, 'postal_timeout'],
+  [{ stage: 'offer' }, 'offer_timeout'],
+  [{ itemFailure: true, failure: 'reader', error: '页面异常' }, 'reader'],
+  [
+    { itemFailure: true, failure: 'redirect', error: '页面异常', observed: 'B0B6VRYHSM' },
+    'redirect',
+  ],
+] as const)('preserves the stock failure stage %s', async (details, failure) => {
   const b = browser();
-  const result = expect(captureInBrowser('B0H4GLVB5T', new AbortController().signal, 'source'))
-    .rejects.toThrow(/B0H4GLVB5T.*超时.*B0CDKN9FH1/);
-  b.deliver({ action: 'reply', ready: true });
-  b.deliver({ action: 'result', stage: 'variant', observed: 'B0CDKN9FH1' });
-  if (source === 'extension') b.deliver({ action: 'result', expired: true });
-  else await vi.advanceTimersByTimeAsync(600000);
-  await result;
+  const channel = 'catalog-stock-v1';
+  const result = captureInBrowser(
+    'B07RVJMV9B',
+    new AbortController().signal,
+    'stock',
+    false,
+    vi.fn(),
+    'US',
+  );
+  b.deliver({
+    channel,
+    action: 'reply',
+    ready: true,
+    modes: ['stock'],
+    version: stockPluginVersion,
+    stockWindows: true,
+  });
+  b.deliver({ channel, action: 'result', stage: 'variant', observed: 'B012345678' });
+  b.deliver({ channel, action: 'result', ...details });
+  b.deliver({ channel, action: 'result', expired: true });
+  await expect(result).rejects.toMatchObject({
+    name: 'SourceItemError',
+    receipt: { failure, observed: failure === 'redirect' ? 'B0B6VRYHSM' : '' },
+  });
   expect(b.listeners.size).toBe(0);
+});
+
+it('distinguishes a 10s stock handshake timeout from an Amazon page timeout', async () => {
+  browser();
+  const result = captureInBrowser(
+    'B07RVJMV9B',
+    new AbortController().signal,
+    'stock',
+    false,
+    vi.fn(),
+    'US',
+  );
+  const failure = expect(result).rejects.toMatchObject({ code: 'helper_timeout', retryable: true });
+  await vi.advanceTimersByTimeAsync(10000);
+  await failure;
+});
+
+it('requires a stock plugin upgrade on version mismatch', async () => {
+  const b = browser();
+  const result = captureInBrowser(
+    'B07RVJMV9B',
+    new AbortController().signal,
+    'stock',
+    false,
+    vi.fn(),
+    'US',
+  );
+  b.deliver({
+    channel: 'catalog-stock-v1',
+    action: 'reply',
+    ready: true,
+    modes: ['stock'],
+    version: '0.1.0',
+    stockWindows: true,
+  });
+  await expect(result).rejects.toMatchObject({ code: 'helper_version', retryable: false });
 });

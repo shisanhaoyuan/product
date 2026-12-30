@@ -13,6 +13,7 @@
       window.postMessage({ ...result, channel, action: 'reply', requestId: data.requestId }, location.origin);
     } catch {
       window.postMessage({ channel, action: 'reply', requestId: data.requestId,
+        ...(stockOnly ? { helperCode: 'helper_disconnected' } : {}),
         error: '采集插件连接已失效，请刷新商品库页面；若刚更新插件，请先在扩展管理中重新加载。' }, location.origin);
     }
   });

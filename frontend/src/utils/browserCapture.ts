@@ -21,6 +21,33 @@ const sourceStages: Record<string, string> = {
 };
 
 type Attention = (reason: string, reveal: () => void, stageText?: string) => void;
+export type StockFailure = { failure: string; observed?: string };
+export class StockHelperError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+  }
+  get retryable() {
+    return this.code !== 'helper_version' && this.code !== 'helper_permission';
+  }
+}
+function helperError(data: { helperCode?: string; error: unknown }, fallback = 'helper') {
+  const code = data.helperCode;
+  const known = ['helper_disconnected', 'helper_permission', 'slots_full', 'window_full'];
+  return new StockHelperError(code && known.includes(code) ? code : fallback, String(data.error));
+}
+function probeTimeout() {
+  return new StockHelperError('helper_timeout', '库存巡检助手 10 秒未响应，请检查插件是否已连接当前商品库。');
+}
+export class StockItemError extends Error {
+  constructor(message: string, readonly receipt: StockFailure) {
+    super(message);
+    this.name = 'SourceItemError';
+  }
+}
+const stockTimeouts: Record<string, string> = {
+  verification: 'verification_timeout', location: 'postal_timeout', postal: 'postal_timeout',
+  variant: 'variant_timeout', identity: 'identity_timeout', offer: 'offer_timeout',
+};
 export type StockPage = { asin: string; source_url: string; postal: string; availability: string; reason?: string };
 // Open the site's window before syncing, even when no ASIN is due yet.
 export function openStockWindow(marketplace: 'US' | 'CA', signal: AbortSignal): Promise<void> {
@@ -31,23 +58,24 @@ export function openStockWindow(marketplace: 'US' | 'CA', signal: AbortSignal): 
     const send = (action: string) =>
       window.postMessage({ channel, action, requestId, marketplace, mode: 'stock' }, location.origin);
     const retry = setTimeout(() => { if (!opening) send('probe'); }, 1800);
-    const timeout = setTimeout(() => finish(stockUpgrade), 10000);
-    function finish(error?: string) {
+    const timeout = setTimeout(() => finish(opening
+      ? new StockHelperError('window_timeout', '巡检窗口 10 秒未响应。') : probeTimeout()), 10000);
+    function finish(error?: Error) {
       clearTimeout(retry);
       clearTimeout(timeout);
       window.removeEventListener('message', receive);
       signal.removeEventListener('abort', abort);
-      if (error) reject(new Error(error));
+      if (error) reject(error);
       else resolve();
     }
-    function abort() { finish('已取消打开巡检窗口'); }
+    function abort() { finish(new Error('已取消打开巡检窗口')); }
     function receive(event: MessageEvent) {
       const data = event.data;
       if (event.source !== window || event.origin !== location.origin ||
           data?.channel !== channel || data.requestId !== requestId || data.action !== 'reply') return;
-      if (data.error) return finish(String(data.error));
+      if (data.error) return finish(helperError(data, opening ? 'window' : 'helper'));
       if (data.ready && !opening) {
-        if (!supportsStock(data)) return finish(stockUpgrade);
+        if (!supportsStock(data)) return finish(new StockHelperError('helper_version', stockUpgrade));
         opening = true;
         send('stock-window');
       } else if (opening && data.windowReady === true) finish();
@@ -82,7 +110,13 @@ export function captureInBrowser(
     let started = false;
     let lastStage = '尚未收到 Amazon 采集页的阶段回报';
     /** 前端计时器和插件过期通知共用这一原因，显示最后一次实际收到的状态。 */
-    const expired = () => finish(Object.assign(new Error(`${asin} 采集超时（10 分钟）。${lastStage}。`), {name: 'SourceItemError'}));
+    let stockStage = '', observed = '';
+    const expired = () => {
+      const message = `${asin} 采集超时（10 分钟）。${lastStage}。`;
+      finish(mode === 'stock'
+        ? new StockItemError(message, { failure: stockTimeouts[stockStage] ?? 'timeout', observed })
+        : Object.assign(new Error(message), { name: 'SourceItemError' }));
+    };
     /** 向同源扩展桥发送带本轮 requestId 的动作。 */
     const send = (action: string) =>
       window.postMessage(
@@ -94,7 +128,7 @@ export function captureInBrowser(
     const retryProbe = mode === 'import' || mode === 'stock' ? window.setTimeout(() => send('probe'), 1800) : undefined;
     const probeTimer = window.setTimeout(
       () =>
-        finish(new Error(mode === 'stock' ? stockUpgrade : '未收到集物采集插件响应，请检查插件是否已安装并已连接当前商品库网站。')),
+        finish(mode === 'stock' ? probeTimeout() : new Error('未收到集物采集插件响应，请检查插件是否已安装并已连接当前商品库网站。')),
       mode === 'import' || mode === 'stock' ? 10000 : 1800,
     );
     const expiry = window.setTimeout(
@@ -127,6 +161,8 @@ export function captureInBrowser(
         return;
       if (data.expired === true) { expired(); return; }
       if (mode === 'stock' && ['identity', 'postal', 'variant', 'offer', 'verification'].includes(data.stage)) {
+        stockStage = data.stage;
+        observed = data.stage === 'variant' && typeof data.observed === 'string' && /^[A-Z0-9]{10}$/.test(data.observed) ? data.observed : '';
         onAttention?.(data.stage, () => send('reveal'), '巡检中');
         return;
       }
@@ -137,11 +173,23 @@ export function captureInBrowser(
         return;
       }
       if (data.attention) {
+        stockStage = data.attention === 'location' ? 'location' : 'verification';
+        observed = '';
         lastStage = data.attention === 'location' ? '等待员工确认配送邮编' : '等待员工完成人机验证';
         onAttention?.(String(data.attention), /* 用户要求查看时通知插件显示关联页面。 */ () => send('reveal'));
         return;
       }
       if (data.error) {
+        if (mode === 'stock' && data.itemFailure === true) {
+          const failure = ['redirect', 'identity', 'missing_product', 'reader', 'closed'].includes(data.failure)
+            ? data.failure : 'page';
+          finish(new StockItemError(String(data.error), {
+            failure,
+            observed: typeof data.observed === 'string' && /^[A-Z0-9]{10}$/.test(data.observed) ? data.observed : '',
+          }));
+          return;
+        }
+        if (mode === 'stock') return finish(helperError(data));
         const error = new Error(String(data.error));
         if (data.itemFailure === true) {
           error.name = 'SourceItemError';
@@ -153,7 +201,7 @@ export function captureInBrowser(
       }
       if (data.ready && !started) {
         if (mode === 'stock' ? !supportsStock(data) : !compatibleCollectorPlugin(data, mode)) {
-          finish(new Error(mode === 'stock' ? stockUpgrade : collectorPluginUpgrade));
+          finish(mode === 'stock' ? new StockHelperError('helper_version', stockUpgrade) : new Error(collectorPluginUpgrade));
           return;
         }
         started = true;

@@ -1,12 +1,19 @@
 import { computed, reactive, ref, watch } from 'vue';
 import { ApiError, request } from '../api/client';
-import { openStockWindow, captureInBrowser, type StockPage } from '../utils/browserCapture';
+import {
+  openStockWindow,
+  captureInBrowser,
+  StockItemError,
+  StockHelperError,
+  type StockFailure,
+  type StockPage,
+} from '../utils/browserCapture';
 import { errorMessage } from '../utils/display';
 import { useAuth } from './useAuth';
 import { refreshMonitor } from './useStockMonitor';
 
 export type Market = 'US' | 'CA';
-type Task = { asin: string; lease: string };
+type Task = { asin: string; lease: string; review?: boolean };
 type Work = { asin: string; stage?: string; hint?: string; reveal?: () => void };
 export const stockPath = (market: Market) => '/api/store-items/stock-patrol/' + market;
 export function syncList(market: Market, force = false) {
@@ -17,6 +24,34 @@ export function syncList(market: Market, force = false) {
 }
 function temporary(e: unknown) {
   return !(e instanceof ApiError) || e.status >= 500 || e.status === 429 || e.status === 408;
+}
+
+type Stage = 'startup' | 'probe' | 'capture' | 'sync' | 'claim' | 'result' | 'heartbeat';
+// Never send browser exception messages, URLs or API response bodies to the log.
+function diagnostic(e: unknown, stage: Stage, asin = '', attempt = 0) {
+  let fault = 'other';
+  if (e instanceof ApiError) fault = 'http';
+  else if (e instanceof StockHelperError) {
+    fault = 'plugin';
+    if (/无法创建 .*巡检专用窗口|No window with id/i.test(e.message)) fault = 'window_unavailable';
+    else if (/No tab with id|Tabs cannot be edited/i.test(e.message)) fault = 'tab_unavailable';
+    else if (/quota|storage.*limit/i.test(e.message)) fault = 'storage_limit';
+  } else if (e instanceof Error || e instanceof DOMException) {
+    if (
+      [
+        'TimeoutError',
+        'AbortError',
+        'SyntaxError',
+        'TypeError',
+        'SecurityError',
+        'ReferenceError',
+      ].includes(e.name)
+    )
+      fault = e.name;
+    if (e instanceof TypeError && /failed to fetch|networkerror|load failed/i.test(e.message))
+      fault = 'network';
+  }
+  return { stage, fault, asin, http_status: e instanceof ApiError ? e.status : undefined, attempt };
 }
 
 // The site tab owns plugin callbacks. Switching views must not silently stop the patrol.
@@ -46,9 +81,16 @@ function createPatrol(market: Market) {
     const signal = run.signal;
     const actor = auth.user?.id;
     const run_id = crypto.randomUUID().replaceAll('-', '');
+    const reviewing = new Set<string>();
+    let claimed = 0;
     let seq = 0,
       completed = 0,
       syncAfter = 0;
+    let recovery:
+      | { after: number; code: string; diagnostic: ReturnType<typeof diagnostic>; message: string }
+      | undefined;
+    let problem: ReturnType<typeof diagnostic> | undefined;
+    let lostHeartbeat = '';
     let phase = 'starting',
       detail = '';
     let wake: ReturnType<typeof setTimeout>;
@@ -66,8 +108,25 @@ function createPatrol(market: Market) {
       const waiting = pages.find((w) => w.hint);
       const current = waiting ?? pages[0];
       const terminal = phase === 'paused' || phase === 'failed';
-      const state = terminal || phase === 'retry' ? phase : (waiting?.stage ?? phase);
-      const signature = [state, detail, waiting?.asin].join(':');
+      const blocked = terminal ? undefined : recovery;
+      const state = blocked
+        ? 'retry'
+        : terminal || phase === 'retry'
+          ? phase
+          : (waiting?.stage ?? phase);
+      const cause = blocked?.code || detail || (terminal || waiting ? '' : (current?.stage ?? ''));
+      const info =
+        blocked?.diagnostic ?? (state === 'failed' || state === 'retry' ? problem : undefined);
+      const asin = info?.asin ?? (terminal ? '' : (current?.asin ?? ''));
+      const signature = [
+        state,
+        cause,
+        info?.asin ?? waiting?.asin,
+        info?.stage,
+        info?.fault,
+        info?.http_status,
+        info?.attempt,
+      ].join(':');
       if (!force && signature === lastPhase) {
         // Coalesce short gaps between claims, without postponing a real change on every tick.
         if (lastBusy !== pages.length && changed === undefined) {
@@ -91,8 +150,9 @@ function createPatrol(market: Market) {
           seq: ++seq,
           completed,
           phase: state,
-          detail: detail || (terminal || waiting ? '' : (current?.stage ?? '')),
-          asin: terminal ? '' : (current?.asin ?? ''),
+          detail: cause,
+          ...info,
+          asin,
           busy: terminal ? 0 : pages.length,
           slots: parallel.value,
         }),
@@ -100,9 +160,28 @@ function createPatrol(market: Market) {
         keepalive: terminal,
       })
         .then(() => {
-          if (notify && actor === auth.user?.id && !document.hidden) void refreshMonitor();
+          lostHeartbeat = '';
+          if (
+            notify &&
+            actor === auth.user?.id &&
+            typeof document !== 'undefined' &&
+            !document.hidden
+          )
+            void refreshMonitor();
         })
-        .catch(() => {
+        .catch((e) => {
+          if (lostHeartbeat !== signature) {
+            console.warn('Stock patrol heartbeat failed', {
+              market,
+              run_id,
+              phase: state,
+              detail: cause,
+              asin,
+              problem: info,
+              delivery: diagnostic(e, 'heartbeat'),
+            });
+          }
+          lostHeartbeat = signature;
           if (!signal.aborted) lastPhase = '';
         });
     }
@@ -121,21 +200,40 @@ function createPatrol(market: Market) {
       message.value = '';
     }
     stopRun = finish;
-    function fail(e: unknown, cause: string) {
+    function fail(e: unknown, cause: string, stage: Stage, asin = '', attempt = 0) {
       if (signal.aborted) return;
+      problem = diagnostic(e, stage, asin, attempt);
       warning.value = errorMessage(e);
       finish('failed', cause);
     }
 
+    // A failed helper handshake is not evidence about the product. Only suspend
+    // new claims for this market; other captures keep their original signals.
+    function helperFailure(e: unknown, stage: Stage, asin = '') {
+      if (signal.aborted) return;
+      if (!(e instanceof StockHelperError) || !e.retryable) {
+        return fail(e, e instanceof StockHelperError ? e.code : 'helper', stage, asin);
+      }
+      recovery = {
+        after: Date.now() + 30000,
+        code: e.code,
+        diagnostic: diagnostic(e, stage, asin),
+        message: e.message,
+      };
+      warning.value = e.message + ' 暂停领取新任务，30 秒后自动检测。';
+      message.value = '等待巡检助手恢复';
+      heartbeat();
+    }
+
     async function inspect(task: Task) {
-      async function report(receipt: StockPage | { failure: string }): Promise<void> {
+      async function report(receipt: StockPage | StockFailure): Promise<void> {
         if (actor !== auth.user?.id) return;
         for (let attempt = 0; ; attempt++) {
           try {
             await request(path + '/result', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ ...task, ...receipt }),
+              body: JSON.stringify({ asin: task.asin, lease: task.lease, ...receipt }),
               signal: AbortSignal.timeout(15000),
             });
             if (!('failure' in receipt && receipt.failure === 'cancel')) completed++;
@@ -143,15 +241,16 @@ function createPatrol(market: Market) {
           } catch (e) {
             if (signal.aborted || (e instanceof ApiError && e.status === 409)) return;
             if (e instanceof ApiError && e.status === 422 && !('failure' in receipt)) {
-              return await report({ failure: 'page' });
+              return await report({ failure: 'invalid_receipt' });
             }
             if (!temporary(e)) {
-              fail(e, 'report');
+              fail(e, 'report', 'result', task.asin, attempt + 1);
               return;
             }
             warning.value = '库存回传异常：' + errorMessage(e);
             phase = 'retry';
             detail = 'report';
+            problem = diagnostic(e, 'result', task.asin, attempt + 1);
             heartbeat();
             if (attempt >= 2) return;
             await new Promise((resolve) => setTimeout(resolve, 3000 * (attempt + 1)));
@@ -159,7 +258,8 @@ function createPatrol(market: Market) {
           }
         }
       }
-      if (signal.aborted) return report({ failure: 'cancel' });
+      if (signal.aborted || recovery) return report({ failure: 'cancel' });
+      if (task.review) reviewing.add(task.lease);
       work.set(task.lease, { asin: task.asin });
       try {
         let result: StockPage;
@@ -192,21 +292,15 @@ function createPatrol(market: Market) {
           );
         } catch (e) {
           if (signal.aborted) return await report({ failure: 'cancel' });
-          if (e instanceof Error && e.name === 'SourceItemError')
-            return await report({
-              failure: e.message.includes('超时')
-                ? 'timeout'
-                : e.message.includes('已关闭')
-                  ? 'closed'
-                  : 'page',
-            });
-          fail(e, errorMessage(e).includes('窗口') ? 'window' : 'helper');
+          if (e instanceof StockItemError) return await report(e.receipt);
+          helperFailure(e, 'capture', task.asin);
           return await report({ failure: 'cancel' });
         }
         await report(result);
       } finally {
+        reviewing.delete(task.lease);
         work.delete(task.lease);
-        if (!signal.aborted && !work.size && phase === 'running') {
+        if (!signal.aborted && !recovery && !work.size && phase === 'running') {
           phase = 'idle';
           message.value = '等待领取任务';
         }
@@ -217,14 +311,32 @@ function createPatrol(market: Market) {
     async function tick() {
       if (signal.aborted) return;
       let delay = 1000;
+      let stage: Stage = 'startup';
       try {
+        if (phase === 'starting' || recovery) {
+          if (recovery && Date.now() < recovery.after) return;
+          const previous = recovery;
+          try {
+            await openStockWindow(market, signal);
+          } catch (e) {
+            helperFailure(e, previous ? 'probe' : 'startup', previous?.diagnostic.asin);
+            return;
+          }
+          if (signal.aborted || recovery !== previous) return;
+          recovery = undefined;
+          phase = 'idle';
+          detail = '';
+          warning.value = '';
+          heartbeat();
+        }
         if (Date.now() >= syncAfter) {
+          stage = 'sync';
           phase = 'syncing';
           detail = '';
           message.value = '正在同步店铺清单';
           heartbeat();
           const sync = await syncList(market);
-          if (signal.aborted) return;
+          if (signal.aborted || recovery) return;
           if (sync.state === 'loading') {
             delay = 5000;
             return;
@@ -233,12 +345,20 @@ function createPatrol(market: Market) {
         }
         const slots = parallel.value - work.size;
         if (slots > 0) {
-          const tasks = await request<Task[]>(path + '/claim?count=' + slots, {
-            method: 'POST',
-            signal: AbortSignal.timeout(20000),
-          });
-          for (const task of tasks) void inspect(task).catch((e) => fail(e, 'report'));
-          if (signal.aborted) return;
+          // Most refills request just one slot. Reserve by active work, not batch size.
+          const reviewFirst = parallel.value === 1 ? claimed % 4 === 3 : !reviewing.size;
+          stage = 'claim';
+          const tasks = await request<Task[]>(
+            path + '/claim?count=' + slots + '&review_first=' + reviewFirst,
+            {
+              method: 'POST',
+              signal: AbortSignal.timeout(20000),
+            },
+          );
+          if (!recovery) claimed += tasks.length;
+          for (const task of tasks)
+            void inspect(task).catch((e) => fail(e, 'report', 'result', task.asin));
+          if (signal.aborted || recovery) return;
           if (!tasks.length) delay = 30000;
           if (detail !== 'report') warning.value = '';
         }
@@ -249,7 +369,8 @@ function createPatrol(market: Market) {
       } catch (e) {
         if (signal.aborted) return;
         if (!temporary(e) && !(e instanceof ApiError && e.status === 409))
-          return fail(e, 'request');
+          return fail(e, 'request', stage);
+        problem = diagnostic(e, stage);
         phase = 'retry';
         detail = 'request';
         message.value = '连接异常，30 秒后重试';
@@ -257,6 +378,11 @@ function createPatrol(market: Market) {
       } finally {
         if (!signal.aborted) {
           heartbeat();
+          if (recovery) {
+            delay = Math.max(0, recovery.after - Date.now());
+            warning.value = recovery.message + ' 暂停领取新任务，每 30 秒自动检测。';
+            message.value = '等待巡检助手恢复';
+          }
           wake = setTimeout(tick, delay);
         }
       }
@@ -264,9 +390,7 @@ function createPatrol(market: Market) {
     message.value = '正在打开巡检窗口';
     heartbeat();
     beat = setInterval(() => heartbeat(true), 20000);
-    void openStockWindow(market, signal)
-      .then(tick)
-      .catch((e) => fail(e, 'helper'));
+    void tick();
   }
   return reactive({
     active,

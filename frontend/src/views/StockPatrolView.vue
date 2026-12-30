@@ -32,6 +32,23 @@ type Status = {
   >;
   today: Record<'lost' | 'restored' | 'success' | 'speed', number>;
   trend: { start: number; success: number; unknown: number }[];
+  review: {
+    code: string;
+    ready: number;
+    running: number;
+    total: number;
+    page: number;
+    pages: number;
+    reasons: { code: string; label: string; total: number }[];
+    items: {
+      asin: string;
+      attempted: number;
+      due: number;
+      until_at: number;
+      issue: string;
+      rechecks: number;
+    }[];
+  };
   recent: {
     asin: string;
     at: number;
@@ -74,6 +91,14 @@ const maximum = computed(() =>
 const hover = ref<number>();
 const selected = computed(() => data.value?.trend[hover.value ?? 23]);
 const filter = ref('');
+const reviewCode = ref('');
+const reviewPage = ref(1);
+function showReviews(code: string, page = 1) {
+  if (busy.value) return;
+  reviewCode.value = code;
+  reviewPage.value = page;
+  void refresh();
+}
 const recent = computed(() =>
   data.value?.recent.filter(
     (r) => !filter.value || r.state === filter.value || r.change_kind === filter.value,
@@ -89,9 +114,18 @@ async function refresh(force = false) {
   error.value = '';
   try {
     if (force) await syncList(site, true);
-    data.value = await request<Status>(stockPath(site));
+    const query = new URLSearchParams({
+      review_code: reviewCode.value,
+      review_page: String(reviewPage.value),
+    });
+    data.value = await request<Status>(stockPath(site) + '?' + query);
+    reviewPage.value = data.value.review.page;
   } catch (e) {
     error.value = errorMessage(e);
+    if (data.value) {
+      reviewCode.value = data.value.review.code;
+      reviewPage.value = data.value.review.page;
+    }
   } finally {
     busy.value = false;
     if (!disposed && !document.hidden)
@@ -106,6 +140,8 @@ watch(market, (v) => {
   localStorage.setItem('stock-market', v);
   data.value = undefined;
   filter.value = '';
+  reviewCode.value = '';
+  reviewPage.value = 1;
   void refresh();
 });
 watch(active, () => void refresh());
@@ -335,6 +371,103 @@ onUnmounted(() => {
         </dl>
       </section>
     </div>
+    <section class="card reviews">
+      <div class="row">
+        <h2>异常复查队列 · {{ market }}</h2>
+        <span
+          >已到期 <b>{{ fmt(data.review.ready) }}</b
+          >　复查中 <b>{{ fmt(data.review.running) }}</b
+          >　等待到期
+          <b>{{
+            fmt(Math.max(0, data.totals.issues - data.review.ready - data.review.running))
+          }}</b></span
+        >
+      </div>
+      <div
+        class="reasons"
+        v-if="data.totals.issues || reviewCode"
+        role="group"
+        aria-label="按复查原因筛选"
+      >
+        <button :disabled="busy" :aria-pressed="!reviewCode" @click="showReviews('')">
+          全部 {{ fmt(data.totals.issues) }}
+        </button>
+        <button
+          v-for="r in data.review.reasons"
+          :key="r.code"
+          :aria-pressed="reviewCode === r.code"
+          :disabled="busy"
+          @click="showReviews(r.code)"
+        >
+          {{ r.label }} {{ fmt(r.total) }}
+        </button>
+      </div>
+      <div class="section-body">
+        <p class="subtitle">
+          未核实保留上次有效库存，15 分钟后可自动复查。巡检运行时按到期顺序领取，核实后移出队列。
+        </p>
+        <table v-if="data.review.items.length">
+          <thead>
+            <tr>
+              <th>上次尝试（北京）</th>
+              <th>子 ASIN</th>
+              <th>待复核原因</th>
+              <th>已复查</th>
+              <th>下次复查（北京）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in data.review.items" :key="r.asin">
+              <td>{{ clock(r.attempted) }}</td>
+              <td>
+                <a
+                  :href="
+                    'https://www.amazon.' +
+                    (market === 'US' ? 'com' : 'ca') +
+                    '/dp/' +
+                    r.asin +
+                    '?th=1&psc=1'
+                  "
+                  target="_blank"
+                  rel="noopener"
+                  >{{ r.asin }} ↗</a
+                >
+              </td>
+              <td>{{ r.issue }}</td>
+              <td data-label="已复查">{{ r.rechecks }} 次</td>
+              <td data-label="下次复查">
+                <strong v-if="r.until_at > data.now" class="in">复查中</strong>
+                <span v-else-if="r.due <= data.now" class="low">已到期 · 等待领取</span>
+                <span v-else>{{ clock(r.due) }}</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-else class="empty">{{ reviewCode ? '当前原因已无待复核商品' : '暂无待复核商品' }}</p>
+      </div>
+      <div v-if="data.review.pages > 1" class="row pager">
+        <span
+          >共 {{ fmt(data.review.total) }} 件 · 第 {{ data.review.page }} /
+          {{ data.review.pages }} 页</span
+        >
+        <div class="row">
+          <button
+            class="btn small"
+            :disabled="busy || data.review.page === 1"
+            @click="showReviews(reviewCode, data.review.page - 1)"
+          >
+            上一页
+          </button>
+          <button
+            class="btn small"
+            :disabled="busy || data.review.page >= data.review.pages"
+            @click="showReviews(reviewCode, data.review.page + 1)"
+          >
+            下一页
+          </button>
+        </div>
+      </div>
+    </section>
     <section class="card">
       <div class="row">
         <h2>最近 30 条巡检记录</h2>
@@ -346,7 +479,7 @@ onUnmounted(() => {
         </select>
       </div>
       <div class="section-body">
-        <p class="subtitle">剩余不足 5 件按不可售处理。未核实保留上次有效库存，15 分钟后复查。</p>
+        <p class="subtitle">剩余不足 5 件按不可售处理。历史记录保留每次巡检和复查的结果。</p>
         <table v-if="recent?.length">
           <thead>
             <tr>
@@ -381,6 +514,32 @@ onUnmounted(() => {
 </template>
 <style scoped src="./patrol.css"></style>
 <style scoped>
+.reviews {
+  margin-bottom: 16px;
+}
+.reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 16px 0;
+}
+.reasons button {
+  cursor: pointer;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: #f5f8fb;
+  border: 1px solid #e0e6ee;
+  color: #475e79;
+  font-size: 12px;
+}
+.reasons button[aria-pressed='true'] {
+  color: #195ea1;
+  background: #e9f3ff;
+  border-color: #a8caee;
+}
+.pager {
+  margin-top: 12px;
+}
 .controls {
   margin-bottom: 16px;
   padding: 15px 20px;

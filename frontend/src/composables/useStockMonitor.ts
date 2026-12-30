@@ -17,7 +17,14 @@ const names = {
   stalled: '回传停滞',
 };
 const details: Record<string, string> = {
-  helper: '请检查巡检助手连接和版本',
+  helper: '巡检助手异常',
+  helper_timeout: '巡检助手 10 秒未响应',
+  helper_disconnected: '巡检助手连接断开',
+  helper_version: '请更新库存巡检助手并刷新商品库',
+  helper_permission: '请在库存巡检助手中重新连接当前商品库',
+  slots_full: '已有 4 个巡检任务，请检查是否重复启动',
+  window_full: '巡检窗口已满，没有可复用标签页',
+  window_timeout: '巡检窗口 10 秒未响应',
   window: '请检查专用窗口和标签页',
   request: '同步或领取任务异常',
   report: '库存回传异常',
@@ -30,6 +37,7 @@ const details: Record<string, string> = {
 type Runner = {
   phase: keyof typeof names;
   detail: string;
+  diagnostic?: string;
   busy: number;
   slots: number;
   asin: string;
@@ -40,7 +48,13 @@ type Monitor = {
   now: number;
   sites: Record<
     Market,
-    { runners: Runner[]; last: number; pending: number; previous: Runner | null }
+    {
+      runners: Runner[];
+      last: number;
+      pending: number;
+      previous: Runner | null;
+      last_helper_event?: { at: number; detail: string; asin: string } | null;
+    }
   >;
 };
 const data = ref<Monitor>();
@@ -131,13 +145,26 @@ function describe(market: Market) {
           ? names[r.phase] + ' ' + r.busy + '/' + r.slots + ' · ' + time(r.seen, now)
           : '',
         cause,
-        details[r.detail],
+        r.diagnostic || details[r.detail],
         r.asin,
       ]
         .filter(Boolean)
         .join(' · ');
     })
     .filter(Boolean);
+  const incident = site?.last_helper_event;
+  if (
+    incident &&
+    !runners.some((r) => ['retry', 'failed'].includes(r.phase) && r.detail === incident.detail)
+  ) {
+    notes.push(
+      ['上次助手异常 ' + time(incident.at, now), details[incident.detail], incident.asin]
+        .filter(Boolean)
+        .join(' · '),
+    );
+  }
+  if (lead?.phase === 'retry' && !['request', 'report'].includes(lead.detail))
+    notes.push('暂停领取新任务，每 30 秒自动检测');
   if (site?.pending) notes.push(site.pending + ' 个任务尚未归还');
   return {
     market,
@@ -152,7 +179,12 @@ function describe(market: Market) {
         : '',
     previous:
       site?.previous && !failed.value
-        ? [time(site.previous.seen, now), names[site.previous.phase], details[site.previous.detail]]
+        ? [
+            time(site.previous.seen, now),
+            names[site.previous.phase],
+            site.previous.diagnostic || details[site.previous.detail],
+            site.previous.asin,
+          ]
             .filter(Boolean)
             .join(' · ')
         : '',

@@ -19,13 +19,20 @@ async function revealTab(job) {
   const tab = await chrome.tabs.update(job.amazon, { active: true });
   if (job.mode === 'stock') await chrome.windows.update(tab.windowId, { focused: true });
 }
-async function availableTab(marketplace, stockWindow) {
+async function stockCapacity(marketplace) {
+  const jobs = Object.entries(await chrome.storage.session.get(null));
+  const active = jobs.filter(([key, job]) => key.startsWith('capture:') && job.mode === 'stock' &&
+    job.marketplace === marketplace && job.expires > Date.now());
+  if (active.length >= 4) return { helperCode: 'slots_full', error: marketplace + ' 已有四个巡检任务，请检查是否在其他页面重复启动。' };
+}
+const windowFull = marketplace => ({ helperCode: 'window_full', error: marketplace + ' 巡检窗口已满，请检查窗口中是否有非巡检页面。' });
+async function availableTab(marketplace, stockWindow, peek = false) {
   const jobs = await chrome.storage.session.get(null);
   const used = new Set(Object.entries(jobs).filter(([key]) => key.startsWith('capture:')).map(([, job]) => job.amazon));
   const origin = marketplace === 'CA' ? 'https://www.amazon.ca' : 'https://www.amazon.com';
   for (const [key, idle] of Object.entries(jobs)) {
     if (!key.startsWith('amazon-idle:') || idle.marketplace !== marketplace || idle.stockWindow !== stockWindow || used.has(idle.amazon)) continue;
-    await chrome.storage.session.remove(key);
+    if (!peek) await chrome.storage.session.remove(key);
     try {
       const tab = await chrome.tabs.get(idle.amazon);
       if (stockWindow != null && tab.windowId !== stockWindow) continue;
@@ -70,6 +77,7 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
       if (stockOnly !== (data.mode === 'stock')) return {};
       if (stockOnly && !['US', 'CA'].includes(data.marketplace)) return {};
       const permitted = await chrome.permissions.contains({ origins: [origin + '/*'] });
+      if (!permitted && stockOnly) return { helperCode: 'helper_permission', error: '请在库存巡检助手中重新连接当前商品库网站。' };
       if (!permitted) throw new Error('请先通过助手连接商品库网站。');
       if (data.action === 'probe') return { ready: true, version: chrome.runtime.getManifest().version,
         modes: stockOnly ? ['stock'] : ['images', 'source', 'import'],
@@ -77,7 +85,12 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
       if (data.action === 'stock-window') {
         if (!stockOnly) return {};
         return allocate(async () => {
-          await stockWindow(data.marketplace);
+          const full = await stockCapacity(data.marketplace);
+          if (full) return full;
+          const win = await stockWindow(data.marketplace);
+          // 探测不可占用空闲页，也不能仅凭插件在线就重新领取任务。
+          if (win.tabs.length >= 4 && !await availableTab(data.marketplace, win.id, true))
+            return windowFull(data.marketplace);
           return { windowReady: true };
         });
       }
@@ -108,9 +121,8 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
       return allocate(async () => {
         const marketplace = data.marketplace || 'US';
         if (data.mode === 'stock') {
-          const stockJobs = Object.entries(await chrome.storage.session.get(null))
-            .filter(([k, j]) => k.startsWith('capture:') && j.mode === 'stock' && j.marketplace === marketplace && j.expires > Date.now());
-          if (stockJobs.length >= 4) throw new Error(marketplace + ' 已有四个巡检任务，请检查是否在其他页面重复启动。');
+          const full = await stockCapacity(marketplace);
+          if (full) return full;
         }
         const previous = (await chrome.storage.session.get(key))[key];
         if (previous) await finish(key, previous, { error: '上一次抓取已被新的请求取消。' });
@@ -120,7 +132,7 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
         const win = stockOnly ? await stockWindow(marketplace) : null;
         const idle = await availableTab(marketplace, win?.id);
         if (!idle && win && win.tabs.length >= 4)
-          throw new Error(marketplace + ' 巡检窗口已满，请检查窗口中是否有非巡检页面。');
+          return windowFull(marketplace);
         const windowId = win?.id ?? sender.tab.windowId;
         const tab = idle ? { id: idle.amazon } : await chrome.tabs.create({
           url: stockOnly ? chrome.runtime.getURL('waiting.html') : url, active, windowId,
@@ -134,7 +146,7 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
           try { await chrome.tabs.update(tab.id, { url, ...(active ? { active: true } : {}) }); }
           catch {
             await chrome.storage.session.remove(key);
-            if (stockOnly) return { itemFailure: true, error: '巡检标签页已关闭' };
+            if (stockOnly) return { itemFailure: true, failure: 'closed', error: '巡检标签页已关闭' };
             throw new Error('原采集标签页已关闭，请重新开始采集。');
           }
         }
@@ -173,15 +185,23 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
       if (data.action === 'failed') {
         const messages = { identity: 'Amazon 页面地址或子商品 ASIN 与任务不一致', missing_product: 'Amazon 页面加载后仍找不到商品 ASIN',
           size: '商品资料超过插件允许的单次回传大小（6 MB）', reader: '插件读取商品页面时发生异常' };
+        const diagnostic = {};
         let replacementAsin = '';
-        if (job.followVariant && data.reason === 'identity' && observed && observed !== job.asin && data.replacementAsin === observed) {
-          // replaceState 可能仅更新标签页地址。以绑定标签页的最新地址复核内容脚本读出的新 ASIN。
+        const mismatch = data.reason === 'identity' && observed && observed !== job.asin;
+        if (job.mode === 'stock') {
+          diagnostic.failure = ['identity', 'missing_product', 'reader'].includes(data.reason) ? data.reason : 'page';
+          if (mismatch) diagnostic.observed = observed;
+        }
+        if ((job.followVariant || job.mode === 'stock') && mismatch && data.replacementAsin === observed) {
+          // 只有页面标识和绑定标签页最终地址一致才确认跳转。巡检只报告，不能替换货源。
           const tab = await chrome.tabs.get(job.amazon);
           const current = new URL(tab.url || sender.url);
-          if (current.origin === origin && new RegExp(`^/(?:(?:[^/]+/)?dp|gp/product)/${observed}(?:/ref=[^/]*)?/?$`).test(current.pathname))
-            replacementAsin = observed;
+          if (current.origin === origin && new RegExp(`^/(?:(?:[^/]+/)?dp|gp/product)/${observed}(?:/ref=[^/]*)?/?$`).test(current.pathname)) {
+            if (job.mode === 'stock') diagnostic.failure = 'redirect';
+            else replacementAsin = observed;
+          }
         }
-        await finish(key, job, { replacementAsin, itemFailure: job.mode === 'stock' || ['identity','missing_product','size'].includes(data.reason), error: job.asin + '：' + (messages[data.reason] || '商品页采集失败') + (observed ? '，页面显示 ' + observed : '') });
+        await finish(key, job, { ...diagnostic, replacementAsin, itemFailure: job.mode === 'stock' || ['identity','missing_product','size'].includes(data.reason), error: job.asin + '：' + (messages[data.reason] || '商品页采集失败') + (observed ? '，页面显示 ' + observed : '') });
         return { accepted: true };
       }
       if (data.action === 'stage') {
@@ -230,7 +250,7 @@ chrome.tabs.onRemoved.addListener(/* 页面关闭后按绑定标签查找受影�
   for (const [key, job] of Object.entries(jobs)) {
     if (!key.startsWith('capture:')) continue;
     if (job.owner === id) { await chrome.storage.session.remove(key); await retainTab(job); }
-    else if (job.amazon === id) await finish(key, job, job.mode === 'stock' ? { itemFailure: true, error: '巡检标签页已关闭' } : { error: '验证页面已关闭，本次抓取已取消。' }, false);
+    else if (job.amazon === id) await finish(key, job, job.mode === 'stock' ? { itemFailure: true, failure: 'closed', error: '巡检标签页已关闭' } : { error: '验证页面已关闭，本次抓取已取消。' }, false);
   }
 });
 chrome.alarms.create('capture-expiry', { periodInMinutes: 1 });

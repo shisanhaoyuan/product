@@ -180,3 +180,111 @@ def test_unknown_diagnostic_and_independent_tab_close(patrol):
     assert client.post(US+'/result',json=dict(receipt(b,''),reason='conflict')).json()['state']=='unknown'
     assert {r['issue'] for r in client.get(US).json()['recent']} == {'巡检标签页已关闭','购买区库存提示不一致'}
     assert client.get(API+'monitor').json()['sites']['US']['last'] == now[0]
+
+
+def test_review_queue_cooldown_retry_success_and_legacy_rows(patrol):
+    client, catalog, _, now, _ = patrol
+    client.post(US+'/sync')
+    a, b = client.post(US+'/claim?count=2').json()
+    assert client.post(US+'/result', json=dict(a, failure='redirect', observed='B0B6VRYHSM')).status_code == 200
+    client.post(US+'/result', json=dict(b, failure='cancel'))
+    claim = US+'/claim?review_first=true'
+    q = client.get(US+'?review_code=redirect').json()['review']
+    assert q['total'] == 1 and q['ready'] == q['running'] == 0
+    assert q['items'][0]['due'] == now[0]+900 and q['items'][0]['rechecks'] == 0
+    assert ASIN+' → B0B6VRYHSM' in q['items'][0]['issue']
+    assert not client.get(API+'CA').json()['review']['items']
+    now[0] += 899
+    first, = client.post(claim).json()
+    assert not first.pop('review') and first['asin'] == b['asin']
+    client.post(US+'/result', json=dict(first, failure='cancel'))
+    now[0] += 1
+    retry, = client.post(claim).json()
+    assert retry.pop('review') and retry['asin'] == a['asin']
+    assert client.get(US).json()['review']['running'] == 1
+    assert client.post(US+'/result', json=dict(retry, failure='verification_timeout')).status_code == 200
+    q = client.get(US+'?review_code=verification_timeout').json()['review']
+    assert q['items'][0]['rechecks'] == 1 and q['ready'] == 0
+    assert client.get(US+'?review_code=redirect').json()['review']['total'] == 0
+    with catalog.connect() as db:
+        db.execute("UPDATE amazon_stock_checks SET issue='商品页未核实',due=? WHERE asin=?", (now[0],b['asin']))
+    assert client.get(US+'?review_code=legacy').json()['review']['items'][0]['asin'] == b['asin']
+    now[0] += 900
+    old, retry = client.post(claim+'&count=4').json()
+    assert old.pop('review') and retry.pop('review') and old['asin'] == b['asin']
+    assert not client.post(claim).json()
+    for task in (old, retry):
+        assert client.post(US+'/result', json=receipt(task,'In Stock')).json()['state'] == 'in'
+    data = client.get(US).json()
+    assert not data['review']['items'] and data['totals']['available'] == 2
+    assert {r['issue_code'] for r in data['recent']} == {'', 'redirect', 'verification_timeout'}
+    assert not client.post(claim).json()
+
+
+def test_review_mixed_claim_and_released_lease(patrol):
+    client, catalog, _, now, _ = patrol
+    client.post(US+'/sync')
+    with catalog.connect() as db:
+        db.execute("UPDATE amazon_stock_checks SET issue='商品页未核实' WHERE asin=?", (ASIN,))
+    normal, = client.post(US+'/claim?review_first=false').json()
+    assert not normal.pop('review') and normal['asin'] != ASIN
+    client.post(US+'/result', json=dict(normal, failure='cancel'))
+    review, normal = client.post(US+'/claim?review_first=true&count=2').json()
+    assert review.pop('review') and not normal.pop('review')
+    assert client.post(US+'/result', json=dict(review, failure='redirect', observed='not an ASIN')).status_code == 422
+    assert client.post(US+'/result', json=dict(review, failure='cancel')).status_code == 200
+    q = client.get(US).json()['review']
+    assert q['ready'] == 1 and q['items'][0]['rechecks'] == 0
+    again, = client.post(US+'/claim?review_first=false').json()
+    assert again.pop('review') and again['asin'] == review['asin']
+    assert client.post(US+'/result', json=dict(review, failure='reader')).status_code == 409
+    client.post(US+'/result', json=dict(again, failure='identity', observed='B0B6VRYHSM'))
+    assert client.get(US).json()['review']['reasons'][0]['code'] == 'identity'
+
+
+def test_helper_diagnostics_survive_recovery_and_ignore_stale_heartbeats(patrol, caplog):
+    client, catalog, _, now, _ = patrol
+    pulse = dict(run_id='b'*32, seq=1, phase='retry', detail='helper_timeout',
+                 slots=4, busy=3, completed=42, asin=ASIN)
+    url = US+'/heartbeat'
+    assert client.post(url, json=pulse).status_code == 200
+    now[0] += 20
+    client.post(url, json=dict(pulse, seq=2))
+    client.post(url, json=dict(pulse, seq=4, phase='running', detail='offer', completed=43, asin='B000000002'))
+    client.post(url, json=dict(pulse, seq=3, phase='failed', detail='helper_permission'))
+    events = [r.message for r in caplog.records if r.message.startswith('Stock patrol market=')]
+    assert len(events) == 2
+    assert 'market=US event=retry' in events[0] and '握手超过10秒' in events[0]
+    assert 'busy=3/4' in events[0] and '每30秒检测' in events[0]
+    assert 'event=recovered' in events[1] and 'asin='+ASIN in events[1]
+    sites = client.get(API+'monitor').json()['sites']
+    assert sites['US']['runners'][0]['phase'] == 'running'
+    assert sites['US']['last_helper_event'] == dict(at=now[0]-20, phase='retry', detail='helper_timeout', asin=ASIN)
+    assert sites['CA']['last_helper_event'] is None
+    with catalog.connect() as db:
+        assert db.execute('SELECT COUNT(*) FROM amazon_stock_helper_events').fetchone()[0] == 1
+        assert db.execute('SELECT COUNT(*) FROM amazon_stock_history').fetchone()[0] == 0
+    now[0] += 7*86400
+    assert client.get(API+'monitor').json()['sites']['US']['last_helper_event'] is None
+
+
+def test_stop_log_has_actionable_diagnosis_without_untrusted_text(patrol, caplog):
+    client, _, _, _, _ = patrol
+    url = API+'CA/heartbeat'
+    pulse = dict(run_id='c'*32, seq=1, phase='retry', detail='request', stage='claim',
+                 slots=4, busy=0, completed=42, fault='http', http_status=503)
+    assert client.post(url, json=dict(pulse, fault='secret\nforged')).status_code == 422
+    assert client.post(url, json=pulse).status_code == 200
+    assert client.post(url, json=dict(pulse, seq=2, http_status=504)).status_code == 200
+    stop = dict(pulse, seq=3, phase='failed', detail='report', stage='result', http_status=403, asin=ASIN, attempt=1)
+    assert client.post(url, json=stop).status_code == 200
+    client.post(url, json=dict(pulse, seq=4))
+    runner = client.get(API+'monitor').json()['sites']['CA']['runners'][0]
+    assert runner['phase'] == 'failed' and '回传库存失败 HTTP 403' in runner['diagnostic']
+    client.post(url, json=dict(run_id='d'*32, seq=1, phase='paused', slots=2, busy=0, completed=0))
+    events = [r.message for r in caplog.records if r.message.startswith('Stock patrol market=')]
+    assert len(events) == 4 and 'secret' not in str(events)
+    assert '领取任务失败 HTTP 503' in events[0] and '网关超时' in events[1]
+    assert 'market=CA event=failed' in events[2] and 'asin='+ASIN in events[2]
+    assert 'stage=result fault=http http=403 completed=42' in events[2]
+    assert 'event=paused' in events[3] and '主动暂停' in events[3]

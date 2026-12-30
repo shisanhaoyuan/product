@@ -333,3 +333,36 @@ test('the collector and patrol extensions only serve their own channels and mode
   assert.equal((await patrol.send({ ...collect, channel:stock.channel })).ready, undefined);
   assert.equal(ops.windows.size, 0);
 });
+
+test('stock reports a confirmed redirect without substituting the original ASIN', async () => {
+  for (const confirmed of [true, false]) {
+    const b = await setup(true);
+    const asin = 'B07NBVNQFN', observed = 'B0B6VRYHSM';
+    await b.send({ mode: 'stock', marketplace: 'US', asin, requestId: 'redirect', action: 'start' });
+    const url = 'https://www.amazon.com/dp/' + (confirmed ? observed : asin);
+    b.urls.set(22, url);
+    await b.send({ action: 'failed', reason: 'identity', observed, replacementAsin: observed }, 22, url);
+    const result = b.sent[0].data;
+    assert.equal(result.failure, confirmed ? 'redirect' : 'identity');
+    assert.equal(result.observed, observed);
+    assert.equal(result.replacementAsin, '');
+    assert.equal(result.availability, undefined);
+  }
+});
+
+test('recovery checks task and window capacity without consuming a reusable page', async () => {
+  const b = await setup(true);
+  const probe = { action:'stock-window', mode:'stock', marketplace:'US' };
+  const task = n => ({ ...probe, action:'start', asin:'B00000000'+n, requestId:'task'+n });
+  for (let i=0; i<4; i++) assert.ok((await b.send(task(i))).started);
+  assert.equal((await b.send(probe)).helperCode, 'slots_full');
+  await b.send({ ...task(0), action:'cancel' });
+  const url = b.urls.get(22);
+  b.urls.set(22, 'https://catalog.test/');
+  assert.equal((await b.send(probe)).helperCode, 'window_full');
+  b.urls.set(22, url);
+  assert.equal((await b.send(probe)).windowReady, true);
+  assert.equal((await b.send(task(5))).started, true);
+  assert.equal(b.opened.length, 4);
+  assert.equal((await b.send({ ...probe, marketplace:'CA' })).windowReady, true);
+});
