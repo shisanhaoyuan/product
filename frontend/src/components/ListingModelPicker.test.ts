@@ -24,6 +24,16 @@ it('shows live per-key and aggregate usage in both selectable model cards', asyn
   expect(html).toContain('GPT 与 Gemini、所有批次合并计算');
   for (const text of ['使用中 7/40', '空闲 23', '等待 2', '冷却 1', '通道 1：7/10', '通道 2：0/10（超时冷却）'])
     expect(html).toContain(text);
+  const keys = fixture.channels[0].usage!.per_key;
+  keys[0].timeout_streak = 2;
+  keys[1].cooldown_seconds = 24;
+  html = await render();
+  expect(html).toContain('通道 1：7/10（连续超时 2 次）');
+  expect(html).toContain('通道 2：0/10（超时冷却 24 秒）');
+  Object.assign(keys[1], { cooling: false, recovery: 'pending' });
+  expect(await render()).toContain('等待试探');
+  keys[1].recovery = 'probing';
+  expect(await render()).toContain('恢复试探中');
   fixture.state = 'error';
   html = await render();
   expect(html).toContain('占用暂不可用');

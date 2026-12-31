@@ -239,7 +239,11 @@ export interface AIModelOption {
     waiting: number;
     cooling: number;
     available: number;
-    per_key: { number: number; active: number; capacity: number; cooling: boolean; cooldown_reason?: string }[];
+    per_key: {
+      number: number; active: number; capacity: number; cooling: boolean;
+      cooldown_reason?: string; cooldown_seconds?: number; timeout_streak?: number;
+      recovery?: '' | 'pending' | 'probing';
+    }[];
   };
 }
 

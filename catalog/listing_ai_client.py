@@ -1,8 +1,10 @@
 """Bounded OpenAI-compatible JSON client. Credentials never enter jobs or logs."""
 import json
+import logging
 import os
 import shlex
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -30,12 +32,32 @@ class AIHTTPError(ListingAIError):
 class AIRequestTimeout(ListingAIError):
     """A key timed out; safe to retry the idempotent text generation elsewhere."""
 
-    def __init__(self, channel=''):
+    def __init__(self, channel='', *, stage='unknown', elapsed_ms=0, request_bytes=0, images=0):
         self.channel = channel
+        self.stage = stage
+        self.elapsed_ms = elapsed_ms
+        self.request_bytes = request_bytes
+        self.images = images
         super().__init__('AI 请求超时')
 
 
-AI_TIMEOUT_COOLDOWN_SECONDS = 300
+LOG = logging.getLogger(__name__)
+# Never interpolate arbitrary caller-supplied text into operational logs.
+_LOG_TASKS = frozenset({
+    'product_type', 'product_type_groups', 'variant_axis_selection', 'vision_capability',
+    'image_evidence', 'required_attributes', 'recommended_attributes', 'repair_attributes',
+    'listing_copy', 'listing_copy_diversity', 'listing_title', 'skill_part_number',
+    'canada_tax_group', 'canada_tax_code',
+})
+
+
+def _log_timeout(exc, settings, task, request_id, number, attempt, probe, decision):
+    action, streak, seconds = decision
+    LOG.warning('AI timeout request=%s channel=%s key_no=%d task=%s attempt=%d stream=%s '
+                'stage=%s elapsed_ms=%d request_bytes=%d images=%d probe=%s '
+                'action=%s streak=%d cooldown_s=%d',
+                request_id, getattr(settings, 'channel', '') or 'default', number, task, attempt, settings.stream,
+                exc.stage, exc.elapsed_ms, exc.request_bytes, exc.images, probe, action, streak, seconds)
 
 
 class ListingAISettings:
@@ -134,67 +156,89 @@ class ListingAIClient:
         self.usage_history = []
 
     def query(self, purpose, payload):
+        request_id = uuid.uuid4().hex[:12]
         try:
-            return self._query_channel(self.settings, purpose, payload)
+            return self._query_channel(self.settings, purpose, payload, request_id)
         except AIRequestTimeout:
             alternate = self._alternate_settings()
             if alternate is None:
-                raise ListingAIError('AI 请求超时，密钥已冷却 5 分钟，当前没有可用备用模型') from None
+                raise ListingAIError('AI 请求超时，当前没有可用备用模型') from None
             try:
-                return self._query_channel(alternate, purpose, payload)
+                return self._query_channel(alternate, purpose, payload, request_id)
             except ListingAIError as exc:
                 label = 'GPT' if self.settings.channel == 'gpt' else 'Gemini'
                 backup = 'GPT' if alternate.channel == 'gpt' else 'Gemini'
-                raise ListingAIError(f'{label} 密钥超时并已冷却 5 分钟；备用 {backup} 通道暂不可用：{exc}') from None
+                raise ListingAIError(f'{label} 请求超时；备用 {backup} 通道暂不可用：{exc}') from None
 
     def _alternate_settings(self):
-        if self.settings.channel not in ('gpt', 'gemini'):
+        if getattr(self.settings, 'channel', '') not in ('gpt', 'gemini'):
             return None
         alternate = ListingAISettings('gemini' if self.settings.channel == 'gpt' else 'gpt')
         return alternate if alternate.configured else None
 
-    def _query_channel(self, settings, purpose, payload):
-        from .ai_dispatch import AIChannelsBusy, key_pool
+    def _query_channel(self, settings, purpose, payload, request_id):
+        from .ai_dispatch import AIChannelsBusy, AIQueueTimeout, key_pool
+        task = purpose if purpose in _LOG_TASKS else 'other'
+        channel = getattr(settings, 'channel', '') or 'default'
         keys = getattr(settings, 'keys', None)
         if not keys or not settings.configured:
             try:
                 return self._query(purpose, payload, settings.key, settings)
-            except httpx.TimeoutException:
-                raise AIRequestTimeout(settings.channel) from None
+            except AIRequestTimeout as exc:
+                _log_timeout(exc, settings, task, request_id, 1, 1, False, ('unpooled', 0, 0))
+                raise
         pool = key_pool(settings.base_url, keys, settings.key_parallel,
                         getattr(settings, 'total_parallel', None))
-        stats = pool.stats()
-        if stats['per_key'] and all(item['cooling'] and item['cooldown_reason'] == 'timeout'
-                                    for item in stats['per_key']):
-            raise AIRequestTimeout(settings.channel)
         tried = set()
         last_error = None
         timed_out = False
         try:
             while len(tried) < len(keys):
-                with pool.acquire(tried) as (index, key):
+                queued_at = time.monotonic()
+                with pool.acquire_attempt(tried) as attempt:
+                    index = attempt.index
+                    tried.add(index)
                     try:
-                        return self._query(purpose, payload, key, settings)
+                        result = self._query(purpose, payload, pool.keys[index], settings)
                     except AIRequestTimeout as exc:
-                        pool.cooldown(index, AI_TIMEOUT_COOLDOWN_SECONDS, 'timeout')
-                        tried.add(index)
+                        decision = (('local', 0, 0) if exc.stage == 'pool'
+                                    else pool.record_timeout(attempt))
+                        _log_timeout(exc, settings, task, request_id, index + 1,
+                                     len(tried), attempt.probe, decision)
                         last_error = exc
                         timed_out = True
                     except AIHTTPError as exc:
                         if exc.status not in (401, 403, 429, 502, 503, 504):
+                            pool.record_result(attempt, success=False)
                             raise
                         seconds = 300 if exc.status in (401, 403) else 15
                         if exc.status == 429:
                             seconds = max(5, min(exc.retry_after or 30, 300))
                         pool.cooldown(index, seconds, f'http_{exc.status}')
-                        tried.add(index)
+                        LOG.warning('AI cooldown request=%s channel=%s key_no=%d task=%s '
+                                    'attempt=%d status=%d cooldown_s=%d',
+                                    request_id, channel, index + 1, task, len(tried), exc.status, seconds)
                         last_error = exc
+                    except AIRequestTooLarge:
+                        # No upstream attempt was made; leave the key's history alone.
+                        raise
+                    except ListingAIError:
+                        pool.record_result(attempt, success=False)
+                        raise
+                    else:
+                        if pool.record_result(attempt, success=True):
+                            LOG.info('AI recovered request=%s channel=%s key_no=%d task=%s',
+                                     request_id, channel, index + 1, task)
+                        return result
             if timed_out:
                 raise AIRequestTimeout(settings.channel)
             raise last_error
         except AIChannelsBusy as exc:
-            current = pool.stats()
-            if timed_out and current['available'] == 0:
+            if isinstance(exc, AIQueueTimeout):
+                LOG.warning('AI timeout request=%s channel=%s task=%s stage=queue elapsed_ms=%d '
+                            'action=local cooldown_s=0', request_id, channel, task,
+                            round((time.monotonic() - queued_at) * 1000))
+            if timed_out or all(k['cooldown_reason'] == 'timeout' for k in pool.stats()['per_key']):
                 raise AIRequestTimeout(settings.channel) from None
             raise ListingAIError(str(exc)) from None
 
@@ -235,6 +279,13 @@ class ListingAIClient:
             raise AIRequestTooLarge('单商品 AI 资料过大，请精简来源后重试')
         usage = {}
         started, text, finished, done = time.monotonic(), '', False, False
+        stage = 'response_headers'
+
+        def timeout(phase):
+            return AIRequestTimeout(getattr(settings, 'channel', ''), stage=phase,
+                                    elapsed_ms=round((time.monotonic() - started) * 1000),
+                                    request_bytes=len(raw), images=len(pictures))
+
         try:
             with httpx.Client(timeout=httpx.Timeout(120, connect=15), follow_redirects=False,
                               trust_env=False, transport=self.transport) as client:
@@ -243,6 +294,7 @@ class ListingAIClient:
                                             'Content-Type': 'application/json'}, content=raw) as response:
                     if response.status_code != 200:
                         raise AIHTTPError(response.status_code, response.headers.get('retry-after', ''))
+                    stage = 'first_content' if settings.stream else 'first_byte'
                     if settings.stream:
                         size = 0
                         for line in response.iter_lines():
@@ -250,7 +302,7 @@ class ListingAIClient:
                             if size > 2 * 1024 * 1024:
                                 raise ListingAIError('AI 响应超限，未采用不完整结果')
                             if time.monotonic() - started > 150:
-                                raise AIRequestTimeout(settings.channel)
+                                raise timeout('total_' + stage)
                             if not line.startswith('data:'):
                                 continue
                             data = line[5:].strip()
@@ -265,16 +317,19 @@ class ListingAIClient:
                                 if choice.get('index', 0) != 0:
                                     continue
                                 text += choice.get('delta', {}).get('content') or ''
+                                if text:
+                                    stage = 'generation'
                                 if choice.get('finish_reason'):
                                     finished = choice['finish_reason'] == 'stop'
                     else:
                         data = bytearray()
                         for chunk in response.iter_bytes():
+                            stage = 'response_body'
                             data.extend(chunk)
                             if len(data) > 2 * 1024 * 1024:
                                 raise ListingAIError('AI 响应超限')
                             if time.monotonic() - started > 150:
-                                raise AIRequestTimeout(settings.channel)
+                                raise timeout('total_' + stage)
                         result = json.loads(data)
                         usage=result.get('usage') or {}
                         choice = result['choices'][0]
@@ -287,15 +342,23 @@ class ListingAIClient:
             if not isinstance(value, dict):
                 raise ValueError()
             tokens={k:v for k,v in usage.items() if k in ('prompt_tokens','completion_tokens','total_tokens') and type(v) is int and v>=0} if isinstance(usage,dict) else {}
-            self.usage_history.append(dict(purpose=purpose,channel=settings.channel,model=settings.model,
-                fallback_from=self.settings.channel if settings.channel != self.settings.channel else '',
+            channel = getattr(settings, 'channel', '')
+            primary = getattr(self.settings, 'channel', '')
+            self.usage_history.append(dict(purpose=purpose,channel=channel,model=settings.model,
+                fallback_from=primary if channel != primary else '',
                 tokens=tokens,reported=bool(tokens)))
             return value
-        except AIRequestTimeout:
-            raise
         except ListingAIError:
             raise
+        except httpx.ConnectTimeout:
+            raise timeout('connect') from None
+        except httpx.WriteTimeout:
+            raise timeout('upload') from None
+        except httpx.PoolTimeout:
+            raise timeout('pool') from None
+        except httpx.ReadTimeout:
+            raise timeout(stage) from None
         except httpx.TimeoutException:
-            raise AIRequestTimeout(settings.channel) from None
+            raise timeout('unknown') from None
         except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError, AttributeError):
             raise ListingAIError('AI 连接或 JSON 响应异常，已保留原资料') from None

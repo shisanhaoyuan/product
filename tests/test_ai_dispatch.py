@@ -111,8 +111,9 @@ def test_timeout_rotates_keys_and_releases_each_key_slot(settings):
         ListingAIClient(settings, httpx.MockTransport(remote)).query('test', {})
     stats = key_pool(settings.base_url, settings.keys, settings.key_parallel, settings.total_parallel).stats()
     assert len(calls) == len(settings.keys) and 'secret upstream detail' not in str(error.value)
-    assert stats['active'] == 0 and stats['cooling'] == len(settings.keys)
-    assert all(key['cooldown_reason'] == 'timeout' for key in stats['per_key'])
+    assert stats['active'] == stats['cooling'] == 0
+    assert stats['available'] == 50
+    assert all(key['timeout_streak'] == 1 for key in stats['per_key'])
 
 
 def test_settings_accept_existing_key_and_deduplicate_additional_keys(settings, monkeypatch):
@@ -234,3 +235,143 @@ def test_account_quota_is_released_on_failure_and_wait_timeout():
         assert pool.stats()['active'] == 0
     finally:
         current_operator.reset(token)
+
+
+def test_timeout_backoff_probe_is_exclusive_and_late_requests_do_not_renew(monkeypatch):
+    from types import SimpleNamespace
+    from catalog.ai_dispatch import AIQueueTimeout
+    now = 100
+    monkeypatch.setattr('catalog.ai_dispatch.time', SimpleNamespace(monotonic=lambda: now))
+    pool = AIKeyPool(['key'], parallel=10)
+
+    with pool.acquire_attempt() as late_timeout, pool.acquire_attempt() as late_success:
+        for expected in (0, 0, 30, 60, 120, 300, 300):
+            with pool.acquire_attempt() as attempt:
+                if expected > 30:
+                    assert attempt.probe and pool.stats()['available'] == 0
+                    with pytest.raises(AIQueueTimeout), pool.acquire_attempt(timeout=0):
+                        pytest.fail('only one probe may run')
+                assert pool.record_timeout(attempt)[2] == expected
+            if expected:
+                now += 1
+                assert pool.record_timeout(late_timeout)[0] == 'stale'
+                assert pool.stats()['per_key'][0]['cooldown_seconds'] == expected - 1
+                now += expected - 1
+                assert pool.stats()['available'] == 1
+        with pool.acquire_attempt() as probe:
+            assert not pool.record_result(late_success, success=True)
+            assert pool.stats()['per_key'][0]['recovery'] == 'probing'
+            assert pool.record_result(probe, success=True)
+        assert pool.stats()['available'] == 8
+    assert pool.stats()['available'] == 10
+    assert pool.stats()['per_key'][0]['timeout_streak'] == 0
+
+
+def test_success_breaks_timeout_streak_and_http_cooldown_is_independent(settings, caplog):
+    settings.keys = [settings.key]
+    outcomes = iter([None, None, completion(), None, None, httpx.Response(429, headers={'Retry-After': '45'})])
+
+    def remote(request):
+        result = next(outcomes)
+        if result is None:
+            raise httpx.ReadTimeout('timeout')
+        return result
+
+    client = ListingAIClient(settings, httpx.MockTransport(remote))
+    pool = key_pool(settings.base_url, settings.keys, 10, settings.total_parallel)
+    for step, expected in enumerate([1, 2, 0, 1, 2, 0]):
+        if step == 2:
+            assert client.query('listing_copy', {}) == {'ok': True}
+        else:
+            with pytest.raises(ListingAIError, match='429' if step == 5 else '超时'):
+                client.query('listing_copy', {})
+        assert pool.stats()['per_key'][0]['timeout_streak'] == expected
+    key = pool.stats()['per_key'][0]
+    assert key['cooldown_reason'] == 'http_429' and key['cooldown_seconds'] == 45
+    assert 'AI cooldown' in caplog.text and 'status=429 cooldown_s=45' in caplog.text
+
+
+@pytest.mark.parametrize('failure,stage', [
+    (httpx.ConnectTimeout, 'connect'), (httpx.WriteTimeout, 'upload'),
+    (httpx.ReadTimeout, 'response_headers'), (httpx.PoolTimeout, 'pool'),
+])
+def test_timeout_metadata_and_redaction(settings, caplog, failure, stage):
+    settings.keys = [settings.key]
+    lengths = []
+
+    def remote(request):
+        lengths.append(len(request.content))
+        raise failure('private upstream detail', request=request)
+
+    client = ListingAIClient(settings, httpx.MockTransport(remote))
+    for _ in range(3):
+        with pytest.raises(ListingAIError):
+            client.query('image_evidence', {'source_sku': 'private-sku', '_images': ['private-image']})
+    logs = [r.message for r in caplog.records if r.message.startswith('AI timeout')]
+    assert len(logs) == 3
+    for field in ('task=image_evidence', 'images=1', 'key_no=1', 'elapsed_ms=',
+                  f'request_bytes={lengths[0]}', f'stage={stage}'):
+        assert field in logs[-1]
+    assert ('action=local streak=0 cooldown_s=0'
+            if stage == 'pool' else 'action=cooldown streak=3 cooldown_s=30') in logs[-1]
+    for sensitive in (settings.key, settings.base_url, 'private', 'Bearer', 'source_sku'):
+        assert sensitive not in ''.join(logs)
+
+
+@pytest.mark.parametrize('stream,body,stage', [
+    (True, b': heartbeat\n\n', 'first_content'),
+    (True, b'data: {"choices":[{"delta":{"content":"abc"}}]}\n\n', 'generation'),
+    (False, b'', 'first_byte'), (False, b'{"choices":', 'response_body'),
+])
+def test_timeout_while_reading_response(settings, caplog, stream, body, stage):
+    settings.stream = stream
+    settings.keys = [settings.key]
+
+    class Stalled(httpx.SyncByteStream):
+        def __iter__(self):
+            if body:
+                yield body
+            raise httpx.ReadTimeout('stalled')
+
+    client = ListingAIClient(settings, httpx.MockTransport(lambda r: httpx.Response(200, stream=Stalled())))
+    with pytest.raises(ListingAIError):
+        client.query('private-caller-text', {})
+    assert f'stage={stage}' in caplog.text and 'task=other' in caplog.text
+    assert 'private-caller-text' not in caplog.text
+    assert client.usage_history == []
+
+
+def test_queue_timeout_never_penalizes_the_key(settings, monkeypatch, caplog):
+    settings.keys = [settings.key]
+    settings.key_parallel = settings.total_parallel = 1
+    pool = key_pool(settings.base_url, settings.keys, 1, 1)
+    client = ListingAIClient(settings, httpx.MockTransport(lambda r: pytest.fail('not admitted')))
+    with pool.acquire():
+        acquire = pool.acquire_attempt
+        monkeypatch.setattr(pool, 'acquire_attempt', lambda excluded: acquire(excluded, timeout=0))
+        with pytest.raises(ListingAIError, match='繁忙'):
+            client.query('listing_title', {})
+    assert 'stage=queue' in caplog.text and 'action=local' in caplog.text
+    assert pool.stats()['per_key'][0]['timeout_streak'] == 0
+    assert pool.stats()['available'] == 1
+
+
+def test_total_timeout_after_streamed_content(settings, monkeypatch, caplog):
+    from types import SimpleNamespace
+    now = 100
+    monkeypatch.setattr('catalog.listing_ai_client.time', SimpleNamespace(monotonic=lambda: now))
+    settings.keys = [settings.key]
+    settings.stream = True
+
+    class LongStream(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal now
+            yield b'data: {"choices":[{"delta":{"content":"abc"}}]}\n\n'
+            now += 151
+            yield b'data: [DONE]\n\n'
+
+    client = ListingAIClient(settings, httpx.MockTransport(lambda r: httpx.Response(200, stream=LongStream())))
+    with pytest.raises(ListingAIError, match='超时'):
+        client.query('listing_copy', {})
+    assert 'stage=total_generation elapsed_ms=151000' in caplog.text
+    assert client.usage_history == []

@@ -5,6 +5,16 @@ import { useAIUsage } from '../composables/useAIUsage';
 
 const props = defineProps<{ channels: AIModelOption[]; disabled?: boolean; compact?: boolean }>();
 const model = defineModel<AIChannel>();
+type KeyUsage = NonNullable<AIModelOption['usage']>['per_key'][number];
+function keyStatus(key: KeyUsage) {
+  if (key.cooling) {
+    const reason = key.cooldown_reason === 'timeout' ? '超时冷却' : '冷却中';
+    return `（${reason}${key.cooldown_seconds ? ' ' + key.cooldown_seconds + ' 秒' : ''}）`;
+  }
+  if (key.recovery === 'probing') return '（恢复试探中）';
+  if (key.recovery === 'pending') return '（等待试探）';
+  return key.timeout_streak ? `（连续超时 ${key.timeout_streak} 次）` : '';
+}
 const name = useId();
 const expanded = ref(false);
 const usage = useAIUsage();
@@ -30,7 +40,7 @@ const options = computed(() => props.channels.map(option =>
               <small v-else-if="!compact || expanded">空闲 {{ option.usage.available }} · 等待 {{ option.usage.waiting }} · 冷却 {{ option.usage.cooling }} 个密钥</small>
               <span v-if="!compact || expanded" class="key-usage">
                 <small v-for="key in option.usage.per_key" :key="key.number">
-                  通道 {{ key.number }}：{{ key.active }}/{{ key.capacity }}{{ key.cooling ? (key.cooldown_reason === 'timeout' ? '（超时冷却）' : '（冷却中）') : '' }}
+                  通道 {{ key.number }}：{{ key.active }}/{{ key.capacity }}{{ keyStatus(key) }}
                 </small>
               </span>
             </span>

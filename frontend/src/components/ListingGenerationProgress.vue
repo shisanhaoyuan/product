@@ -14,7 +14,7 @@ const fallbackNotice = computed(() => {
   const latest = usage.at(-1);
   if (!latest?.fallback_from || !latest.channel) return '';
   const labels: Record<string, string> = { gpt: 'GPT', gemini: 'Gemini' };
-  return `首选 ${labels[latest.fallback_from] || latest.fallback_from} 密钥超时，当前临时使用 ${labels[latest.channel] || latest.channel}；冷却 5 分钟后会再试首选模型。`;
+  return `首选 ${labels[latest.fallback_from] || latest.fallback_from} 密钥超时，当前临时使用 ${labels[latest.channel] || latest.channel}；下次请求会优先使用可用的首选通道。`;
 });
 const activeStages = computed(() => {
   if (props.job?.state !== 'running') return [];
