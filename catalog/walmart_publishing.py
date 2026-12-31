@@ -186,6 +186,10 @@ class RemoveSku(Revision):
     platform_sku: str = Field(min_length=1, max_length=50)
 
 
+class RemoveSkus(Revision):
+    skus: list[str] = Field(min_length=1, max_length=1000)
+
+
 class KeepaFill(Revision):
     skus: list[str] = Field(min_length=1, max_length=5)
 
@@ -1668,14 +1672,14 @@ def publishing_routes(catalog):
                             headers={'Server-Timing': timing})
 
     @router.post('/remove-sku')
-    def remove_sku(bid: str, data: RemoveSku, request: Request):
+    def remove_sku(bid: str, data: RemoveSku | RemoveSkus, request: Request):
         from .listing_remove_sku import remove
         with catalog.connect() as db:
             write_lock(db, batch_id=bid)
             record = batch(db, bid)
             doc = document(db, bid)
             revision_check(doc, data.revision)
-            remove(db, record, doc, data.platform_sku, request)
+            remove(db, record, doc, data.skus if isinstance(data, RemoveSkus) else [data.platform_sku], request)
             updated = public_document(db, bid)
         return editor_response(updated, request)
 

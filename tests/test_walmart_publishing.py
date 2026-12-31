@@ -189,6 +189,24 @@ def test_document_isolation_price_stock_identity_reopen_and_idempotent_save(publ
     assert c.patch(base,json={k:bad[k] for k in ('revision','version','rows')}).status_code==422
 
 
+@pytest.mark.parametrize('warehouse', [('W1', 'W2', 'W3')], indirect=True)
+def test_bulk_delete_whole_families_preserves_other_products(publishing):
+    client, catalog, _, _, batch, base, _ = publishing
+    doc = client.get(base).json()
+    before = catalog.export()
+    first, second, kept = [r['platform_sku'] for r in doc['rows']]
+    result = client.post(base + '/remove-sku', json=dict(revision=doc['revision'], skus=[first, second]))
+    assert result.status_code == 200, result.text
+    assert result.json()['basis']['total'] == 1
+    preview = client.get(base.removesuffix('/walmart')).json()['preview']
+    assert preview['total'] == preview['variant_count'] == 1
+    assert preview['items'][0]['variants'][0]['platform_sku'] == kept
+    with catalog.connect() as db:
+        for table in ('prelisting_items','prelisting_claims'):
+            assert db.execute(f'SELECT count(*) FROM {table} WHERE batch_id=?', (batch['id'],)).fetchone()[0] == 1
+    assert catalog.export() == before
+
+
 @pytest.mark.parametrize('warehouse', [tuple(f'W{i}' for i in range(1, 31))], indirect=True)
 def test_editor_entry_keeps_preview_lazy_and_returns_one_compressed_draft(publishing):
     client, _, _, _, batch, base, remote = publishing

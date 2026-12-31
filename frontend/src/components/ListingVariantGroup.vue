@@ -458,8 +458,8 @@ function editCalculation(event: MouseEvent) {
       <template #actions v-if="$slots.scope"><slot name="scope" /></template>
       <thead>
         <tr>
-          <th class="sheet-number">序号</th>
-          <th class="sheet-sku">平台 SKU / ASIN</th>
+          <th class="sheet-number">序号<slot name="select-group" /></th>
+          <th class="sheet-sku">平台 SKU / ASIN<slot name="remove-group" /></th>
           <th
             v-for="(key, i) in columns"
             :key="key"

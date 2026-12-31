@@ -161,6 +161,44 @@ def test_delete_persists_after_reopen_and_refresh(variant_publishing):
     assert [r['Orderable']['sku'] for r in remote.feeds[receipt['feed_id']]['MPItem']] == [deleted['rows'][0]['platform_sku']]
 
 
+def test_bulk_delete_updates_primary_and_rejects_invalid_selection_atomically(tmp_path, vault):
+    env = variant_publishing_fixture(tmp_path, vault, count=4)
+    c, catalog, _, _, _, base, remote = env
+    doc = ready(env)
+    original = catalog.export()
+    primary = doc['variant_groups'][0]['primary_sku']
+    other, *kept = [r['platform_sku'] for r in doc['rows'] if r['platform_sku'] != primary]
+    def delete(skus):
+        return c.post(base+'/remove-sku', json=dict(revision=doc['revision'], skus=skus))
+    assert delete([]).status_code == 422
+    assert delete([primary, primary]).status_code == 422
+    assert delete([primary, 'missing']).status_code == 404
+    assert delete([primary, other, *kept]).status_code == 409
+    assert c.get(base).json()['rows'] == doc['rows']
+    response = delete([primary, other])
+    assert response.status_code == 200, response.text
+    updated = response.json()
+    assert updated['revision'] == doc['revision'] + 1 and not updated['validation']['current']
+    assert delete(kept[:1]).status_code == 409
+    assert [r['platform_sku'] for r in updated['rows']] == kept
+    assert [r['platform_sku'] for r in updated['rows'] if r['visible']['isPrimaryVariant'] == 'Yes'] == [
+        updated['variant_groups'][0]['primary_sku']]
+    refreshed = c.post(base+'/refresh-source', json={'revision':updated['revision']}).json()
+    assert {r['platform_sku'] for r in refreshed['rows']} == set(kept)
+    assert catalog.export() == original and not remote.posts
+
+
+def test_bulk_delete_refuses_mixed_submitted_and_editable_skus(tmp_path, vault):
+    env = variant_publishing_fixture(tmp_path, vault, count=3)
+    c, _, _, _, _, base, _ = env
+    doc = ready(env)
+    skus = [r['platform_sku'] for r in doc['rows']]
+    send(env, doc, skus=skus[:1])
+    before = c.get(base).json()
+    assert c.post(base+'/remove-sku', json=dict(revision=before['revision'], skus=skus[:2])).status_code == 409
+    assert c.get(base).json()['rows'] == before['rows']
+
+
 def test_delete_refuses_running_job_and_keeps_other_checkpoints(variant_publishing):
     c, catalog, _, _, batch, base, _ = variant_publishing
     doc = ready(variant_publishing)

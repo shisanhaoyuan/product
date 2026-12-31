@@ -1032,23 +1032,46 @@ function toggleSubmission(sku: string, event: Event) {
   selected.value = toggleVariantSelection(selected.value, sku, (event.target as HTMLInputElement).checked, validSkus.value);
 }
 
-async function removeSku(row: ListingRow) {
-  if (!doc.value || !canEdit.value || generating.value || busy.value || !canSubmitStatus(doc.value.results[row.platform_sku]?.status)) return;
-  const sku = row.platform_sku;
-  if (!window.confirm(`从当前预上架批次删除 ${identityLabel(row)}（${sku}）？\n删除后不再参与校验和提交，商品库保留原商品。`)) return;
+const groupReviewSkus = computed(() => displayedVariantGroup.value.members
+  .filter(m => m.in_batch && eligibleSkus.value.has(m.platform_sku) && matchingSkus.value.has(m.platform_sku))
+  .map(m => m.platform_sku));
+const groupSelected = computed(() => groupReviewSkus.value.filter(sku => reviewSkuSet.value.has(sku)));
+const removalDialog = ref<HTMLDialogElement>();
+const removal = ref<{ revision: number; skus: string[] }>();
+const removalBusy = computed(() => !canEdit.value || busy.value || saving.value || generating.value ||
+  allocatingCodes.value || !!keepaProgress.value?.running || !!draftConflict.value);
+const removalProblem = computed(() => {
+  const plan = removal.value, draft = doc.value;
+  if (!plan || !draft || draft.revision !== plan.revision) return '草稿已变化，请返回重新核对。';
+  if (plan.skus.length >= draft.rows.length) return '本批至少保留一个 SKU。请取消勾选部分商品，或在预上架队列删除整批。';
+  if (plan.skus.some(s => !canSubmitStatus(draft.results[s]?.status)))
+    return '选中了正在处理、结果未知或已上架的 SKU，请取消对应勾选。';
+  return '';
+});
+async function previewRemoval(skus: string[]) {
+  if (!doc.value || removalBusy.value || !skus.length) return;
+  removal.value = { revision: doc.value.revision, skus: [...skus] };
+  await nextTick();
+  removalDialog.value?.showModal();
+}
+async function removeSkus() {
+  if (!removal.value || removalBusy.value || removalProblem.value) return;
+  const { skus } = removal.value;
+  const removing = new Set(skus);
+  const activeListing = current.value?.listing_id;
+  removalDialog.value?.close();
   await run(async () => {
     await save();
     if (!doc.value) return;
-    const next = doc.value.rows.filter(r => r.platform_sku !== sku);
-    const sibling = next.find(r => r.listing_id === row.listing_id);
-    const removedActive = activeSku.value === sku;
-    const fresh = await publishingApi.removeSku(props.bid, doc.value.revision, sku);
+    const removedActive = removing.has(activeSku.value);
+    const fresh = await publishingApi.removeSkus(props.bid, doc.value.revision, skus);
     install(fresh);
+    const sibling = fresh.rows.find(r => r.listing_id === activeListing);
     if (removedActive && sibling) activeSku.value = sibling.platform_sku;
-    reviewSelection.value = reviewSelection.value.filter(s => s !== sku);
+    reviewSelection.value = reviewSelection.value.filter(s => !removing.has(s));
     selected.value = [];
     validationFailureSku.value = '';
-    message.value = `已从本批删除 ${sku}，剩余 ${fresh.rows.length} 个 SKU。请校验要提交的商品。`;
+    message.value = `已从本批删除 ${skus.length} 个 SKU，剩余 ${fresh.rows.length} 个。请重新校验要提交的商品。`;
     if (generation.value) await pollGeneration();
   });
 }
@@ -2077,13 +2100,17 @@ onBeforeUnmount(() => {
               {{ listingFilters[key] }} ×
             </button>
           </div>
-          <label class="listing-review-selection"><input type="checkbox" aria-label="全选当前筛选商品进行校验"
+          <label class="listing-review-selection"><input type="checkbox" aria-label="全选当前筛选商品进行校验或批量操作"
             :checked="visibleReviewSkus.length > 0 && visibleReviewSkus.every(/* 可见范围非空且全部可复核项已选中时显示全选。 */ s => reviewSkuSet.has(s))"
             :indeterminate="visibleReviewSkus.some(/* 可见范围内既有已选又有未选项时显示半选。 */ s => reviewSkuSet.has(s)) && !visibleReviewSkus.every(s => reviewSkuSet.has(s))"
             :disabled="busy || generating || !canEdit || !visibleReviewSkus.length" @change="selectReview(visibleReviewSkus, $event)" />
             全选当前筛选 · 已选 {{ reviewSkus.length }} 个
           </label>
-          <p class="listing-group-hint">{{ filterActive ? '仅勾选命中且可编辑的 SKU。' : '勾选整组，或在表格中单选 SKU。' }}</p>
+          <button v-if="canEdit && doc.rows.length > 1" type="button" class="remove-variant remove-batch"
+            aria-haspopup="dialog" :disabled="removalBusy || !reviewSkus.length" @click="previewRemoval(reviewSkus)">
+            批量删除所选（{{ reviewSkus.length }}）
+          </button>
+          <p class="listing-group-hint">{{ filterActive ? '仅操作筛选命中的勾选项。' : '可跨组勾选，或在表格中单选 SKU。' }}</p>
           <nav v-if="skuPages > 1" class="actions" aria-label="商品分组分页">
               <button type="button" class="btn small" :disabled="skuPage <= 1" @click="skuPage--">上一页</button>
               <span>{{ skuPage }} / {{ skuPages }}</span>
@@ -2388,8 +2415,20 @@ onBeforeUnmount(() => {
                   {{ showFamily ? '只看命中' : '对照整组' }}
                 </button>
               </template>
+              <template #select-group v-if="!reviewTarget && groupReviewSkus.length > 1">
+                <input type="checkbox" class="group-select" aria-label="全选本组符合筛选条件的 SKU"
+                  title="全选本组符合筛选条件的 SKU" :checked="groupSelected.length === groupReviewSkus.length"
+                  :indeterminate="groupSelected.length > 0 && groupSelected.length < groupReviewSkus.length"
+                  :disabled="busy || generating || !canEdit" @change="selectReview(groupReviewSkus, $event)" />
+              </template>
+              <template #remove-group v-if="!reviewTarget && canEdit && doc.rows.length > 1 && displayedVariantGroup.skus.length > 1">
+                <button type="button" class="remove-variant" aria-haspopup="dialog"
+                  :disabled="removalBusy || !groupSelected.length" @click="previewRemoval(groupSelected)">
+                  删除本组所选（{{ groupSelected.length }}）
+                </button>
+              </template>
               <template #selection="{ row }">
-                <input type="checkbox" class="variant-select" :aria-label="'选择填充或校验 ' + identityLabel(row)"
+                <input type="checkbox" class="variant-select" :aria-label="'勾选 SKU ' + identityLabel(row)"
                   :checked="reviewSkuSet.has(row.platform_sku)"
                   :disabled="busy || generating || !canEdit || !eligibleSkus.has(row.platform_sku) || !matchingSkus.has(row.platform_sku)"
                   @change="selectReview([row.platform_sku], $event)" />
@@ -2397,7 +2436,7 @@ onBeforeUnmount(() => {
               <template #status="{ row }">
                 <button v-if="canEdit && doc.rows.length > 1 && canSubmitStatus(doc.results[row.platform_sku]?.status)"
                   type="button" class="remove-variant" :aria-label="'删除子变体 ' + identityLabel(row)"
-                  :disabled="busy || saving || generating || !!draftConflict" @click.stop="removeSku(row)">删除</button>
+                  aria-haspopup="dialog" :disabled="removalBusy" @click.stop="previewRemoval([row.platform_sku])">删除</button>
                 <button v-if="requiredGaps.get(row.platform_sku)?.length" type="button" class="required-tag"
                   :disabled="busy" :title="requiredGaps.get(row.platform_sku)?.map(g => g.label).join('、')"
                   @click.stop="showMissing(row.platform_sku)">必填未填 {{ requiredGaps.get(row.platform_sku)?.length }} 项 ›</button>
@@ -2982,6 +3021,32 @@ onBeforeUnmount(() => {
         @close="variantEditor = undefined"
         @apply="applyVariantEdit"
       />
+      <dialog ref="removalDialog" class="listing-confirm-dialog removal-dialog" aria-labelledby="remove-title"
+        @close="removal = undefined">
+        <template v-if="removal">
+          <h3 id="remove-title">从本批次删除 {{ removal.skus.length }} 个 SKU？</h3>
+          <p>{{ doc.store.name }} · 只移出当前预上架批次，商品库原商品保留。删除后需重新校验。</p>
+          <div class="removal-list">
+            <table>
+              <thead><tr><th>平台 SKU</th><th>ASIN</th><th>状态</th></tr></thead>
+              <tbody>
+                <tr v-for="sku in removal.skus" :key="sku">
+                  <td>{{ sku }}</td><td>{{ asins[sku] || '—' }}</td>
+                  <td v-if="!canSubmitStatus(doc.results[sku]?.status)" class="seller-risk-label">不可删除 · {{ rowStatus(sku) }}</td>
+                  <td v-else>待删除</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-if="removalProblem" role="alert" class="seller-risk-label">{{ removalProblem }}</p>
+          <div class="actions">
+            <button type="button" class="btn" autofocus @click="removalDialog?.close()">取消</button>
+            <button type="button" class="btn danger" :disabled="removalBusy || !!removalProblem" @click="removeSkus">
+              确认删除 {{ removal.skus.length }} 个 SKU
+            </button>
+          </div>
+        </template>
+      </dialog>
       <dialog
         ref="confirmDialog"
         class="listing-confirm-dialog"
@@ -3070,6 +3135,14 @@ onBeforeUnmount(() => {
   border:1px solid #f6c7c3; background:#fff; border-radius:5px; cursor:pointer; }
 .remove-variant:hover:not(:disabled) { background:#fef3f2; border-color:#d92d20; }
 .remove-variant:disabled { opacity:.5; cursor:default; }
+.remove-batch { width:100%; padding:6px; font-size:13px; }
+.group-select { display:block; width:17px; height:17px; margin:8px auto 0; accent-color:#2b9060; }
+.removal-dialog { width:min(540px, 92vw); }
+.removal-list { max-height:40vh; overflow:auto; margin-bottom:18px; border:1px solid #e1e6eb; border-radius:6px; }
+.removal-list table { width:100%; border-spacing:0; font-size:13px; text-align:left; }
+.removal-list :is(th, td) { padding:8px; overflow-wrap:anywhere; }
+.removal-list th { position:sticky; top:0; background:#f5f7fa; }
+.removal-list td { border-top:1px solid #e1e6eb; }
 .filter-options span { margin-left: auto; font-variant-numeric: tabular-nums; }
 .active-filters { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
 .active-filters button, .filter-header button { background: #e4eef9; color: #315c89; font-size: 12px; border-radius: 4px; border: 0; padding: 4px 6px; }

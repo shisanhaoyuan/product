@@ -400,8 +400,8 @@ export const publishingApi = {
     request<{ revision: number; updated_at: string; changed: string[] }>(
       path(bid) + '/draft-stock', body('PATCH', { revision, skus, quantity }),
     ),
-  removeSku: (bid: string, revision: number, platform_sku: string) =>
-    request<ListingDocument>(path(bid) + '/remove-sku', body('POST', { revision, platform_sku })),
+  removeSkus: (bid: string, revision: number, skus: string[]) =>
+    request<ListingDocument>(path(bid) + '/remove-sku', body('POST', { revision, skus })),
   refreshSource: (bid: string, revision: number) =>
     request<ListingDocument>(path(bid) + '/refresh-source', body('POST', { revision })),
   /** 读取与目标店铺市场相符的类目目录。POST 请求。 */
