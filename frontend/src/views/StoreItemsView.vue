@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router';
 import { loadStoreItemImages, type StoreItemImage } from '../utils/storeItemImages';
 import { request } from '../api/client';
 import { errorMessage } from '../utils/display';
+import StoreSourceStock, { stockChanges as changes, type SourceStock } from '../components/StoreSourceStock.vue';
 import ProductImage from '../components/ProductImage.vue';
 import { safeUrl } from '../utils/display';
 
@@ -14,15 +15,10 @@ interface Store {
   partner_id: string;
   marketplace: 'US' | 'CA';
 }
-const stockLabels = { in: '有货', low: '不足 5 件', out: '缺货', unknown: '未知' };
-const stockTime = new Intl.DateTimeFormat('zh-CN', {
-  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
-});
 interface Item extends StoreItemImage {
-  comparison: {
+  comparison: SourceStock & {
     advice: 'up' | 'down' | 'same' | 'unmatched' | 'unknown';
     multiplier: string;
-    asin?: string;
     reason?: string;
     cost?: string;
     basis?: string;
@@ -33,10 +29,6 @@ interface Item extends StoreItemImage {
     target_total?: string;
     suggested?: string;
     difference?: string;
-    stock: 'lost' | 'restored' | 'same' | 'unknown';
-    current_stock?: keyof typeof stockLabels;
-    previous_stock?: keyof typeof stockLabels;
-    stock_at?: string;
   };
   amazon_url?: string;
   walmart_url?: string;
@@ -147,7 +139,6 @@ const sort = ref('default');
 const advice = ref('');
 const stock = ref('');
 const recommendations = { up: '售价偏低，建议上调', down: '售价偏高，建议下调', same: '价格一致' };
-const changes = { lost: '转为不可售', restored: '恢复可售', same: '可售状态未变', unknown: '变化未知' };
 const metric = computed(() => sort.value.split('-')[0]!);
 const rankProgress = ref('');
 let listRequest: AbortController | undefined;
@@ -572,7 +563,7 @@ onMounted(async () => {
             <th>商品 / SKU</th>
             <th v-if="sort !== 'default'">{{ metric === 'sales' ? '销量（件）' : '申请退货（件）' }}</th>
             <th v-if="metric === 'returns' || metric === 'refunds'">已退款（件）</th>
-            <th>库存变化</th>
+            <th>货源库存 / 变化</th>
             <th>沃尔玛售价</th>
             <th>沃尔玛运费</th>
             <th>调价建议 / {{ currency }}</th>
@@ -631,17 +622,8 @@ onMounted(async () => {
             </td>
             <td v-if="sort !== 'default'">{{ item.units }}</td>
             <td v-if="metric === 'returns' || metric === 'refunds'">{{ item.refunded ?? '未提供' }}</td>
-            <td class="live-price stock-change">
-              <strong class="stock-badge" :class="item.comparison.stock">{{ changes[item.comparison.stock] }}</strong>
-              <span v-if="item.comparison.current_stock" class="stock-detail">
-                <template v-if="item.comparison.previous_stock && item.comparison.previous_stock !== item.comparison.current_stock">
-                  {{ stockLabels[item.comparison.previous_stock] }} →
-                </template>
-                {{ stockLabels[item.comparison.current_stock] }}
-              </span>
-              <span v-else>{{ item.comparison.asin ? '暂无库存记录' : '未匹配商品' }}</span>
-              <time v-if="item.comparison.stock_at && Number.isFinite(Date.parse(item.comparison.stock_at))"
-                :datetime="item.comparison.stock_at" title="最近一次货源库存记录">{{ stockTime.format(Date.parse(item.comparison.stock_at)) }}</time>
+            <td class="live-price">
+              <StoreSourceStock :info="item.comparison" />
             </td>
             <td class="live-price"><strong>{{ item.currency }} {{ item.price ?? '未知' }}</strong></td>
             <td class="live-price" :title="item.comparison.shipping_error || '沃尔玛店铺配送模板 · 单件买家运费'">
@@ -895,15 +877,6 @@ onMounted(async () => {
 .live-product small {
   color: var(--muted);
 }
-.stock-change span,
-.stock-change time {
-  display: block;
-  color: var(--muted);
-}
-.stock-change .stock-detail { color: #354c6c; }
-.stock-badge.lost { color: #ac3025; }
-.stock-badge.restored { color: #096448; }
-.stock-badge.unknown { color: var(--muted); }
 .product-links {
   display: flex;
   flex-wrap: wrap;

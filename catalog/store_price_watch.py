@@ -194,9 +194,9 @@ def add_stock(db, items, stocks, sid, config, actor):
     from .stock_patrol import LINKS
     patrol = {}
     if items:
-        rows = db.execute(f"""SELECT l.sku,c.asin,c.checked,c.state,c.previous_at,c.previous_state
+        rows = db.execute(f"""SELECT l.sku,c.asin,c.checked,c.state,c.previous_at,c.previous_state,c.attempted,c.issue
             FROM {LINKS} JOIN amazon_stock_checks c ON c.market=l.market AND c.asin=l.asin
-            WHERE l.store_id=? AND l.market=? AND c.checked>0 AND l.sku IN ({values_sql(db)})""",
+            WHERE l.store_id=? AND l.market=? AND l.sku IN ({values_sql(db)})""",
                           (sid, config['marketplace'], json.dumps([i['sku'] for i in items])))
         patrol = {(r['sku'],r['asin']): r for r in rows}
     visible = verified_origins(db, {asin for _, asin in patrol}, config['source'], actor) if patrol else set()
@@ -205,13 +205,25 @@ def add_stock(db, items, stocks, sid, config, actor):
         asin = info.get('asin')
         merged = dict(stocks.get(asin, {}))
         row = patrol.get((item['sku'], asin))
+        # Patrol attempts and confirmed observations have independent timestamps.
+        # A failed attempt must not replace the last known state or create a transition.
+        patrol_at = None
         if row and asin in visible:
-            for stamp, state in [(row['checked'], row['state']), (row['previous_at'], row['previous_state'])]:
-                if stamp:
-                    merged[datetime.fromtimestamp(stamp, timezone.utc).isoformat()] = state
+            info['stock_patrol'] = 'checked' if row['checked'] else 'pending'
+            if row['issue']:
+                info.update(stock_patrol='review', stock_issue=row['issue'],
+                            stock_attempted_at=datetime.fromtimestamp(row['attempted'], timezone.utc).isoformat())
+            if row['checked']:
+                patrol_at = datetime.fromtimestamp(row['checked'], timezone.utc).isoformat()
+                merged[patrol_at] = row['state']
+            if row['previous_at']:
+                merged[datetime.fromtimestamp(row['previous_at'], timezone.utc).isoformat()] = row['previous_state']
+        elif asin:
+            info['stock_patrol'] = 'unlinked'
         events = sorted(merged.items(), reverse=True)[:2]
         if events:
-            info.update(stock_at=events[0][0], current_stock=events[0][1])
+            info.update(stock_at=events[0][0], current_stock=events[0][1],
+                        stock_source='patrol' if events[0][0] == patrol_at else 'capture')
             if len(events) == 2:
                 info['previous_stock'] = events[1][1]
             events = [(stamp, 'out' if state == 'low' else state) for stamp, state in events]

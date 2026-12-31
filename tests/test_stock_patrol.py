@@ -101,6 +101,40 @@ def test_patrol_isolation_and_cross_store_filter(patrol):
     assert '失败' in status['sync']['message'] and status['skus']==3
 
 
+def test_store_inventory_tracks_pending_first_check_and_review_on_cached_pages(patrol):
+    client, catalog, stores, now, _ = patrol
+    api = f'/api/store-items/{stores[0]}'
+
+    def info():
+        return next(i['comparison'] for i in client.get(api).json()['items'] if i['sku'] == SKU)
+
+    assert info()['stock_patrol'] == 'unlinked'
+    client.post(US+'/sync')
+    assert info()['stock_patrol'] == 'pending'
+    with catalog.connect() as db:
+        lid = db.execute('SELECT listing_id FROM variants WHERE sku=?', (SKU,)).fetchone()[0]
+        db.execute('INSERT INTO source_captures VALUES(?,?,?,?,?,?,?)',
+                   ('old', lid, SKU, ASIN, '2026-11-28T08:15:00+00:00', None, '{"method":"browser"}'))
+    before = info()
+    assert before['current_stock'] == 'unknown' and before['stock_source'] == 'capture'
+    task = client.post(US+'/claim').json()[0]
+    assert task['asin'] == ASIN
+    assert client.post(US+'/result', json=receipt(task, '')).status_code == 200
+    failed = info()
+    assert failed['stock_patrol'] == 'review' and failed['stock_issue']
+    assert failed['stock_at'] == before['stock_at'] and failed['stock_attempted_at'] != failed['stock_at']
+    now[0] += 901
+    task = client.post(US+'/claim?count=4').json()
+    retry = next(t for t in task if t['asin'] == ASIN)
+    assert client.post(US+'/result', json=receipt(retry, 'In Stock')).status_code == 200
+    for sid, sku in zip(stores, [SKU, 'OTHER']):
+        page = client.get(f'/api/store-items/{sid}').json()
+        result = next(i['comparison'] for i in page['items'] if i['sku'] == sku)
+        assert (result['previous_stock'], result['current_stock'], result['stock']) == ('unknown', 'in', 'unknown')
+        assert result['stock_source'] == 'patrol' and result['stock_patrol'] == 'checked'
+        assert 'stock_issue' not in result
+
+
 def test_unknown_does_not_replace_stock_or_accept_expired_lease(patrol):
     client,catalog,stores,now,_=patrol
     client.post(US+'/sync')
@@ -115,6 +149,10 @@ def test_unknown_does_not_replace_stock_or_accept_expired_lease(patrol):
     assert client.post(US+'/result',json=receipt(task,'')).json()['state']=='unknown'
     totals=client.get(US).json()['totals']
     assert totals['available']==totals['issues']==1
+    items = client.get(f'/api/store-items/{stores[0]}').json()['items']
+    last = next(i['comparison'] for i in items if i['sku'] == SKU)
+    assert last['current_stock'] == 'in' and last['stock_patrol'] == 'review'
+    assert last['stock_attempted_at'] > last['stock_at']
     with catalog.connect() as db:
         db.execute('UPDATE walmart_accounts SET revision=revision+1')
     assert client.get(US).json()['totals']['total']==0
