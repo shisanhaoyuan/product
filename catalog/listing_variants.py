@@ -14,7 +14,7 @@ from referencing.exceptions import NoSuchResource
 from .walmart_listing_schema import LABELS, sections, precise_validator
 from .walmart_publication import RETRYABLE_STATUSES, normalize_saved_result
 
-POLICY = 'source_parent_variants_sku_review_v15'
+POLICY = 'source_parent_variants_sku_review_v16'
 SYSTEM_FIELDS = ('variantGroupId', 'variantAttributeNames', 'isPrimaryVariant')
 EDITABLE = {'unsubmitted', 'failed', 'rejected', 'unpublished'}
 ALIASES = {
@@ -253,7 +253,7 @@ def amazon_theme(members, content, props, allowed):
             own = content.get(sku, {})
             observed = evidence.get('values') or {}
             label = next((v for k, v in observed.items() if name(k) == dimension and usable_axis_value(v)), None)
-            value = (color_value(label, props[key]) if key == 'color' else adapt(label, props[key])) if label else source_value(own, key, props[key])
+            value = (color_value(label, props[key]) if key == 'color' else adapt(str(label), props[key])) if label else source_value(own, key, props[key])
             values[sku][key] = value
         if not any(own[key] is not None for own in values.values()):
             return theme, {}, f'ERP 类目无法匹配亚马逊 {dimension} 的实际规格'
@@ -460,6 +460,10 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
             errors.append(problem)
         pt = current[0]['product_type']
         menu_axes, props = allowed_axes(schemas.get(pt), pt)
+        if amazon:
+            from .listing_variant_rules import amazon_options, amazon_option_fields, count_axes
+            # The menu describes the category. Only the source can select Count automatically.
+            menu_axes.extend(count_axes(props))
         allowed = menu_axes
         gid = group_id(basis['store']['id'], lid)
         if len({r['product_type'] for r in members}) != 1:
@@ -491,9 +495,21 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         reviewed = [r for r in current if r.get('variant_manual')
                     and 'variantAttributeNames' in r.get('variant_reviewed_fields', [])
                     and (not writable_skus or r['platform_sku'] in writable_skus)]
+        missing_theme = False
+        options = None
+        if amazon:
+            theme, exact_values, warning = amazon_theme(current, content, props, allowed)
+            missing_theme = not theme and warning == '未取得亚马逊 Variation Theme'
+            if theme or missing_theme:
+                options = amazon_options(current, content, theme)
+        auto_options = bool(options) and not historical and not locked and not reviewed
         prior_axes = [] if reviewed else [r['visible'].get('variantAttributeNames', []) for r in fixed_rows]
         choices = ([r['visible'].get('variantAttributeNames', []) for r in reviewed] if reviewed else
                    [r['visible']['variantAttributeNames'] for r in current if r['visible'].get('variantAttributeNames')])
+        if apply and auto_options:
+            # Imported templates and previous automatic picks can differ across siblings.
+            # Rebuild these before checking consistency, never touching reviewed selections.
+            choices = []
         axes = (prior_axes or choices or [[]])[0]
         if not isinstance(axes, list) or not all(isinstance(k, str) for k in axes):
             axes = []
@@ -561,10 +577,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                     source_values={sku: before}, values={sku: value}))
             return bool(changes)
 
-        missing_theme = False
         if amazon:
-            theme, exact_values, warning = amazon_theme(current, content, props, allowed)
-            missing_theme = not theme and warning == '未取得亚马逊 Variation Theme'
             if (infer_empty and not exact_values and (missing_theme or theme == ('color',))
                     and 'color' in allowed and valid_attribute(props['variantAttributeNames'], ['color'])):
                 # Older drafts may only have the individual colors in the editable table.
@@ -577,12 +590,12 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                     logging.getLogger(__name__).warning('Amazon variation fallback listing=%s: %s', lid, warning)
         rug = None
         if (amazon and apply and not errors and not historical and not locked
-                and (not exact_values or theme == ('color',))
+                and (reviewed or (theme == ('color',) and 'color' in allowed))
                 and (missing_theme or theme and set(theme) <= {'color', 'size'})):
             from .listing_variant_rules import rug_axes
-            rug = rug_axes(current, content, allowed, props, fixed_axes=axes if manual else None)
+            rug = rug_axes(current, content, allowed, props, fixed_axes=axes if reviewed else ['color'])
         if rug:
-            if not manual:
+            if not reviewed:
                 axes = list(rug)
             mappings = []
             proposed_by_sku = {r['platform_sku']: r for r in current}
@@ -606,6 +619,40 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                 suffix_mappings.append(dict(source='Colour Name / Size', target=key, method='amazon_rug_size',
                     reason='按本 SKU 配色和地毯规格区分，英尺换算为英寸，保留款式',
                     source_values={}, values=applied))
+        elif auto_options and not errors:
+            mappings = []
+            proposed_by_sku = {r['platform_sku']: r for r in current}
+            if apply:
+                layout, option_values = amazon_option_fields(options, content, allowed, props)
+                axes = list(layout)
+                for row in current:
+                    row['visible']['variantAttributeNames'] = list(axes)
+                if not layout:
+                    issue('当前类目的变体字段无法完整容纳亚马逊规格，请核对字段、枚举或长度限制')
+                for key, parts in layout.items():
+                    applied = {}
+                    for row in current:
+                        sku = row['platform_sku']
+                        if key in row.get('variant_reviewed_fields', []):
+                            continue
+                        if (row.get('variant_manual') and parts == ('color',) and key == 'color'
+                                and valid_value(row, key) and '*' not in str(variant_value(row, key))):
+                            continue
+                        value = option_values[sku][key]
+                        if value is None:
+                            if key == 'color':
+                                set_variant_value(row, key, '')
+                            else:
+                                row['visible'].pop(key, None)
+                            issue(f"{row['source_sku']}：缺少可核实的亚马逊变体选项，请核对原商品",
+                                  'visible.' + key, sku=sku)
+                            continue
+                        set_variant_value(row, key, value)
+                        applied[sku] = value
+                    suffix_mappings.append(dict(source=' * '.join(parts), target=key, method='amazon_options',
+                        reason='按类目拆分当前子商品选项，合并时按颜色、尺寸、件数用 * 连接',
+                        source_values={sku: [options[sku][p] for p in parts] for sku in applied}, values=applied))
+                repair_dimensions(axes, supplier_sizes=theme == ('color',))
         elif amazon and not missing_theme:
             mappings = []
             proposals = current

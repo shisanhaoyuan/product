@@ -187,6 +187,151 @@ def rug_size(value):
     return ' x '.join(lengths) + ' in (' + cut.title() + ')'
 
 
+# Item count is a selectable Amazon option, not stock, units per pack or Multipack Quantity.
+ITEM_COUNTS = ('numberofitems', 'count', 'itemcount', '件数')
+
+
+def amazon_option(label):
+    key = name(label)
+    return 'count' if key in ITEM_COUNTS or key in ('numberofitemsname', 'itempackagequantity') else key
+
+
+def selected_option(own, key):
+    """Prefer the selected child option over the general product details."""
+    for source in ((own.get('variant_evidence') or {}).get('values'), own.get('attributes')):
+        if not isinstance(source, dict):
+            continue
+        choices = [v for k, v in source.items() if amazon_option(k) == key and usable_axis_value(v)]
+        if not choices:
+            continue
+        values = set()
+        for raw in choices:
+            if key == 'count':
+                match = re.fullmatch(r'([1-9]\d{0,5})(?:\.0+)?(?:\s*[- ]?\s*(?:packs?|items?|pcs|pieces?|count))?',
+                                     text_value(raw) or '', re.I)
+                value = match[1] if match else None
+            elif key == 'color':
+                value = color_text(raw)
+            elif key == 'size':
+                value = size_text(raw)
+            else:
+                value = raw if isinstance(raw, str) else text_value(raw)
+            values.add(value)
+        return values.pop() if len(values) == 1 else None
+
+
+def amazon_options(rows, content, theme):
+    """Use actual child options. Detail-table counts alone never establish a quantity axis."""
+    children = {r['platform_sku']: content.get(r['platform_sku'], {}) for r in rows}
+    keys = {amazon_option(k) for k in theme or ()}
+    if not keys:
+        for own in children.values():
+            selected = (own.get('variant_evidence') or {}).get('values')
+            if isinstance(selected, dict):
+                keys.update(amazon_option(k) for k, v in selected.items() if usable_axis_value(v))
+    if not keys:
+        # Older imports without any option metadata retain their descriptive evidence.
+        for axis in ('style', 'pattern', 'shape', 'material', 'finish'):
+            if len({selected_option(own, axis) for own in children.values()} - {None}) > 1:
+                return None
+        for k in ('color', 'size'):
+            observed = {selected_option(own, k) for own in children.values()}
+            if None not in observed and len(observed) > 1:
+                keys.add(k)
+    if not keys or any(k != 'count' and excluded(k) for k in keys):
+        return None
+    order = ('color', 'size', 'count')
+    if keys <= set(order):
+        dimensions = [k for k in order if k in keys]
+    else:
+        dimensions = list(dict.fromkeys(amazon_option(k) for k in theme)) if theme else sorted(keys)
+    result = {sku: {k: selected_option(own, k) for k in dimensions} for sku, own in children.items()}
+    for row in rows:
+        own = result[row['platform_sku']]
+        if 'color' in own and not own['color']:
+            own['color'] = color_text(row['visible'].get('color'))
+        if own.get('size'):
+            own['size'] = rug_size(own['size']) or own['size']
+            for key in ('shape', 'style'):
+                if own.get(key):
+                    own[key] = without_size(own[key], own['size'])
+    return result
+
+
+def count_axes(props):
+    fields = props.get('variantAttributeNames', {}).get('items', {}).get('enum', [])
+    return [key for key in fields if isinstance(key, str) and key in props and name(key) in ITEM_COUNTS
+            and not props[key].get('readOnly') and not props[key].get('disabled')
+            and (not props[key].get('title') or name(props[key]['title']) in ITEM_COUNTS
+                 or not excluded(props[key]['title']))]
+
+
+def amazon_option_fields(options, content, allowed, props):
+    """Intersect axes first, then fold unmapped values into a selected text field."""
+    from .listing_variants import valid_attribute
+    dimensions = tuple(next(iter(options.values())))
+    spec = props['variantAttributeNames']
+    matched = {}
+    for part in dimensions:
+        candidates = [k for k in allowed if amazon_option(k) == part]
+        if part == 'size' and 'sizeDescriptor' in allowed:
+            candidates.append('sizeDescriptor')
+        if not candidates:
+            candidates = [k for k in allowed if amazon_option(props[k].get('title', '')) == part]
+        target = next((k for k in candidates if k not in matched), None)
+        if target and len(matched) < spec.get('maxItems', len(allowed)):
+            matched[target] = part
+
+    layouts = []
+    if matched:
+        missing = set(dimensions) - set(matched.values())
+        if not missing:
+            layouts.append({key: (part,) for key, part in matched.items()})
+        else:
+            # Prefer Size for the Pack suffix. Never add an unrelated axis to hold overflow.
+            for target in sorted(matched, key=lambda k: matched[k] != 'size'):
+                if matched[target] == 'count':
+                    continue
+                layouts.append({key: tuple(d for d in dimensions if d == part or key == target and d in missing)
+                                for key, part in matched.items()})
+    else:
+        for key in sorted(allowed, key=lambda k: (k != 'finish', k)):
+            if name(key) in ('color', 'size', 'sizedescriptor') or not custom_field(key, props[key]):
+                continue
+            if not any(name(k) == name(key) and usable_axis_value(v)
+                       for sku in options for k, v in (content[sku].get('attributes') or {}).items()):
+                layouts.append({key: dimensions})
+
+    def field_value(own, key, parts):
+        if not all(own[p] for p in parts):
+            return None
+        if parts == ('color',) and matched.get(key) == 'color':
+            return color_value(own['color'], props[key])
+        label = ' * '.join(own[p] + (' Pack' if p == 'count' and matched.get(key) != 'count' else '')
+                           for p in parts)
+        value = adapt(label, props[key])
+        if value is None and 'size' in parts and ' in (' in own['size']:
+            compact = own['size'].replace(' x ', 'x').replace(' in (', 'in ').rstrip(')')
+            value = adapt(label.replace(own['size'], compact), props[key])
+            if value is None:
+                value = adapt(label.replace(own['size'], compact.replace(' Rectangular', ' Rect')).replace(' * ', '*'),
+                              props[key])
+        return int(value) if parts == ('count',) and isinstance(value, float) else value
+
+    for layout in layouts:
+        if not valid_attribute(spec, list(layout)):
+            continue
+        if any(len(parts) > 1 and not custom_field('size' if key == 'sizeDescriptor' else key, props[key])
+               for key, parts in layout.items()):
+            continue
+        values = {sku: {key: field_value(own, key, parts) for key, parts in layout.items()}
+                  for sku, own in options.items()}
+        if all(values[sku][key] is not None or not all(own[p] for p in parts)
+               for sku, own in options.items() for key, parts in layout.items()):
+            return layout, values
+    return {}, {}
+
+
 def rug_axes(rows, content, allowed, props, *, fixed_axes=None):
     """Map the selected Amazon colour and rug cut, including Finish-only categories."""
     from .listing_variants import valid_attribute
@@ -248,9 +393,22 @@ def rug_axes(rows, content, allowed, props, *, fixed_axes=None):
     return None
 
 
+def without_size(label, size):
+    from .listing_variants import value_key
+    if not isinstance(label, str):
+        return label
+    match = re.search(r'(?:[(（]([^()（）]+)[)）]|\*([^*]+))$', label.rstrip())
+    if not match or value_key(match[1] or match[2]) != value_key(size):
+        return label
+    base = label[:match.start()].strip()
+    if not usable_axis_value(base):
+        return label
+    return re.sub(r'(?<=\d)\s*ICNH\b', ' INCH', base, flags=re.I)
+
+
 def separate_shape_size(values, props):
     """Keep the distinct part of a compound Shape when this SKU already has Size."""
-    from .listing_variants import valid_attribute, value_key
+    from .listing_variants import valid_attribute
     original = values.get('shape')
     if not original or 'shape' not in props or 'size' not in props:
         return False
@@ -258,18 +416,7 @@ def separate_shape_size(values, props):
     if not usable_axis_value(size):
         return False
 
-    def clean(label):
-        if not isinstance(label, str):
-            return label
-        match = re.search(r'(?:[(（]([^()（）]+)[)）]|\*([^*]+))$', label.rstrip())
-        if not match or value_key(match[1] or match[2]) != value_key(size):
-            return label
-        base = label[:match.start()].strip()
-        if not usable_axis_value(base):
-            return label
-        return re.sub(r'(?<=\d)\s*ICNH\b', ' INCH', base, flags=re.I)
-
-    result = [clean(v) for v in original] if isinstance(original, list) else clean(original)
+    result = [without_size(v, size) for v in original] if isinstance(original, list) else without_size(original, size)
     if (result == original or not available('shape', props['shape'])
             or not valid_attribute(props['size'], values['size']) or not valid_attribute(props['shape'], result)):
         return False

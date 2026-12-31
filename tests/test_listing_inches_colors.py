@@ -116,11 +116,17 @@ def test_shape_and_size_stay_separate_through_group_planning_and_feed(mode):
             variant['content']['variant_evidence'] = dict(dimensions=[field, 'size'], values=attrs)
     preferences = {'parent': {'style': {'target': 'shape', 'reason': '厚度'}}}
     group, = plan(rows, basis, schemas, apply=True, variant_preferences=preferences)
-    assert not group['errors'] and set(group['axes']) == {'shape', 'size'}
+    # A source Style is not a Shape. With only Size in common, merge the thickness there.
+    expected_axes = {'size'} if mode == 'style' else {'shape', 'size'}
+    assert not group['errors'] and set(group['axes']) == expected_axes
     for row, (depth, size) in zip(rows, pairs):
         wire, _ = feed_item(listing() | row, schemas[PT], DEFAULT_VERSION, '')
         visible = wire['Visible'][PT]
-        assert visible['shape'] == [depth.replace('ICNH', 'INCH')] and visible['size'] == size
+        if mode == 'style':
+            assert visible['size'] == depth.replace('ICNH', 'INCH') + ' * ' + size
+            assert 'shape' not in visible['variantAttributeNames']
+        else:
+            assert visible['shape'] == [depth.replace('ICNH', 'INCH')] and visible['size'] == size
     saved = copy.deepcopy(rows)
     repeated, = plan(rows, basis, schemas, apply=True)
     assert not repeated['errors'] and rows == saved
@@ -206,9 +212,9 @@ def test_rugs_use_available_size_and_do_not_hide_genuine_duplicates(size_axis):
              ('Teal', "2′6″ × 10′ (Runner)"), ('Pink', "2'6\" x 10' (Runner)")]
     rows, basis, schemas = rugs(pairs, ['finish', size_axis])
     group, = plan(rows, basis, schemas, apply=True)
-    assert group['axes'] == ['finish', size_axis]
+    assert group['axes'] == [size_axis]
     assert {e['platform_sku'] for e in group['errors']} == {'SKU-0', 'SKU-2'}
-    assert rows[1]['visible'][size_axis] == '30 x 120 in (Rectangular)'
+    assert rows[1]['visible'][size_axis] == 'Teal * 30 x 120 in (Rectangular)'
     assert [r['visible']['finish'] for r in rows] == [c for c, _ in pairs]
 
 
@@ -250,6 +256,156 @@ def test_rug_does_not_overwrite_a_real_finish_or_a_submitted_label():
     before = copy.deepcopy(rows[0])
     plan(rows, basis, schemas, apply=True, latest={'SKU-0': {'status': 'published'}})
     assert rows[0] == before
+
+
+@pytest.mark.parametrize('count', [False, True])
+@pytest.mark.parametrize('fields,limit,expected', [
+    (['count', 'size', 'color'], 3, ['color', 'size', 'count']),
+    (['numberOfItems', 'color', 'size'], 3, ['color', 'size', 'numberOfItems']),
+    (['numberOfItems', 'color', 'size'], 2, ['color', 'size']),
+    (['color', 'size', 'multipackQuantity', 'countPerPack'], 3, ['color', 'size']),
+    (['finish', 'color'], 2, ['color']),
+    (['size'], 2, ['size']),
+    (['shape', 'finish'], 3, ['finish']),
+])
+def test_amazon_options_match_selected_child_in_draft_and_feed(count, fields, limit, expected):
+    rows, basis, schemas = family()
+    item = basis['items'][0]
+    item['source'] = 'Amazon'
+    props = sections(schemas[PT], PT)['visible']['properties']
+    props.update(size={'type': 'string'}, finish={'type': 'string'}, shape={'type': 'string'},
+                 count={'type': 'integer'}, numberOfItems={'type': 'integer', 'title': 'Number of Items'},
+                 countPerPack={'type': 'integer'})
+    props['variantAttributeNames'].update(maxItems=limit, items={'enum': fields})
+    axes = expected if count else [k for k in expected if k not in ('count', 'numberOfItems')]
+    examples = [('Grey', '22.4"W', 8), ('Grey', '22.4"W', 2)] if count else [
+        ('Red', '24"', None), ('Red', '30"', None)]
+    for variant, (color, size, number) in zip(item['variants'], examples):
+        selected = {'size_name': size, 'color_name': color}
+        if number:
+            selected['number_of_items'] = str(number)
+        variant['content'] = dict(variant_evidence=dict(dimensions=list(selected), values=selected),
+                                  attributes={'Color': color, 'Size': size, 'Number of Items': '4'})
+    # An old template may have selected *all* fields, even when the source has no Count.
+    rows[0]['visible']['variantAttributeNames'] = list(fields)
+    rows[1]['visible']['variantAttributeNames'] = fields[:1]
+    rows.reverse()
+    group, = plan(rows, basis, schemas, apply=True)
+    assert not group['errors'] and group['axes'] == axes
+    assert all(row['visible']['variantAttributeNames'] == axes for row in rows)
+    if not count:
+        assert {'count', 'numberOfItems'}.isdisjoint(group['axes'])
+    for row, (color, size, number) in zip(reversed(rows), examples):
+        wire, _ = feed_item(listing() | row, schemas[PT], DEFAULT_VERSION, '')
+        visible = wire['Visible'][PT]
+        assert visible['variantAttributeNames'] == axes
+        suffix = f' * {number} Pack' if number else ''
+        if len(axes) == 1:
+            assert visible[axes[0]] == f'{color} * {size}{suffix}'
+        else:
+            assert visible['color'] == color
+            assert visible['size'] == (size if len(axes) == 3 else size + suffix)
+        if len(axes) == 3:
+            assert visible[axes[2]] == number and type(visible[axes[2]]) is int
+        else:
+            assert not {'count', 'numberOfItems'} & visible.keys()
+        assert row['visible']['color'] == color
+    saved = copy.deepcopy(rows)
+    assert not plan(rows, basis, schemas)[0]['errors']
+    assert not plan(rows, basis, schemas, apply=True)[0]['errors'] and rows == saved
+
+
+def test_amazon_options_avoid_restricted_fields_and_protect_reviewed_values():
+    rows, basis, schemas = rugs([('Grey', '22.4"W'), ('Red', '24"')], ['finish', 'pattern', 'shape'])
+    props = sections(schemas[PT], PT)['visible']['properties']
+    props.update(pattern={'type': 'string', 'enum': ['Solid']}, shape={'type': 'array', 'items': {'type': 'string'}})
+    for child, row in zip(basis['items'][0]['variants'], rows):
+        child['content']['attributes']['Finish'] = 'Matte'
+        row['visible']['finish'] = 'Matte'
+    group, = plan(rows, basis, schemas, apply=True)
+    assert not group['errors'] and group['axes'] == ['shape']
+    assert rows[0]['visible']['shape'] == ['Grey * 22.4"W']
+    assert all(r['visible']['finish'] == 'Matte' for r in rows)
+    rows[0].update(variant_manual=True, variant_reviewed_fields=['shape'])
+    rows[0]['visible']['shape'] = ['Operator label']
+    plan(rows, basis, schemas, apply=True)
+    assert rows[0]['visible']['shape'] == ['Operator label']
+
+
+def test_amazon_options_reject_fractional_count_without_using_stock_or_another_child():
+    rows, basis, schemas = rugs([('Grey', '22.4"W'), ('Grey', '22.4"W')], ['color', 'size', 'count'])
+    props = sections(schemas[PT], PT)['visible']['properties']
+    props['count'] = {'type': 'integer'}
+    props['variantAttributeNames']['maxItems'] = 3
+    for variant, row, number in zip(basis['items'][0]['variants'], rows, [8, '2.5']):
+        row.update(target_stock=10)
+        row['visible'].update(count=7, variantAttributeNames=[])
+        evidence = variant['content']['variant_evidence']
+        evidence['dimensions'].append('number_of_items')
+        evidence['values']['number_of_items'] = number
+    group, = plan(rows, basis, schemas, apply=True)
+    assert group['axes'] == ['color', 'size', 'count']
+    assert rows[0]['visible']['count'] == 8 and 'count' not in rows[1]['visible']
+    assert {e['platform_sku'] for e in group['errors']} == {'SKU-1'}
+    assert all(r['target_stock'] == 10 for r in rows)
+
+
+@pytest.mark.parametrize('source,menu,expected', [
+    (['color'], ['color', 'size', 'numberOfItems'], {'color': 'Grey'}),
+    (['size'], ['color', 'size', 'numberOfItems'], {'size': '22.4"W'}),
+    (['number_of_items'], ['color', 'size', 'numberOfItems'], {'numberOfItems': 8}),
+    (['number_of_items'], ['numberOfItems'], {'numberOfItems': 8}),
+    (['color', 'number_of_items'], ['color', 'size'], {'color': 'Grey * 8 Pack'}),
+    (['color', 'number_of_items'], ['color', 'size', 'numberOfItems'], {'color': 'Grey', 'numberOfItems': 8}),
+    (['size', 'number_of_items'], ['color', 'size'], {'size': '22.4"W * 8 Pack'}),
+    (['color', 'size', 'number_of_items'], ['size', 'numberOfItems'], {'size': 'Grey * 22.4"W', 'numberOfItems': 8}),
+    (['color', 'size', 'number_of_items'], ['color', 'numberOfItems'], {'color': 'Grey * 22.4"W', 'numberOfItems': 8}),
+    (['size'], ['color', 'finish'], {'finish': '22.4"W'}),
+    (['color'], ['size', 'finish'], {'finish': 'Grey'}),
+    (['size'], ['color'], {}),
+])
+def test_amazon_intersection_removes_template_axes_and_matches_feed(source, menu, expected):
+    rows, basis, schemas = family()
+    item = basis['items'][0]
+    item['source'] = 'Amazon_CA'
+    props = sections(schemas[PT], PT)['visible']['properties']
+    props.update(size={'type': 'string'}, finish={'type': 'string'}, numberOfItems={'type': 'integer'})
+    props['variantAttributeNames'].update(maxItems=3, items={'enum': menu})
+    for row, variant, color, size, n in zip(rows, item['variants'], ['Grey', 'Red'], ['22.4"W', '24"'], [8, 2]):
+        # All details exist, but only actual options are dimensions.
+        attrs = dict(color=color, size=size, number_of_items=n)
+        variant['content'] = dict(attributes=attrs, variant_evidence=dict(
+            dimensions=source, values={k: attrs[k] for k in source}))
+        row['visible']['variantAttributeNames'] = menu.copy()
+    rows[0].update(variant_manual=True)  # A primary edit is not an axis confirmation.
+    group, = plan(rows, basis, schemas, apply=True)
+    assert group['axes'] == list(expected)
+    assert all(r['visible']['variantAttributeNames'] == list(expected) for r in rows)
+    if not expected:
+        assert group['errors']  # No custom field: never repurpose Color to hold a Size.
+        return
+    assert not group['errors']
+    wire, _ = feed_item(listing() | rows[0], schemas[PT], DEFAULT_VERSION, '')
+    visible = wire['Visible'][PT]
+    assert visible['variantAttributeNames'] == list(expected)
+    assert {k: visible[k] for k in expected} == expected
+    assert plan(rows, basis, schemas)[0]['axes'] == list(expected)
+
+
+def test_reviewed_axes_preserved_but_legacy_detail_counts_do_not_create_an_axis():
+    rows, basis, schemas = rugs([('Grey', '22.4"W'), ('Red', '24"')], ['color', 'size', 'count'], theme=False)
+    props = sections(schemas[PT], PT)['visible']['properties']
+    props.update(count={'type': 'integer'})
+    props['variantAttributeNames']['maxItems'] = 3
+    for n, child in enumerate(basis['items'][0]['variants'], 1):
+        child['content']['attributes']['Number of Items'] = n
+    assert plan(rows, basis, schemas, apply=True)[0]['axes'] == ['color', 'size']
+    for n, row in enumerate(rows, 1):
+        row.update(variant_manual=True, variant_reviewed_fields=['variantAttributeNames', 'count'])
+        row['visible'].update(variantAttributeNames=['color', 'size', 'count'], count=n)
+    group, = plan(rows, basis, schemas, apply=True)
+    assert group['axes'] == ['color', 'size', 'count']
+    assert [r['visible']['count'] for r in rows] == [1, 2]
 
 
 def beds(pairs, *, theme=True):
