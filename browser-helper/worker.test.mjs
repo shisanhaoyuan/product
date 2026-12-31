@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 async function setup(stock = false) {
   const store = {}, sent = [], opened = [], focused = [], closed = [];
   const urls = new Map(), tabWindows = new Map(), windows = new Map();
-  let receive, removed;
+  let receive, removed, nextWindow = 100;
   const manifest = JSON.parse(await readFile(new URL(stock ? './stock/manifest.json' : './manifest.json', import.meta.url), 'utf8'));
   const chrome = {
     runtime: { getManifest: () => manifest, getURL: path => 'chrome-extension://test/' + path, onMessage: { addListener: fn => receive = fn } },
@@ -17,14 +17,14 @@ async function setup(stock = false) {
     } },
     windows: {
       create: async ({ url, focused }) => {
-        const id = 100 + windows.size;
+        const id = nextWindow++;
         const first = await chrome.tabs.create({ url, active: true, windowId: id });
         windows.set(id, { id, focused });
         return { id, tabs: [first] };
       },
       get: async id => {
         if (!windows.has(id)) throw new Error('closed');
-        return { id, tabs: [...tabWindows].filter(([, win]) => win === id).map(([id]) => ({ id })) };
+        return { id, tabs: [...tabWindows].filter(([, win]) => win === id).map(([id]) => ({ id, url: urls.get(id), windowId: tabWindows.get(id) })) };
       },
       update: async (id, opts) => Object.assign(windows.get(id), opts),
     },
@@ -48,7 +48,7 @@ async function setup(stock = false) {
   const send = (data, tab = 11, url = 'https://catalog.test/', documentId = 'document:' + tab + ':' + url) => new Promise(/* 把模拟消息传给真实注册的监听器并等待其异步答复。 */ resolve => receive({
     channel: stock ? 'catalog-stock-v1' : 'catalog-capture-v1', requestId: Object.values(store).find(job => job.amazon === tab && job.requestId)?.requestId, ...data,
   }, { tab: { id: tab }, url, frameId: 0, documentId }, resolve));
-  return { store, sent, send, removed, opened, focused, closed, urls, windows, tabWindows };
+  return { chrome, store, sent, send, removed, opened, focused, closed, urls, windows, tabWindows };
 }
 
 test('only the bound Amazon tab and ASIN may complete a pending job', async () => {
@@ -365,4 +365,73 @@ test('recovery checks task and window capacity without consuming a reusable page
   assert.equal((await b.send(task(5))).started, true);
   assert.equal(b.opened.length, 4);
   assert.equal((await b.send({ ...probe, marketplace:'CA' })).windowReady, true);
+});
+
+const usProbe = { action: 'stock-window', mode: 'stock', marketplace: 'US' };
+const usTask = n => ({ ...usProbe, action: 'start', asin: 'B00000000' + n, requestId: 'us-' + n });
+
+test('only registered safe pages count, and a temporarily unreadable idle tab remains reusable', async () => {
+  const b = await setup(true);
+  assert.equal((await b.send(usProbe)).available, 4);
+  const windowId = b.store['stock-window:US'];
+  for (let n = 0; n < 3; n++) await b.send(usTask(n));
+  // A manually opened Amazon product tab is never a patrol slot.
+  const other = await b.chrome.tabs.create({ windowId, url: 'https://www.amazon.com/dp/B000000009' });
+  for (let n = 0; n < 2; n++) await b.send({ ...usTask(n), action: 'cancel' });
+  const url = b.urls.get(22);
+  b.urls.delete(22);
+  assert.equal((await b.send(usProbe)).available, 1);
+  assert.equal((await b.send(usTask(3))).started, true);
+  assert.equal((await b.send(usTask(4))).helperCode, 'window_full');
+  b.urls.set(22, 'https://www.amazon.com/gp/cart/view.html');
+  assert.equal((await b.send(usProbe)).helperCode, 'window_full');
+  b.urls.set(22, url);
+  assert.equal((await b.send(usProbe)).available, 1);
+  assert.equal((await b.send(usTask(4))).started, true);
+  assert.equal(b.store['capture:11:stock:us-4'].amazon, 22);
+  assert.equal(b.urls.get(other.id), 'https://www.amazon.com/dp/B000000009');
+  assert.equal(b.opened.length, 4);
+});
+
+test('a failed navigation and an expired lease do not permanently consume a slot', async () => {
+  const b = await setup(true);
+  for (let n = 0; n < 4; n++) await b.send(usTask(n));
+  b.store['capture:11:stock:us-2'].expires = Date.now() - 1;
+  assert.equal((await b.send(usProbe)).available, 1);
+  assert.equal(b.sent.filter(m => m.data.expired).length, 1);
+  const update = b.chrome.tabs.update;
+  b.chrome.tabs.update = async () => { throw new Error('Tabs cannot be edited'); };
+  assert.equal((await b.send(usTask(5))).itemFailure, true);
+  b.chrome.tabs.update = update;
+  assert.equal((await b.send(usTask(6))).started, true);
+  assert.equal(b.store['capture:11:stock:us-6'].amazon, 24);
+  assert.equal(b.opened.length, 4);
+});
+
+test('a stalled US window does not delay CA allocation', async () => {
+  const b = await setup(true);
+  await b.send(usProbe);
+  const get = b.chrome.windows.get;
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  b.chrome.windows.get = async id => { await waiting; return get(id); };
+  const slow = b.send(usProbe);
+  try {
+    assert.equal((await b.send({ ...usProbe, marketplace: 'CA' })).available, 4);
+  } finally { release(); }
+  assert.equal((await slow).available, 4);
+});
+
+test('simultaneous return, cancel and refill cannot double-book a slot or accept a stale result', async () => {
+  const b = await setup(true);
+  for (let n = 0; n < 4; n++) await b.send(usTask(n));
+  const old = b.urls.get(22);
+  await b.send({ action: 'task' }, 22, old);
+  const result = { ...usTask(0), action: 'page', availability: 'In Stock', postal: '10001' };
+  await Promise.all([b.send(result, 22, old), b.send({ ...usTask(0), action: 'cancel' })]);
+  const replies = await Promise.all([b.send(usTask(5)), b.send(usTask(6))]);
+  assert.equal(replies.filter(r => r.started).length, 1);
+  assert.equal((await b.send({ action: 'task' }, 22, old)).asin, undefined);
+  assert.equal((await b.send(result, 22, old)).accepted, undefined);
+  assert.equal(b.opened.length, 4);
 });

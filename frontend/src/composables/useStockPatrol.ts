@@ -22,6 +22,9 @@ export function syncList(market: Market, force = false) {
     signal: AbortSignal.timeout(20000),
   });
 }
+function capacityFull(e: unknown) {
+  return e instanceof StockHelperError && (e.code === 'window_full' || e.code === 'slots_full');
+}
 function temporary(e: unknown) {
   return !(e instanceof ApiError) || e.status >= 500 || e.status === 429 || e.status === 408;
 }
@@ -293,7 +296,8 @@ function createPatrol(market: Market) {
         } catch (e) {
           if (signal.aborted) return await report({ failure: 'cancel' });
           if (e instanceof StockItemError) return await report(e.receipt);
-          helperFailure(e, 'capture', task.asin);
+          // 探测后窗口可能又被占用。只退回这份租约，下轮按真实空位补领。
+          if (!capacityFull(e)) helperFailure(e, 'capture', task.asin);
           return await report({ failure: 'cancel' });
         }
         await report(result);
@@ -312,15 +316,20 @@ function createPatrol(market: Market) {
       if (signal.aborted) return;
       let delay = 1000;
       let stage: Stage = 'startup';
+      let available: number | undefined;
       try {
         if (phase === 'starting' || recovery) {
           if (recovery && Date.now() < recovery.after) return;
           const previous = recovery;
           try {
-            await openStockWindow(market, signal);
+            available = await openStockWindow(market, signal);
           } catch (e) {
-            helperFailure(e, previous ? 'probe' : 'startup', previous?.diagnostic.asin);
-            return;
+            if (signal.aborted || recovery !== previous) return;
+            if (capacityFull(e) && work.size) available = 0;
+            else {
+              helperFailure(e, previous ? 'probe' : 'startup', previous?.diagnostic.asin);
+              return;
+            }
           }
           if (signal.aborted || recovery !== previous) return;
           recovery = undefined;
@@ -335,15 +344,32 @@ function createPatrol(market: Market) {
           detail = '';
           message.value = '正在同步店铺清单';
           heartbeat();
+          const syncStarted = Date.now();
           const sync = await syncList(market);
           if (signal.aborted || recovery) return;
+          if (Date.now() - syncStarted >= 1000) available = undefined;
           if (sync.state === 'loading') {
             delay = 5000;
             return;
           }
           syncAfter = Date.now() + 3600000;
         }
-        const slots = parallel.value - work.size;
+        // 操作员打开的页面、另一控制页的任务都不在本地 work 里。
+        if (available === undefined && work.size < parallel.value) {
+          try {
+            available = await openStockWindow(market, signal);
+          } catch (e) {
+            if (signal.aborted || recovery) return;
+            if (!capacityFull(e) || !work.size) {
+              helperFailure(e, 'probe');
+              return;
+            }
+            // 仍有商品正在巡检，等它释放标签页即可。
+            available = 0;
+          }
+          if (signal.aborted || recovery) return;
+        }
+        const slots = Math.min(parallel.value - work.size, available ?? 0);
         if (slots > 0) {
           // Most refills request just one slot. Reserve by active work, not batch size.
           const reviewFirst = parallel.value === 1 ? claimed % 4 === 3 : !reviewing.size;

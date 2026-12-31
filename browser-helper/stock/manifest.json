@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "集物 · 库存巡检助手",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "库存巡检专用：美国、加拿大独立开窗，只核对库存，不参与商品入库和调价。",
   "permissions": [
     "storage",

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { captureInBrowser, stockPluginVersion } from './browserCapture';
+import { captureInBrowser, openStockWindow, stockPluginVersion } from './browserCapture';
 import { collectorPluginVersion } from './collectorPlugin';
 const capabilities = {
   version: collectorPluginVersion,
@@ -296,4 +296,51 @@ it('requires a stock plugin upgrade on version mismatch', async () => {
     stockWindows: true,
   });
   await expect(result).rejects.toMatchObject({ code: 'helper_version', retryable: false });
+});
+
+it.each([1, 4, 0, -1, 1.5, 5, undefined])(
+  'checks reported stock window capacity %s',
+  async (available) => {
+    const b = browser();
+    const channel = 'catalog-stock-v1';
+    const result = openStockWindow('CA', new AbortController().signal);
+    b.deliver({
+      channel,
+      action: 'reply',
+      ready: true,
+      modes: ['stock'],
+      version: stockPluginVersion,
+      stockWindows: true,
+    });
+    expect(b.window.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+      action: 'stock-window',
+      marketplace: 'CA',
+    });
+    b.deliver({ channel, action: 'reply', windowReady: true, available });
+    if (available === 1 || available === 4) await expect(result).resolves.toBe(available);
+    else await expect(result).rejects.toMatchObject({ code: 'window' });
+    expect(b.listeners.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+
+it('gives window creation its own ten seconds after a slow handshake', async () => {
+  const b = browser();
+  const channel = 'catalog-stock-v1';
+  const result = openStockWindow('US', new AbortController().signal);
+  const failure = expect(result).rejects.toMatchObject({ code: 'window_timeout' });
+  await vi.advanceTimersByTimeAsync(9000);
+  b.deliver({
+    channel,
+    action: 'reply',
+    ready: true,
+    modes: ['stock'],
+    version: stockPluginVersion,
+    stockWindows: true,
+  });
+  await vi.advanceTimersByTimeAsync(9999);
+  expect(b.listeners.size).toBe(1);
+  await vi.advanceTimersByTimeAsync(1);
+  await failure;
+  expect(b.listeners.size).toBe(0);
 });

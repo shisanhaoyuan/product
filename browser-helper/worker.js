@@ -3,41 +3,32 @@ const stockOnly = typeof stockWindow === 'function';
 const channel = stockOnly ? 'catalog-stock-v1' : 'catalog-capture-v1';
 /** 将商品库标签页 ID 转成扩展会话中的任务键，隔离同时打开的页面。 */
 const jobKey = (id) => 'capture:' + id;
-let startGate = Promise.resolve();
+const startGates = new Map();
 const idleKey = id => 'amazon-idle:' + id;
 async function retainTab(job) {
   await chrome.storage.session.set({ [idleKey(job.amazon)]: { amazon: job.amazon,
     marketplace: job.marketplace || 'US', stockWindow: job.stockWindow, waiting: job.waiting, documentId: job.documentId } });
 }
-// The start gate serializes only window/tab allocation, never the page loads.
-function allocate(action) {
-  const started = startGate.then(action);
-  startGate = started.catch(() => {});
+// US 和 CA 独立排队，避免一个站点打开窗口慢时阻塞另一个站点。
+function allocate(action, marketplace) {
+  const site = stockOnly ? marketplace : 'collector';
+  const started = (startGates.get(site) || Promise.resolve()).then(action);
+  startGates.set(site, started.catch(() => {}));
   return started;
 }
 async function revealTab(job) {
   const tab = await chrome.tabs.update(job.amazon, { active: true });
   if (job.mode === 'stock') await chrome.windows.update(tab.windowId, { focused: true });
 }
-async function stockCapacity(marketplace) {
-  const jobs = Object.entries(await chrome.storage.session.get(null));
-  const active = jobs.filter(([key, job]) => key.startsWith('capture:') && job.mode === 'stock' &&
-    job.marketplace === marketplace && job.expires > Date.now());
-  if (active.length >= 4) return { helperCode: 'slots_full', error: marketplace + ' 已有四个巡检任务，请检查是否在其他页面重复启动。' };
-}
-const windowFull = marketplace => ({ helperCode: 'window_full', error: marketplace + ' 巡检窗口已满，请检查窗口中是否有非巡检页面。' });
-async function availableTab(marketplace, stockWindow, peek = false) {
+async function availableTab(marketplace) {
   const jobs = await chrome.storage.session.get(null);
   const used = new Set(Object.entries(jobs).filter(([key]) => key.startsWith('capture:')).map(([, job]) => job.amazon));
   const origin = marketplace === 'CA' ? 'https://www.amazon.ca' : 'https://www.amazon.com';
   for (const [key, idle] of Object.entries(jobs)) {
-    if (!key.startsWith('amazon-idle:') || idle.marketplace !== marketplace || idle.stockWindow !== stockWindow || used.has(idle.amazon)) continue;
-    if (!peek) await chrome.storage.session.remove(key);
+    if (!key.startsWith('amazon-idle:') || idle.marketplace !== marketplace || idle.stockWindow !== undefined || used.has(idle.amazon)) continue;
+    await chrome.storage.session.remove(key);
     try {
       const tab = await chrome.tabs.get(idle.amazon);
-      if (stockWindow != null && tab.windowId !== stockWindow) continue;
-      // Chrome can omit the URL of our extension page without the broad tabs permission.
-      if (stockOnly && idle.waiting && (!tab.url || tab.url === chrome.runtime.getURL('waiting.html'))) return idle;
       const current = new URL(tab.pendingUrl || tab.url);
       if (current.origin === origin && !/^\/(?:ap\/|gp\/(?:cart|buy)\/|checkout)/.test(current.pathname)) return idle;
     } catch { /* 已关闭或已用于其他网站的页面不再复用。 */ }
@@ -85,23 +76,22 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
       if (data.action === 'stock-window') {
         if (!stockOnly) return {};
         return allocate(async () => {
-          const full = await stockCapacity(data.marketplace);
-          if (full) return full;
-          const win = await stockWindow(data.marketplace);
-          // 探测不可占用空闲页，也不能仅凭插件在线就重新领取任务。
-          if (win.tabs.length >= 4 && !await availableTab(data.marketplace, win.id, true))
-            return windowFull(data.marketplace);
-          return { windowReady: true };
-        });
+          const capacity = await stockCapacity(data.marketplace);
+          if (capacity.error) return capacity;
+          return { windowReady: true, available: capacity.available };
+        }, data.marketplace);
       }
       const key = data.mode === 'stock' ? jobKey(sender.tab.id) + ':stock:' + data.requestId : jobKey(sender.tab.id);
       if (data.action === 'reveal') {
-        const old = (await chrome.storage.session.get(key))[key];
-        if (old?.requestId === data.requestId) {
-          await revealTab(old);
-          await chrome.storage.session.set({ [key]: { ...old, revealed: true } });
-        }
-        return {};
+        const reveal = async () => {
+          const old = (await chrome.storage.session.get(key))[key];
+          if (old?.requestId === data.requestId) {
+            await revealTab(old);
+            await chrome.storage.session.set({ [key]: { ...old, revealed: true } });
+          }
+          return {};
+        };
+        return stockOnly ? allocate(reveal, data.marketplace) : reveal();
       }
       // Pause may arrive while the dedicated window is still opening. Release the
       // slot after its matching start, before a subsequent restart can claim it.
@@ -113,26 +103,22 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
             await retainTab(old);
           }
           return {};
-        });
+        }, data.marketplace);
       }
       if (data.action !== 'start' || !/^[A-Z0-9]{10}$/.test(data.asin) ||
           typeof data.requestId !== 'string' || data.requestId.length > 100) throw new Error('无效抓取请求');
       if (data.marketplace && !['US','CA'].includes(data.marketplace)) throw new Error('无效采集站点');
       return allocate(async () => {
         const marketplace = data.marketplace || 'US';
-        if (data.mode === 'stock') {
-          const full = await stockCapacity(marketplace);
-          if (full) return full;
-        }
         const previous = (await chrome.storage.session.get(key))[key];
         if (previous) await finish(key, previous, { error: '上一次抓取已被新的请求取消。' });
         const host = marketplace === 'CA' ? 'www.amazon.ca' : 'www.amazon.com';
         const url = `https://${host}/dp/${data.asin}?th=1&psc=1`;
         const active = !['source', 'import', 'stock'].includes(data.mode) || data.foreground === true;
-        const win = stockOnly ? await stockWindow(marketplace) : null;
-        const idle = await availableTab(marketplace, win?.id);
-        if (!idle && win && win.tabs.length >= 4)
-          return windowFull(marketplace);
+        const capacity = stockOnly ? await stockCapacity(marketplace) : null;
+        if (capacity?.error) return capacity;
+        const win = capacity?.win;
+        const idle = stockOnly ? capacity.idle : await availableTab(marketplace);
         const windowId = win?.id ?? sender.tab.windowId;
         const tab = idle ? { id: idle.amazon } : await chrome.tabs.create({
           url: stockOnly ? chrome.runtime.getURL('waiting.html') : url, active, windowId,
@@ -142,18 +128,27 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
           followVariant: data.mode === 'source' && data.followVariant === true,
           revealed: active, mode: ['source', 'import', 'stock'].includes(data.mode) ? data.mode : 'images',
           requestId: data.requestId, expires: Date.now() + 600000 } });
+        if (stockOnly && idle) await chrome.storage.session.remove(idleKey(tab.id));
         if (idle || stockOnly) {
           try { await chrome.tabs.update(tab.id, { url, ...(active ? { active: true } : {}) }); }
           catch {
+            if (stockOnly) await retainTab(idle || { amazon: tab.id, marketplace, stockWindow: win.id, waiting: true });
             await chrome.storage.session.remove(key);
             if (stockOnly) return { itemFailure: true, failure: 'closed', error: '巡检标签页已关闭' };
             throw new Error('原采集标签页已关闭，请重新开始采集。');
           }
         }
         return { started: true };
-      });
+      }, data.marketplace);
     }
     if (!['page', 'task', 'attention', 'stage', 'failed', 'checkpoint', 'checkpoint-return', 'checkpoint-release'].includes(data.action)) return {};
+    const read = () => handlePage(data, sender, origin);
+    return stockOnly ? allocate(read, origin === 'https://www.amazon.ca' ? 'CA' : 'US') : read();
+  })().then(reply, /* 以错误回执结束当前扩展请求。 */ (e) => reply({ error: e.message }));
+  return true;
+});
+
+async function handlePage(data, sender, origin) {
     const jobs = await chrome.storage.session.get(null);
     for (const [key, job] of Object.entries(jobs)) {
       if (!key.startsWith('capture:') || job.amazon !== sender.tab.id) continue;
@@ -241,23 +236,29 @@ chrome.runtime.onMessage.addListener(/* 分派属于当前扩展频道的采集�
       return { accepted: true };
     }
     return {};
-  })().then(reply, /* 以错误回执结束当前扩展请求。 */ (e) => reply({ error: e.message }));
-  return true;
-});
-chrome.tabs.onRemoved.addListener(/* 页面关闭后按绑定标签查找受影响的会话任务。 */ async (id) => {
-  await chrome.storage.session.remove(idleKey(id));
+}
+// 关闭、到期和正常回传共用本站的分配队列，避免旧任务晚到覆盖新绑定。
+function eachSite(action) {
+  if (!stockOnly) return action();
+  return Promise.all(['US', 'CA'].map(site => allocate(() => action(site), site)));
+}
+chrome.tabs.onRemoved.addListener(id => eachSite(async site => {
   const jobs = await chrome.storage.session.get(null);
+  const idle = jobs[idleKey(id)];
+  if (!site || idle?.marketplace === site) await chrome.storage.session.remove(idleKey(id));
   for (const [key, job] of Object.entries(jobs)) {
-    if (!key.startsWith('capture:')) continue;
+    if (!key.startsWith('capture:') || (site && job.marketplace !== site)) continue;
     if (job.owner === id) { await chrome.storage.session.remove(key); await retainTab(job); }
     else if (job.amazon === id) await finish(key, job, job.mode === 'stock' ? { itemFailure: true, failure: 'closed', error: '巡检标签页已关闭' } : { error: '验证页面已关闭，本次抓取已取消。' }, false);
   }
-});
+}));
 chrome.alarms.create('capture-expiry', { periodInMinutes: 1 });
-chrome.alarms.onAlarm.addListener(/* 按过期时钟清理超过期限的待处理会话。 */ async ({ name }) => {
+chrome.alarms.onAlarm.addListener(({ name }) => {
   if (name !== 'capture-expiry') return;
-  for (const [key, job] of Object.entries(await chrome.storage.session.get(null))) {
-    if (key.startsWith('capture:') && job.expires < Date.now())
-      await expire(key, job);
-  }
+  return eachSite(async site => {
+    for (const [key, job] of Object.entries(await chrome.storage.session.get(null))) {
+      if (key.startsWith('capture:') && (!site || job.marketplace === site) && job.expires < Date.now())
+        await expire(key, job);
+    }
+  });
 });

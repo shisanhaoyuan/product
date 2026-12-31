@@ -50,7 +50,7 @@ const stockTimeouts: Record<string, string> = {
 };
 export type StockPage = { asin: string; source_url: string; postal: string; availability: string; reason?: string };
 // Open the site's window before syncing, even when no ASIN is due yet.
-export function openStockWindow(marketplace: 'US' | 'CA', signal: AbortSignal): Promise<void> {
+export function openStockWindow(marketplace: 'US' | 'CA', signal: AbortSignal): Promise<number> {
   const channel = stockChannel;
   return new Promise((resolve, reject) => {
     const requestId = crypto.randomUUID();
@@ -58,15 +58,14 @@ export function openStockWindow(marketplace: 'US' | 'CA', signal: AbortSignal): 
     const send = (action: string) =>
       window.postMessage({ channel, action, requestId, marketplace, mode: 'stock' }, location.origin);
     const retry = setTimeout(() => { if (!opening) send('probe'); }, 1800);
-    const timeout = setTimeout(() => finish(opening
-      ? new StockHelperError('window_timeout', '巡检窗口 10 秒未响应。') : probeTimeout()), 10000);
-    function finish(error?: Error) {
+    let timeout = setTimeout(() => finish(probeTimeout()), 10000);
+    function finish(error?: Error, available = 0) {
       clearTimeout(retry);
       clearTimeout(timeout);
       window.removeEventListener('message', receive);
       signal.removeEventListener('abort', abort);
       if (error) reject(error);
-      else resolve();
+      else resolve(available);
     }
     function abort() { finish(new Error('已取消打开巡检窗口')); }
     function receive(event: MessageEvent) {
@@ -77,8 +76,18 @@ export function openStockWindow(marketplace: 'US' | 'CA', signal: AbortSignal): 
       if (data.ready && !opening) {
         if (!supportsStock(data)) return finish(new StockHelperError('helper_version', stockUpgrade));
         opening = true;
+        clearTimeout(retry);
+        clearTimeout(timeout);
+        // 握手唤醒后台线程可能耗时，专窗就绪从发出请求起单独计时。
+        timeout = setTimeout(() => finish(
+          new StockHelperError('window_timeout', '巡检窗口 10 秒未响应。'),
+        ), 10000);
         send('stock-window');
-      } else if (opening && data.windowReady === true) finish();
+      } else if (opening && data.windowReady === true) {
+        if (!Number.isInteger(data.available) || data.available < 1 || data.available > 4)
+          return finish(new StockHelperError('window', '巡检助手返回的可用标签页数量异常。'));
+        finish(undefined, data.available);
+      }
     }
     window.addEventListener('message', receive);
     signal.addEventListener('abort', abort, { once: true });

@@ -31,6 +31,7 @@ afterEach(() => {
 
 function start(slots: number, reject?: (path: string, options: RequestInit) => void) {
   vi.useFakeTimers();
+  open.mockResolvedValue(4);
   const claims: URLSearchParams[] = [];
   const receipts: Record<string, unknown>[] = [];
   send.mockImplementation(async (path: string, options: RequestInit) => {
@@ -102,7 +103,7 @@ function pulses() {
 it('blocks claims on a lost handshake but allows a sibling page to finish and resumes after a successful probe', async () => {
   let complete!: () => void;
   open
-    .mockResolvedValueOnce(undefined)
+    .mockResolvedValueOnce(4)
     .mockRejectedValueOnce(new StockHelperError('window_full', '窗口已满'));
   read
     .mockRejectedValueOnce(new StockHelperError('helper_timeout', '助手无响应'))
@@ -230,4 +231,61 @@ it('preserves a safe local diagnosis if the terminal heartbeat itself cannot rea
   } finally {
     warn.mockRestore();
   }
+});
+
+it('claims only usable tabs and waits for a running item without pausing the station', async () => {
+  let complete!: () => void;
+  open
+    .mockResolvedValueOnce(1)
+    .mockRejectedValueOnce(new StockHelperError('window_full', '窗口已满'))
+    .mockResolvedValueOnce(2);
+  read
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          complete = () => resolve({ availability: 'In Stock' });
+        }),
+    )
+    .mockResolvedValue({ availability: 'In Stock' });
+  const { claims, patrol } = start(4);
+  await vi.advanceTimersByTimeAsync(1100);
+  expect(claims.map((p) => p.get('count'))).toEqual(['1']);
+  expect(patrol.work).toHaveLength(1);
+  expect(patrol.warning).toBe('');
+  complete();
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(claims.map((p) => p.get('count'))).toEqual(['1', '2']);
+  expect(pulses().some((p) => p.phase === 'retry')).toBe(false);
+});
+
+it.each(['window_full', 'slots_full'])(
+  'returns only the raced lease on %s and checks capacity before refilling',
+  async (code) => {
+    open.mockResolvedValueOnce(2).mockResolvedValueOnce(1);
+    read
+      .mockRejectedValueOnce(new StockHelperError(code, '窗口已满'))
+      .mockResolvedValue({ availability: 'In Stock' });
+    const { claims, receipts, patrol } = start(4);
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(claims.map((p) => p.get('count'))).toEqual(['2', '1']);
+    expect(receipts.filter((r) => r.failure)).toEqual([
+      { asin: 'B000000010', lease: 'lease-1-0', failure: 'cancel' },
+    ]);
+    expect(receipts[1]).toMatchObject({ asin: 'B000000011', availability: 'In Stock' });
+    expect(patrol.warning).toBe('');
+    expect(pulses().some((p) => p.phase === 'retry')).toBe(false);
+  },
+);
+
+it('reports a truly blocked window and probes again after 30 seconds without claiming', async () => {
+  open
+    .mockRejectedValueOnce(new StockHelperError('window_full', '窗口已满'))
+    .mockResolvedValueOnce(1);
+  read.mockResolvedValue({ availability: 'In Stock' });
+  const { claims } = start(4);
+  await vi.advanceTimersByTimeAsync(29999);
+  expect(claims).toHaveLength(0);
+  expect(pulses().at(-1)).toMatchObject({ phase: 'retry', detail: 'window_full' });
+  await vi.advanceTimersByTimeAsync(1);
+  expect(claims.map((p) => p.get('count'))).toEqual(['1']);
 });
