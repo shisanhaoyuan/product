@@ -32,7 +32,7 @@ import { listingAsins, listingIdentityLabel } from '../utils/listingIdentity';
 import { listingProductGroups } from '../utils/listingProductGroups';
 import { canEditDraft, canSubmitStatus, validatedSubmissionSkus, listingFilters, listingRowFlags, missingRequired, type ListingFilter } from '../utils/listingPreparation';
 import { filterProductTypes } from '../utils/productTypes';
-import { axisTargets, displayedAxes, toggleVariantSelection, reviewVariantValue, reviewedVariantAttributes } from '../utils/listingVariants';
+import { axisTargets, displayedAxes, restoreVariantAxes, toggleVariantSelection, reviewVariantValue, reviewedVariantAttributes } from '../utils/listingVariants';
 import { collectMissingPrices, preferLocalSourceBrowser } from '../utils/sourceCollection';
 import { applyBatchLag, applyListingDefaults, setFamilyProductType, setFamilyTaxCode } from '../utils/listingDefaults';
 import { listingIssuePath } from '../utils/reviewIssues';
@@ -594,6 +594,7 @@ const sheetIssues = computed(() => {
 const sharedErrorCount = computed(() => sharedAttributes.value.filter(({ field }) =>
   sheetIssues.value.get(activeSku.value)?.has(field.path.toLowerCase())).length);
 const groupEditorProps = computed(() => ({
+  canRestoreAxes: !props.reviewTarget,
   fieldErrors: sheetIssues.value,
   rows: doc.value!.rows, activeSku: activeSku.value, specs: specs.value, asins: asins.value,
   labels: doc.value!.labels, disabled: busy.value || generating.value || allocatingCodes.value || !!draftConflict.value || !canEdit.value,
@@ -689,8 +690,18 @@ function applyVariantEdit(value: string | string[]) {
 }
 const groupEvents = { edit: openVariantEditor, refresh: refreshVariantFields, select: locateSku, cost: changeCost, resetCost, selling: changeSelling,
   zoom: enlarge, inspect: inspectVariant, stock: changeVariantStock, groupStock: fillGroupStock,
-  axes: setVariantAxes, primary: setPrimaryVariant, value: setVariantValue };
+  axes: setVariantAxes, restoreAxes: restoreAutomaticAxes, primary: setPrimaryVariant, value: setVariantValue };
 
+async function restoreAutomaticAxes() {
+  const group = variantGroup.value;
+  if (!doc.value || !group || groupEditorProps.value.disabled || draftConflict.value || props.reviewTarget) return;
+  await run(async () => {
+    if (saveFlight) await saveFlight;
+    if (!live || !doc.value || draftConflict.value) return;
+    const current = doc.value.variant_groups?.find(g => g.listing_id === group.listing_id);
+    if (current && restoreVariantAxes(current, doc.value.rows, groupEditorProps.value.editableSkus)) await save();
+  });
+}
 /** 更新变体组的实际维度集合，按组维护相关行。 */
 function setVariantAxes(axes: string[]) {
   if (!doc.value || !variantGroup.value || groupEditorProps.value.disabled || draftConflict.value) return;

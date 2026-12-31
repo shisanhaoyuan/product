@@ -7,6 +7,24 @@ export function axisTargets(group: ListingVariantGroup, editable: string[]) {
   return permitted.filter(sku => eligible.has(sku));
 }
 
+// Release the column selection only. Reviewed cells and the chosen primary stay with their SKU.
+export function restoreVariantAxes(group: ListingVariantGroup, rows: ListingRow[], editable: string[]) {
+  if (!group.can_auto_match || group.locked) return false;
+  const targets = new Set(axisTargets(group, editable));
+  if (!group.skus.every(sku => targets.has(sku))) return false;
+  let changed = false;
+  for (const row of rows) {
+    if (!targets.has(row.platform_sku) || !row.variant_reviewed_fields?.includes('variantAttributeNames')) continue;
+    row.variant_reviewed_fields = row.variant_reviewed_fields.filter(key => key !== 'variantAttributeNames');
+    if (!row.variant_reviewed_fields.length) {
+      delete row.variant_reviewed_fields;
+      delete row.variant_manual;
+    }
+    changed = true;
+  }
+  return changed;
+}
+
 // A read-only primary may still carry the old axes after a sibling was corrected.
 export function displayedAxes(group: ListingVariantGroup, rows: ListingRow[], _activeSku: string) {
   const targets = new Set(group.axis_editable_skus ?? group.skus);

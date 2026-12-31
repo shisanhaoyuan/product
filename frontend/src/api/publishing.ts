@@ -130,6 +130,7 @@ export interface ListingVariantRule {
 }
 /** 同一来源父商品在目标店铺的变体集合、维度和重试范围。 */
 export interface ListingVariantGroup {
+  can_auto_match?: boolean;
   axis_editable_skus?: string[];
   retry_skus?: string[];
   submission_mode?: 'together' | 'individual' | 'pending';

@@ -521,6 +521,37 @@ def test_suffix_respects_locked_member_and_restricted_fields():
         assert [r['visible']['color'] for r in rows] == ['Blue'] * 2
 
 
+def test_validate_recovers_cleared_chair_axes_before_reopening_and_submitting(variant_publishing):
+    client, catalog, _, _, batch, base, remote = variant_publishing
+    props = sections(remote.schema, PT)['visible']['properties']
+    props['variantAttributeNames']['items']['enum'].append('count')
+    props['count'] = dict(type='integer', minimum=0, title='Total Count')
+    doc = ready(variant_publishing)
+    with catalog.connect() as db:
+        basis = json.loads(db.execute('SELECT basis_json FROM walmart_listing_documents WHERE batch_id=?',
+                                      (batch['id'],)).fetchone()[0])
+        for child, n in zip(basis['items'][0]['variants'], [4, 8], strict=True):
+            selected = dict(color='Brown', size='21.3"W', number_of_items=str(n))
+            child['content'].update(attributes=selected, variant_evidence=dict(dimensions=list(selected), values=selected))
+        for row in doc['rows']:
+            row.update(variant_manual=True, variant_reviewed_fields=['variantAttributeNames'],
+                       variant_values={'color': 'Brown (25.8)'})
+            row['visible'].update(color='Brown', variantAttributeNames=[], count=1)
+        db.execute('UPDATE walmart_listing_documents SET rows_json=?,basis_json=?,validation_json=? WHERE batch_id=?',
+                   (json.dumps(doc['rows']), json.dumps(basis), '{}', batch['id']))
+    group, = client.get(base).json()['variant_groups']
+    assert group['can_auto_match'] and group['axes'] == []
+    checked = client.post(base+'/validate', json={'revision': doc['revision']}).json()
+    assert checked['validation']['valid_count'] == 2, checked['validation']
+    reopened = client.get(base).json()
+    assert reopened['variant_groups'][0]['axes'] == ['color', 'count']
+    assert not reopened['variant_groups'][0]['manual']
+    assert {variant_value(r, 'color') for r in reopened['rows']} == {'Brown * 21.3"W'}
+    feed_id = client.post(base+'/submit', json=submission(checked)).json()['feed_id']
+    sent = [item['Visible'][PT] for item in remote.feeds[feed_id]['MPItem']]
+    assert {(v['color'], v['count']) for v in sent} == {('Brown * 21.3"W', 4), ('Brown * 21.3"W', 8)}
+
+
 def test_validation_and_feed_use_the_same_disambiguated_values(variant_publishing):
     """旧草稿在本地校验时修复，重开页面和模拟平台收到的值应逐 SKU 一致。"""
     client, catalog, _, _, batch, base, remote = variant_publishing

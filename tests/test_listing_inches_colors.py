@@ -5,7 +5,7 @@ import pytest
 
 from catalog.listing_generation import fill_row, inch_copy, mapped_value
 from catalog.listing_repair import repair_row
-from catalog.listing_variants import plan, source_value, variant_value
+from catalog.listing_variants import plan, plan_selection, source_value, variant_value
 from catalog.walmart_listing_schema import sections, DEFAULT_VERSION, feed_item
 from test_listing_generation import AI, listing
 from test_listing_variants import family
@@ -482,3 +482,98 @@ def test_two_dimensions_and_individual_attributes_share_the_same_axis():
     group, = plan(rows, basis, schemas, apply=True)
     assert not group['errors']
     assert [variant_value(r, 'color') for r in rows] == [['Black (54)'], ['Black (55)']]
+
+
+def outdoor_chairs(axes):
+    # Reproduce the 30 actual option combinations, including the one detail-only child.
+    pairs = [(color, width, n) for color, widths in [
+        ('Brown', (21.3, 22.4)), ('Grey', (21.3, 22.4)), ('Sandshell', (21.3, 22.4)),
+        ('Dark Blue', (22.4,)), ('Black', (21.3,))]
+        for width in widths for n in (2, 4, 6, 8) if not (width == 21.3 and color in ('Brown', 'Black') and n == 2)]
+    rows, basis, schemas = family([c for c, _, _ in pairs])
+    item = basis['items'][0]
+    item['source'] = 'Amazon'
+    props = sections(schemas[PT], PT)['visible']['properties']
+    props['color'] = dict(type='string', title='Color', minLength=1, maxLength=600)
+    props['count'] = dict(type='integer', title='Total Count', minimum=0, maximum=99999999999999)
+    props['variantAttributeNames'] = dict(type='array', minItems=1, items=dict(type='string',
+        enum=['collection', 'color', 'count', 'cushionColor', 'frameMaterial', 'multipackQuantity',
+              'pattern', 'recommendedLocations']))
+    for row, child, (color, width, n) in zip(rows, item['variants'], pairs, strict=True):
+        size = f'{width}"W'
+        depth = 25.8 if width == 21.3 else 24
+        options = {'color': color, 'size': size, 'number_of_items': str(n)}
+        evidence = dict(dimensions=list(options), values=options)
+        if (color, width, n) == ('Sandshell', 21.3, 8):
+            evidence = dict(dimensions=[], values={})
+        child['content'] = dict(variant_evidence=evidence, attributes={
+            'Color': color, 'Size': size, 'Number of Items': str(n),
+            'Product Dimensions': f'{depth}"D x {size} x 36"H'})
+        row.update(variant_manual=True, variant_reviewed_fields=['variantAttributeNames'],
+                   variant_values={'color': f'{color} ({depth})'}, target_stock=10)
+        row['visible'].update(color=color, variantAttributeNames=list(axes))
+    return rows, basis, schemas, pairs
+
+
+@pytest.mark.parametrize('axes', [[], ['color', 'count'], ['color']])
+def test_chair_group_recovers_empty_selection_and_fills_unreviewed_cells(axes):
+    rows, basis, schemas, pairs = outdoor_chairs(axes)
+    expected = axes or ['color', 'count']
+    if not axes:
+        # During checkbox editing an empty selection is valid transient state.
+        plan(rows, basis, schemas, apply=True, previous=copy.deepcopy({r['platform_sku']: r for r in rows}))
+        assert all(r['visible']['variantAttributeNames'] == [] for r in rows)
+    group, = plan_selection(rows, basis, None, schemas=schemas, apply=True)
+    assert group['axes'] == expected and not group['errors']
+    assert len(rows) == 30
+    combinations = set()
+    for row, (color, width, n) in zip(rows, pairs, strict=True):
+        assert row['visible']['color'] == color and row['target_stock'] == 10
+        wire, _ = feed_item(listing() | row, schemas[PT], DEFAULT_VERSION, '')
+        visible = wire['Visible'][PT]
+        assert visible['variantAttributeNames'] == expected
+        label = f'{color} * {width}"W'
+        if 'count' in expected:
+            assert visible['count'] == n and type(visible['count']) is int
+        else:
+            label += f' * {n} Pack'
+        assert visible['color'] == label
+        combinations.add(tuple(visible[k] for k in expected))
+    assert len(combinations) == 30
+    saved = copy.deepcopy(rows)
+    assert not plan(rows, basis, schemas)[0]['errors']
+    assert not plan_selection(rows, basis, None, schemas=schemas, apply=True)[0]['errors']
+    assert rows == saved
+
+
+def test_chair_detail_only_child_keeps_group_axes_when_checked_alone():
+    rows, basis, schemas, pairs = outdoor_chairs([])
+    plan_selection(rows, basis, None, schemas=schemas, apply=True)
+    index = pairs.index(('Sandshell', 21.3, 8))
+    sku = rows[index]['platform_sku']
+    saved = copy.deepcopy(rows)
+    before = copy.deepcopy(basis)
+    group, = plan_selection(rows, basis, [sku], schemas=schemas, apply=True)
+    assert group['axes'] == ['color', 'count'] and not group['errors']
+    assert rows == saved and basis == before
+    # A missing value cannot be borrowed from the other 29 children.
+    del basis['items'][0]['variants'][index]['content']['attributes']['Number of Items']
+    group, = plan_selection(rows, basis, [sku], schemas=schemas, apply=True)
+    assert any(e.get('platform_sku') == sku and e['path'] == 'visible.count' for e in group['errors'])
+    assert 'count' not in rows[index]['visible']
+
+
+def test_chair_group_respects_manual_cells_and_does_not_unlock_partial_selection():
+    rows, basis, schemas, _ = outdoor_chairs([])
+    saved = copy.deepcopy(rows)
+    plan_selection(rows, basis, ['SKU-0', 'SKU-1'], schemas=schemas, apply=True)
+    assert rows == saved
+    for row in rows:
+        row['visible']['variantAttributeNames'] = ['color', 'count']
+    rows[0]['variant_reviewed_fields'].extend(['color', 'count'])
+    rows[0]['variant_values']['color'] = 'Custom brown'
+    rows[0]['visible']['count'] = 9
+    group, = plan(rows, basis, schemas, apply=True)
+    assert not group['errors']
+    assert variant_value(rows[0], 'color') == 'Custom brown' and rows[0]['visible']['count'] == 9
+    assert variant_value(rows[1], 'color') == 'Brown * 21.3"W' and rows[1]['visible']['count'] == 6

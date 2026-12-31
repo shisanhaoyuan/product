@@ -20,6 +20,7 @@ const props = withDefaults(
     asins: Record<string, string>;
     labels: Record<string, string>;
     disabled: boolean;
+    canRestoreAxes?: boolean;
     axesLoading?: boolean;
     fieldErrors?: Map<string, Map<string, string>>;
     requiredGaps?: Map<string, { path: string }[]>;
@@ -45,6 +46,7 @@ const emit = defineEmits<{
   resetCost: [sku: string];
   selling: [sku: string, input: HTMLInputElement];
   axes: [axes: string[]];
+  restoreAxes: [];
   primary: [sku: string];
   value: [sku: string, key: string, value: unknown];
   refresh: [];
@@ -287,6 +289,8 @@ function fieldSchema(sku: string, key: string) {
 function axisLabel(key: string) {
   return attributeLabel(key, props.labels, fieldSchema(props.activeSku, key)?.title);
 }
+const axesReviewed = computed(() => targets.value.some(sku =>
+  rowsBySku.value.get(sku)?.variant_reviewed_fields?.includes('variantAttributeNames')));
 const manual = computed(
   () =>
     props.group.manual ||
@@ -372,6 +376,12 @@ function editCalculation(event: MouseEvent) {
             </div>
           </details>
           <button
+            v-if="canRestoreAxes && group.can_auto_match && axesReviewed && !group.locked"
+            class="refresh-fields" type="button" :disabled="disabled || axesLoading || targets.length !== group.skus.length"
+            title="按亚马逊实际选项重新匹配整组，保留手填规格值和主变体"
+            @click="emit('restoreAxes')"
+          >恢复自动匹配</button>
+          <button
             type="button"
             v-if="!axesLoading && (!selectable || !group.allowed_axes.length)"
             class="refresh-fields"
@@ -408,11 +418,11 @@ function editCalculation(event: MouseEvent) {
       <div class="group-help">
         <span v-if="!targets.length">本组没有可编辑的 SKU，请先查看平台处理结果。</span>
         <span v-else-if="group.locked">属性调整仅应用于本批 {{ targets.length }} 个可编辑 SKU，已提交记录和主变体保持不变。</span>
-        <span v-else>{{ manual ? '人工复验中' : '自动分组' }}</span>
+        <span v-else>{{ axesReviewed ? '手动选择规格' : manual ? '自动分组 · 保留手填值' : '自动分组' }}</span>
         <details>
           <summary>分组规则与属性依据</summary>
           <p>
-            组编号：{{ group.group_id }}。按整组属性组合查重，单列可以重复。地毯按配色、尺寸和款式区分，如 30 x 48 in (Runner)。其他重复组合优先在变体颜色后加一项能区分商品的实测英寸数值，例如 Black (54)。
+            组编号：{{ group.group_id }}。按整组属性组合查重，单列可以重复。亚马逊商品自动勾选类目支持的实际变体属性，其余选项用 * 合并。例如只支持颜色和总数时，颜色填 Grey * 22.4"W，总数填 8。
           </p>
           <p>可单独勾选子变体校验和提交。未勾选的留在草稿，删除仅影响当前批次。</p>
           <p v-for="(rule, index) in group.rule_mappings" :key="index">

@@ -5,6 +5,7 @@ import {
   toggleVariantSelection,
   variantEditorColumns,
   reviewVariantValue,
+  restoreVariantAxes,
 } from './listingVariants';
 import type { ListingRow, ListingVariantGroup } from '../api/publishing';
 
@@ -82,6 +83,26 @@ describe('manual variant review in one product table', () => {
     expect(displayedAxes(group, data, 'red')).toEqual(['color']);
     data[0].variant_reviewed_fields.push('variantAttributeNames');
     expect(displayedAxes(group, data, 'blue')).toEqual([]);
+  });
+  it('restores automatic axes only for an editable family and keeps confirmed cells and primary', () => {
+    const data = rows();
+    const group = { skus: ['red', 'blue'], can_auto_match: true, locked: false } as ListingVariantGroup;
+    for (const row of data) {
+      row.variant_manual = true;
+      row.variant_reviewed_fields = ['variantAttributeNames'];
+    }
+    data[0].visible.isPrimaryVariant = 'Yes';
+    data[0].variant_reviewed_fields!.push('color');
+    data[0].variant_values = { color: 'Custom red' };
+    const original = structuredClone(data);
+    expect(restoreVariantAxes(group, data, ['red'])).toBe(false);
+    expect(restoreVariantAxes({ ...group, locked: true }, data, group.skus)).toBe(false);
+    expect(data).toEqual(original);
+    expect(restoreVariantAxes(group, data, group.skus)).toBe(true);
+    expect(data[0]).toEqual({ ...original[0], variant_reviewed_fields: ['color'] });
+    expect(data[1].variant_reviewed_fields).toBeUndefined();
+    expect(data[1].variant_manual).toBeUndefined();
+    expect(data[2]).toEqual(original[2]);
   });
   it('edits two siblings independently and marks the family for manual review', () => {
     const data = rows();

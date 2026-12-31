@@ -229,13 +229,20 @@ def fill_shared_attributes(rows, basis, schemas, latest, content=None, history=N
 
 
 
-def amazon_theme(members, content, props, allowed):
+def declared_themes(evidence):
+    from .listing_variant_rules import name
+    return [tuple(dict.fromkeys(name(k) for k in entry['dimensions'] if isinstance(k, str)))
+            for entry in evidence if isinstance(entry.get('dimensions'), list) and entry['dimensions']]
+
+
+def amazon_theme(members, content, props, allowed, family_theme=None):
     """Resolve exact source axes in Amazon's order, without inventing dimensions."""
     from .listing_variant_rules import adapt, color_value, name, separate_shape_size, usable_axis_value
     by_sku = {row['platform_sku']: content.get(row['platform_sku'], {}).get('variant_evidence') or {}
               for row in members}
-    themes = [tuple(dict.fromkeys(name(k) for k in evidence['dimensions'] if isinstance(k, str)))
-              for evidence in by_sku.values() if isinstance(evidence.get('dimensions'), list) and evidence['dimensions']]
+    themes = declared_themes(by_sku.values())
+    if not themes and family_theme:
+        themes = [family_theme]
     if not themes:
         return None, {}, '未取得亚马逊 Variation Theme'
     theme = themes[0]
@@ -330,11 +337,14 @@ def duplicate_axis_suffixes(members, axes, props, content, can_edit, *, supplier
 
 def plan_selection(rows, basis, skus, **options):
     """Only selected drafts participate. Store history still fixes existing group routing."""
+    # Final normalization (AI fill / validation), never checkbox autosave or readback.
+    if options.get('apply'):
+        options['recover_empty_selection'] = True
     if skus is None:
         return plan(rows, basis, **options)
     selected = set(skus)
     targets = [r for r in rows if r['platform_sku'] in selected]
-    items, primaries = [], {}
+    items, primaries, family_themes = [], {}, {}
     for item in basis['items']:
         variants = [v for v in item['variants'] if v['platform_sku'] in selected]
         if not variants:
@@ -342,10 +352,19 @@ def plan_selection(rows, basis, skus, **options):
         items.append({**item, 'variants': variants})
         if len(variants) < len(item['variants']):
             primaries[item['listing_id']] = min(v['platform_sku'] for v in item['variants'])
+            # A detail-only child still belongs to the same family when checked alone.
+            # Share only agreed axis names; never copy another child's selected values.
+            if item.get('source') in ('Amazon', 'Amazon_CA'):
+                evidence = [(v.get('content') or {}).get('variant_evidence') or {} for v in item['variants']]
+                themes = declared_themes(evidence)
+                parents = {p for e in evidence for p in e.get('parent_asins', [])}
+                if themes and len(parents) <= 1 and all(set(t) == set(themes[0]) for t in themes):
+                    family_themes[item['listing_id']] = themes[0]
     for row in rows:
         if row['listing_id'] in primaries and row['visible'].get('isPrimaryVariant') == 'Yes':
             primaries[row['listing_id']] = row['platform_sku']
-    groups = plan(targets, {**basis, 'items': items}, draft_primaries=primaries, **options)
+    groups = plan(targets, {**basis, 'items': items}, draft_primaries=primaries,
+                  family_themes=family_themes, **options)
     if options.get('apply'):
         updated = {r['platform_sku']: r for r in targets}
         rows[:] = [updated.get(r['platform_sku'], r) for r in rows]
@@ -353,7 +372,8 @@ def plan_selection(rows, basis, skus, **options):
 
 
 def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, product_types=None, apply=False,
-         previous=None, variant_preferences=None, draft_primaries=None):
+         previous=None, variant_preferences=None, draft_primaries=None, family_themes=None,
+         recover_empty_selection=False):
     """Pure planner. Apply only to editable rows; validate locked/history members too.
 
     History is latest attempted row per store SKU, scoped to these source parents.
@@ -498,11 +518,12 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
         missing_theme = False
         options = None
         if amazon:
-            theme, exact_values, warning = amazon_theme(current, content, props, allowed)
+            theme, exact_values, warning = amazon_theme(current, content, props, allowed, (family_themes or {}).get(lid))
             missing_theme = not theme and warning == '未取得亚马逊 Variation Theme'
             if theme or missing_theme:
                 options = amazon_options(current, content, theme)
-        auto_options = bool(options) and not historical and not locked and not reviewed
+        can_match = bool(options) and not historical and not locked
+        auto_options = can_match and not reviewed
         prior_axes = [] if reviewed else [r['visible'].get('variantAttributeNames', []) for r in fixed_rows]
         choices = ([r['visible'].get('variantAttributeNames', []) for r in reviewed] if reviewed else
                    [r['visible']['variantAttributeNames'] for r in current if r['visible'].get('variantAttributeNames')])
@@ -588,6 +609,27 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                 warnings.append(warning + '；按现有来源档案和已采集的差异属性分组')
                 if apply:
                     logging.getLogger(__name__).warning('Amazon variation fallback listing=%s: %s', lid, warning)
+        # Selecting columns does not confirm their cell values. For a manual subset
+        # use only those columns, folding unmatched options into the selected text.
+        # Keep the legacy validation of a fully supported, explicitly changed theme.
+        option_plan = None
+        if can_match and reviewed and not errors:
+            if (apply and recover_empty_selection and not draft_primary and len(reviewed) == len(current)
+                    and all(r['visible'].get('variantAttributeNames') == [] and
+                            r['variant_reviewed_fields'] == ['variantAttributeNames'] for r in reviewed)):
+                layout, values = amazon_option_fields(options, content, allowed, props)
+                if layout and all(None not in own.values() for own in values.values()):
+                    for row in reviewed:
+                        row.pop('variant_reviewed_fields')
+                        row.pop('variant_manual')
+                    reviewed, manual, auto_options = [], False, True
+                    option_plan = layout, values
+            elif (axes and len(set(axes)) == len(axes) and all(key in allowed for key in axes)
+                    and (not exact_values or set(axes) == set(next(iter(exact_values.values()))))):
+                layout, values = amazon_option_fields(options, content, axes, props)
+                if layout.keys() == set(axes):
+                    option_plan = layout, values
+
         rug = None
         if (amazon and apply and not errors and not historical and not locked
                 and (reviewed or (theme == ('color',) and 'color' in allowed))
@@ -619,12 +661,13 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                 suffix_mappings.append(dict(source='Colour Name / Size', target=key, method='amazon_rug_size',
                     reason='按本 SKU 配色和地毯规格区分，英尺换算为英寸，保留款式',
                     source_values={}, values=applied))
-        elif auto_options and not errors:
+        elif (auto_options or option_plan) and not errors:
             mappings = []
             proposed_by_sku = {r['platform_sku']: r for r in current}
             if apply:
-                layout, option_values = amazon_option_fields(options, content, allowed, props)
-                axes = list(layout)
+                layout, option_values = option_plan or amazon_option_fields(options, content, allowed, props)
+                if not reviewed:
+                    axes = list(layout)
                 for row in current:
                     row['visible']['variantAttributeNames'] = list(axes)
                 if not layout:
@@ -635,7 +678,7 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                         sku = row['platform_sku']
                         if key in row.get('variant_reviewed_fields', []):
                             continue
-                        if (row.get('variant_manual') and parts == ('color',) and key == 'color'
+                        if (not reviewed and row.get('variant_manual') and parts == ('color',) and key == 'color'
                                 and valid_value(row, key) and '*' not in str(variant_value(row, key))):
                             continue
                         value = option_values[sku][key]
@@ -904,7 +947,8 @@ def plan(rows, basis, schemas, *, sources=None, history=None, latest=None, produ
                       and old[sku]['row']['visible'].get('variantGroupId') == gid
                       and old[sku]['status'] in RETRYABLE_STATUSES
                       and latest.get(sku, old[sku]).get('status') in RETRYABLE_STATUSES]
-        groups.append(dict(submission_mode=submission_mode, retry_skus=sorted(retry_skus), listing_id=lid, group_id=gid, axes=axes, allowed_axes=menu_axes, primary_sku=primary,
+        groups.append(dict(can_auto_match=can_match and bool(allowed) and len(parent_map) <= 1,
+                           submission_mode=submission_mode, retry_skus=sorted(retry_skus), listing_id=lid, group_id=gid, axes=axes, allowed_axes=menu_axes, primary_sku=primary,
                            skus=[r['platform_sku'] for r in current], axis_editable_skus=sorted(writable_skus),
                            members=[dict(platform_sku=r['platform_sku'], source_sku=r['source_sku'],
                                          values={k:variant_value(r, k) for k in axes},
