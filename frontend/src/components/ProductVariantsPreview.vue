@@ -7,13 +7,21 @@ import { previewVariantAttributes } from '../utils/variantPreview';
 import ProductImage from './ProductImage.vue';
 
 const props = defineProps<{ product: ProductSummary; state: VariantPreviewState }>();
-defineEmits<{ retry: [] }>();
-const variants = computed(() =>
-  (props.state.variants ?? []).filter(variant => props.product.matching_variant_skus === undefined || props.product.matching_variant_skus.includes(variant.sku)).map((variant) => ({
-    ...variant,
-    previewAttributes: previewVariantAttributes(variant.attributes),
-  })),
-);
+defineEmits<{ load: [] }>();
+const search = computed(() => props.product.variant_search);
+const hitCount = computed(() => Object.keys(search.value?.matches ?? {}).length);
+const variants = computed(() => {
+  const allowed = props.product.matching_variant_skus;
+  const rows = props.state.variants ?? search.value?.preview ?? [];
+  const items = rows.filter(v => !allowed || allowed.includes(v.sku)).map(v => ({
+    ...v,
+    storeSkus: search.value && Object.hasOwn(search.value.matches, v.sku) ? search.value.matches[v.sku] : undefined,
+    previewAttributes: previewVariantAttributes(v.attributes),
+  }));
+  if (hitCount.value && props.state.variants)
+    items.sort((a, b) => Number(!!b.storeSkus) - Number(!!a.storeSkus));
+  return items;
+});
 </script>
 
 <template>
@@ -25,25 +33,30 @@ const variants = computed(() =>
     <p v-if="state.loading" class="variant-preview-message" role="status">正在加载子变体…</p>
     <div v-else-if="state.error" class="variant-preview-message" role="alert">
       <span>子变体加载失败：{{ state.error }}</span>
-      <button class="btn small" @click="$emit('retry')">重新加载</button>
+      <button class="btn small" @click="$emit('load')">重新加载</button>
     </div>
     <template v-else-if="variants.length">
       <header class="variant-preview-heading">
-        <strong>子变体 · {{ variants.length }}</strong>
-        <span>图片 / SKU / 规格 / 售价 / 库存</span>
+        <strong v-if="hitCount">匹配子变体 {{ hitCount }} / {{ product.variant_count }}</strong>
+        <strong v-else>子变体 · {{ product.variant_count }}</strong>
+        <button v-if="search && !state.variants && variants.length < product.variant_count"
+          class="btn small" type="button" @click="$emit('load')">查看全部 {{ product.variant_count }} 个</button>
+        <span v-else-if="!search">图片 / SKU / 规格 / 售价 / 库存</span>
       </header>
       <ul class="variant-preview-list">
-        <li v-for="variant in variants" :key="variant.sku" class="variant-preview-item">
+        <li v-for="variant in variants" :key="variant.sku" class="variant-preview-item"
+          :class="{ 'variant-hit': variant.storeSkus }">
           <div class="variant-preview-image">
             <ProductImage thumbnail
               :listing-id="product.id"
               :src="variant.images[0]"
               :fallbacks="variant.images.slice(1)"
-              :alt="variant.copy.title || variant.sku"
+              :alt="variant.sku"
             />
           </div>
           <div class="variant-preview-info">
-            <strong class="mono">{{ variant.sku }}</strong>
+            <strong v-if="variant.storeSkus?.length" class="mono">店铺 SKU · {{ variant.storeSkus.join('、') }}</strong>
+            <strong class="mono"><span v-if="variant.storeSkus">子 SKU · </span>{{ variant.sku }}</strong>
             <span v-if="variant.asin" class="variant-preview-asin mono"
               >ASIN · {{ variant.asin }}</span
             >
@@ -113,6 +126,11 @@ const variants = computed(() =>
 .variant-preview-item + .variant-preview-item {
   margin-top: 8px;
 }
+.variant-preview-item.variant-hit {
+  border-color: #87b8dd;
+  box-shadow: inset 3px 0 #2879b2;
+}
+.variant-hit .mono:first-child { color: #165e93; }
 .variant-preview-image {
   display: grid;
   place-items: center;

@@ -1,7 +1,7 @@
 import { effectScope } from 'vue';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { catalogApi } from '../api/client';
-import type { ProductDetail, Variant } from '../api/types';
+import type { ProductDetail, ProductSummary, Variant } from '../api/types';
 import { useVariantPreview } from './useVariantPreview';
 
 const detail = (sku: string) => ({ variants: [{ sku } as Variant] }) as ProductDetail;
@@ -17,6 +17,21 @@ afterEach(() => {
 });
 
 describe('product search variant previews', () => {
+  it('shows search matches without fetching sibling details until explicitly requested', async () => {
+    const fetch = vi.spyOn(catalogApi, 'product').mockResolvedValue(detail('child'));
+    const variants = preview();
+    variants.openMatches([{ id: 'parent', variant_search: { preview: [{ sku: 'child' }] } }, { id: 'other' }] as ProductSummary[]);
+    expect(variants.state('parent').expanded).toBe(true);
+    expect(variants.state('other').expanded).toBe(false);
+    await variants.toggle('parent');
+    await variants.toggle('parent');
+    expect(fetch).not.toHaveBeenCalled();
+    await variants.load('parent');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    variants.clear();
+    expect(variants.state('parent').expanded).toBe(false);
+  });
+
   it('releases previous-page data and cannot restore it from a late response', async () => {
     const pending: { resolve: (value: ProductDetail) => void; signal: AbortSignal }[] = [];
     vi.spyOn(catalogApi, 'product').mockImplementation((_id, signal) => new Promise(resolve => {
@@ -98,7 +113,7 @@ describe('product search variant previews', () => {
     await variants.toggle('parent');
     expect(variants.state('parent').error).toBe('网络错误');
     expect(variants.state('parent').expanded).toBe(true);
-    await variants.retry('parent');
+    await variants.load('parent');
     expect(variants.state('parent').error).toBe('');
     expect(variants.state('parent').variants?.[0]?.sku).toBe('child');
   });

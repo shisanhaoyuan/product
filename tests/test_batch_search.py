@@ -37,6 +37,32 @@ def test_exact_parent_variant_platform_and_case_insensitive_search(library):
     assert catalog.export() == before
 
 
+def test_search_previews_only_matching_children_without_changing_the_family(library):
+    client, catalog = library
+    children = [product(i).variants[0] for i in range(10, 18)]
+    children[-1].attributes = {'Color': 'Grey', 'Size': '24"'}
+    children[-1].images = ['https://example.com/grey.jpg']
+    family = product(90, variants=children, platform_sku='OLD-CHAIR-PARENT')
+    catalog.ingest(ImportBundle(namespace='search', label='family', listings=[family]))
+    def result(**params):
+        response = client.get('/api/products', params=params)
+        return next(r for r in response.json()['items'] if r['sku'] == family.sku)
+    for q in ('CHILD-17', 'b000000017'):
+        item = result(q=q)
+        assert item['variant_count'] == 8 and 'matching_variant_skus' not in item
+        assert item['variant_search']['matches'] == {'child-17': []}
+        preview, = item['variant_search']['preview']
+        assert preview['sku'] == 'child-17' and preview['asin'] == 'B000000017'
+        assert preview['attributes'] == children[-1].attributes and preview['images'] == children[-1].images
+        assert preview['stock'] == '10' and 'source_facts' not in preview
+    assert 'variant_search' not in result(q='Old chair')
+    assert 'variant_search' not in result()
+    assert len(result(q='child-1')['variant_search']['preview']) == 5
+    assert not result(q='OLD-CHAIR-PARENT')['variant_search']['matches']
+    batch = result(identifiers='child-11,CHILD-11,B000000017')['variant_search']
+    assert [v['sku'] for v in batch['preview']] == ['child-11', 'child-17']
+
+
 def test_batch_filters_pagination_export_and_existing_text_search(library):
     client, catalog = library
     query = {'identifiers': 'child-0 child-1 child-2', 'page_size': 1, 'source': 'Amazon'}
@@ -112,14 +138,18 @@ def test_allocated_store_sku_searches_children_exports_and_cancelled_reservation
             params = {key: value.lower(), 'source': 'Amazon', 'deduplicate': True}
             found = client.get('/api/products', params=params).json()
             assert found['total'] == 1 and found['items'][0]['sku'] == 'parent-0'
+            assert found['items'][0]['variant_search']['matches'] == {'child-0': [value]}
             assert client.get('/api/products', params=params | {'brand': 'missing'}).json()['total'] == 0
             exported = client.get('/api/export.csv', params=params)
             assert exported.status_code == 200
             assert len(list(csv.reader(io.StringIO(exported.content.decode('utf-8-sig'))))) == 2
         result = client.get('/api/prelisting/batches', params={'q': value.lower()}).json()
         assert result['total'] == 1
-    assert client.get('/api/products', params={'identifiers': sku + ',' + other_sku}).json()['total'] == 1
-    assert client.get('/api/products', params={'q': sku[:8]}).json()['total'] == 1
+    combined = client.get('/api/products', params={'identifiers': sku + ',' + other_sku}).json()
+    assert combined['total'] == 1
+    assert combined['items'][0]['variant_search']['matches'] == {'child-0': sorted([sku, other_sku])}
+    partial = client.get('/api/products', params={'q': sku[:8]}).json()
+    assert partial['total'] == 1 and partial['items'][0]['variant_search']['matches'] == {'child-0': [sku]}
     client.post(f"/api/prelisting/batches/{batch['id']}/action", json={'action': 'cancel'})
     assert client.get('/api/products', params={'q': sku}).json()['total'] == 1
     assert catalog.export() == before
@@ -152,6 +182,7 @@ def test_generated_sku_source_isolation_and_asin_first_identity(library, source)
     for key in ('q', 'identifiers'):
         result = client.get('/api/products', params={key: sku}).json()
         assert result['total'] == 1 and result['items'][0]['sku'] == f'root-{source}'
+        assert result['items'][0]['variant_search']['matches'] == {'shared-child': [sku]}
 
 
 def test_prelisting_search_before_document_and_literal_keywords(library):

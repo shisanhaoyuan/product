@@ -19,7 +19,7 @@ from .editing import initialize as initialize_editing, register as register_edit
 from .database import DatabaseBusy, PostgresConnection, is_postgres, row_factory, write_lock, read_snapshot
 from .concurrency import setting
 from .generation_dispatch import sku_database_stop
-from .product_search import identifier_sql, keyword_sql
+from .product_search import identifier_sql, keyword_sql, parse_identifiers, page_store_skus, variant_preview
 from .amazon_pricing import purchase_price
 from .redis_cache import Changes, RedisCache
 from .write_timing import Timing, current
@@ -618,6 +618,10 @@ class Catalog:
             if not rows and page > 1:
                 total = db.execute(f"SELECT COUNT(*) FROM ({query}) AS matches",args).fetchone()[0]
             documents = [json.loads(row['data_json']) for row in rows]
+            keyword = q.strip().casefold()
+            codes = set(parse_identifiers(identifiers))
+            store_skus = page_store_skus(db, self.postgres, [r['id'] for r,d in zip(rows, documents) if d['variants']],
+                                        keyword, codes)
             asins = list({doc['asin'] for doc in documents} - {''})
             coverage = {}
             if asins:
@@ -656,6 +660,7 @@ class Catalog:
                     saleyee_summary={k:d.get('source_facts',{}).get(k) for k in ('inventory','shipping','landed','warnings')} if d['source']=='Saleyee' else None,
                     giga_summary=giga_summary(d.get('source_facts')) if d['source'] in ('GigaB2B', 'GigaB2B_CA') else None,
                     variant_count=len(children),
+                    **variant_preview(r['id'], d, children, keyword, codes, store_skus),
                     purchase_prices=costs,
                     **({'matching_variant_skus': [v['sku'] for v in children]} if d['variants'] and (price_min is not None or price_max is not None) else {}),
                     prices=prices,currency=(d.get('source_facts',{}).get('currency') or '') if d['source'] in ('GigaB2B','GigaB2B_CA','Saleyee') else ('CAD' if d['source']=='Amazon_CA' else 'USD'),issue_count=0 if review.get('valid') and review.get('complete') else len(d['issues']),category=r['category'],seller_blacklist=matches(d, entries),

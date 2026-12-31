@@ -1,10 +1,11 @@
 import { onScopeDispose, reactive } from 'vue';
 import { catalogApi } from '../api/client';
-import type { Variant } from '../api/types';
+import type { ProductSummary, Variant } from '../api/types';
 import { errorMessage } from '../utils/display';
 
 export interface VariantPreviewState {
   expanded: boolean;
+  hasPreview?: boolean;
   loading: boolean;
   error: string;
   variants?: Variant[];
@@ -21,6 +22,12 @@ export function useVariantPreview() {
     states.clear();
   }
   const state = (id: string) => states.get(id) ?? closed;
+  function openMatches(products: ProductSummary[]) {
+    for (const product of products) {
+      if (product.variant_search?.preview.length)
+        states.set(product.id, { ...closed, expanded: true, hasPreview: true });
+    }
+  }
 
   async function load(id: string) {
     const current = states.get(id);
@@ -45,7 +52,7 @@ export function useVariantPreview() {
     if (!states.has(id)) states.set(id, { ...closed });
     const current = states.get(id)!;
     current.expanded = !current.expanded;
-    if (current.expanded) await load(id);
+    if (current.expanded && !current.hasPreview) await load(id);
   }
 
   onScopeDispose(() => {
@@ -53,5 +60,5 @@ export function useVariantPreview() {
     clear();
   });
 
-  return { state, toggle, retry: load, clear };
+  return { state, toggle, openMatches, load, clear };
 }

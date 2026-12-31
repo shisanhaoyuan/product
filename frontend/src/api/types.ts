@@ -136,6 +136,10 @@ export interface SaleyeeSummary {
   warnings: string[];
 }
 export interface ProductSummary extends EvidenceStatus {
+  variant_search?: {
+    matches: Record<string, string[]>;
+    preview: Pick<Variant, 'sku' | 'asin' | 'attributes' | 'images' | 'price' | 'stock' | 'purchase_price'>[];
+  };
   matching_variant_skus?: string[];
   saleyee_summary?: SaleyeeSummary | null;
   store_history?: StoreHistory[];

@@ -18,7 +18,7 @@ def normalize_identifiers(value):
     return '\n'.join(parse_identifiers(value))
 
 
-def allocated_sku_sql(predicate, postgres):
+def allocation_matches(predicate, postgres, page_size=0):
     """Resolve permanent store SKUs without modifying imported product records.
 
     Match the same ASIN-first identity used by platform_sku.identity, scoped to
@@ -32,20 +32,33 @@ def allocated_sku_sql(predicate, postgres):
         value = "json_extract(ps.identity_key,'$[1]')"
 
     # 先按搜索词选出预留号，再一次性关联主商品和子 SKU。外层列表只对命中 ID 作集合匹配。
-    return f"""listings.id IN (
-        WITH reservations AS MATERIALIZED (
-            SELECT ps.source_key, {kind} AS kind, {value} AS identity_value
-            FROM platform_skus ps WHERE {predicate}
-        ), identities AS (
+    parents = '' if page_size else """
             SELECT l.id, p.source, p.asin, l.sku FROM listings l JOIN products p ON p.id=l.product_id
-            UNION ALL
+            UNION ALL"""
+    scope = "WHERE v.listing_id IN (" + ','.join('?' for _ in range(page_size)) + ")" if page_size else ''
+    return f"""
+        WITH reservations AS MATERIALIZED (
+            SELECT ps.platform_sku, ps.source_key, {kind} AS kind, {value} AS identity_value
+            FROM platform_skus ps WHERE {predicate}
+        ), identities(id,source,asin,sku) AS ({parents}
             SELECT v.listing_id, p.source, v.asin, v.sku FROM variants v
-            JOIN listings l ON l.id=v.listing_id JOIN products p ON p.id=l.product_id
+            JOIN listings l ON l.id=v.listing_id JOIN products p ON p.id=l.product_id {scope}
         )
-        SELECT i.id FROM reservations r JOIN identities i ON r.source_key=lower(trim(i.source))
+        SELECT {'i.id,i.sku,r.platform_sku' if page_size else 'i.id'} FROM reservations r JOIN identities i ON r.source_key=lower(trim(i.source))
             AND r.kind=CASE WHEN coalesce(trim(i.asin),'')='' THEN 'sku' ELSE 'asin' END
             AND r.identity_value=CASE WHEN coalesce(trim(i.asin),'')='' THEN trim(i.sku)
-                                      ELSE upper(trim(i.asin)) END)"""
+                                      ELSE upper(trim(i.asin)) END"""
+
+
+def allocated_sku_sql(predicate, postgres):
+    return f"listings.id IN ({allocation_matches(predicate, postgres)})"
+
+
+def reservation_keyword(query, postgres):
+    if re.fullmatch(r'[a-z0-9]{10}', query):
+        return 'ps.platform_sku=?', query.upper()
+    contains = 'strpos' if postgres else 'instr'
+    return f"{contains}(lower(ps.platform_sku),?)>0", query
 
 
 def keyword_sql(value, postgres):
@@ -53,10 +66,60 @@ def keyword_sql(value, postgres):
     query = value.strip().casefold()
     # Allocated SKUs are canonical uppercase. Use the unique index for the
     # usual full-SKU lookup instead of scanning every reservation per listing.
-    exact = re.fullmatch(r'[a-z0-9]{10}', query) is not None
-    predicate = 'ps.platform_sku=?' if exact else f"{contains}(lower(ps.platform_sku),?)>0"
+    predicate, argument = reservation_keyword(query, postgres)
     allocated = allocated_sku_sql(predicate, postgres)
-    return f"({contains}(search_text,?)>0 OR {allocated})", [query, query.upper() if exact else query]
+    return f"({contains}(search_text,?)>0 OR {allocated})", [query, argument]
+
+
+def page_store_skus(db, postgres, ids, query, identifiers):
+    """Only return searched store codes for children of already visible results."""
+    if not ids or not (query or identifiers):
+        return {}
+    conditions, args = [], []
+    if query:
+        predicate, argument = reservation_keyword(query, postgres)
+        conditions.append(predicate)
+        args.append(argument)
+    if identifiers:
+        conditions.append('ps.platform_sku IN (' + ','.join('?' for _ in identifiers) + ')')
+        args.extend(value.upper() for value in identifiers)
+    matches = {}
+    sql = allocation_matches(' OR '.join(conditions), postgres, len(ids))
+    for row in db.execute(sql + ' ORDER BY platform_sku', [*args, *ids]):
+        matches.setdefault((row['id'], row['sku']), []).append(row['platform_sku'])
+    return matches
+
+
+def variant_preview(lid, product, children, query, identifiers, store_skus):
+    """Keep search hits separate from the batch selection and price filter."""
+    if not children or not (query or identifiers):
+        return {}
+    from .amazon_pricing import purchase_price
+    exact, partial = [], []
+    matches = {}
+    for child in children:
+        sku = child['sku']
+        codes = store_skus.get((lid, sku), [])
+        keys = {v.casefold() for v in (sku, child['asin'], *codes) if v}
+        if (query and query in keys) or identifiers.intersection(keys):
+            exact.append(child)
+        elif query and any(query in key for key in keys):
+            partial.append(child)
+        else:
+            continue
+        matches[sku] = codes
+    hits = exact + partial
+    if not hits:
+        parents = {v.casefold() for v in (product['sku'], product.get('platform_sku')) if v}
+        if not ((query and query in parents) or identifiers.intersection(parents)):
+            return {}
+        hits = children
+    # Short partial searches can match thousands of siblings. Load the full group on demand.
+    preview = [dict(sku=v['sku'], asin=v['asin'], attributes=v.get('attributes') or {},
+                    images=v['images'][:2], price=v.get('price'), stock=v.get('stock'),
+                    purchase_price=purchase_price(v, product['source']))
+               for v in hits[:max(5, len(identifiers))]]
+    return dict(variant_search=dict(matches=matches, preview=preview))
 
 
 def batch_keyword_sql(postgres):

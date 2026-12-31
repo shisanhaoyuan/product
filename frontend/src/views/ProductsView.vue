@@ -516,7 +516,10 @@ async function load() {
   try {
     const params = new URLSearchParams(filters.value);
     const result = await catalogApi.products(params.toString(), request.signal);
-    if (!request.signal.aborted) data.value = result;
+    if (!request.signal.aborted) {
+      variants.openMatches(result.items);
+      data.value = result;
+    }
   } catch (reason) {
     if (!request.signal.aborted) error.value = errorMessage(reason);
   } finally {
@@ -823,7 +826,7 @@ onBeforeUnmount(() => {
       多变体只要有一个涨价或降价即可命中；全部可比较且相同才算未变化。
     </p>
     <p v-if="batchSearchCount" class="batch-search-hint" role="status">
-      已按 {{ batchSearchCount }} 个 SKU / ASIN 精确搜索 · 自动去重，命中子变体时显示所属商品
+      已按 {{ batchSearchCount }} 个 SKU / ASIN 精确搜索 · 自动去重，匹配的子变体显示在所属商品下方
     </p>
     <div v-if="canEdit" class="batch-toolbar">
       <div class="actions">
@@ -914,7 +917,7 @@ onBeforeUnmount(() => {
                   :id="'grid-variants-' + product.id"
                   :product="product"
                   :state="variants.state(product.id)"
-                  @retry="variants.retry(product.id)"
+                  @load="variants.load(product.id)"
                 />
               </div>
             </template>
@@ -1042,7 +1045,7 @@ onBeforeUnmount(() => {
                     :id="'table-variants-' + product.id"
                     :product="product"
                     :state="variants.state(product.id)"
-                    @retry="variants.retry(product.id)"
+                    @load="variants.load(product.id)"
                   />
                 </td>
               </tr>
